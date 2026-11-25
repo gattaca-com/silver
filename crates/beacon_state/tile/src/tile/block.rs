@@ -302,10 +302,14 @@ impl BeaconStateTile {
 
     /// Work the next block would otherwise do inline, run off the newest
     /// applied block once every consumer has been told about it.
-    fn precompute_for_next_block(&mut self) {
+    pub(super) fn precompute_for_next_block(&mut self) {
         let block_slot = self.last_applied_block_slot();
         self.precompute_next_epoch_shuffling(block_slot / SLOTS_PER_EPOCH);
-        self.precompute_epoch_start(block_slot + 1);
+        // An epoch boundary costs ~260 ms on mainnet. The state-advance tick
+        // runs it in the slot's idle tail, out of the block and vote window.
+        if self.sync_target.is_syncing() || !self.ticker.is_before_state_advance(block_slot) {
+            self.precompute_epoch_start(block_slot + 1);
+        }
         self.precompute_justified_balances();
     }
 

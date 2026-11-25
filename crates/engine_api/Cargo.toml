@@ -11,6 +11,7 @@ base64.workspace = true
 flux.workspace = true
 flux-profiler.workspace = true
 hex.workspace = true
+hex-simd.workspace = true
 hmac.workspace = true
 httparse = { workspace = true, optional = true }
 mio.workspace = true

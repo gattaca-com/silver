@@ -1089,6 +1089,9 @@ impl BeaconApi {
     }
 
     fn publish_relayed_block(&mut self, ssz: TCacheRead) {
+        if !self.has_subscriber(Channel::BlockGossip) {
+            return;
+        }
         let block = self.reader.acquire(ssz);
         match block.buffer() {
             Ok((buf, _)) => {

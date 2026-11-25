@@ -446,6 +446,27 @@ fn state_advance_on_an_epoch_s_last_slot_precomputes_the_boundary() {
     assert_eq!(tile.head_state_root(), inline.head_state_root());
 }
 
+/// Following, an epoch's last block before the state-advance tick leaves the
+/// boundary to that tick. A block after it still precomputes inline.
+#[test]
+fn last_block_of_an_epoch_leaves_the_boundary_to_the_state_advance_tick() {
+    let slot_ms = SpecConfig::mainnet().slot_duration_ms();
+    for (into_slot_ms, precomputed) in [(slot_ms / 4, 0), (slot_ms - 1, 1)] {
+        let mut tile = keyed_tile_at(31);
+        tile.sync_target = SyncUpdate::Following;
+        tile.ticker.set_since_genesis_ms(31 * slot_ms + into_slot_ms);
+        let mut fork = tile.state.apply_block_view(tile.last_applied);
+        fork.view.slot.state_mut().latest_block_header.slot = 31;
+        tile.last_applied = fork.commit();
+
+        tile.precompute_for_next_block();
+        assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), precomputed, "{into_slot_ms}");
+
+        tile.on_state_advance(31);
+        assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 1);
+    }
+}
+
 #[test]
 fn state_advance_within_an_epoch_precomputes_nothing() {
     let mut tile = keyed_tile_at(10);

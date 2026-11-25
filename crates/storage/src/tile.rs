@@ -17,7 +17,7 @@ use silver_common::{
     DataKind, Origin, P2pSend, PayloadResolution, PeerControl, PeerEvent, PersistedCustody,
     RaisedCustody, ReplayBlock, RequestId, RpcInbound, SilverSpine, SilverSpineProducers, SyncNeed,
     SyncUpdate, SyncingStrategy, TCacheError, TCacheId, TCacheProducer, TCacheReader, TCacheTable,
-    TProducer, TReadMode, TileId, block_root,
+    TProducer, TReadMode, TileId,
     ssz_view::{SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView, StatusView},
 };
 
@@ -358,14 +358,12 @@ impl StorageTile {
             BeaconStateEvent::CustodyChange { custody_group_count, columns, from_slot } => {
                 self.grow_custody(from_slot, custody_group_count, columns)
             }
-            BeaconStateEvent::PersistBlock { ssz, source, slot, block_root: announced_root } => {
+            BeaconStateEvent::PersistBlock { ssz, source, slot, block_root } => {
                 let t_read = self.persist_reader.acquire(ssz);
 
                 match t_read.buffer() {
                     Ok((buf, _)) => {
-                        let slot = SignedBeaconBlockView::slot(buf);
                         let parent_root = *SignedBeaconBlockView::parent_root(buf);
-                        let block_root = block_root(buf, self.spec.is_gloas_at_slot(slot));
                         self.store.add_block(block_root, t_read, slot, parent_root);
                     }
                     Err(e) => {
@@ -377,7 +375,7 @@ impl StorageTile {
                             "persist block buffer acquire failed"
                         );
                         StorageCounters::PersistAcquireFailed.inc();
-                        needs(SyncNeed::missing_block(announced_root, slot));
+                        needs(SyncNeed::missing_block(block_root, slot));
                     }
                 }
             }
