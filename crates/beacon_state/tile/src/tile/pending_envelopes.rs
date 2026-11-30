@@ -22,6 +22,12 @@ pub(super) enum ParkedKind {
         slot: Slot,
         builder_index: u64,
     },
+    /// Fetched by sync ahead of its block, so nothing is checked yet. Sync runs
+    /// past the gossip wait window, and the parent's state that checks the
+    /// signer is not built yet either.
+    Synced {
+        slot: Slot,
+    },
     /// Verified against its block, awaiting the block's columns.
     Verified,
     FromDisk,
@@ -77,7 +83,7 @@ impl PendingEnvelopes {
             ParkedKind::Signed { slot, builder_index } => {
                 self.admits_signed(&block_root, slot, builder_index)
             }
-            ParkedKind::Verified | ParkedKind::FromDisk => true,
+            ParkedKind::Synced { .. } | ParkedKind::Verified | ParkedKind::FromDisk => true,
         });
         let has_room = self.parked.len() < self.cap || self.parked.contains_key(&block_root);
         if !has_room {
@@ -94,7 +100,16 @@ impl PendingEnvelopes {
     pub(super) fn drop_signed_before(&mut self, oldest_slot: Slot) {
         self.parked.retain(|_, parked| match parked.kind {
             ParkedKind::Signed { slot, .. } => slot >= oldest_slot,
-            ParkedKind::Verified | ParkedKind::FromDisk => true,
+            ParkedKind::Synced { .. } | ParkedKind::Verified | ParkedKind::FromDisk => true,
+        });
+    }
+
+    /// A block at or below the finalized slot is never imported, so its
+    /// synced envelope is never released.
+    pub(super) fn drop_synced_through(&mut self, finalized_slot: Slot) {
+        self.parked.retain(|_, parked| match parked.kind {
+            ParkedKind::Synced { slot } => slot > finalized_slot,
+            ParkedKind::Signed { .. } | ParkedKind::Verified | ParkedKind::FromDisk => true,
         });
     }
 

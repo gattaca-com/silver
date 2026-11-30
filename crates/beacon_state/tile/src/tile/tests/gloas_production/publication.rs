@@ -294,12 +294,20 @@ fn envelope_for_an_unknown_block_is_never_released() {
 
 impl ProductionRig {
     fn gossip_envelope(&mut self, signed: &[u8]) -> Feedback {
+        self.receive_envelope(signed, BlockSource::Gossip)
+    }
+
+    fn rpc_envelope(&mut self, signed: &[u8]) -> Feedback {
+        self.receive_envelope(signed, BlockSource::Rpc)
+    }
+
+    fn receive_envelope(&mut self, signed: &[u8], source: BlockSource) -> Feedback {
         let (_, read) = publish_block_bytes(&mut self.gossip, signed);
         let acquired = self.tile.reader.acquire(read);
         self.tile.handle_execution_payload_envelope(
             acquired,
             signed,
-            BlockSource::Gossip,
+            source,
             &mut self.adapter.producers,
         )
     }
@@ -658,6 +666,51 @@ fn parked_envelope_is_dropped_once_its_block_wait_ends() {
     u.rig.tile.pending_envelopes.drop_signed_before(slot);
     assert!(u.holds(&root));
     u.rig.tile.pending_envelopes.drop_signed_before(slot + 1);
+    assert!(!u.holds(&root));
+}
+
+/// Sync fetches envelopes long after their slot and before their blocks
+/// import, so they park whatever the wall clock says.
+#[test]
+fn synced_envelope_parks_past_the_block_wait_and_applies_at_import() {
+    let mut u = UnseenBlockRig::new();
+    let (signed, root, slot) = (u.signed.clone(), u.root, u.rig.proposal.slot);
+    u.rig.tile.ticker.set_current_slot(slot + 100);
+
+    assert_eq!(u.rig.rpc_envelope(&signed), Feedback::Ignore);
+    assert!(u.holds(&root));
+    u.rig.sync_needs();
+
+    u.import_block();
+    assert!(u.rig.tile.pending_envelopes.awaits_verdict(&root), "it reached the EL");
+    assert!(!u.rig.sync_needs().contains(&SyncNeed::missing_envelope(root, slot)));
+}
+
+#[test]
+fn synced_forgery_is_refetched_at_import() {
+    let mut u = UnseenBlockRig::new();
+    let (root, slot) = (u.root, u.rig.proposal.slot);
+    let forged = u.signed_by_another_key();
+
+    assert_eq!(u.rig.rpc_envelope(&forged), Feedback::Ignore, "checked at import");
+    assert!(u.holds(&root));
+    u.rig.sync_needs();
+
+    u.import_block();
+    assert!(!u.holds(&root));
+    assert!(u.rig.sync_needs().contains(&SyncNeed::missing_envelope(root, slot)));
+}
+
+#[test]
+fn synced_envelope_is_dropped_once_its_slot_finalizes() {
+    let mut u = UnseenBlockRig::new();
+    let (signed, root, slot) = (u.signed.clone(), u.root, u.rig.proposal.slot);
+    u.rig.rpc_envelope(&signed);
+
+    u.rig.tile.pending_envelopes.drop_signed_before(slot + 1);
+    u.rig.tile.pending_envelopes.drop_synced_through(slot - 1);
+    assert!(u.holds(&root));
+    u.rig.tile.pending_envelopes.drop_synced_through(slot);
     assert!(!u.holds(&root));
 }
 
