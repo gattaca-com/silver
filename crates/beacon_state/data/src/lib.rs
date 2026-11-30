@@ -28,7 +28,7 @@ pub use parsed::ParsedAggregateAndProof;
 pub use pending::{
     PendingGroup, PendingId, PendingView, PendingWriteView, QueueItem, QueueView, QueueWriteView,
 };
-pub use silver_chain_spec::{BlobParameters, ForkName, SpecConfig};
+pub use silver_chain_spec::{BlobParameters, ForkName, ScheduledGasLimit, SpecConfig};
 pub use silver_ssz::body_offsets::{BlockBodyError, BodyFork, BodyOffsets, OperationKind, Payload};
 pub(crate) use silver_ssz::{merkle, progressive};
 pub use slot_state::{

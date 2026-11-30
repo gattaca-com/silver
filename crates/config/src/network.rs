@@ -242,6 +242,8 @@ impl TryFrom<String> for Network {
 
 #[cfg(test)]
 mod tests {
+    use silver_chain_spec::ScheduledGasLimit;
+
     use super::*;
 
     /// The name and the spec's fork version are two transcriptions of one
@@ -272,5 +274,27 @@ mod tests {
 
         fs::write(&config, format!("PRESET_BASE: '{PRESET_BASE}'\n")).unwrap();
         assert!(Network::Devnet(dir.path().to_owned()).spec().is_ok());
+    }
+
+    #[test]
+    fn devnet_gas_limit_schedule_is_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let schedule = concat!(
+            "GAS_LIMIT_SCHEDULE:\n",
+            "  - EPOCH: 540000\n",
+            "    GAS_LIMIT: 90000000\n",
+            "  - EPOCH: 600000\n",
+            "    GAS_LIMIT: 120000000\n",
+        );
+        fs::write(
+            dir.path().join("config.yaml"),
+            format!("PRESET_BASE: '{PRESET_BASE}'\n{schedule}"),
+        )
+        .unwrap();
+        let spec = Network::Devnet(dir.path().to_owned()).spec().unwrap();
+        assert_eq!(spec.gas_limit_schedule, [
+            ScheduledGasLimit { epoch: 540_000, gas_limit: 90_000_000 },
+            ScheduledGasLimit { epoch: 600_000, gas_limit: 120_000_000 },
+        ]);
     }
 }
