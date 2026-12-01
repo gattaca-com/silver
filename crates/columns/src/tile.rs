@@ -1,5 +1,6 @@
 use std::{
     iter,
+    os::fd::RawFd,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -17,7 +18,7 @@ use silver_common::{
     GossipTopic, IngestionTime, LockedProposal, NewGossipMsg, Origin, P2pStreamId, PeerEvent,
     RequestId, RpcInbound, RpcOffence, RpcSeverity, SilverSpine, SilverSpineProducers, SszCache,
     SyncNeed, SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheReader, TCacheTable,
-    TProducer, TRead, TReadMode, TileId, block_root,
+    TILE_IDLE_WAIT, TProducer, TRead, TReadMode, TileId, block_root,
     cell_store::{
         CellStoreConfig, CellStoreEvent, CellValidationOutcome, CommitmentContext, ContextData,
         RetentionEvent, StoreError,
@@ -885,6 +886,10 @@ impl Tile<SilverSpine> for DataColumnsTile {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         adapter.subscribe_broadcast::<SyncUpdate>();
         adapter.subscribe_broadcast::<BeaconStateEvent>();
+    }
+
+    fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
+        Some(Instant::now() + TILE_IDLE_WAIT)
     }
 
     fn try_init(&mut self, _adapter: &mut SpineAdapter<SilverSpine>) -> bool {

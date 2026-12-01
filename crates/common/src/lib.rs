@@ -1,5 +1,7 @@
 extern crate self as silver_common;
 
+use std::time::Duration;
+
 pub use crate::{
     error::Error,
     gossip::*,
@@ -76,5 +78,9 @@ pub use flux::timing::{IngestionTime, Nanos};
 pub use generated::{Identify as ProtoIdentify, IdentifyView as ProtoIdentifyView};
 
 pub const APP_NAME: &str = "silver";
+
+/// Caps a parked tile's idle wait. A produce wakes only the queue's readers,
+/// so a timer a tile does not report as a deadline fires within this.
+pub const TILE_IDLE_WAIT: Duration = Duration::from_millis(10);
 
 pub const MAX_CLUSTER_MESSAGE_BYTES: usize = 16 * 1024 * 1024;

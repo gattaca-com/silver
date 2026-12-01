@@ -28,7 +28,7 @@ ureq.workspace = true
 
 [features]
 metrics = ["dep:mio", "dep:silver_observe", "dep:silver_stages"]
-thread_park = ["flux/park", "dep:mio"]
+thread_park = ["flux/park"]
 
 [lints]
 workspace = true

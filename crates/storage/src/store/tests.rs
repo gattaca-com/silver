@@ -2074,8 +2074,11 @@ fn disk_wait_wakes_on_completion() {
     let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
     store.file_io(|_| [0u8; 4], &mut producer, &mut |_| {}).unwrap();
     assert_eq!(store.writer.in_flight(), 1, "queued, not yet submitted");
+    let mut fds = [store.writer.ring_fd(), store.reader.ring_fd(), store.remover.ring_fd()]
+        .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
     let started = Instant::now();
-    store.wait(None, Duration::from_millis(900));
+    // SAFETY: `fds` outlives the call.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 900) };
     assert!(started.elapsed() < Duration::from_millis(500), "woke on the completion");
     drain(&mut store).unwrap();
 }

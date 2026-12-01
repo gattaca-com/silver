@@ -1,4 +1,9 @@
-use std::{fmt::Debug, sync::Arc, time::Duration};
+use std::{
+    fmt::Debug,
+    os::fd::RawFd,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use flux::{
     spine::{FluxSpine, SpineAdapter, SpineProducers},
@@ -18,7 +23,7 @@ use silver_common::{
     Origin, PayloadResolution, PayloadValidationStatus, PtcObservation, ReplayBlock, RequestId,
     RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine, SyncNeed,
     SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheTable,
-    TProducer, TReadMode, TileId, hex32,
+    TILE_IDLE_WAIT, TProducer, TReadMode, TileId, hex32,
     ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
 };
@@ -1404,6 +1409,10 @@ impl Tile<SilverSpine> for BeaconStateTile {
         adapter.subscribe_broadcast::<ReplayBlock>();
         // Read only once Following; requests made while syncing must wait.
         adapter.subscribe_broadcast::<BeaconApiRequest>();
+    }
+
+    fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
+        Some((Instant::now() + TILE_IDLE_WAIT).min(self.ticker.next_tick_at()))
     }
 
     fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {

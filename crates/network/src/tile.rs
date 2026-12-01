@@ -1,6 +1,7 @@
 use std::{
     io::Error,
     net::SocketAddr,
+    os::fd::{AsRawFd, RawFd},
     time::{Duration, Instant},
 };
 
@@ -16,7 +17,7 @@ use secp256k1::PublicKey;
 use silver_common::{
     BeaconStateEvent, CLUSTER_STATS_INTERVAL, ClusterIn, ClusterMsgIn, ClusterMsgOut, GossipMsgIn,
     GossipMsgOut, IngestionTime, P2pSend, PeerControl, PeerEvent, PeerStats, RpcOffence,
-    RpcOutbound, SLOTS_PER_EPOCH, SilverSpine, TCacheError,
+    RpcOutbound, SLOTS_PER_EPOCH, SilverSpine, TCacheError, TILE_IDLE_WAIT,
 };
 use silver_discovery::{DiscV5, Discovery, DiscoveryEvent};
 
@@ -32,11 +33,6 @@ const P2P_SOCKET_TOKEN: Token = Token(0);
 const DISC_RX_MAX_BATCHES: usize = 4;
 const P2P_RX_MAX_BATCHES: usize = 8;
 const DISC_SOCKET_TOKEN: Token = Token(1);
-
-#[cfg(feature = "thread_park")]
-const POLL_TIMEOUT: Duration = Duration::from_millis(10);
-#[cfg(not(feature = "thread_park"))]
-const POLL_TIMEOUT: Duration = Duration::ZERO;
 
 const PEER_STATS_INTERVAL: Duration = Duration::from_millis(100);
 const PEER_STATS_BATCH: usize = 8;
@@ -274,7 +270,9 @@ impl NetworkTile {
             }
         };
 
-        self.inner.spin(&mut on_event);
+        if self.inner.spin(&mut on_event) {
+            adapter.mark_work();
+        }
 
         let mut rpcs = 0;
         let mut gossips = 0;
@@ -380,18 +378,14 @@ impl Tile<SilverSpine> for NetworkTile {
         self.body(adapter);
     }
 
-    fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {
+    fn try_init(&mut self, _adapter: &mut SpineAdapter<SilverSpine>) -> bool {
         self.open_tcaches().expect("tcache wiring");
-        #[cfg(feature = "thread_park")]
-        {
-            const WAKER_TOKEN: Token = Token(3);
-            let waker = mio::Waker::new(self.inner.poll.registry(), WAKER_TOKEN)
-                .expect("failed to create network waker");
-            adapter.register_waker(waker);
-        }
-        #[cfg(not(feature = "thread_park"))]
-        let _ = adapter;
         true
+    }
+
+    fn wait_sources(&mut self, fds: &mut Vec<RawFd>) -> Option<Instant> {
+        fds.push(self.inner.poll.as_raw_fd());
+        Some(Instant::now() + self.inner.idle_wait())
     }
 
     fn teardown(mut self, _adapter: &mut SpineAdapter<SilverSpine>) {
@@ -490,13 +484,16 @@ where
         self.p2p_endpoint.goodbye_all(&mut self.context);
     }
 
-    fn poll(&mut self) -> Result<(), Error> {
-        let timeout = if self.disc_socket.rx_pending() || self.p2p_socket.rx_pending() {
-            Some(Duration::ZERO)
+    fn idle_wait(&self) -> Duration {
+        if self.disc_socket.rx_pending() || self.p2p_socket.rx_pending() {
+            Duration::ZERO
         } else {
-            self.p2p_endpoint.timeout().map(|d| d.min(POLL_TIMEOUT)).or(Some(POLL_TIMEOUT))
-        };
-        self.poll.poll(&mut self.events, timeout)
+            self.p2p_endpoint.timeout().map_or(TILE_IDLE_WAIT, |d| d.min(TILE_IDLE_WAIT))
+        }
+    }
+
+    fn poll(&mut self) -> Result<(), Error> {
+        self.poll.poll(&mut self.events, Some(Duration::ZERO))
     }
 
     pub fn spin<E>(&mut self, on_event: &mut E) -> bool

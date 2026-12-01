@@ -208,3 +208,15 @@ yasna = "0.5"
 
 [workspace.lints.clippy]
 too_long_first_doc_paragraph = "allow"
+
+# LOCAL ONLY (D1 wait sources): drop before committing; bump the flux rev instead.
+[patch."https://github.com/gattaca-com/flux"]
+flux = { path = "../../flux/crates/flux" }
+flux-clickhouse = { path = "../../flux/crates/flux-clickhouse" }
+flux-disk = { path = "../../flux/crates/flux-disk" }
+flux-dns = { path = "../../flux/crates/flux-dns" }
+flux-network = { path = "../../flux/crates/flux-network" }
+flux-utils = { path = "../../flux/crates/flux-utils" }
+flux-profiler = { path = "../../flux/crates/flux-profiler" }
+type-hash = { path = "../../flux/crates/type-hash" }
+type-hash-derive = { path = "../../flux/crates/type-hash-derive" }

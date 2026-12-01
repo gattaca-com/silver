@@ -1,4 +1,8 @@
-use std::{io::ErrorKind, time::Duration};
+use std::{
+    io::ErrorKind,
+    os::fd::{AsRawFd, RawFd},
+    time::Duration,
+};
 
 use mio::{Events, Poll, Registry};
 
@@ -34,5 +38,13 @@ impl Readiness {
 
     pub fn events(&self) -> &Events {
         &self.events
+    }
+}
+
+/// Readable while any registered source is ready, so a thread can block on
+/// it beside other fds.
+impl AsRawFd for Readiness {
+    fn as_raw_fd(&self) -> RawFd {
+        self.poll.as_raw_fd()
     }
 }
