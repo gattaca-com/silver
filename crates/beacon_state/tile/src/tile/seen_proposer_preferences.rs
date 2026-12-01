@@ -1,3 +1,5 @@
+use std::collections::hash_map::Entry;
+
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot};
 
@@ -35,11 +37,19 @@ impl SeenProposerPreferences {
         dependent_root: B256,
         prefs: ProposerPreferences,
         local: bool,
-    ) {
-        self.0
-            .entry((proposal_slot, dependent_root))
-            .and_modify(|seen| seen.local |= local && seen.preferences == prefs)
-            .or_insert(SeenPreferences { preferences: prefs, local });
+    ) -> bool {
+        match self.0.entry((proposal_slot, dependent_root)) {
+            Entry::Occupied(mut entry) => {
+                let seen = entry.get_mut();
+                let promoted = local && !seen.local && seen.preferences == prefs;
+                seen.local |= promoted;
+                promoted
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(SeenPreferences { preferences: prefs, local });
+                local
+            }
+        }
     }
 
     /// Bids for `slot` still read its preferences.
@@ -80,13 +90,14 @@ mod tests {
     #[test]
     fn local_submission_must_match_the_first_preferences() {
         let mut seen = SeenProposerPreferences::default();
-        seen.insert(10, [1; 32], prefs(), false);
+        assert!(!seen.insert(10, [1; 32], prefs(), false));
         assert!(!seen.is_local(10, &[1; 32]));
         let other = ProposerPreferences { fee_recipient: [2; 20], ..prefs() };
-        seen.insert(10, [1; 32], other, true);
+        assert!(!seen.insert(10, [1; 32], other, true), "a conflict leaves the entry nonlocal");
         assert!(!seen.is_local(10, &[1; 32]));
         assert_eq!(seen.get(10, &[1; 32]).unwrap().fee_recipient, [1; 20]);
-        seen.insert(10, [1; 32], prefs(), true);
+        assert!(seen.insert(10, [1; 32], prefs(), true), "a matching submission marks it local");
         assert!(seen.is_local(10, &[1; 32]));
+        assert!(!seen.insert(10, [1; 32], prefs(), true), "a retry leaves the entry local");
     }
 }

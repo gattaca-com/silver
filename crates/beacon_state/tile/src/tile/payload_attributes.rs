@@ -119,7 +119,10 @@ impl BeaconStateTile {
         let target_gas_limit = match preferences {
             _ if !is_gloas => 0,
             Some(prefs) => prefs.target_gas_limit,
-            None => self.head_gas_limit(),
+            None => self
+                .spec
+                .scheduled_gas_limit(slot / SLOTS_PER_EPOCH)
+                .unwrap_or_else(|| self.head_gas_limit()),
         };
 
         let head = self.state.read_view(self.last_applied);

@@ -1143,15 +1143,25 @@ impl BeaconStateTile {
             return Feedback::reject("proposer preferences bad signature");
         }
 
-        self.seen_proposer_preferences.insert(
+        let target_gas_limit = Prefs::target_gas_limit(prefs);
+        let became_local = self.seen_proposer_preferences.insert(
             proposal_slot,
             dependent_root,
-            ProposerPreferences {
-                fee_recipient: *Prefs::fee_recipient(prefs),
-                target_gas_limit: Prefs::target_gas_limit(prefs),
-            },
+            ProposerPreferences { fee_recipient: *Prefs::fee_recipient(prefs), target_gas_limit },
             local,
         );
+        if became_local &&
+            let Some(recommended) = self.spec.scheduled_gas_limit(proposal_epoch) &&
+            target_gas_limit > recommended
+        {
+            silver_log::warn!(
+                slot = proposal_slot,
+                epoch = proposal_epoch,
+                configured = target_gas_limit,
+                recommended,
+                "honouring a gas limit preference above the recommended maximum"
+            );
+        }
         if seen { Feedback::AlreadySeen } else { Feedback::Accept }
     }
 

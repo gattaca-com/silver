@@ -301,6 +301,17 @@ pub(crate) fn spec_body(spec: &SpecConfig) -> Vec<u8> {
         json.end_object();
     }
     json.end_array();
+    json.key("GAS_LIMIT_SCHEDULE");
+    json.begin_array();
+    for entry in &spec.gas_limit_schedule {
+        json.begin_object();
+        json.key("EPOCH");
+        json.quoted_u64(entry.epoch);
+        json.key("GAS_LIMIT");
+        json.quoted_u64(entry.gas_limit);
+        json.end_object();
+    }
+    json.end_array();
 
     json.end_object();
     json.end_object();
@@ -404,6 +415,7 @@ pub(crate) fn deposit_contract(_req: &Request<'_>, ctx: &ApiCtx, resp: &mut Resp
 #[cfg(test)]
 mod tests {
     use serde_json::{Map, Value};
+    use silver_beacon_state_data::ScheduledGasLimit;
 
     use super::*;
     use crate::{
@@ -437,6 +449,8 @@ mod tests {
         serde_json::from_slice::<Value>(body).expect("valid JSON")["data"].clone()
     }
 
+    const SCHEDULES: [&str; 2] = ["BLOB_SCHEDULE", "GAS_LIMIT_SCHEDULE"];
+
     fn spec_map(spec: &SpecConfig) -> Map<String, Value> {
         data(&spec_body(spec)).as_object().unwrap().clone()
     }
@@ -448,7 +462,7 @@ mod tests {
     #[test]
     fn every_spec_value_is_a_quoted_decimal_or_lowercase_hex_string() {
         for (name, value) in spec_map(&SpecConfig::mainnet()) {
-            if name == "BLOB_SCHEDULE" {
+            if SCHEDULES.contains(&name.as_str()) {
                 continue;
             }
             let text = value.as_str().unwrap_or_else(|| panic!("{name} is not a string"));
@@ -469,16 +483,14 @@ mod tests {
         }
     }
 
-    /// A repeated key is well-formed JSON that silently drops one of the two
-    /// values, so a parsed body cannot catch it — count the raw text. Only
-    /// the flat part is searched: `BLOB_SCHEDULE`, written last, repeats
-    /// `MAX_BLOBS_PER_BLOCK` inside every entry.
+    /// Parsing hides duplicate keys. The schedule arrays can repeat a top-level
+    /// name inside an entry, such as `MAX_BLOBS_PER_BLOCK`.
     #[test]
     fn no_key_is_written_twice() {
         let body = String::from_utf8(spec_body(&SpecConfig::mainnet())).unwrap();
         let flat = &body[..body.find("\"BLOB_SCHEDULE\":").unwrap()];
         for name in spec_map(&SpecConfig::mainnet()).keys() {
-            if name == "BLOB_SCHEDULE" {
+            if SCHEDULES.contains(&name.as_str()) {
                 continue;
             }
             assert_eq!(flat.matches(&format!("\"{name}\":")).count(), 1, "{name}");
@@ -635,6 +647,24 @@ mod tests {
         assert_eq!(mainnet["BLOB_SCHEDULE"][0]["EPOCH"], "412672");
         assert_eq!(mainnet["BLOB_SCHEDULE"][0]["MAX_BLOBS_PER_BLOCK"], "15");
         assert_eq!(mainnet["BLOB_SCHEDULE"][1]["EPOCH"], "419072");
+    }
+
+    #[test]
+    fn gas_limit_schedule_is_served_entry_by_entry() {
+        let spec = SpecConfig {
+            gas_limit_schedule: vec![
+                ScheduledGasLimit { epoch: 540_000, gas_limit: 90_000_000 },
+                ScheduledGasLimit { epoch: 600_000, gas_limit: 120_000_000 },
+            ],
+            ..SpecConfig::mainnet()
+        };
+        let body = spec_map(&spec);
+        let served = body["GAS_LIMIT_SCHEDULE"].as_array().unwrap();
+        assert_eq!(served.len(), spec.gas_limit_schedule.len());
+        for (served, entry) in served.iter().zip(&spec.gas_limit_schedule) {
+            assert_eq!(served["EPOCH"], entry.epoch.to_string());
+            assert_eq!(served["GAS_LIMIT"], entry.gas_limit.to_string());
+        }
     }
 
     /// The fork-suffixed keys carry the scalars silver runs on, so a config

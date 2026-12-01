@@ -1,6 +1,6 @@
 use silver_beacon_state_data::{
-    BuilderPendingPayment, BuilderPendingWithdrawal, PayloadWithdrawals, StateWriterView,
-    Withdrawal, bls,
+    BuilderPendingPayment, BuilderPendingWithdrawal, PayloadWithdrawals, ScheduledGasLimit,
+    StateWriterView, Withdrawal, bls,
 };
 use silver_common::{
     EnginePreparePayloadReq, PreparedPayloadAttributes,
@@ -385,8 +385,13 @@ fn network_preferences_do_not_register_a_local_proposer() {
 #[test]
 fn arriving_preferences_replace_default_payload_attributes() {
     let mut rig = PreparationRig::gloas(|_| {});
+    rig.tile.spec = Arc::new(SpecConfig {
+        gas_limit_schedule: vec![ScheduledGasLimit { epoch: 0, gas_limit: 50_000_000 }],
+        ..(*rig.tile.spec).clone()
+    });
     rig.register(1);
     let first = rig.prepare(1);
+    assert_eq!(first.attrs_target_gas_limit, 50_000_000);
     let root = rig.tile.head_block_root();
     rig.tile.seen_proposer_preferences.insert(
         1,
@@ -526,4 +531,22 @@ fn first_gloas_slot_prepares_on_the_last_fulu_payload() {
     let advanced = rig.tile.epoch_start_state(rig.tile.last_applied, slot);
     assert!(rig.tile.state.read_view(advanced).is_gloas());
     assert_eq!(rig.state_root(), before);
+}
+
+#[test]
+fn first_gloas_slot_targets_the_gas_limit_scheduled_for_its_epoch() {
+    let (pre, block, _) = sanity_fixture("empty_epoch_transition");
+    let slot = SignedBeaconBlockView::slot(&block);
+    let gloas_fork_epoch = slot / SLOTS_PER_EPOCH;
+    let spec = SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch, ..SpecConfig::mainnet() };
+    let state = BeaconState::from_checkpoint(&pre, &spec, &[]).unwrap();
+    let mut rig = PreparationRig::new(state, spec, slot - 1);
+    let head = rig.tile.state.read_view(rig.tile.last_applied);
+    let gas_limit = head.slot.state().latest_execution_payload_header.gas_limit + 1;
+    rig.tile.spec = Arc::new(SpecConfig {
+        gas_limit_schedule: vec![ScheduledGasLimit { epoch: gloas_fork_epoch, gas_limit }],
+        ..(*rig.tile.spec).clone()
+    });
+    rig.register(slot);
+    assert_eq!(rig.prepare(slot).attrs_target_gas_limit, gas_limit);
 }
