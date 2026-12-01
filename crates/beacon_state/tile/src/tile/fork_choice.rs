@@ -169,10 +169,7 @@ impl BeaconStateTile {
 
         let validator_index = PayloadAttestationMessage::validator_index(buf);
         let data = PayloadAttestationMessage::data(buf);
-        // SSZ bools have exactly two canonical encodings. The view accessors
-        // intentionally expose bool semantics, so reject non-canonical bytes
-        // before converting them.
-        if data[40] > 1 || data[41] > 1 {
+        if !PayloadAttestationData::check_canonical(data) {
             return Err(Feedback::reject("ptc non-canonical bool"));
         }
         let block_root = *PayloadAttestationData::beacon_block_root(data);

@@ -1163,7 +1163,9 @@ impl AttesterSlashingView {
     ///     `&buf[att2_off+228..]` tail are in-bounds;
     ///   - both `attesting_indices` regions hold whole `u64` elements, which
     ///     the `chunks_exact(8)` readers downstream would otherwise truncate
-    ///     past silently.
+    ///     past silently;
+    ///   - each `attesting_indices` list holds at most `MAX_ATTESTING_INDICES`
+    ///     elements.
     #[inline]
     pub fn check_size(buf: &[u8]) -> bool {
         if buf.len() < ATTESTER_SLASHING_MIN || buf.len() > ATTESTER_SLASHING_MAX {
@@ -1176,8 +1178,12 @@ impl AttesterSlashingView {
         if off2 < 236 || off2.saturating_add(228) > buf.len() {
             return false;
         }
-        (off2 - 236).is_multiple_of(8) &&
-            (buf.len() - off2 - 228).is_multiple_of(8) &&
+        let att1_indices = off2 - 236;
+        let att2_indices = buf.len() - off2 - 228;
+        att1_indices.is_multiple_of(8) &&
+            att2_indices.is_multiple_of(8) &&
+            att1_indices / 8 <= MAX_ATTESTING_INDICES &&
+            att2_indices / 8 <= MAX_ATTESTING_INDICES &&
             u32_le(buf, off2) as usize == 228
     }
 }
@@ -1860,6 +1866,10 @@ impl PayloadAttestationDataView {
     pub fn blob_data_available(buf: &[u8; PAYLOAD_ATTESTATION_DATA_SIZE]) -> bool {
         buf[41] != 0
     }
+    #[inline]
+    pub fn check_canonical(buf: &[u8; PAYLOAD_ATTESTATION_DATA_SIZE]) -> bool {
+        buf[40] <= 1 && buf[41] <= 1
+    }
 }
 
 // -- PayloadAttestation (beacon block body payload_attestations element) --
@@ -1891,6 +1901,10 @@ impl PayloadAttestationView {
     #[inline]
     pub fn signature(buf: &[u8; PAYLOAD_ATTESTATION_SIZE]) -> &[u8; 96] {
         fixed(buf, PTC_AGGREGATION_BITS_SIZE + PAYLOAD_ATTESTATION_DATA_SIZE)
+    }
+    #[inline]
+    pub fn check_canonical(buf: &[u8; PAYLOAD_ATTESTATION_SIZE]) -> bool {
+        PayloadAttestationDataView::check_canonical(Self::data(buf))
     }
 }
 
@@ -3143,5 +3157,38 @@ mod tests {
             &[0x02, 0x01],
             &[]
         ])));
+    }
+
+    fn attester_slashing(att1_indices: usize, att2_indices: usize) -> Vec<u8> {
+        let off2 = 236 + att1_indices * 8;
+        let mut buf = vec![0u8; off2 + 228 + att2_indices * 8];
+        buf[0..4].copy_from_slice(&8u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&(off2 as u32).to_le_bytes());
+        buf[8..12].copy_from_slice(&228u32.to_le_bytes());
+        buf[off2..off2 + 4].copy_from_slice(&228u32.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn attester_slashing_caps_each_indexed_attestation() {
+        let max = MAX_ATTESTING_INDICES;
+        assert!(AttesterSlashingView::check_size(&attester_slashing(max, max)));
+        assert!(!AttesterSlashingView::check_size(&attester_slashing(max + 1, 0)));
+        assert!(!AttesterSlashingView::check_size(&attester_slashing(0, max + 1)));
+    }
+
+    #[test]
+    fn payload_attestation_rejects_non_canonical_bools() {
+        let mut pa = [0u8; PAYLOAD_ATTESTATION_SIZE];
+        let present = PTC_AGGREGATION_BITS_SIZE + 40;
+        let blob_data_available = present + 1;
+        pa[present] = 1;
+        pa[blob_data_available] = 1;
+        assert!(PayloadAttestationView::check_canonical(&pa));
+        pa[present] = 2;
+        assert!(!PayloadAttestationView::check_canonical(&pa));
+        pa[present] = 0;
+        pa[blob_data_available] = 2;
+        assert!(!PayloadAttestationView::check_canonical(&pa));
     }
 }
