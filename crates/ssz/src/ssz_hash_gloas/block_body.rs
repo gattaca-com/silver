@@ -45,6 +45,11 @@ impl BeaconBlockBodyGloasView {
                 MAX_BLOB_COMMITMENTS_PER_BLOCK,
             ) &&
             fixed_list_ok(field(7), PAYLOAD_ATTESTATION_SIZE, UNCAPPED) &&
+            field(7)
+                .as_chunks::<PAYLOAD_ATTESTATION_SIZE>()
+                .0
+                .iter()
+                .all(PayloadAttestationView::check_canonical) &&
             ExecutionRequestsView::check_canonical(field(8))
     }
 
