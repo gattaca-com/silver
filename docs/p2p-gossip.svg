@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="772" viewBox="0 0 1180 772" role="img" aria-labelledby="title desc">
+  <title id="title">P2P networking and gossip in Silver</title>
+  <desc id="desc">Remote peers use discv5 for discovery and QUIC for peer streams. The Network tile passes received gossip frames to the Control tile's GossipHandler. Beacon State and Data Columns consume the new_gossip broadcast and validate their topics. On acceptance, SendGossip returns to Control. Its PeerManager selects recipients and Network sends the frame. Dashed arrows carry peer and mesh management messages.</desc>
+  <defs>
+    <marker id="in-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#2264a5"/></marker>
+    <marker id="out-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#157157"/></marker>
+    <marker id="peer-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#536273"/></marker>
+    <style>
+      text { font-family: "Inter", "Liberation Sans", Arial, sans-serif; fill: #172b40; }
+      .heading { font-size: 32px; font-weight: 700; }
+      .tile { font-size: 21px; font-weight: 700; }
+      .component { font-size: 20px; font-weight: 700; }
+      .body { font-size: 16px; }
+      .small { font-size: 15px; fill: #46576a; }
+      .queue { font-family: "IBM Plex Mono", "Liberation Mono", monospace; font-size: 16px; font-weight: 600; }
+      .in-label { fill: #205c97; }
+      .out-label { fill: #126449; }
+      .wire, .in, .out, .ctl { fill: none; stroke-width: 2.5; stroke-linejoin: round; }
+      .wire, .ctl { stroke: #536273; marker-start: url(#peer-arrow); marker-end: url(#peer-arrow); }
+      .ctl { stroke-dasharray: 5 5; stroke-width: 2; }
+      .in { stroke: #2264a5; }
+      .out { stroke: #157157; }
+    </style>
+  </defs>
+  <rect width="1180" height="772" fill="#fff"/>
+  <text x="46" y="53" class="heading">P2P networking and gossip in Silver</text>
+
+  <rect x="455" y="78" width="270" height="42" rx="21" fill="#f0f3f6" stroke="#acb9c6"/>
+  <text x="590" y="105" class="component" text-anchor="middle">Remote Ethereum peers</text>
+  <path d="M590 122V164" class="wire"/>
+  <text x="606" y="149" class="small">discv5 over UDP · QUIC connections</text>
+
+  <rect x="76" y="166" width="1028" height="74" rx="9" fill="#edf3f9" stroke="#829bb3" stroke-width="1.5"/>
+  <text x="102" y="211" class="tile">Network tile</text>
+  <text x="306" y="201" class="body">DiscV5 discovers peers. The QUIC endpoint opens and serves streams</text>
+  <text x="306" y="222" class="body">for GossipSub, beacon req/resp and Identify.</text>
+
+  <rect x="76" y="338" width="1028" height="145" rx="9" fill="#f5f7fa" stroke="#829bb3" stroke-width="1.5"/>
+  <text x="102" y="370" class="tile">Control tile</text>
+  <rect x="102" y="386" width="366" height="76" rx="6" fill="#fff" stroke="#a1aebe"/>
+  <text x="123" y="416" class="component">GossipHandler</text>
+  <text x="123" y="442" class="body">Decode, decompress and deduplicate gossip</text>
+  <rect x="713" y="386" width="365" height="76" rx="6" fill="#fff" stroke="#a1aebe"/>
+  <text x="734" y="416" class="component">PeerManager</text>
+  <text x="734" y="442" class="body">Maintain topic meshes, score and select peers</text>
+
+  <path d="M282 241V384" class="in" marker-end="url(#in-arrow)"/>
+  <text x="296" y="279" class="queue in-label">gossip_in</text>
+  <text x="296" y="302" class="small">Received frame</text>
+  <path d="M753 385V242" class="out" marker-end="url(#out-arrow)"/>
+  <text x="738" y="279" text-anchor="end" class="queue out-label">p2p_send</text>
+  <text x="738" y="302" text-anchor="end" class="small">One send per selected peer</text>
+  <path d="M994 242V384" class="ctl"/>
+  <text x="980" y="272" text-anchor="end" class="small">↓ peer_events</text>
+  <text x="980" y="295" text-anchor="end" class="small">↑ peer_control</text>
+  <text x="980" y="318" text-anchor="end" class="small">Discovery and connections</text>
+  <path d="M470 430H711" class="ctl"/>
+  <text x="591" y="418" text-anchor="middle" class="small">Subscriptions and mesh control</text>
+
+  <path d="M282 463V673H402" class="in" marker-end="url(#in-arrow)"/>
+  <path d="M282 586H402" class="in" marker-end="url(#in-arrow)"/>
+  <circle cx="282" cy="586" r="4" fill="#2264a5"/>
+  <text x="297" y="515" class="queue in-label">new_gossip</text>
+  <text x="297" y="537" class="small">Both tiles read the broadcast</text>
+
+  <rect x="404" y="555" width="372" height="63" rx="6" fill="#f8fafc" stroke="#a1aebe"/>
+  <text x="425" y="581" class="component">Beacon State tile</text>
+  <text x="425" y="605" class="body">Validate blocks, attestations and operations</text>
+  <rect x="404" y="642" width="372" height="63" rx="6" fill="#f8fafc" stroke="#a1aebe"/>
+  <text x="425" y="668" class="component">Data Columns tile</text>
+  <text x="425" y="692" class="body">Validate column sidecars and their KZG proofs</text>
+
+  <path d="M777 673H900V464" class="out" marker-end="url(#out-arrow)"/>
+  <path d="M777 586H900" class="out"/>
+  <circle cx="900" cy="586" r="4" fill="#157157"/>
+  <text x="884" y="515" text-anchor="end" class="queue out-label">peer_events</text>
+  <text x="884" y="537" text-anchor="end" class="small">SendGossip for accepted, relayable messages</text>
+
+  <path d="M76 729H1104" stroke="#d4dde5"/>
+  <text x="76" y="754" class="small">Between tiles, SilverSpine queues carry messages and TCache handles to payload bytes. Dashed arrows show peer management.</text>
+</svg>
