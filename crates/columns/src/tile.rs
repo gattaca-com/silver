@@ -304,13 +304,11 @@ impl DataColumnsTile {
         producers: &mut SilverSpineProducers,
     ) -> ColumnDisposition {
         let stream_id = column.stream_id;
+        let fetched = ColumnOrigin::from_protocol(stream_id.protocol()) != ColumnOrigin::Gossip;
         match outcome {
             ColumnOutcome::Skip => ColumnDisposition::Ignored,
             ColumnOutcome::AlreadyHeld { block_root, slot } => {
-                let origin = ColumnOrigin::from_protocol(column.stream_id.protocol());
-                if origin != ColumnOrigin::Gossip &&
-                    self.tracker.custody_complete(&block_root, slot)
-                {
+                if fetched && self.tracker.custody_complete(&block_root, slot) {
                     producers.produce(SyncNeed::Arrived {
                         root: block_root,
                         slot,
@@ -322,15 +320,28 @@ impl DataColumnsTile {
             ColumnOutcome::Reject { block_root, slot, column } => {
                 ColumnDisposition::Rejected { block_root, slot, column }
             }
-            ColumnOutcome::Buffer { block_root, column_index } => {
-                if self.gloas_pending_columns.hold_for_block(block_root, column_index, column) {
-                    silver_log::debug!(?stream_id, "gloas column before block — buffering");
+            ColumnOutcome::Buffer { block_root, column_index, slot } => {
+                if !self.gloas_pending_columns.hold_for_block(block_root, column_index, column) {
+                    if fetched {
+                        self.tracker.report_again(block_root, slot, column_index);
+                    }
+                    return ColumnDisposition::Ignored;
+                }
+                silver_log::debug!(?stream_id, "gloas column before block — buffering");
+                if self.validator.is_validated(&block_root) {
+                    DataColumnCounters::PendingColumnsUncommitted.inc();
+                } else {
+                    self.tracker.receive(block_root, slot, 1u128 << column_index);
                 }
                 ColumnDisposition::Ignored
             }
-            ColumnOutcome::AwaitParent { parent_root, block_root, column_index } => {
+            ColumnOutcome::AwaitParent { parent_root, block_root, column_index, slot } => {
+                debug_assert!(!self.validator.is_validated(&parent_root));
                 if self.parent_pending_columns.hold(parent_root, block_root, column_index, column) {
                     silver_log::info!(?stream_id, "column parent pending — buffering");
+                    self.tracker.receive(block_root, slot, 1u128 << column_index);
+                } else if fetched {
+                    self.tracker.report_again(block_root, slot, column_index);
                 }
                 ColumnDisposition::Ignored
             }
@@ -351,7 +362,11 @@ impl DataColumnsTile {
                     is_gloas,
                     frame: if relay_eligible { frame } else { None },
                 });
-                if queued { ColumnDisposition::Batched } else { ColumnDisposition::Ignored }
+                if !queued {
+                    return ColumnDisposition::Ignored;
+                }
+                self.tracker.receive(block_root, slot, 1u128 << column_index);
+                ColumnDisposition::Batched
             }
         }
     }
@@ -473,6 +488,9 @@ impl DataColumnsTile {
             return;
         };
         for column in pending {
+            if column.sidecar.buffer().is_err() {
+                DataColumnCounters::PendingColumnsLapped.inc();
+            }
             self.data_columns(column, None, producers);
         }
     }
@@ -673,6 +691,7 @@ impl DataColumnsTile {
             let p = self.kzg_batch.pending.swap_remove(i);
             if batch::kzg_entry(&p, &self.validator).is_none() {
                 silver_log::error!(stream_id = ?p.stream_id, "batched sidecar inputs unavailable at flush");
+                producers.produce(SyncNeed::missing_column(p.block_root, p.slot, p.column_index));
                 continue;
             }
             let valid = all_ok ||
@@ -846,7 +865,12 @@ impl DataColumnsTile {
                     cells.reject(block_root, producers);
                 }
             }
-            BeaconStateEvent::PersistBlock { ssz, .. } => {
+            BeaconStateEvent::PersistBlock {
+                ssz,
+                slot: announced_slot,
+                block_root: announced_root,
+                ..
+            } => {
                 let t_read = self.persist_reader.acquire(ssz);
 
                 match t_read.buffer() {
@@ -875,6 +899,7 @@ impl DataColumnsTile {
                             seq = t_read.seq(),
                             "persist consumer buffer acquire failed"
                         );
+                        producers.produce(SyncNeed::missing_block(announced_root, announced_slot));
                     }
                 }
             }
@@ -1040,6 +1065,7 @@ impl Tile<SilverSpine> for DataColumnsTile {
         if let Some(cells) = &mut self.cells {
             cells.flush_updates(&mut self.tracker, &mut adapter.producers);
         }
+        self.tracker.report_waiting(&mut adapter.producers);
         self.el_fetcher.rotate(now);
     }
 }
@@ -1270,6 +1296,7 @@ mod tests {
                 SyncNeed::Missing { .. } => out.missing.push(need),
                 SyncNeed::Arrived { kind: DataKind::Columns, .. } => out.custody_complete += 1,
                 SyncNeed::Arrived { .. } |
+                SyncNeed::Waiting { .. } |
                 SyncNeed::Persisted { .. } |
                 SyncNeed::BackfillPrefill(_) => {}
             });

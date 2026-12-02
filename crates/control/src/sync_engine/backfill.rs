@@ -31,9 +31,10 @@ impl Backfill {
     }
 
     /// Everything below finality is fetchable, and the prefill already carries
-    /// the retention floors as coverage, so nothing here gates a kind.
+    /// the retention floors as coverage, so nothing here gates a kind. Storage
+    /// takes backfilled columns as they land, so none wait in the ring.
     fn needs(custody: u128) -> Needs {
-        Needs { data_availability_floor: 0, custodies_columns: custody != 0, gloas_fork_slot: 0 }
+        Needs { data_availability_floor: 0, custody, gloas_fork_slot: 0, column_ceiling: Slot::MAX }
     }
 
     pub(super) fn on_prefill(&mut self, prefill: Prefill, root_requests: &mut ByRootRequests) {
@@ -72,6 +73,7 @@ impl Backfill {
             self.window.reseed(slot, Coverage {
                 block,
                 columns_covered: prefill.columns_covered & bit != 0,
+                columns_received: 0,
                 envelope_covered: prefill.envelopes & bit != 0,
             });
         }

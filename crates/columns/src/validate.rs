@@ -52,11 +52,13 @@ pub(crate) enum ColumnOutcome {
     Buffer {
         block_root: BlockRoot,
         column_index: u64,
+        slot: u64,
     },
     AwaitParent {
         parent_root: BlockRoot,
         block_root: BlockRoot,
         column_index: u64,
+        slot: u64,
     },
     /// `relay_eligible` is false when a check the gossip rules require could
     /// not be completed — the sidecar is still imported, but it must not enter
@@ -362,6 +364,7 @@ impl ColumnValidator {
                         parent_root: *parent_root,
                         block_root,
                         column_index,
+                        slot,
                     },
                     Err(SignatureError::UnknownProposer) => ColumnOutcome::Skip,
                     Err(SignatureError::InvalidSignature) => {
@@ -464,7 +467,7 @@ impl ColumnValidator {
             .get(&block_root)
             .filter(|_| self.validated_block_roots.contains(&block_root))
         else {
-            return ColumnOutcome::Buffer { block_root, column_index };
+            return ColumnOutcome::Buffer { block_root, column_index, slot };
         };
         if block.slot != slot {
             silver_log::warn!(

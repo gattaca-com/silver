@@ -2014,3 +2014,48 @@ fn grown_custody_widens_live_column_requests() {
     e.grow_custody(CUSTODY | 0b100);
     assert_eq!(column_mask(&actions(&mut e, now, true)), Some(CUSTODY | 0b100));
 }
+
+fn columns_waiting(e: &mut SyncEngine, slot: u64, columns: u128) {
+    e.on_sync_need(SyncNeed::columns_waiting([slot as u8; 32], slot, columns), Instant::now());
+}
+
+fn syncing_with_custody(custody: u128) -> SyncEngine {
+    let spec = Arc::new(SpecConfig::mainnet());
+    let mut e = SyncEngine::new(SyncingConfig::default(), false, custody, spec);
+    peer_status(&mut e, PEER, HEAD_ROOT, 200);
+    local_status(&mut e, 0, 200);
+    advance(&mut e);
+    e
+}
+
+/// A range asks only for the custody columns its slots have not received.
+/// A later loss is chased by root and leaves its slot covered.
+#[test]
+fn column_range_skips_received_columns() {
+    let now = Instant::now();
+    let mut e = syncing_with_custody(0b111);
+    columns_waiting(&mut e, 1, 0b001);
+    columns_waiting(&mut e, 2, 0b011);
+    for slot in 3..=BATCH {
+        columns_waiting(&mut e, slot, 0b111);
+    }
+    let issued = drive_all(&mut e, now);
+    let (_, start, count, columns) = issued.columns.expect("a column range");
+    assert_eq!((start, count), (1, 2), "trimmed to the slots still short");
+    assert_eq!(columns, 0b110, "column 0 is held for both");
+
+    e.on_sync_need(SyncNeed::missing_columns([3; 32], 3, 0b001), now);
+    assert_eq!(e.window.coverage(3).columns_received, 0b111, "a loss keeps the slot covered");
+}
+
+/// A supernode's columns for one slot are sixteen times a small node's, so
+/// fewer of its slots fit in the ring and its column ranges stay short.
+#[test]
+fn column_ranges_stop_at_the_column_ceiling() {
+    let max_blobs = SpecConfig::mainnet().max_scheduled_blobs_per_block();
+    let ceiling = super::sync_window::column_ceiling(u128::MAX, max_blobs);
+    assert!(ceiling < BATCH);
+    let issued = drive_all(&mut syncing_with_custody(u128::MAX), Instant::now());
+    assert_eq!(issued.block.map(|(_, _, count)| count), Some(BATCH));
+    assert_eq!(issued.columns.map(|(_, start, count, _)| (start, count)), Some((1, ceiling)));
+}

@@ -13,6 +13,7 @@ struct Range {
     request_id: u64,
     start: Slot,
     count: u64,
+    columns: u128,
 }
 
 impl Range {
@@ -24,20 +25,14 @@ impl Range {
         (self.start..=self.end()).contains(&slot)
     }
 
-    fn action(
-        self,
-        kind: DataKind,
-        origin: Origin,
-        columns: u128,
-        exclude: Option<usize>,
-    ) -> SyncAction {
+    fn action(self, kind: DataKind, origin: Origin, exclude: Option<usize>) -> SyncAction {
         SyncAction::Request {
             request_id: self.request_id,
             request: SyncRequest {
                 kind,
                 origin,
                 scope: Scope::Range { start: self.start, count: self.count },
-                columns,
+                columns: self.columns,
             },
             exclude,
         }
@@ -193,7 +188,7 @@ impl Ranges {
             if !r.placement.needs_reoffer(now) {
                 continue;
             }
-            let placed = emit(r.range.action(kind, self.origin, self.columns, r.silent_from));
+            let placed = emit(r.range.action(kind, self.origin, r.silent_from));
             r.placement = Placement::after_emit(placed, now);
             self.ranges[kind.index()] = RangeState::WithPeers(r);
         }
@@ -212,6 +207,16 @@ impl Ranges {
         }
     }
 
+    /// Columns already stored for a slot are not asked for again. A range
+    /// names at least one column, so an empty union asks for all of them.
+    fn columns_missing(&self, window: &SyncWindow, start: Slot, end: Slot, needs: Needs) -> u128 {
+        let missing = (start..=end)
+            .map(|slot| (slot, window.coverage(slot)))
+            .filter(|(slot, coverage)| coverage.owes(DataKind::Columns, *slot, needs))
+            .fold(0, |missing, (_, coverage)| missing | coverage.columns_missing(self.columns));
+        if missing == 0 { self.columns } else { missing }
+    }
+
     /// A kind already in flight, or still settling over the slot the next range
     /// would start at, is left alone.
     pub(super) fn issue(
@@ -223,8 +228,12 @@ impl Ranges {
         now: Instant,
         emit: &mut impl FnMut(SyncAction) -> bool,
     ) {
-        let last = up_to.min(window.ceiling());
         for kind in DataKind::ALL {
+            let last = match kind {
+                DataKind::Columns => window.tail().saturating_add(needs.column_ceiling),
+                DataKind::Block | DataKind::Envelope => Slot::MAX,
+            };
+            let last = last.min(up_to).min(window.ceiling());
             let state = &mut self.ranges[kind.index()];
             if matches!(state, RangeState::WithPeers(_)) || !needs.reachable(kind, last) {
                 continue;
@@ -249,10 +258,14 @@ impl Ranges {
                 .unwrap_or(start);
             let count = end.saturating_sub(start).saturating_add(1);
             let request_id = RequestId::next(kind, self.origin, next_id);
-            let range = Range { request_id, start, count };
+            let columns = match kind {
+                DataKind::Columns => self.columns_missing(window, start, end, needs),
+                DataKind::Block | DataKind::Envelope => self.columns,
+            };
+            let range = Range { request_id, start, count, columns };
 
             silver_log::debug!(?kind, start, count, origin = ?self.origin, "range request");
-            let placed = emit(range.action(kind, self.origin, self.columns, None));
+            let placed = emit(range.action(kind, self.origin, None));
             if placed {
                 ControlCounters::RangesIssued.inc();
             } else {

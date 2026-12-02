@@ -233,6 +233,7 @@ impl OutboundKind {
             SyncNeed::Missing { kind: DataKind::Envelope, .. } => Some(Self::RequestEnvelope),
             SyncNeed::Missing { .. } |
             SyncNeed::Arrived { .. } |
+            SyncNeed::Waiting { .. } |
             SyncNeed::Persisted { .. } |
             SyncNeed::BackfillPrefill(_) => None,
         }

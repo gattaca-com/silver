@@ -5,7 +5,7 @@ use silver_common::{DataKind, Origin, Scope, SyncUpdate, hex32};
 use super::{
     BATCH, ControlCounters, Ctx, SETTLE_TIMEOUT, SyncAction,
     ranges::Ranges,
-    sync_window::{Needs, Slot, SyncWindow},
+    sync_window::{Needs, Slot, SyncWindow, column_ceiling},
 };
 
 pub(super) const TAIL_UNAVAILABLE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -65,8 +65,12 @@ impl Syncing {
             data_availability_floor: self
                 .target
                 .data_availability_floor(ctx.local.finalized_slot()),
-            custodies_columns: ctx.custody_columns != 0,
+            custody: ctx.custody_columns,
             gloas_fork_slot: ctx.spec.gloas_fork_slot(),
+            column_ceiling: column_ceiling(
+                ctx.custody_columns,
+                ctx.spec.max_scheduled_blobs_per_block(),
+            ),
         }
     }
 
