@@ -136,6 +136,13 @@ pub struct P2p {
     inbound_limits: InboundLimits,
     /// The ingress eviction the peers were told of, for one pass.
     announced_eviction: Option<u64>,
+    /// A peer was mutated since the last pass of `poll`. A peer's due state
+    /// changes only through these mutations or its wake deadline, so `poll`
+    /// skips its pass while this is false, no peer stayed dirty, and
+    /// `next_wake` has not passed.
+    touched: bool,
+    dirty: bool,
+    next_wake: Option<Instant>,
 }
 
 impl P2p {
@@ -161,6 +168,9 @@ impl P2p {
             admission: InboundAdmission::new(max_connections, trusted_peer_ips),
             inbound_limits,
             announced_eviction: None,
+            touched: true,
+            dirty: false,
+            next_wake: None,
         }
     }
 
@@ -172,6 +182,7 @@ impl P2p {
         batch: usize,
         emit: &mut impl FnMut(P2pConnectionStats),
     ) {
+        self.touched = true;
         for _ in 0..batch.min(self.peers.len()) {
             let next = self
                 .peers
@@ -225,6 +236,7 @@ impl P2p {
 
         let peer = Peer::new(handle, connection, peer_id, self.inbound_limits);
         self.peers.insert(handle, peer);
+        self.touched = true;
         Ok(())
     }
 
@@ -235,6 +247,7 @@ impl P2p {
         // endpoint events) until the drained reap removes it.
         if let Some(p) = self.peers.get_mut(&ConnectionHandle(peer)) {
             p.shutdown(now, &mut self.rpc_codec_pool);
+            self.touched = true;
         }
     }
 
@@ -255,6 +268,7 @@ impl P2p {
         if let Some(peer) = self.peers.values_mut().find(|p| p.id().peer_id == peer_id) {
             silver_log::info!(?peer_id, "closing connection: peer banned");
             peer.shutdown(now, &mut self.rpc_codec_pool);
+            self.touched = true;
         }
     }
 
@@ -310,6 +324,7 @@ impl P2p {
             DatagramEvent::ConnectionEvent(handle, conn_event) => {
                 if let Some(peer) = self.peers.get_mut(&handle) {
                     peer.event(conn_event);
+                    self.touched = true;
                 }
             }
             DatagramEvent::NewConnection(incoming) => self.admit(incoming, now, scratch, socket),
@@ -353,6 +368,7 @@ impl P2p {
                     let peer = Peer::new(handle, conn, PeerId::default(), self.inbound_limits);
 
                     self.peers.insert(handle, peer);
+                    self.touched = true;
                 }
                 Err(e) => {
                     silver_log::debug!(cause=?e.cause, "accept");
@@ -388,8 +404,11 @@ impl P2p {
             }
         };
 
+        let pass = self.touched || self.dirty || self.next_wake.is_some_and(|t| t <= now);
+        self.touched = false;
         let mut dead_peers = vec![];
-        for peer in self.peers.values_mut() {
+        let peers = if pass { Some(self.peers.values_mut()) } else { None };
+        for peer in peers.into_iter().flatten() {
             if !peer.due(now) {
                 fold_wake(&mut min_wake, peer.wake_at());
                 continue;
@@ -441,6 +460,10 @@ impl P2p {
         for dead_peer in dead_peers {
             self.peers.remove(&ConnectionHandle(dead_peer.connection));
         }
+        if pass {
+            self.dirty = any_dirty;
+            self.next_wake = min_wake;
+        }
 
         // Its holder takes an eviction in the pass after it is announced; one
         // it did not take names no gossip body and is dropped.
@@ -448,7 +471,7 @@ impl P2p {
             Some(seq) if self.announced_eviction != Some(seq) => {
                 self.announced_eviction = Some(seq);
                 self.peers.values_mut().for_each(Peer::spin_gossip_bodies);
-                any_dirty = true;
+                self.dirty = true;
             }
             Some(_) => {
                 context.evict_ingress = None;
@@ -459,10 +482,10 @@ impl P2p {
 
         // Still-dirty peers need an immediate re-poll; otherwise sleep until
         // the earliest wake deadline (the tile clamps this to its tick).
-        self.timeout = if any_dirty {
+        self.timeout = if self.dirty {
             Some(Duration::ZERO)
         } else {
-            min_wake.map(|t| t.saturating_duration_since(now))
+            self.next_wake.map(|t| t.saturating_duration_since(now))
         };
 
         NetworkCounters::P2pConnections.set(self.peers.len() as u64);
@@ -478,6 +501,7 @@ impl P2p {
         context: &mut Context,
         now: Instant,
     ) -> SendResult {
+        self.touched = true;
         let result = match context.reader.acquire_strict(msg.into()) {
             Some(acquired) => match self.peers.get_mut(&ConnectionHandle(msg.peer_id)) {
                 Some(peer) => {
@@ -501,6 +525,7 @@ impl P2p {
         context: &mut Context,
         now: Instant,
     ) -> SendResult {
+        self.touched = true;
         let result = match self.peers.get_mut(&ConnectionHandle(peer_id)) {
             Some(peer) => peer.send_segmented_gossip(
                 frame,
@@ -522,6 +547,7 @@ impl P2p {
     }
 
     pub fn enqueue_rpc_out(&mut self, msg: RpcOutbound, context: &mut Context) -> SendResult {
+        self.touched = true;
         let result = match self.peers.get_mut(&ConnectionHandle(msg.peer_id())) {
             Some(peer) => {
                 silver_log::debug!(protocol=?msg.protocol(), peer=msg.peer_id(), "enqueue outbound rpc request");
@@ -536,6 +562,7 @@ impl P2p {
     }
 
     pub fn enqueue_cluster_out(&mut self, msg: ClusterMsgOut, context: &mut Context) -> SendResult {
+        self.touched = true;
         match context
             .cluster_peer(msg.to)
             .and_then(|conn| self.peers.get_mut(&ConnectionHandle(conn)))
@@ -549,6 +576,7 @@ impl P2p {
     }
 
     pub fn enqueue_identify(&mut self, peer: usize) -> SendResult {
+        self.touched = true;
         match self.peers.get_mut(&ConnectionHandle(peer)) {
             Some(peer) => peer.send_identify(),
             None => SendResult::UnknownPeer,
@@ -613,6 +641,7 @@ impl P2p {
 
     pub fn shutdown(&mut self) {
         let now = Instant::now();
+        self.touched = true;
         for peer in self.peers.values_mut() {
             peer.shutdown(now, &mut self.rpc_codec_pool);
         }

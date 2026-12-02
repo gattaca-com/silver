@@ -1412,7 +1412,14 @@ impl Tile<SilverSpine> for BeaconStateTile {
     }
 
     fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
-        Some((Instant::now() + TILE_IDLE_WAIT).min(self.ticker.next_tick_at()))
+        let idle = Instant::now() + TILE_IDLE_WAIT;
+        // Only `following_loop` ticks the ticker; while syncing its next tick
+        // stays in the past.
+        if self.sync_target.is_syncing() {
+            Some(idle)
+        } else {
+            Some(idle.min(self.ticker.next_tick_at()))
+        }
     }
 
     fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {
