@@ -53,6 +53,11 @@ const fn lag_threshold(len: u32) -> u64 {
     (len as u64 / 10) * 9
 }
 
+pub const RPC_COLUMNS_BYTES: usize = 64 << 20;
+/// Column bytes a reader of the `RpcColumns` ring can hold before its oldest
+/// pins are dropped.
+pub const RPC_COLUMNS_HOLDABLE_BYTES: u64 = lag_threshold(RPC_COLUMNS_BYTES as u32);
+
 /// Up to `NAME_WORDS * 8` bytes of `name` as little-endian words; longer names
 /// are cut.
 fn pack_name(name: &str) -> [u64; NAME_WORDS] {

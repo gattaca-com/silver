@@ -141,6 +141,7 @@ impl DataColumnsTile {
         self.reader.open_forwarder(dc, TCacheId::NetworkProcessing, TReadMode::Sliding)?;
         self.reader.open_forwarder(dc, TCacheId::ControlGossip, TReadMode::Sliding)?;
         self.reader.open_forwarder(dc, TCacheId::BeaconStateHandoff, TReadMode::Sliding)?;
+        self.reader.open_forwarder(dc, TCacheId::RpcColumns, TReadMode::Sliding)?;
         self.reader.open(
             TCacheId::BoundaryProcessing,
             "dc_boundary_processing",
@@ -1092,6 +1093,7 @@ mod tests {
         gossip_p: TProducer,
         frame_p: TProducer,
         rpc_p: TProducer,
+        rpc_columns_p: TProducer,
         engine_p: TProducer,
         state_p: TProducer,
         _spine: Box<SilverSpine>,
@@ -1124,13 +1126,15 @@ mod tests {
             let gossip_p = TCache::producer(TCacheId::ControlProcessing, 1024 * 1024);
             let frame_p = TCache::producer(TCacheId::ControlGossip, 1024 * 1024);
             let rpc_p = TCache::producer(TCacheId::NetworkProcessing, 1024 * 1024);
+            let rpc_columns_p = TCache::producer(TCacheId::RpcColumns, 1024 * 1024);
             let engine_p = TCache::producer(TCacheId::BoundaryProcessing, 1024 * 1024);
             let state_p = TCache::producer(TCacheId::BeaconStateHandoff, 1024 * 1024);
             let ticker = SlotTicker::new(0, &spec, Duration::from_secs(4));
 
             let mut tile = DataColumnsTile::new(
                 TCacheTable::from_iter(
-                    [&gossip_p, &frame_p, &rpc_p, &engine_p, &state_p].map(|p| p.cache_ref()),
+                    [&gossip_p, &frame_p, &rpc_p, &rpc_columns_p, &engine_p, &state_p]
+                        .map(|p| p.cache_ref()),
                 ),
                 beacon_state,
                 custody,
@@ -1157,6 +1161,7 @@ mod tests {
                 gossip_p,
                 frame_p,
                 rpc_p,
+                rpc_columns_p,
                 engine_p,
                 state_p,
                 _spine: spine,
@@ -1212,7 +1217,7 @@ mod tests {
         }
 
         fn rpc_sidecar(&mut self, bytes: &[u8]) {
-            let ssz = tcache_write(&mut self.rpc_p, bytes);
+            let ssz = tcache_write(&mut self.rpc_columns_p, bytes);
             let sidecar = self.tile.reader.acquire(ssz);
             self.tile.handle_data_column_sidecar(
                 PendingColumn {

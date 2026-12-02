@@ -15,10 +15,11 @@ pub enum TCacheId {
     BoundaryProcessing,
     BeaconStateHandoff,
     ProposedColumns,
+    RpcColumns,
 }
 
 impl TCacheId {
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 13;
     pub const ALL: [Self; Self::COUNT] = [
         Self::NetworkIngress,
         Self::NetworkProcessing,
@@ -32,6 +33,7 @@ impl TCacheId {
         Self::BoundaryProcessing,
         Self::BeaconStateHandoff,
         Self::ProposedColumns,
+        Self::RpcColumns,
     ];
 
     pub fn from_index(index: u64) -> Option<Self> {
@@ -53,8 +55,9 @@ impl TCacheId {
             Self::BoundaryProcessing => "boundary_processing",
             Self::BeaconStateHandoff => "beacon_state_handoff",
             Self::ProposedColumns => "proposed_columns",
+            Self::RpcColumns => "rpc_columns",
         }
     }
 }
 
-const _: () = assert!(TCacheId::ProposedColumns as usize + 1 == TCacheId::COUNT);
+const _: () = assert!(TCacheId::RpcColumns as usize + 1 == TCacheId::COUNT);

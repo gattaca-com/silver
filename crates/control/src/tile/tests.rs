@@ -85,8 +85,9 @@ impl GossipPublications {
         let state = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 16);
         // Plays the network: the handler's mcache pins forward to it.
         outbound.declare(TCacheId::ControlGossip, &[TileId::Control]);
+        let rpc_columns = TCache::producer(TCacheId::RpcColumns, 1 << 16);
         let tcaches = TCacheTable::from_iter(
-            [&incoming, &cluster_in, &rpc, &protobuf, &boundary, &proposed, &state]
+            [&incoming, &cluster_in, &rpc, &protobuf, &boundary, &proposed, &state, &rpc_columns]
                 .map(|p| p.cache_ref()),
         );
         let mut controller = Controller::new(

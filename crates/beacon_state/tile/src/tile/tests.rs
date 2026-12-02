@@ -1501,9 +1501,11 @@ fn api_block_reaches_storage_through_control_and_beacon_state() {
     let (mut tile, _gp, _rp, _delivery) = make_tile_with_producers(slot, state, spec.clone());
     let mut boundary = TCache::producer(TCacheId::BoundaryProcessing, TEST_RING_BYTES);
     let proposed = TCache::producer(TCacheId::ProposedColumns, TEST_RING_BYTES);
+    let rpc_columns = TCache::producer(TCacheId::RpcColumns, TEST_RING_BYTES);
     let mut table = *tile.reader.table();
     table.set(boundary.cache_ref());
     table.set(proposed.cache_ref());
+    table.set(rpc_columns.cache_ref());
     tile.reader = TCacheReader::new(table);
     tile.open_tcaches().unwrap();
 
