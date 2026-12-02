@@ -11,6 +11,64 @@ use silver_control::Controller;
 use silver_network::NetworkTile;
 use silver_storage::tile::StorageTile;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Network,
+    Control,
+    State,
+    Columns,
+    Storage,
+    Api,
+}
+
+use Kind::*;
+
+fn threads(cores: usize) -> &'static [(&'static str, &'static [Kind])] {
+    match cores {
+        0 => unreachable!("tile_cores is validated non-empty"),
+        // An epoch transition delays every tile.
+        1 => &[("Silver", &[Network, Control, State, Columns, Storage, Api])],
+        // An epoch transition delays only Storage, which no hot path waits on.
+        2 => &[
+            ("StateStorage", &[State, Storage]),
+            ("NetCtlDcApi", &[Network, Control, Columns, Api]),
+        ],
+        // DataColumns alone: its KZG batches no longer wait behind the API's
+        // `get_blobs` parse.
+        3 => &[
+            ("StateStorage", &[State, Storage]),
+            ("", &[Columns]),
+            ("NetCtlApi", &[Network, Control, Api]),
+        ],
+        // The long turns (BeaconState, DataColumns) and the busiest tile
+        // (Network) alone; Controller with DataColumns would stall both under
+        // supernode load.
+        4 => &[
+            ("", &[State]),
+            ("", &[Network]),
+            ("", &[Columns]),
+            ("CtlStApi", &[Control, Storage, Api]),
+        ],
+        // Control alone: gossip no longer waits behind Storage serving or
+        // API encoding, and they no longer wait behind gossip bursts.
+        5 => &[
+            ("", &[State]),
+            ("", &[Network]),
+            ("", &[Columns]),
+            ("", &[Control]),
+            ("StApi", &[Storage, Api]),
+        ],
+        _ => &[
+            ("", &[Control]),
+            ("", &[Network]),
+            ("", &[State]),
+            ("", &[Storage]),
+            ("", &[Api]),
+            ("", &[Columns]),
+        ],
+    }
+}
+
 pub struct Tiles {
     pub network: NetworkTile,
     pub control: Controller,
@@ -22,92 +80,100 @@ pub struct Tiles {
 
 impl Tiles {
     pub fn attach(self, cores: &[usize], spine: &mut ScopedSpine<'_, '_, SilverSpine>) {
-        let Self { network, control, beacon_state, data_columns, storage, api } = self;
+        let mut network = Some(self.network);
+        let mut control = Some(self.control);
+        let mut state = Some(self.beacon_state);
+        let mut columns = Some(self.data_columns);
+        let mut storage = Some(self.storage);
+        let mut api = Some(self.api);
         let on = |core| TileConfig::new(core, Some(ThreadNiceness::Highest));
-        match *cores {
-            [] => unreachable!("tile_cores is validated non-empty"),
-            // An epoch transition delays every tile.
-            [single_core] => attach_stack(
-                TileStack::new("Silver", on(single_core))
-                    .add(network, spine)
-                    .add(control, spine)
-                    .add(beacon_state, spine)
-                    .add(data_columns, spine)
-                    .add(storage, spine)
-                    .add(api, spine),
-                spine,
-            ),
-            // An epoch transition delays only Storage, which no hot path waits on.
-            [state, rest] => {
-                attach_stack(
-                    TileStack::new("StateStorage", on(state))
-                        .add(beacon_state, spine)
-                        .add(storage, spine),
+
+        for (&(name, group), &core) in threads(cores.len()).iter().zip(cores) {
+            let stack = || TileStack::new(name, on(core));
+            match group {
+                [Network] => attach_tile(take(&mut network), spine, on(core)),
+                [Control] => attach_tile(take(&mut control), spine, on(core)),
+                [State] => attach_tile(take(&mut state), spine, on(core)),
+                [Columns] => attach_tile(take(&mut columns), spine, on(core)),
+                [Storage] => attach_tile(take(&mut storage), spine, on(core)),
+                [Api] => attach_tile(take(&mut api), spine, on(core)),
+                [Network, Control, State, Columns, Storage, Api] => attach_stack(
+                    stack()
+                        .add(take(&mut network), spine)
+                        .add(take(&mut control), spine)
+                        .add(take(&mut state), spine)
+                        .add(take(&mut columns), spine)
+                        .add(take(&mut storage), spine)
+                        .add(take(&mut api), spine),
                     spine,
-                );
-                attach_stack(
-                    TileStack::new("NetCtlDcApi", on(rest))
-                        .add(network, spine)
-                        .add(control, spine)
-                        .add(data_columns, spine)
-                        .add(api, spine),
+                ),
+                [State, Storage] => attach_stack(
+                    stack().add(take(&mut state), spine).add(take(&mut storage), spine),
                     spine,
-                );
-            }
-            // DataColumns alone: its KZG batches no longer wait behind the
-            // API's `get_blobs` parse.
-            [state, columns, rest] => {
-                attach_stack(
-                    TileStack::new("StateStorage", on(state))
-                        .add(beacon_state, spine)
-                        .add(storage, spine),
+                ),
+                [Network, Control, Columns, Api] => attach_stack(
+                    stack()
+                        .add(take(&mut network), spine)
+                        .add(take(&mut control), spine)
+                        .add(take(&mut columns), spine)
+                        .add(take(&mut api), spine),
                     spine,
-                );
-                attach_tile(data_columns, spine, on(columns));
-                attach_stack(
-                    TileStack::new("NetCtlApi", on(rest))
-                        .add(network, spine)
-                        .add(control, spine)
-                        .add(api, spine),
+                ),
+                [Network, Control, Api] => attach_stack(
+                    stack()
+                        .add(take(&mut network), spine)
+                        .add(take(&mut control), spine)
+                        .add(take(&mut api), spine),
                     spine,
-                );
-            }
-            // The long turns (BeaconState, DataColumns) and the busiest tile
-            // (Network) alone; Controller with DataColumns would stall both
-            // under supernode load.
-            [state, net, columns, rest] => {
-                attach_tile(beacon_state, spine, on(state));
-                attach_tile(network, spine, on(net));
-                attach_tile(data_columns, spine, on(columns));
-                attach_stack(
-                    TileStack::new("CtlStApi", on(rest))
-                        .add(control, spine)
-                        .add(storage, spine)
-                        .add(api, spine),
+                ),
+                [Control, Storage, Api] => attach_stack(
+                    stack()
+                        .add(take(&mut control), spine)
+                        .add(take(&mut storage), spine)
+                        .add(take(&mut api), spine),
                     spine,
-                );
-            }
-            // Controller alone: gossip no longer waits behind Storage serving
-            // or API encoding, and they no longer wait behind gossip bursts.
-            // Storage answers the API's block requests in the same turn.
-            [state, net, columns, ctl, rest] => {
-                attach_tile(beacon_state, spine, on(state));
-                attach_tile(network, spine, on(net));
-                attach_tile(data_columns, spine, on(columns));
-                attach_tile(control, spine, on(ctl));
-                attach_stack(
-                    TileStack::new("StApi", on(rest)).add(storage, spine).add(api, spine),
+                ),
+                [Storage, Api] => attach_stack(
+                    stack().add(take(&mut storage), spine).add(take(&mut api), spine),
                     spine,
-                );
-            }
-            [ctl, net, state, st, boundary, columns, ..] => {
-                attach_tile(control, spine, on(ctl));
-                attach_tile(network, spine, on(net));
-                attach_tile(beacon_state, spine, on(state));
-                attach_tile(storage, spine, on(st));
-                attach_tile(api, spine, on(boundary));
-                attach_tile(data_columns, spine, on(columns));
+                ),
+                _ => unreachable!("no thread for {group:?}"),
             }
         }
+
+        assert!(
+            network.is_none() &&
+                control.is_none() &&
+                state.is_none() &&
+                columns.is_none() &&
+                storage.is_none() &&
+                api.is_none(),
+            "the {}-core layout leaves a tile out",
+            cores.len()
+        );
     }
+}
+
+fn take<T>(tile: &mut Option<T>) -> T {
+    tile.take().expect("a layout places a tile twice")
+}
+
+pub fn background_core(tile_cores: &[usize]) -> usize {
+    if let Some(&core) = tile_cores.get(6) {
+        return core;
+    }
+    flux::core_affinity::get_core_ids()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|core| core.id)
+        .find(|core| !tile_cores.contains(core))
+        .unwrap_or_else(|| storage_core(tile_cores))
+}
+
+fn storage_core(cores: &[usize]) -> usize {
+    let thread = threads(cores.len())
+        .iter()
+        .position(|(_, group)| group.contains(&Storage))
+        .expect("every layout places Storage");
+    cores[thread]
 }

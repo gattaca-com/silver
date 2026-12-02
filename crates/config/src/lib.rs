@@ -328,14 +328,6 @@ impl Config {
             )));
         }
         config.apply(overrides);
-        if config.surround_epochs.is_some_and(|epochs| epochs > 0) &&
-            !config.subscribes_all_attestation_subnets()
-        {
-            silver_log::warn!(
-                surround_epochs = config.surround_epochs,
-                "surround detection without all 64 attestation subnets is unreliable"
-            );
-        }
         Ok(config)
     }
 
@@ -513,6 +505,17 @@ impl Config {
         self.engine_config.clone()
     }
 
+    pub fn log_warnings(&self) {
+        if self.surround_epochs.is_some_and(|epochs| epochs > 0) &&
+            !self.subscribes_all_attestation_subnets()
+        {
+            silver_log::warn!(
+                surround_epochs = self.surround_epochs,
+                "surround detection without all 64 attestation subnets is unreliable"
+            );
+        }
+    }
+
     pub fn tile_cores(&self) -> &[usize] {
         &self.tile_cores
     }
@@ -652,7 +655,7 @@ mod tests {
             ("attestation_subnet_count = 2", false),
         ] {
             let before = warnings();
-            Config::from_toml(toml, Overrides::default()).unwrap();
+            Config::from_toml(toml, Overrides::default()).unwrap().log_warnings();
             assert_eq!(warnings() - before, u64::from(warns), "{toml}");
         }
         let explicit = "surround_epochs = 3\nattestation_subnet_count = 2";

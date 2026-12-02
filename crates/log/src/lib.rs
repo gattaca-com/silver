@@ -4,7 +4,7 @@
 
 use std::{
     ptr,
-    sync::atomic::{AtomicPtr, AtomicU64, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
 use flux::utils::{ThreadNiceness, thread_boot};
@@ -32,12 +32,19 @@ pub static LOG_SITES: [LogSite];
 
 static COUNTERS: AtomicPtr<AtomicU64> = AtomicPtr::new(ptr::null_mut());
 
-pub const LOG_CORE: usize = 7;
+static BACKGROUND_CORE: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// Background threads share the logging core, so they stay off the tiles'
-/// cores.
-pub fn boot_on_log_core() {
-    thread_boot(&[LOG_CORE], Some(ThreadNiceness::Medium));
+/// The core for threads that are not tiles (logging, DNS, disk io workers),
+/// off the tiles' cores. `main` sets it before any of them start.
+pub fn set_background_core(core: usize) {
+    BACKGROUND_CORE.store(core, Ordering::Relaxed);
+}
+
+/// Unpinned until [`set_background_core`].
+pub fn boot_in_background() {
+    let core = BACKGROUND_CORE.load(Ordering::Relaxed);
+    let cores: &[usize] = if core == usize::MAX { &[] } else { &[core] };
+    thread_boot(cores, Some(ThreadNiceness::Medium));
 }
 
 /// Counter `i` counts `LOG_SITES[i]`. Events before this are not counted.
@@ -104,7 +111,7 @@ macro_rules! warn {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{LOG_CORE, LOG_SITES, LogSite, attach, boot_on_log_core};
+    use super::{LOG_SITES, LogSite, attach, boot_in_background, set_background_core};
 
     macro_rules! forwarded {
         ($message:expr) => {
@@ -153,16 +160,14 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn background_threads_move_onto_the_log_core() {
-        if std::thread::available_parallelism().unwrap().get() <= LOG_CORE {
-            return;
-        }
+    fn background_threads_move_onto_the_background_core() {
+        set_background_core(0);
         let allowed = std::thread::spawn(|| {
-            boot_on_log_core();
+            boot_in_background();
             let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
             let line = status.lines().find(|line| line.starts_with("Cpus_allowed_list:"));
             line.unwrap().split_whitespace().nth(1).unwrap().to_owned()
         });
-        assert_eq!(allowed.join().unwrap(), LOG_CORE.to_string());
+        assert_eq!(allowed.join().unwrap(), "0");
     }
 }
