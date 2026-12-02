@@ -220,7 +220,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let trusted_peers = config.trusted_peers().to_vec();
     let trusted_ips = trusted_peers
         .iter()
-        .filter_map(|enr| enr.ip4().map(IpAddr::from).or(enr.ip6().map(IpAddr::from)))
+        .filter_map(|peer| {
+            let enr = &peer.enr;
+            let advertised = enr.ip4().map(IpAddr::from).or(enr.ip6().map(IpAddr::from));
+            peer.dial_addr.map(|addr| addr.ip()).or(advertised)
+        })
         .collect();
 
     let server_config = silver_network::create_server_config(&keypair)?;

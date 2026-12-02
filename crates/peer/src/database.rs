@@ -6,6 +6,7 @@ use silver_common::{
     StreamProtocol,
     ssz_view::{METADATA_SIZE, MetadataView},
 };
+use silver_config::TrustedPeer;
 use slab::Slab;
 
 pub struct PeerDatabase {
@@ -36,8 +37,11 @@ impl PeerDatabase {
         self.upsert_enr(enr, false)
     }
 
-    pub fn add_trusted_peer(&mut self, enr: Enr) -> bool {
-        self.upsert_enr(enr, true)
+    pub fn add_trusted_peer(&mut self, peer: TrustedPeer) -> bool {
+        let node_id = peer.enr.node_id();
+        let new = self.upsert_enr(peer.enr, true);
+        self.peers[self.by_node_id[&node_id]].config_addr = peer.dial_addr;
+        new
     }
 
     fn upsert_enr(&mut self, enr: Enr, trusted: bool) -> bool {
@@ -315,6 +319,7 @@ pub struct PeerRecord {
     /// Trusted peer
     pub is_trusted: bool,
     trusted_by_config: bool,
+    config_addr: Option<SocketAddr>,
     cluster_addr: Option<SocketAddr>,
     /// Connections in `by_p2p_id` naming this record; more than one while a
     /// duplicate connection is open.
@@ -333,7 +338,7 @@ impl PeerRecord {
     }
 
     pub(crate) fn dial_addr(&self) -> Option<SocketAddr> {
-        self.cluster_addr.or_else(|| {
+        self.cluster_addr.or(self.config_addr).or_else(|| {
             let enr = self.enr.as_ref()?;
             enr.quic4_socket().or_else(|| enr.quic6_socket())
         })

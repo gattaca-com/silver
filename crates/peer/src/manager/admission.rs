@@ -606,7 +606,7 @@ fn enr_matches_subnets(
 #[cfg(test)]
 mod tests {
     use silver_common::{GossipTopic, IpBytes, Keypair, PeerEvent, RpcRequest};
-    use silver_config::ScoreParams;
+    use silver_config::{ScoreParams, TrustedPeer};
 
     use super::*;
     use crate::manager::{
@@ -815,7 +815,7 @@ mod tests {
             test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), stale_digest, None, None);
         let stranger =
             test_enr_with(8, std::net::Ipv4Addr::new(10, 0, 0, 8), stale_digest, None, None);
-        mgr.database.add_trusted_peer(trusted.clone());
+        mgr.database.add_trusted_peer(TrustedPeer { enr: trusted.clone(), dial_addr: None });
 
         for enr in [trusted, stranger] {
             mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
@@ -839,13 +839,8 @@ mod tests {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         let stale_digest = Some([1u8; 16]);
-        mgr.database.add_trusted_peer(test_enr_with(
-            7,
-            std::net::Ipv4Addr::new(10, 0, 0, 7),
-            stale_digest,
-            None,
-            None,
-        ));
+        let enr = test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), stale_digest, None, None);
+        mgr.database.add_trusted_peer(TrustedPeer { enr, dial_addr: None });
         mgr.database.add_enr(test_enr_with(
             8,
             std::net::Ipv4Addr::new(10, 0, 0, 8),
@@ -884,7 +879,7 @@ mod tests {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         let enr = test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), Some([0; 16]), None, None);
-        mgr.database.add_trusted_peer(enr);
+        mgr.database.add_trusted_peer(TrustedPeer { enr, dial_addr: None });
         let moved: SocketAddr = "10.0.0.70:9100".parse().unwrap();
         let unknown: SocketAddr = "10.0.0.8:9000".parse().unwrap();
         mgr.trust_cluster_member(peer_id(7), moved);
@@ -894,6 +889,26 @@ mod tests {
         let mut dialled = dialled(&cap);
         dialled.sort_by_key(|(_, addr)| *addr);
         assert_eq!(dialled, [(peer_id(8), unknown), (peer_id(7), moved)]);
+    }
+
+    /// The ENR advertises 10.0.0.7; the configured address wins until a
+    /// cluster address replaces it, and comes back once that is removed.
+    #[test]
+    fn trusted_peer_is_dialled_at_its_configured_address() {
+        let (mut mgr, _) = fixture(vec![], ScoreParams::default());
+        let enr = test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), Some([0; 16]), None, None);
+        let private: SocketAddr = "172.16.0.7:9001".parse().unwrap();
+        mgr.database.add_trusted_peer(TrustedPeer { enr, dial_addr: Some(private) });
+        let dial_addr =
+            |mgr: &PeerManager| mgr.database.by_peer_id(&peer_id(7)).unwrap().dial_addr();
+        assert_eq!(dial_addr(&mgr), Some(private));
+
+        let moved: SocketAddr = "10.0.0.70:9100".parse().unwrap();
+        mgr.trust_cluster_member(peer_id(7), moved);
+        assert_eq!(dial_addr(&mgr), Some(moved));
+
+        mgr.untrust_cluster_member(&peer_id(7));
+        assert_eq!(dial_addr(&mgr), Some(private));
     }
 
     #[test]
@@ -946,7 +961,7 @@ mod tests {
     fn removed_cluster_member_keeps_its_configured_trust() {
         let (mut mgr, _) = fixture(vec![], ScoreParams::default());
         let enr = test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), Some([0; 16]), None, None);
-        mgr.database.add_trusted_peer(enr);
+        mgr.database.add_trusted_peer(TrustedPeer { enr, dial_addr: None });
         mgr.trust_cluster_member(peer_id(7), "10.0.0.70:9100".parse().unwrap());
         mgr.untrust_cluster_member(&peer_id(7));
 

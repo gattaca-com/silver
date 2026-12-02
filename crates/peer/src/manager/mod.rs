@@ -11,11 +11,11 @@ use flux_profiler::timed;
 use fxhash::FxHashMap;
 use pending_announcements::PendingAnnouncements;
 use silver_common::{
-    AgentString, Enr, ForkName, GossipDomain, GossipTopic, P2pSend, PeerControl, PeerEvent, PeerId,
+    AgentString, ForkName, GossipDomain, GossipTopic, P2pSend, PeerControl, PeerEvent, PeerId,
     RpcOutbound, RpcSeverity, StreamProtocol, SyncUpdate,
     ssz_view::{METADATA_SIZE, MetadataView, STATUS_V2_SIZE},
 };
-use silver_config::{ScoreParams, SyncingConfig};
+use silver_config::{ScoreParams, SyncingConfig, TrustedPeer};
 
 use crate::{
     counters::GossipFlowCounters,
@@ -234,7 +234,7 @@ impl PeerManager {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         local_peer_id: PeerId,
-        mut trusted_peers: Vec<Enr>,
+        mut trusted_peers: Vec<TrustedPeer>,
         our_topics: Vec<GossipTopic>,
         params: ScoreParams,
         syncing: SyncingConfig,
@@ -251,9 +251,13 @@ impl PeerManager {
         let rejected = RejectedRoots::new(syncing.rejected_cap);
 
         let mut database = PeerDatabase::default();
-        trusted_peers.drain(..).for_each(|enr| {
-            silver_log::info!(quic=?enr.quic4_socket(), "adding trusted peer");
-            database.add_trusted_peer(enr);
+        trusted_peers.drain(..).for_each(|peer| {
+            silver_log::info!(
+                quic = ?peer.enr.quic4_socket(),
+                dial_addr = ?peer.dial_addr,
+                "adding trusted peer"
+            );
+            database.add_trusted_peer(peer);
         });
 
         Self {
