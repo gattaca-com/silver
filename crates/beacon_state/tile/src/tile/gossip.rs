@@ -1281,6 +1281,9 @@ impl BeaconStateTile {
             return attested.committee_reject("aggregator not in committee");
         }
         let committee_len = committee.len();
+        if merkle::bitlist_len(parsed.aggregation_bits) != committee_len {
+            return attested.committee_reject("aggregate bits length");
+        }
 
         let Ok(committees) = stf::AttestedCommittees::new(parsed.aggregate_bytes, &shuffling)
         else {
