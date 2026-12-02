@@ -205,6 +205,24 @@ fn variable_containers_rejects_malformed_offsets() {
 }
 
 #[test]
+fn variable_containers_stops_at_overlapping_offsets() {
+    let count = 64;
+    let table_len = 4 * count;
+    let len = table_len + 1024;
+    let mut data = vec![0u8; len];
+    for i in 0..count {
+        let offset = if i % 2 == 0 { table_len } else { len };
+        data[i * 4..(i + 1) * 4].copy_from_slice(&(offset as u32).to_le_bytes());
+    }
+
+    let elements: Vec<_> = variable_containers(&data).collect();
+    assert_eq!(elements.len(), count);
+    let hashed: usize = elements.iter().flatten().map(|e| e.len()).sum();
+    assert!(hashed <= len);
+    assert!(elements[1..].iter().all(Option::is_none));
+}
+
+#[test]
 fn merkle_branch_rejects_short_branch() {
     let depth: u32 = 4;
     let leaf = e(0);
