@@ -3,7 +3,7 @@
 //! and the graylist — eviction, the bans it feeds, and their expiry.
 
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -138,6 +138,22 @@ impl PeerManager {
         // A key banned as an ordinary peer can come back as a member.
         self.banned_peers.remove(&peer_id);
         self.remote_banned_peers.remove(&peer_id);
+    }
+
+    pub fn drain_dial_lookups(&mut self, f: impl FnMut(usize, &str)) {
+        self.database.drain_dial_lookups(f);
+    }
+
+    pub fn on_dial_address_resolved(
+        &mut self,
+        key: usize,
+        ips: &[Ipv4Addr],
+        emit: &mut impl FnMut(PeerControl),
+    ) {
+        if let Some((peer_id, addr)) = self.database.set_resolved_dial_ip(key, ips) {
+            silver_log::info!(?peer_id, ?addr, "trusted peer dial address resolved to a new ip");
+            emit(PeerControl::TrustedPeerAddress { peer_id, addr });
+        }
     }
 
     pub fn untrust_cluster_member(&mut self, peer_id: &PeerId) {
@@ -606,7 +622,7 @@ fn enr_matches_subnets(
 #[cfg(test)]
 mod tests {
     use silver_common::{GossipTopic, IpBytes, Keypair, PeerEvent, RpcRequest};
-    use silver_config::{ScoreParams, TrustedPeer};
+    use silver_config::{DialAddress, ScoreParams, TrustedPeer};
 
     use super::*;
     use crate::manager::{
@@ -815,7 +831,7 @@ mod tests {
             test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), stale_digest, None, None);
         let stranger =
             test_enr_with(8, std::net::Ipv4Addr::new(10, 0, 0, 8), stale_digest, None, None);
-        mgr.database.add_trusted_peer(TrustedPeer { enr: trusted.clone(), dial_addr: None });
+        mgr.database.add_trusted_peer(TrustedPeer { enr: trusted.clone(), dial_address: None });
 
         for enr in [trusted, stranger] {
             mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
@@ -840,7 +856,7 @@ mod tests {
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         let stale_digest = Some([1u8; 16]);
         let enr = test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), stale_digest, None, None);
-        mgr.database.add_trusted_peer(TrustedPeer { enr, dial_addr: None });
+        mgr.database.add_trusted_peer(TrustedPeer { enr, dial_address: None });
         mgr.database.add_enr(test_enr_with(
             8,
             std::net::Ipv4Addr::new(10, 0, 0, 8),
@@ -879,7 +895,7 @@ mod tests {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         let enr = test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), Some([0; 16]), None, None);
-        mgr.database.add_trusted_peer(TrustedPeer { enr, dial_addr: None });
+        mgr.database.add_trusted_peer(TrustedPeer { enr, dial_address: None });
         let moved: SocketAddr = "10.0.0.70:9100".parse().unwrap();
         let unknown: SocketAddr = "10.0.0.8:9000".parse().unwrap();
         mgr.trust_cluster_member(peer_id(7), moved);
@@ -898,7 +914,8 @@ mod tests {
         let (mut mgr, _) = fixture(vec![], ScoreParams::default());
         let enr = test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), Some([0; 16]), None, None);
         let private: SocketAddr = "172.16.0.7:9001".parse().unwrap();
-        mgr.database.add_trusted_peer(TrustedPeer { enr, dial_addr: Some(private) });
+        let dial_address = Some(DialAddress { host: "peer.local".into(), addr: private });
+        mgr.database.add_trusted_peer(TrustedPeer { enr, dial_address });
         let dial_addr =
             |mgr: &PeerManager| mgr.database.by_peer_id(&peer_id(7)).unwrap().dial_addr();
         assert_eq!(dial_addr(&mgr), Some(private));
@@ -909,6 +926,45 @@ mod tests {
 
         mgr.untrust_cluster_member(&peer_id(7));
         assert_eq!(dial_addr(&mgr), Some(private));
+    }
+
+    #[test]
+    fn failed_trusted_dial_resolves_its_address_again() {
+        let (mut mgr, _) = fixture(vec![], ScoreParams::default());
+        let enr = test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), Some([0; 16]), None, None);
+        let private: SocketAddr = "172.16.0.7:9001".parse().unwrap();
+        let dial_address = Some(DialAddress { host: "peer.local".into(), addr: private });
+        mgr.database.add_trusted_peer(TrustedPeer { enr, dial_address });
+        let lookups = |mgr: &mut PeerManager| {
+            let mut lookups = Vec::new();
+            mgr.drain_dial_lookups(|key, host| lookups.push((key, host.to_owned())));
+            lookups
+        };
+        assert!(lookups(&mut mgr).is_empty());
+
+        mgr.database.dial_failed(&peer_id(7), Instant::now());
+        mgr.database.dial_failed(&peer_id(7), Instant::now());
+        let found = lookups(&mut mgr);
+        assert_eq!(found.len(), 1);
+        let (key, host) = &found[0];
+        assert_eq!(host, "peer.local");
+
+        let mut emitted = Vec::new();
+        let current = Ipv4Addr::new(172, 16, 0, 7);
+        let moved = Ipv4Addr::new(172, 16, 0, 8);
+        for ips in [&[][..], &[moved, current]] {
+            mgr.on_dial_address_resolved(*key, ips, &mut |c| emitted.push(c));
+        }
+        assert!(emitted.is_empty());
+
+        mgr.on_dial_address_resolved(*key, &[moved], &mut |c| emitted.push(c));
+        let addr: SocketAddr = "172.16.0.8:9001".parse().unwrap();
+        assert!(matches!(
+            emitted[..],
+            [PeerControl::TrustedPeerAddress { peer_id: sent_to, addr: sent }]
+                if sent_to == peer_id(7) && sent == addr
+        ));
+        assert_eq!(mgr.database.by_peer_id(&peer_id(7)).unwrap().dial_addr(), Some(addr));
     }
 
     #[test]
@@ -961,7 +1017,7 @@ mod tests {
     fn removed_cluster_member_keeps_its_configured_trust() {
         let (mut mgr, _) = fixture(vec![], ScoreParams::default());
         let enr = test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), Some([0; 16]), None, None);
-        mgr.database.add_trusted_peer(TrustedPeer { enr, dial_addr: None });
+        mgr.database.add_trusted_peer(TrustedPeer { enr, dial_address: None });
         mgr.trust_cluster_member(peer_id(7), "10.0.0.70:9100".parse().unwrap());
         mgr.untrust_cluster_member(&peer_id(7));
 

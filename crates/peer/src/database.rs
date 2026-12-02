@@ -1,4 +1,7 @@
-use std::{net::SocketAddr, time::Instant};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    time::Instant,
+};
 
 use fxhash::{FxHashMap, FxHashSet};
 use silver_common::{
@@ -6,7 +9,7 @@ use silver_common::{
     StreamProtocol,
     ssz_view::{METADATA_SIZE, MetadataView},
 };
-use silver_config::TrustedPeer;
+use silver_config::{DialAddress, TrustedPeer};
 use slab::Slab;
 
 pub struct PeerDatabase {
@@ -16,6 +19,7 @@ pub struct PeerDatabase {
     by_p2p_id: FxHashMap<usize, usize>,
     by_protocol: FxHashMap<StreamProtocol, FxHashSet<usize>>,
     trusted: Vec<usize>,
+    dial_lookups: Vec<usize>,
 }
 
 impl Default for PeerDatabase {
@@ -27,6 +31,7 @@ impl Default for PeerDatabase {
             by_p2p_id: Default::default(),
             by_protocol: Default::default(),
             trusted: Vec::new(),
+            dial_lookups: Vec::new(),
         }
     }
 }
@@ -40,8 +45,30 @@ impl PeerDatabase {
     pub fn add_trusted_peer(&mut self, peer: TrustedPeer) -> bool {
         let node_id = peer.enr.node_id();
         let new = self.upsert_enr(peer.enr, true);
-        self.peers[self.by_node_id[&node_id]].config_addr = peer.dial_addr;
+        self.peers[self.by_node_id[&node_id]].config_dial = peer.dial_address;
         new
+    }
+
+    pub fn drain_dial_lookups(&mut self, mut f: impl FnMut(usize, &str)) {
+        for index in self.dial_lookups.drain(..) {
+            if let Some(dial) = &self.peers[index].config_dial {
+                f(index, &dial.host);
+            }
+        }
+    }
+
+    pub fn set_resolved_dial_ip(
+        &mut self,
+        index: usize,
+        ips: &[Ipv4Addr],
+    ) -> Option<(PeerId, SocketAddr)> {
+        let record = self.peers.get_mut(index)?;
+        let dial = record.config_dial.as_mut()?;
+        if ips.is_empty() || ips.iter().any(|&ip| dial.addr.ip() == ip) {
+            return None;
+        }
+        dial.addr = SocketAddr::new(ips[0].into(), dial.addr.port());
+        Some((record.peer_id?, dial.addr))
     }
 
     fn upsert_enr(&mut self, enr: Enr, trusted: bool) -> bool {
@@ -192,11 +219,14 @@ impl PeerDatabase {
     }
 
     pub fn dial_failed(&mut self, peer_id: &PeerId, until: Instant) {
-        if let Some(record) = self.by_peer_id.get(peer_id).and_then(|idx| self.peers.get_mut(*idx))
-        {
-            if !record.is_trusted {
-                record.dial_backoff_until = Some(until);
-            }
+        let Some(&index) = self.by_peer_id.get(peer_id) else {
+            return;
+        };
+        let record = &mut self.peers[index];
+        if !record.is_trusted {
+            record.dial_backoff_until = Some(until);
+        } else if record.config_dial.is_some() && !self.dial_lookups.contains(&index) {
+            self.dial_lookups.push(index);
         }
     }
 
@@ -319,7 +349,7 @@ pub struct PeerRecord {
     /// Trusted peer
     pub is_trusted: bool,
     trusted_by_config: bool,
-    config_addr: Option<SocketAddr>,
+    config_dial: Option<DialAddress>,
     cluster_addr: Option<SocketAddr>,
     /// Connections in `by_p2p_id` naming this record; more than one while a
     /// duplicate connection is open.
@@ -338,7 +368,7 @@ impl PeerRecord {
     }
 
     pub(crate) fn dial_addr(&self) -> Option<SocketAddr> {
-        self.cluster_addr.or(self.config_addr).or_else(|| {
+        self.cluster_addr.or(self.config_dial.as_ref().map(|dial| dial.addr)).or_else(|| {
             let enr = self.enr.as_ref()?;
             enr.quic4_socket().or_else(|| enr.quic6_socket())
         })

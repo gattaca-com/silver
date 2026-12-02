@@ -8,6 +8,7 @@ use flux::{
     spine::{SpineAdapter, SpineProducers},
     tile::Tile,
 };
+use flux_dns::Resolver;
 use silver_chain_spec::SpecConfig;
 use silver_common::{
     BeaconApiRequest, BeaconStateEvent, BroadcastValidation, DataColumnsEvent, Error, GossipDomain,
@@ -67,6 +68,8 @@ pub struct Controller {
     /// Set by a tick, so the redial runs on the next loop instead of beside
     /// the tick's sweep, and sees the deficits and evictions it leaves.
     redial_due: bool,
+    /// Opened on the first lookup: most nodes configure no dial address.
+    resolver: Option<Resolver>,
     last_ping: Instant,
     last_status: Instant,
     last_peer_persist: Instant,
@@ -130,6 +133,7 @@ impl Controller {
             originated: Vec::new(),
             last_tick: now,
             redial_due: false,
+            resolver: None,
             last_ping: now,
             last_status: now,
             last_peer_persist: now,
@@ -148,6 +152,33 @@ impl Controller {
             io_worker_cores: &[],
             reader: TCacheReader::new(tcaches),
         })
+    }
+
+    fn resolve_dial_addresses(&mut self, producers: &mut SilverSpineProducers) {
+        let Self { peer_manager, resolver, gossip_handler, rpc_producer, .. } = self;
+        peer_manager.drain_dial_lookups(|key, host| {
+            let resolver = match resolver {
+                Some(resolver) => resolver,
+                None => match Resolver::system() {
+                    Ok(opened) => resolver.insert(opened),
+                    Err(error) => {
+                        silver_log::warn!(?error, host, "cannot open dns resolver");
+                        return;
+                    }
+                },
+            };
+            if let Err(error) = resolver.query(key, host) {
+                silver_log::warn!(?error, host, "dial address lookup failed");
+            }
+        });
+        let Some(resolver) = resolver else {
+            return;
+        };
+        resolver.poll(|key, ips| {
+            peer_manager.on_dial_address_resolved(key, ips, &mut |control| {
+                handle_peer_control(gossip_handler, rpc_producer, control, producers)
+            })
+        });
     }
 
     fn on_local_gossip(
@@ -857,6 +888,8 @@ impl Tile<SilverSpine> for Controller {
                 handle_peer_control(gossip_handler, rpc_producer, pc, &mut adapter.producers)
             })
         });
+
+        self.resolve_dial_addresses(&mut adapter.producers);
 
         if mem::take(&mut self.redial_due) {
             self.peer_manager.redial_known_peers(now, &mut |evt| {

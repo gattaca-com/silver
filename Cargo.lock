@@ -1694,6 +1694,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "flux-dns"
+version = "0.13.3"
+source = "git+https://github.com/gattaca-com/flux?rev=53e86f30d2836880fe40f76bdf47d3c15f3a727f#53e86f30d2836880fe40f76bdf47d3c15f3a727f"
+dependencies = [
+ "flux-timing",
+ "flux-utils",
+ "rand 0.9.4",
+]
+
+[[package]]
 name = "flux-network"
 version = "0.13.3"
 source = "git+https://github.com/gattaca-com/flux?rev=53e86f30d2836880fe40f76bdf47d3c15f3a727f#53e86f30d2836880fe40f76bdf47d3c15f3a727f"
@@ -5024,6 +5034,7 @@ dependencies = [
  "crc32c",
  "flux",
  "flux-disk",
+ "flux-dns",
  "flux-profiler",
  "fxhash",
  "raft",

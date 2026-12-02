@@ -24,8 +24,8 @@ use silver_columns::tile::DataColumnsTile;
 use silver_common::metrics::CountingAllocator;
 use silver_common::{
     APP_NAME, ClientVersion, GossipTopic, Keypair, MAX_BLOBS_PER_BLOCK, MAX_CLUSTER_MESSAGE_BYTES,
-    PersistedCustody, ProtoIdentify, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheReader,
-    TCacheTable,
+    PeerId, PersistedCustody, ProtoIdentify, SilverSpine, TCache, TCacheId, TCacheProducer,
+    TCacheReader, TCacheTable,
     cell_store::{CellStoreConfig, GOSSIP_DELIVERY_RETENTION},
     column_util::data_column_sidecar_len,
     profiler::enable_profiler,
@@ -218,12 +218,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         DiscV5::new(config.discovery_config(), *keypair.secret_key(), local_enr, fork_digest);
 
     let trusted_peers = config.trusted_peers().to_vec();
-    let trusted_ips = trusted_peers
+    let trusted_peer_ips = trusted_peers
         .iter()
         .filter_map(|peer| {
             let enr = &peer.enr;
             let advertised = enr.ip4().map(IpAddr::from).or(enr.ip6().map(IpAddr::from));
-            peer.dial_addr.map(|addr| addr.ip()).or(advertised)
+            let ip = peer.dial_address.as_ref().map(|dial| dial.addr.ip()).or(advertised)?;
+            Some((PeerId::from_secp256k1_pubkey(&enr.public_key().serialize()), ip))
         })
         .collect();
 
@@ -237,7 +238,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             None,
         ),
         config.max_connections(),
-        trusted_ips,
+        trusted_peer_ips,
         InboundLimits {
             gossip_bytes_per_second: config.gossip_max_bytes_per_second(),
             streams_per_second: config.max_inbound_streams_per_second(),

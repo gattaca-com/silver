@@ -143,7 +143,7 @@ impl P2p {
         keypair: Keypair,
         endpoint: Endpoint,
         max_connections: usize,
-        trusted_ips: FxHashSet<IpAddr>,
+        trusted_peer_ips: FxHashMap<PeerId, IpAddr>,
         inbound_limits: InboundLimits,
     ) -> Self {
         assert!(inbound_limits.gossip_bytes_per_second > 0, "gossip byte rate must be positive");
@@ -158,7 +158,7 @@ impl P2p {
             timeout: Some(Duration::ZERO),
             recv_count: 0,
             stats_cursor: 0,
-            admission: InboundAdmission::new(max_connections, trusted_ips),
+            admission: InboundAdmission::new(max_connections, trusted_peer_ips),
             inbound_limits,
             announced_eviction: None,
         }
@@ -260,6 +260,10 @@ impl P2p {
 
     pub fn unban_peer(&mut self, peer_id: PeerId) {
         self.banned.remove(&peer_id);
+    }
+
+    pub fn set_trusted_peer_ip(&mut self, peer_id: PeerId, ip: IpAddr) {
+        self.admission.set_trusted_peer_ip(peer_id, ip);
     }
 
     /// Already open connections to the member become cluster links now,
@@ -651,7 +655,7 @@ mod tests {
     }
 
     impl Handshake {
-        fn new(max_connections: usize, trusted_ips: FxHashSet<IpAddr>) -> Self {
+        fn new(max_connections: usize, trusted_peer_ips: FxHashMap<PeerId, IpAddr>) -> Self {
             let server_keypair = Keypair::from_secret(&[1; 32]).unwrap();
             let client_keypair = Keypair::from_secret(&[2; 32]).unwrap();
             let server_config = create_server_config(&server_keypair).unwrap();
@@ -666,7 +670,7 @@ mod tests {
                     server_keypair,
                     endpoint,
                     max_connections,
-                    trusted_ips,
+                    trusted_peer_ips,
                     InboundLimits::default(),
                 ),
                 server_socket: UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap(),
@@ -714,7 +718,7 @@ mod tests {
 
     #[test]
     fn trusted_bypass_over_cap_validates_address_with_retry() {
-        let trusted = FxHashSet::from_iter([IpAddr::from([127, 0, 0, 1])]);
+        let trusted = FxHashMap::from_iter([(PeerId::default(), IpAddr::from([127, 0, 0, 1]))]);
         let mut handshake = Handshake::new(1, trusted);
         let dialled = Keypair::from_secret(&[3; 32]).unwrap().peer_id();
         handshake.server.connect(dialled, "127.0.0.1:1".parse().unwrap(), handshake.now).unwrap();
@@ -731,7 +735,7 @@ mod tests {
 
     #[test]
     fn unvalidated_initials_hold_a_bounded_number_of_handshakes() {
-        let mut handshake = Handshake::new(1000, FxHashSet::default());
+        let mut handshake = Handshake::new(1000, FxHashMap::default());
         for i in 0..100u8 {
             let mut client = handshake.connect();
             handshake.send_initial(&mut client, SocketAddr::from(([192, 0, 2, i], 9000)));

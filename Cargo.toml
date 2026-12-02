@@ -113,6 +113,7 @@ silver_engine_api = { path = "crates/engine_api" }
 flux = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f"}
 flux-clickhouse = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f"}
 flux-disk = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f"}
+flux-dns = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f"}
 flux-network = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f"}
 flux-utils = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f", features = ["bytes"]}
 flux-profiler = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f"}

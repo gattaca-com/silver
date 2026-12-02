@@ -19,7 +19,7 @@ use silver_common::{
     rpc_rate_limit::DEFAULT_MAX_INBOUND_STREAMS_PER_SECOND,
 };
 pub use syncing_config::{PendingBounds, SyncingConfig};
-pub use trusted_peer::TrustedPeer;
+pub use trusted_peer::{DialAddress, TrustedPeer};
 
 mod chain_config;
 mod cluster_config;

@@ -254,7 +254,7 @@ impl PeerManager {
         trusted_peers.drain(..).for_each(|peer| {
             silver_log::info!(
                 quic = ?peer.enr.quic4_socket(),
-                dial_addr = ?peer.dial_addr,
+                dial_addr = ?peer.dial_address.as_ref().map(|dial| dial.addr),
                 "adding trusted peer"
             );
             database.add_trusted_peer(peer);
