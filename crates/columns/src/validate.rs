@@ -71,7 +71,7 @@ pub(crate) enum ColumnOutcome {
 
 #[derive(Debug, PartialEq, Eq)]
 enum ParentCheck {
-    Seen,
+    Seen { parent_slot: Option<u64> },
     Unseen,
     NotExtending { parent_slot: u64 },
 }
@@ -79,8 +79,28 @@ enum ParentCheck {
 impl ParentCheck {
     /// Fulu requires a sidecar to be proposed strictly after its parent block.
     fn extending(slot: u64, parent_slot: u64) -> Self {
-        if slot > parent_slot { Self::Seen } else { Self::NotExtending { parent_slot } }
+        if slot > parent_slot {
+            Self::Seen { parent_slot: Some(parent_slot) }
+        } else {
+            Self::NotExtending { parent_slot }
+        }
     }
+}
+
+/// Whether the sidecar's block fails the Fulu requirement that the
+/// finalized checkpoint be an ancestor of it.
+///
+/// A validated parent at or above the finalized slot already descends
+/// from the finalized checkpoint, so it passes; a parent below the
+/// finalized slot must be the finalized root itself. The head parent
+/// (no recorded slot) descends from finality by construction. This
+/// mirrors the partial-header path.
+fn block_breaks_finalized_ancestry(
+    parent_slot: Option<u64>,
+    finalized_slot: u64,
+    parent_is_finalized_root: bool,
+) -> bool {
+    parent_slot.is_some_and(|parent_slot| parent_slot < finalized_slot) && !parent_is_finalized_root
 }
 
 struct GloasBlockCommitments {
@@ -312,7 +332,9 @@ impl ColumnValidator {
             };
             let parent = match validated_parent_slot {
                 Some(parent_slot) => ParentCheck::extending(slot, parent_slot),
-                None if parent_root == sync_state.head_root() => ParentCheck::Seen,
+                None if parent_root == sync_state.head_root() => {
+                    ParentCheck::Seen { parent_slot: None }
+                }
                 None => match snapshot_parent_slot() {
                     Some(parent_slot) => ParentCheck::extending(slot, parent_slot),
                     None => ParentCheck::Unseen,
@@ -345,7 +367,21 @@ impl ColumnValidator {
         }
         let fork_version = self.spec.fork_version_at(slot / SLOTS_PER_EPOCH);
         match parent {
-            ParentCheck::Seen => {}
+            ParentCheck::Seen { parent_slot } => {
+                // Fulu rejects a sidecar whose block is not a
+                // descendant of the finalized checkpoint.
+                if block_breaks_finalized_ancestry(
+                    parent_slot,
+                    state.finalized_slot(),
+                    parent_root == &state.finalized.root,
+                ) {
+                    silver_log::warn!(
+                        ?stream_id,
+                        "sidecar's block does not descend from the finalized checkpoint"
+                    );
+                    return ColumnOutcome::Reject { block_root, slot, column: Some(column_index) };
+                }
+            }
             ParentCheck::Unseen => {
                 silver_log::warn!(
                     ?stream_id,
@@ -501,5 +537,26 @@ mod tests {
     #[test]
     fn max_gloas_sidecar_size_follows_blob_schedule() {
         assert_eq!(max_gloas_sidecar_size(&SpecConfig::mainnet()), 56 + 21 * (2048 + 48));
+    }
+
+    #[test]
+    fn rejects_sidecar_whose_block_forks_below_finalized_checkpoint() {
+        let finalized_slot = 320; // epoch 10
+
+        // A parent below the finalized slot that is not the
+        // finalized root: the block conflicts with finality.
+        assert!(block_breaks_finalized_ancestry(Some(319), finalized_slot, false));
+
+        // The same parent, but it is the finalized root: accepted.
+        assert!(!block_breaks_finalized_ancestry(Some(319), finalized_slot, true));
+
+        // A parent at or above the finalized slot already
+        // descends from finality.
+        assert!(!block_breaks_finalized_ancestry(Some(320), finalized_slot, false));
+        assert!(!block_breaks_finalized_ancestry(Some(1_000), finalized_slot, false));
+
+        // The head parent (no recorded slot) descends from
+        // finality by construction.
+        assert!(!block_breaks_finalized_ancestry(None, finalized_slot, false));
     }
 }
