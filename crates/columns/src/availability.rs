@@ -1,4 +1,8 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::hash_map::Entry,
+    mem,
+    time::{Duration, Instant},
+};
 
 use flux::spine::SpineProducers;
 use silver_common::{
@@ -39,9 +43,24 @@ impl CustodyMask {
 struct BlockColumns {
     /// Columns of this block that passed KZG validation here.
     validated: u128,
+    /// Validated, held until a block validates, or in the KZG batch.
+    received: u128,
+    /// Reported at the next `report_waiting`.
+    grown: bool,
     /// Proposer signature already BLS-verified for this block root. The root
     /// does not pin the signature or signing fork, so both must match.
     signature: Option<([u8; 96], [u8; 4])>,
+}
+
+impl BlockColumns {
+    /// True on the first growth since the last report.
+    fn receive(&mut self, columns: u128) -> bool {
+        if self.received | columns == self.received {
+            return false;
+        }
+        self.received |= columns;
+        !mem::replace(&mut self.grown, true)
+    }
 }
 
 /// Which columns this node has for each block it still tracks, plus the custody
@@ -50,11 +69,45 @@ struct BlockColumns {
 pub(crate) struct ColumnTracker {
     custody: Custody,
     blocks: Wheel<BlockRoot, BlockColumns, 4>,
+    grown: Vec<(BlockRoot, u64)>,
 }
 
 impl ColumnTracker {
     pub(crate) fn new(custody_columns: u128, retention: Duration) -> Self {
-        Self { custody: Custody::new(custody_columns), blocks: Wheel::new(retention) }
+        Self {
+            custody: Custody::new(custody_columns),
+            blocks: Wheel::new(retention),
+            grown: Vec::new(),
+        }
+    }
+
+    pub(crate) fn receive(&mut self, root: BlockRoot, slot: u64, columns: u128) {
+        if self.blocks.entry(root).or_default().receive(columns) {
+            self.grown.push((root, slot));
+        }
+    }
+
+    /// Sync forgets what it was told on a reorg or retarget and fetches again,
+    /// so a fetched copy of a received column reports the root again.
+    pub(crate) fn report_again(&mut self, root: BlockRoot, slot: u64, column_index: u64) {
+        let Entry::Occupied(mut block) = self.blocks.entry(root) else { return };
+        let block = block.get_mut();
+        if block.received & (1u128 << column_index) != 0 && !mem::replace(&mut block.grown, true) {
+            self.grown.push((root, slot));
+        }
+    }
+
+    /// Once per root and pass; a complete custody set reports `Arrived`
+    /// instead.
+    pub(crate) fn report_waiting(&mut self, producers: &mut SilverSpineProducers) {
+        for (root, slot) in self.grown.drain(..) {
+            let Entry::Occupied(mut block) = self.blocks.entry(root) else { continue };
+            let block = block.get_mut();
+            block.grown = false;
+            if !CustodyMask(self.custody.at(slot)).is_covered_by(block.validated) {
+                producers.produce(SyncNeed::columns_waiting(root, slot, block.received));
+            }
+        }
     }
 
     pub(crate) fn grow_custody(&mut self, from_slot: u64, columns: u128) -> bool {
@@ -70,6 +123,9 @@ impl ColumnTracker {
     pub(crate) fn record(&mut self, root: BlockRoot, slot: u64, columns: u128) -> (bool, bool) {
         let custody = self.custody_at(slot);
         let block = self.blocks.entry(root).or_default();
+        if block.receive(columns) {
+            self.grown.push((root, slot));
+        }
         let before = block.validated;
         block.validated |= columns;
         (

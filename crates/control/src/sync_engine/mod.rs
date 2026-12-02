@@ -398,6 +398,16 @@ impl SyncEngine {
                 DataKind::Envelope => self.on_envelope_covered(slot, root),
                 DataKind::Block => debug_assert!(false, "a block arrives as `BlockReceived`"),
             },
+            SyncNeed::Waiting { root, slot, kind, columns } => match kind {
+                // A by-root chase is left alone: the columns may still be lost
+                // before their block validates.
+                DataKind::Columns => {
+                    self.window.columns_received(slot, columns);
+                    self.phase.note_report(DataKind::Columns, slot);
+                }
+                DataKind::Envelope => self.on_envelope_covered(slot, root),
+                DataKind::Block => debug_assert!(false, "a block waits as `BlockReceived`"),
+            },
             SyncNeed::Persisted { kind, slot, columns_covered, parent_slot } => {
                 self.ctx.backfill.on_persisted(kind, slot, columns_covered, parent_slot);
             }

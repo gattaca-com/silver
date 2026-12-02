@@ -6,8 +6,9 @@ use silver_common::{SszCache, Wheel, ssz_view::NUMBER_OF_COLUMNS};
 use crate::{BlockRoot, validate::PendingColumn};
 
 const MAX_GOSSIP_KEYS: usize = 2 * SLOTS_PER_EPOCH as usize;
-/// Room for a full range batch even with every gossip key taken.
-const MAX_KEYS: usize = 2 * MAX_GOSSIP_KEYS;
+/// One key per slot of the furthest column range sync fetches ahead.
+const MAX_FETCHED_KEYS: usize = 128;
+const MAX_KEYS: usize = MAX_GOSSIP_KEYS + MAX_FETCHED_KEYS;
 
 /// Sidecars that cannot be checked until another block validates, keyed by
 /// that block's root. Nothing ties a held sidecar to its block yet, so a key
