@@ -78,7 +78,8 @@ impl PendingEnvelopes {
             !self.parked.values().any(|parked| parked.kind == signed)
     }
 
-    pub(super) fn park(&mut self, block_root: B256, parked: ParkedEnvelope) {
+    /// False when the buffer is full.
+    pub(super) fn park(&mut self, block_root: B256, parked: ParkedEnvelope) -> bool {
         debug_assert!(match parked.kind {
             ParkedKind::Signed { slot, builder_index } => {
                 self.admits_signed(&block_root, slot, builder_index)
@@ -92,9 +93,10 @@ impl PendingEnvelopes {
                 cap = self.cap,
                 "pending-envelope buffer full; envelope dropped"
             );
-            return;
+            return false;
         }
         self.parked.insert(block_root, parked);
+        true
     }
 
     pub(super) fn drop_signed_before(&mut self, oldest_slot: Slot) {
