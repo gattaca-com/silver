@@ -9,25 +9,25 @@ use silver_common::{
 
 use super::{
     BeaconStateTile, Feedback, Producers,
-    held_blocks::{BlockSourceMsg, Orphan},
+    pending_blocks::{BlockSourceMsg, Orphan},
 };
 
 impl BeaconStateTile {
     #[timed]
     pub(super) fn clear_finalized_held(&mut self, finalized_slot: u64) {
         silver_log::debug!(
-            orphan_parents = self.held.orphans.parents(),
+            orphan_parents = self.pending_blocks.orphans.parents(),
             finalized_slot,
             "clear held blocks at finalization"
         );
-        self.held.clear_outdated(finalized_slot);
+        self.pending_blocks.clear_outdated(finalized_slot);
 
         self.pending_envelopes.drop_synced_through(finalized_slot);
         self.pending_envelopes.drop_evicted();
     }
 
     pub(super) fn replay_orphans(&mut self, parent_root: B256, producers: &mut Producers) {
-        for child in self.held.orphans.take(&parent_root) {
+        for child in self.pending_blocks.orphans.take(&parent_root) {
             // First successful validation of an orphan held on a missing
             // parent: relay it now. Recursively applies chained orphans.
             // Not pre-verified: the signature was checked against the head's
@@ -66,10 +66,10 @@ impl BeaconStateTile {
 
         let parked_at = self.ticker.current_slot();
         let orphan = Orphan { block_root, slot: block_slot, msg, parked_at };
-        if !self.held.orphans.park(parent_root, orphan) {
+        if !self.pending_blocks.orphans.park(parent_root, orphan) {
             return false;
         }
-        if !self.held.holds(&parent_root) {
+        if !self.pending_blocks.holds(&parent_root) {
             producers.produce(SyncNeed::missing_block(parent_root, block_slot));
         }
         true
@@ -87,11 +87,11 @@ impl BeaconStateTile {
     /// Following only: while syncing, parents arrive by range, not by root,
     /// and an orphan may legitimately wait for the range to reach it.
     pub(super) fn expire_orphans(&mut self, wall_slot: Slot, producers: &mut Producers) {
-        self.held.orphans.expire(wall_slot, |parent, slot| {
+        self.pending_blocks.orphans.expire(wall_slot, |parent, slot| {
             producers.produce(SyncNeed::missing_block(*parent, slot));
         });
         let envelopes = &self.pending_envelopes;
-        self.held.payload_orphans.expire(wall_slot, |parent, slot| {
+        self.pending_blocks.payload_orphans.expire(wall_slot, |parent, slot| {
             envelopes.request(*parent, slot, producers);
         });
     }
@@ -106,7 +106,7 @@ impl BeaconStateTile {
     ) -> bool {
         let parked_at = self.ticker.current_slot();
         let orphan = Orphan { block_root, slot: block_slot, msg, parked_at };
-        if !self.held.payload_orphans.park(parent_root, orphan) {
+        if !self.pending_blocks.payload_orphans.park(parent_root, orphan) {
             return false;
         }
         self.pending_envelopes.request(parent_root, block_slot, producers);
@@ -118,7 +118,7 @@ impl BeaconStateTile {
         verified_root: B256,
         producers: &mut Producers,
     ) {
-        for child in self.held.payload_orphans.take(&verified_root) {
+        for child in self.pending_blocks.payload_orphans.take(&verified_root) {
             let do_relay = !child.msg.relayed_once_parsed();
             // Pre-verified: the parking check read the same parent state.
             self.replay_pending_block(child, do_relay, true, producers);

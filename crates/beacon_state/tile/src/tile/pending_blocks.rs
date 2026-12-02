@@ -150,7 +150,7 @@ pub(super) enum StagedVerdict {
 /// Every block held for a dependency, and what travels with it. Orphans wait on
 /// a parent (or its payload envelope); staged blocks wait on their data
 /// columns. A staged root is in at most one of `staged` / `available` at rest.
-pub(super) struct HeldBlocks {
+pub(super) struct PendingBlocks {
     pub(super) orphans: OrphanPool,
     pub(super) payload_orphans: OrphanPool,
     staged: FxHashMap<B256, StagedBlock>,
@@ -160,7 +160,7 @@ pub(super) struct HeldBlocks {
     rejected: FxHashMap<B256, Rejected>,
 }
 
-impl HeldBlocks {
+impl PendingBlocks {
     pub(super) fn new(bounds: &PendingBounds) -> Self {
         Self {
             orphans: OrphanPool::new(bounds.max_parents),

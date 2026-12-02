@@ -37,7 +37,7 @@ use super::{
     attestation_pool::{InsertOutcome, Participants},
     block::lookahead_proposer,
     fork_data_roots::ForkDataRoots,
-    held_blocks::BlockSourceMsg,
+    pending_blocks::BlockSourceMsg,
     pending_envelopes::{BLOCK_WAIT_SLOTS, ParkedEnvelope, ParkedKind, UnverifiedEnvelope},
     seen_aggregates::Coverage,
     seen_proposer_preferences::ProposerPreferences,
@@ -412,7 +412,7 @@ impl BeaconStateTile {
     ) -> Option<SyncNeed> {
         match attested {
             AttestedBlock::Ready { .. } => None,
-            AttestedBlock::Unknown => (!self.held.holds(block_root))
+            AttestedBlock::Unknown => (!self.pending_blocks.holds(block_root))
                 .then(|| SyncNeed::missing_block(*block_root, att_slot)),
             AttestedBlock::AwaitingPayload => (!self.fork_choice.is_payload_verified(block_root) &&
                 !self.pending_envelopes.holds(block_root))
@@ -1722,7 +1722,7 @@ impl BeaconStateTile {
             return Err(Feedback::reject("attestation target epoch mismatch"));
         }
         let Some(idx) = self.fork_choice.find_node_idx(data.beacon_block_root()) else {
-            if self.held.rejected_reason(data.beacon_block_root()).is_some() {
+            if self.pending_blocks.rejected_reason(data.beacon_block_root()).is_some() {
                 return Err(Feedback::Ignore);
             }
             BeaconStateCounters::AttestationUnknownRoot.inc();

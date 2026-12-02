@@ -41,7 +41,7 @@ impl BeaconStateTile {
         // is now the finalized block) are exactly the deltas to re-base.
         self.fork_choice.prune();
         let fork_choice = &self.fork_choice;
-        self.held.drop_outdated(|parent| fork_choice.find_node_idx(parent).is_some());
+        self.pending_blocks.drop_outdated(|parent| fork_choice.find_node_idx(parent).is_some());
         self.precomputed_epochs.drop_outdated(fork_choice);
         self.block_production.drop_outdated(|parent| fork_choice.find_node_idx(parent).is_some());
         self.payload_execution_requests
@@ -64,7 +64,7 @@ impl BeaconStateTile {
                     .live_state_ids_mut()
                     .chain(iter::once(&mut self.last_applied))
                     .chain(self.precomputed_epochs.state_ids_mut())
-                    .chain(self.held.state_ids_mut())
+                    .chain(self.pending_blocks.state_ids_mut())
                     .chain(self.block_production.state_ids_mut()),
             );
             guard.set_state_id(self.last_applied);
