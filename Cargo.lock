@@ -5034,7 +5034,6 @@ dependencies = [
  "crc32c",
  "flux",
  "flux-disk",
- "flux-dns",
  "flux-profiler",
  "fxhash",
  "raft",
@@ -5287,6 +5286,7 @@ name = "silver_peer"
 version = "0.1.0-alpha.24"
 dependencies = [
  "flux",
+ "flux-dns",
  "flux-profiler",
  "fxhash",
  "hex",

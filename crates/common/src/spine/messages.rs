@@ -1219,10 +1219,10 @@ pub enum PeerControl {
     ClusterMemberRemoved {
         node_id: u64,
     },
-    TrustedPeerAddress {
+    TrustedPeerIp {
         peer_id: PeerId,
-        #[type_hash(literal = "SocketAddr")]
-        addr: SocketAddr,
+        #[type_hash(literal = "IpAddr")]
+        ip: IpAddr,
     },
     P2pSend(P2pSend),
     P2pDataColumnsRequest {

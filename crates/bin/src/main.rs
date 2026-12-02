@@ -1,7 +1,6 @@
 use std::{
     error::Error,
     io,
-    net::IpAddr,
     path::Path,
     sync::Arc,
     thread,
@@ -221,10 +220,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let trusted_peer_ips = trusted_peers
         .iter()
         .filter_map(|peer| {
-            let enr = &peer.enr;
-            let advertised = enr.ip4().map(IpAddr::from).or(enr.ip6().map(IpAddr::from));
-            let ip = peer.dial_address.as_ref().map(|dial| dial.addr.ip()).or(advertised)?;
-            Some((PeerId::from_secp256k1_pubkey(&enr.public_key().serialize()), ip))
+            Some((PeerId::from_secp256k1_pubkey(&peer.enr.public_key().serialize()), peer.ip()?))
         })
         .collect();
 

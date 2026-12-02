@@ -3,7 +3,7 @@
 //! and the graylist — eviction, the bans it feeds, and their expiry.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -140,20 +140,11 @@ impl PeerManager {
         self.remote_banned_peers.remove(&peer_id);
     }
 
-    pub fn drain_dial_lookups(&mut self, f: impl FnMut(usize, &str)) {
-        self.database.drain_dial_lookups(f);
-    }
-
-    pub fn on_dial_address_resolved(
-        &mut self,
-        key: usize,
-        ips: &[Ipv4Addr],
-        emit: &mut impl FnMut(PeerControl),
-    ) {
-        if let Some((peer_id, addr)) = self.database.set_resolved_dial_ip(key, ips) {
+    pub fn poll_dial_addresses(&mut self, emit: &mut impl FnMut(PeerControl)) {
+        self.database.poll_dial_addresses(|peer_id, addr| {
             silver_log::info!(?peer_id, ?addr, "trusted peer dial address resolved to a new ip");
-            emit(PeerControl::TrustedPeerAddress { peer_id, addr });
-        }
+            emit(PeerControl::TrustedPeerIp { peer_id, ip: addr.ip() });
+        });
     }
 
     pub fn untrust_cluster_member(&mut self, peer_id: &PeerId) {
@@ -932,39 +923,30 @@ mod tests {
     fn failed_trusted_dial_resolves_its_address_again() {
         let (mut mgr, _) = fixture(vec![], ScoreParams::default());
         let enr = test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), Some([0; 16]), None, None);
-        let private: SocketAddr = "172.16.0.7:9001".parse().unwrap();
-        let dial_address = Some(DialAddress { host: "peer.local".into(), addr: private });
+        // An IP literal host resolves without a query, here to a new IP.
+        let dial_address = Some(DialAddress {
+            host: "172.16.0.8".into(),
+            addr: "172.16.0.7:9001".parse().unwrap(),
+        });
         mgr.database.add_trusted_peer(TrustedPeer { enr, dial_address });
-        let lookups = |mgr: &mut PeerManager| {
-            let mut lookups = Vec::new();
-            mgr.drain_dial_lookups(|key, host| lookups.push((key, host.to_owned())));
-            lookups
+        let poll = |mgr: &mut PeerManager| {
+            let mut emitted = Vec::new();
+            mgr.poll_dial_addresses(&mut |c| emitted.push(c));
+            emitted
         };
-        assert!(lookups(&mut mgr).is_empty());
+        assert!(poll(&mut mgr).is_empty());
 
         mgr.database.dial_failed(&peer_id(7), Instant::now());
-        mgr.database.dial_failed(&peer_id(7), Instant::now());
-        let found = lookups(&mut mgr);
-        assert_eq!(found.len(), 1);
-        let (key, host) = &found[0];
-        assert_eq!(host, "peer.local");
-
-        let mut emitted = Vec::new();
-        let current = Ipv4Addr::new(172, 16, 0, 7);
-        let moved = Ipv4Addr::new(172, 16, 0, 8);
-        for ips in [&[][..], &[moved, current]] {
-            mgr.on_dial_address_resolved(*key, ips, &mut |c| emitted.push(c));
-        }
-        assert!(emitted.is_empty());
-
-        mgr.on_dial_address_resolved(*key, &[moved], &mut |c| emitted.push(c));
-        let addr: SocketAddr = "172.16.0.8:9001".parse().unwrap();
+        let moved: SocketAddr = "172.16.0.8:9001".parse().unwrap();
         assert!(matches!(
-            emitted[..],
-            [PeerControl::TrustedPeerAddress { peer_id: sent_to, addr: sent }]
-                if sent_to == peer_id(7) && sent == addr
+            poll(&mut mgr)[..],
+            [PeerControl::TrustedPeerIp { peer_id: sent_to, ip }]
+                if sent_to == peer_id(7) && ip == moved.ip()
         ));
-        assert_eq!(mgr.database.by_peer_id(&peer_id(7)).unwrap().dial_addr(), Some(addr));
+        assert_eq!(mgr.database.by_peer_id(&peer_id(7)).unwrap().dial_addr(), Some(moved));
+
+        mgr.database.dial_failed(&peer_id(7), Instant::now());
+        assert!(poll(&mut mgr).is_empty());
     }
 
     #[test]

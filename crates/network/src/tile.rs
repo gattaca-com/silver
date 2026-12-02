@@ -142,8 +142,8 @@ impl NetworkTile {
                     addr,
                 );
             }
-            PeerControl::TrustedPeerAddress { peer_id, addr } => {
-                self.inner.p2p_endpoint.set_trusted_peer_ip(peer_id, addr.ip());
+            PeerControl::TrustedPeerIp { peer_id, ip } => {
+                self.inner.p2p_endpoint.set_trusted_peer_ip(peer_id, ip);
             }
             PeerControl::ClusterMemberRemoved { node_id } => {
                 silver_log::info!(node_id, "cluster member removed");
