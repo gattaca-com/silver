@@ -21,6 +21,7 @@ mod el;
 mod held;
 mod partial;
 mod payload;
+mod pending;
 mod proposal;
 
 struct BlockBlob {
@@ -624,7 +625,7 @@ fn strict_ingress_rejects_below_tail_and_expiry_releases_parked_columns() {
     let root = [9; 32];
     let read = tcache_write(allocator.producer_mut(), &blob.gloas_sidecar(3, SLOT, &root));
     rig.cached_gossip(read, 3, domain);
-    assert!(rig.tile.gloas_pending_columns.contains(&root));
+    assert!(rig.tile.pending_columns.contains(&root));
     tcache_write(allocator.producer_mut(), &[0; 32 * 1024]);
     rig.turn();
     rig.inj.produce(RetentionEvent {
@@ -637,12 +638,12 @@ fn strict_ingress_rejects_below_tail_and_expiry_releases_parked_columns() {
     allocator.producer_mut().retain_from(boundary);
     allocator.producer_mut().loop_start();
     rig.turn();
-    assert!(rig.tile.gloas_pending_columns.is_empty());
+    assert!(rig.tile.pending_columns.is_empty());
     for _ in 0..3 {
         rig.turn();
     }
     rig.cached_gossip(read, 3, domain);
-    assert!(rig.tile.gloas_pending_columns.is_empty());
+    assert!(rig.tile.pending_columns.is_empty());
     assert!(rig.tile.kzg_batch.is_empty());
     assert!(rig.drain().receipts.is_empty());
 }

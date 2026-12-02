@@ -85,15 +85,15 @@ impl KzgBatch {
     /// pass would otherwise both verify; the queue drained by that flush is
     /// itself the memo, so the pass cannot leave a stale one behind.
     pub fn push(&mut self, entry: PendingKzg) -> bool {
-        let queued = self
-            .pending
-            .iter()
-            .any(|p| p.column_index == entry.column_index && p.block_root == entry.block_root);
-        if queued {
+        if self.holds(&entry.block_root, entry.column_index) {
             return false;
         }
         self.pending.push(entry);
         true
+    }
+
+    pub fn holds(&self, block_root: &BlockRoot, column_index: u64) -> bool {
+        self.pending.iter().any(|p| p.column_index == column_index && p.block_root == *block_root)
     }
 
     pub fn is_empty(&self) -> bool {

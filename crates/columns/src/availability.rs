@@ -24,8 +24,8 @@ impl CustodyMask {
         validated & self.0 == self.0
     }
 
-    fn missed_from_custody(self, validated: u128) -> u128 {
-        self.0 & !validated
+    fn missed_from_custody(self, have: u128) -> u128 {
+        self.0 & !have
     }
 
     /// Any half of the column set recovers the other half, so a node holding
@@ -94,6 +94,14 @@ impl ColumnTracker {
         let block = block.get_mut();
         if block.received & (1u128 << column_index) != 0 && !mem::replace(&mut block.grown, true) {
             self.grown.push((root, slot));
+        }
+    }
+
+    /// A validated column stays received.
+    pub(crate) fn forget(&mut self, root: BlockRoot, column_index: u8) {
+        if let Entry::Occupied(mut block) = self.blocks.entry(root) {
+            let block = block.get_mut();
+            block.received &= !(1u128 << column_index) | block.validated;
         }
     }
 
@@ -192,10 +200,16 @@ impl ColumnTracker {
         self.custody_at(slot).becomes_available(self.validated(root), columns)
     }
 
-    /// Custody columns not yet validated for `root` — what a chase should ask
-    /// for.
+    /// Custody columns not yet validated for `root`.
     pub(crate) fn to_request(&self, root: &BlockRoot, slot: u64) -> u128 {
         self.custody_at(slot).missed_from_custody(self.validated(root))
+    }
+
+    /// Custody columns neither validated nor on their way to it: what a by-root
+    /// request should ask for.
+    pub(crate) fn not_received(&self, root: &BlockRoot, slot: u64) -> u128 {
+        let received = self.blocks.get(root).map_or(0, |block| block.received);
+        self.custody_at(slot).missed_from_custody(received)
     }
 
     pub(crate) fn custody_complete(&self, root: &BlockRoot, slot: u64) -> bool {
