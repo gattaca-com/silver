@@ -23,7 +23,6 @@ impl BeaconStateTile {
         self.pending_blocks.clear_outdated(finalized_slot);
 
         self.pending_envelopes.drop_synced_through(finalized_slot);
-        self.pending_envelopes.drop_evicted();
     }
 
     pub(super) fn met(&self, blocker: BlockBlocker) -> bool {

@@ -26,7 +26,7 @@ use silver_common::{
         SINGLE_ATT_SIZE, SYNC_AGGREGATE_SIZE, SignedAggregateAndProofView, SignedBeaconBlockView,
         SignedSyncCommitteeProofView, SignedVoluntaryExitView, SingleAttestationView, StatusView,
     },
-    test_util::ShmemDir,
+    test_util::{ShmemDir, empty_signed_envelope},
 };
 #[cfg(feature = "ef_tests")]
 use silver_common::{ProducedBlock, SidecarBidRequest, SidecarBidResponse};
@@ -43,7 +43,7 @@ use super::{
     block::{ParsedBlock, StagedBlock},
     block_production::Proposal,
     pending_blocks::{BlockBlocker, BlockSourceMsg, ORPHAN_TIMEOUT_SLOTS},
-    pending_envelopes::{ParkedEnvelope, ParkedKind, UnverifiedEnvelope},
+    pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     shuffling_cache::ShufflingRequest,
     *,
 };
@@ -869,16 +869,14 @@ impl HeadRig {
 
     /// An envelope as gossip hands it to the EL, its verdict outstanding.
     fn envelope_awaiting_verdict(&mut self, block_root: B256, slot: Slot) {
-        let mut reservation = self.gossip.reserve(1, true).expect("reserve");
-        reservation.increment_offset(1);
+        let len = SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN;
+        let mut reservation = self.gossip.reserve(len, true).expect("reserve");
+        reservation.increment_offset(len);
         let read = self.tile.reader.acquire(reservation.read());
         self.gossip.loop_start();
-        self.tile.pending_envelopes.await_verdict(block_root, UnverifiedEnvelope {
-            read,
-            source: BlockSource::Gossip,
-            slot,
-            signature: [0; 96],
-        });
+        let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
+        let verdict = EnvelopeBlocker::Verdict(block_root);
+        self.tile.pending_envelopes.park(verdict, silver_common::Pending { read, meta });
     }
 
     fn verdict(&mut self, block_root: B256, status: PayloadValidationStatus) {
@@ -2319,6 +2317,12 @@ fn rpc_envelope(producer: &mut TProducer, block_root: B256) -> silver_common::TC
     read
 }
 
+fn write_ssz(producer: &mut TProducer, ssz: &[u8]) -> silver_common::TCacheRead {
+    let read = producer.write_with(ssz.len(), |buf| buf.copy_from_slice(ssz)).expect("reserve");
+    producer.loop_start();
+    read
+}
+
 /// Storage's backfill blocks ride the same response queue, and they are not
 /// ours: storage persists history. Importing one here spends a tcache
 /// acquire and a size check to reach a below-finality guard that discards
@@ -2386,7 +2390,7 @@ fn replayed_envelope_before_its_block_imports_parks() {
     seed_tile(&mut tile, 4, 10);
 
     let waiting_root = [0xE6u8; 32];
-    tile.replay_envelope(rpc_envelope(&mut rp, waiting_root), |_| {});
+    tile.replay_envelope(write_ssz(&mut rp, &empty_signed_envelope(11, waiting_root)), |_| {});
     assert!(tile.pending_envelopes.holds(&waiting_root));
 }
 
@@ -3627,6 +3631,54 @@ fn accepted_local_attestation_is_relayed_and_emits_success() {
     });
     assert_eq!(verdicts, [(MessageId { id: [0x77; 20] }, Ok(()))]);
     assert_eq!(relayed, 1);
+}
+
+/// A verdict that lands before the columns leaves the payload unverified, so
+/// a vote on it stays buffered until the columns release the envelope.
+#[test]
+fn column_release_promotes_votes_on_the_payload() {
+    let spec = SpecConfig { gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
+    let (mut tile, mut gp, mut rp, _spine, mut adapter) =
+        tile_with_producers_on(31, BeaconState::empty_test(0), spec);
+    seed_tile_with_keys(&mut tile, 128, 0);
+    let unseen = [0x42; 32];
+    tile.fork_choice.on_block(BlockImport {
+        bid_block_hash: unseen,
+        payload_verified: false,
+        is_gloas: true,
+        ..anchor_child(unseen, tile.last_applied)
+    });
+    let (mut payload_present, subnet) = batched_att(&tile, 0, 0);
+    payload_present[24] = 1;
+    payload_present[32..64].copy_from_slice(&unseen);
+    let fork_version =
+        tile.spec.fork_version_at(SingleAttestationView::target_epoch(&payload_present));
+    let genesis_validators_root = seed_immutable(&tile).genesis_validators_root;
+    let domain =
+        bls::compute_domain(bls::DOMAIN_BEACON_ATTESTER, fork_version, &genesis_validators_root);
+    let data_root =
+        ssz_hash::hash_attestation_data(SingleAttestationView::data(&payload_present).as_bytes());
+    payload_present[144..240]
+        .copy_from_slice(&test_signing::sign(0, &bls::compute_signing_root(&data_root, &domain)));
+    let slot = SingleAttestationView::slot(&payload_present);
+    tile.unknown_root_votes.on_slot(slot);
+    tile.defer_vote(gossip_att_msg(&mut gp, &payload_present, subnet), &mut adapter.producers);
+    tile.flush_votes(&mut adapter.producers);
+    let buffered = |tile: &BeaconStateTile| {
+        tile.unknown_root_votes.next_with_known_block(0, |root| *root == unseen).is_some()
+    };
+
+    let read = tile.reader.acquire(rpc_envelope(&mut rp, unseen));
+    let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
+    let columns = EnvelopeBlocker::ColumnsAvailable(unseen);
+    assert!(tile.pending_envelopes.park(columns, silver_common::Pending { read, meta }));
+    tile.on_payload_verdict(&unseen, None, PayloadValidationStatus::Valid, |_| {});
+    tile.promote_unknown_root_votes(&mut adapter.producers);
+    assert!(buffered(&tile), "the verdict alone leaves the payload unverified");
+
+    tile.handle_data_columns_available(unseen, slot, &mut adapter.producers);
+    assert!(tile.fork_choice.is_payload_verified(&unseen));
+    assert!(!buffered(&tile), "the column release promotes the vote");
 }
 
 /// A vote naming a payload not yet seen asks for the envelope, and a local
@@ -7629,10 +7681,10 @@ fn gloas_block_with_bid_commitments_imports_without_its_columns() {
 fn gloas_columns_available_releases_the_parked_envelope() {
     let mut forks = ThreeForks::new();
     let (_, _gp, mut rp, _spine, mut adapter) = tile_with_producers(2);
-    let read = rpc_envelope(&mut rp, D_ROOT);
-    let parked =
-        ParkedEnvelope { read: forks.tile.reader.acquire(read), kind: ParkedKind::Verified };
-    forks.tile.pending_envelopes.park(D_ROOT, parked);
+    let read = forks.tile.reader.acquire(rpc_envelope(&mut rp, D_ROOT));
+    let meta = EnvelopeMeta { slot: 2, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
+    let columns = EnvelopeBlocker::ColumnsAvailable(D_ROOT);
+    forks.tile.pending_envelopes.park(columns, silver_common::Pending { read, meta });
 
     forks.tile.handle_data_columns_available(D_ROOT, 2, &mut adapter.producers);
 
@@ -7646,12 +7698,20 @@ fn gloas_columns_available_releases_the_parked_envelope() {
 fn verified_envelope_parks_beside_a_signed_one_from_its_signer() {
     let mut forks = ThreeForks::new();
     let (_, _gp, mut rp, _spine, _adapter) = tile_with_producers(2);
-    let mut park = |root, kind| {
-        let read = forks.tile.reader.acquire(rpc_envelope(&mut rp, root));
-        forks.tile.pending_envelopes.park(root, ParkedEnvelope { read, kind });
+    // The signer is read from the parked bytes, so they must be in this ring.
+    let mut table = *forks.tile.reader.table();
+    table.set(rp.cache_ref());
+    forks.tile.reader = TCacheReader::new(table);
+    forks.tile.open_tcaches().unwrap();
+    let mut park = |blocker, root| {
+        let mut ssz = empty_signed_envelope(2, root);
+        ssz[108..116].copy_from_slice(&7u64.to_le_bytes());
+        let read = forks.tile.reader.acquire(write_ssz(&mut rp, &ssz));
+        let meta = EnvelopeMeta { slot: 2, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
+        forks.tile.pending_envelopes.park(blocker, silver_common::Pending { read, meta });
     };
-    park(F2_ROOT, ParkedKind::Signed { slot: 2, builder_index: 7 });
-    park(D_ROOT, ParkedKind::Verified);
+    park(EnvelopeBlocker::BlockImported(F2_ROOT), F2_ROOT);
+    park(EnvelopeBlocker::ColumnsAvailable(D_ROOT), D_ROOT);
 
     let envelopes = &forks.tile.pending_envelopes;
     assert!(envelopes.holds(&F2_ROOT) && envelopes.holds(&D_ROOT));
