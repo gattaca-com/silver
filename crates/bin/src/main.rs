@@ -3,16 +3,11 @@ use std::{
     io,
     path::Path,
     sync::Arc,
-    thread,
     time::{Duration, Instant, SystemTime},
 };
 
 use clap::Parser;
-use flux::{
-    spine::ScopedSpine,
-    tile::{Tile, TileConfig, TileName, TileStack, attach_stack, tile_runner},
-    utils::{ThreadNiceness, directories::shmem_dir_queues},
-};
+use flux::utils::directories::shmem_dir_queues;
 use mimalloc::MiMalloc;
 use quinn_proto::{Endpoint, EndpointConfig};
 use silver_application_boundary::ApplicationBoundaryTile;
@@ -40,12 +35,13 @@ use silver_network::{ClusterNodes, Context, InboundLimits, NetworkTile, P2p};
 use silver_peer::PeerManager;
 use silver_storage::tile::StorageTile;
 
-use crate::{args::Args, checkpoint::BootCheckpoint, cluster::ClusterStartup};
+use crate::{args::Args, checkpoint::BootCheckpoint, cluster::ClusterStartup, layout::Tiles};
 
 mod args;
 mod checkpoint;
 mod cluster;
 mod cluster_admin;
+mod layout;
 
 #[cfg(not(feature = "alloc-profile"))]
 #[global_allocator]
@@ -409,141 +405,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         tile
     };
 
-    // Spine
-    let spine = SilverSpine::new(None);
-    spine.start(None, None, |scoped_spine| {
-        // M3 (tile layout plan): all six tiles in one stack on core 1.
-        // `spin` never parks, `park` parks like a normal tile.
-        if let Ok(mode) = std::env::var("SILVER_M3_STACK") {
-            let config = match mode.as_str() {
-                "spin" => TileConfig::background(Some(1), None),
-                "park" => TileConfig::new(1, Some(ThreadNiceness::Highest)),
-                _ => panic!("SILVER_M3_STACK must be spin or park"),
-            };
-            eprintln!(
-                "M3 sizes net {} ctl {} bs {} dc {} st {} ab {}",
-                std::mem::size_of_val(&network_tile),
-                std::mem::size_of_val(&control_tile),
-                std::mem::size_of_val(&beacon_state_tile),
-                std::mem::size_of_val(&data_columns_tile),
-                std::mem::size_of_val(&storage_tile),
-                std::mem::size_of_val(&application_boundary_tile),
-            );
-            let stack = TileStack::new("M3Stack", config)
-                .add(M3Timed::new(network_tile), scoped_spine)
-                .add(M3Timed::new(control_tile), scoped_spine)
-                .add(M3Timed::new(beacon_state_tile), scoped_spine)
-                .add(M3Timed::new(data_columns_tile), scoped_spine)
-                .add(M3Timed::new(storage_tile), scoped_spine)
-                .add(M3Timed::new(application_boundary_tile), scoped_spine);
-            eprintln!("M3 sizes stack {}", std::mem::size_of_val(&stack));
-            attach_stack(stack, scoped_spine);
-            return;
-        }
-        let tiles = [
-            attached(control_tile, scoped_spine, 1),
-            attached(network_tile, scoped_spine, 2),
-            attached(beacon_state_tile, scoped_spine, 3),
-            attached(storage_tile, scoped_spine, 4),
-            attached(application_boundary_tile, scoped_spine, 5),
-            attached(data_columns_tile, scoped_spine, 6),
-        ];
-        for (name, run) in tiles {
-            thread::Builder::new()
-                .name(name.as_str().to_owned())
-                .spawn_scoped(scoped_spine.scope, run)
-                .expect("spawn tile thread");
-        }
-    });
+    let tiles = Tiles {
+        network: network_tile,
+        control: control_tile,
+        beacon_state: beacon_state_tile,
+        data_columns: data_columns_tile,
+        storage: storage_tile,
+        api: application_boundary_tile,
+    };
+    SilverSpine::new(None).start(None, None, |spine| tiles.attach(config.tile_cores(), spine));
 
     Ok(())
-}
-
-/// M3 only: times each member's turns with the TSC and prints totals on
-/// teardown. The two TSC reads per turn are included in the figures.
-struct M3Timed<T> {
-    tile: T,
-    started: flux::timing::Instant,
-    idle_ticks: u64,
-    idle_max: u64,
-    idle_turns: u64,
-    busy_ticks: u64,
-    busy_turns: u64,
-}
-
-impl<T> M3Timed<T> {
-    fn new(tile: T) -> Self {
-        Self {
-            tile,
-            started: flux::timing::Instant::now(),
-            idle_ticks: 0,
-            idle_max: 0,
-            idle_turns: 0,
-            busy_ticks: 0,
-            busy_turns: 0,
-        }
-    }
-}
-
-impl<T: Tile<SilverSpine>> Tile<SilverSpine> for M3Timed<T> {
-    fn loop_body(&mut self, adapter: &mut flux::spine::SpineAdapter<SilverSpine>) {
-        let start = flux::timing::Instant::now().0;
-        self.tile.loop_body(adapter);
-        let ticks = flux::timing::Instant::now().0 - start;
-        if adapter.did_work() {
-            self.busy_ticks += ticks;
-            self.busy_turns += 1;
-        } else {
-            self.idle_ticks += ticks;
-            self.idle_max = self.idle_max.max(ticks);
-            self.idle_turns += 1;
-        }
-    }
-
-    fn on_attach(&mut self, adapter: &mut flux::spine::SpineAdapter<SilverSpine>) {
-        self.tile.on_attach(adapter);
-    }
-
-    fn try_init(&mut self, adapter: &mut flux::spine::SpineAdapter<SilverSpine>) -> bool {
-        self.started = flux::timing::Instant::now();
-        self.tile.try_init(adapter)
-    }
-
-    fn wait_sources(&mut self, fds: &mut Vec<std::os::fd::RawFd>) -> Option<Instant> {
-        self.tile.wait_sources(fds)
-    }
-
-    fn teardown(self, adapter: &mut flux::spine::SpineAdapter<SilverSpine>) {
-        let clock = flux::timing::global_clock_not_mocked();
-        let ns = |ticks: u64| clock.delta_as_nanos(0, ticks);
-        let wall = ns(flux::timing::Instant::now().0 - self.started.0);
-        eprintln!(
-            "M3 {:<20} wall_s {:.1} idle_turns {} idle_avg_ns {:.1} idle_max_us {:.1} idle_cpu_s \
-             {:.3} busy_turns {} busy_avg_us {:.2} busy_cpu_s {:.3}",
-            self.tile.name().as_str(),
-            wall as f64 / 1e9,
-            self.idle_turns,
-            ns(self.idle_ticks) as f64 / self.idle_turns.max(1) as f64,
-            ns(self.idle_max) as f64 / 1e3,
-            ns(self.idle_ticks) as f64 / 1e9,
-            self.busy_turns,
-            ns(self.busy_ticks) as f64 / self.busy_turns.max(1) as f64 / 1e3,
-            ns(self.busy_ticks) as f64 / 1e9,
-        );
-        self.tile.teardown(adapter);
-    }
-
-    fn name(&self) -> TileName {
-        self.tile.name()
-    }
-}
-
-fn attached<'a, T: Tile<SilverSpine> + 'a>(
-    tile: T,
-    spine: &mut ScopedSpine<'a, '_, SilverSpine>,
-    core: usize,
-) -> (TileName, Box<dyn FnOnce() + Send + 'a>) {
-    let name = tile.name();
-    let config = TileConfig::new(core, Some(ThreadNiceness::Highest));
-    (name, Box::new(tile_runner(tile, spine, config)))
 }

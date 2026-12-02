@@ -152,6 +152,24 @@ max_inbound_streams_per_second = 50  # default 50; must be positive
 A stream over the limit is reset at accept with application error code 3.
 Each reset increments `network.InboundStreamRateLimited` and reports a `LowTolerance` misbehaviour to the peer manager.
 
+Silver's six tiles run on the cores in `tile_cores`. The number of cores picks how they share threads:
+
+```toml
+tile_cores = [1, 2, 3, 4, 5, 6]  # default; each core listed once, within the process's CPU set
+```
+
+| Cores | Threads, one per core |
+|---|---|
+| 6 or more | one per tile; extra cores stay unused |
+| 5 | BeaconState; Network; DataColumns; Controller; Storage + ApplicationBoundary |
+| 4 | BeaconState; Network; DataColumns; Controller + Storage + ApplicationBoundary |
+| 3 | BeaconState + Storage; DataColumns; Network + Controller + ApplicationBoundary |
+| 2 | BeaconState + Storage; Network + Controller + DataColumns + ApplicationBoundary |
+| 1 | all six |
+
+Tiles on one thread take turns, so one long turn delays the rest.
+On one core, a request can wait out an epoch transition, about 250 ms on mainnet.
+
 ### Overriding a network's defaults
 
 These `[chain_config]` keys replace the network's own values:
