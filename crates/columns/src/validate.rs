@@ -29,13 +29,30 @@ pub(crate) use partial::HeaderOutcome;
 /// what lets a column buffered before its block still report its own receive
 /// time rather than the drain's.
 pub(crate) struct PendingColumn {
-    pub(crate) stream_id: P2pStreamId,
     pub(crate) sidecar: TRead,
-    /// Which cache `sidecar` lives in, for the persist consumer.
+    pub(crate) source: ColumnSource,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ColumnSource {
+    pub(crate) stream_id: P2pStreamId,
+    /// Which cache the sidecar lives in, for the persist consumer.
     pub(crate) ssz_cache: SszCache,
     pub(crate) domain: Option<GossipDomain>,
     pub(crate) gossip_subnet: Option<u64>,
     pub(crate) recv_ts: IngestionTime,
+}
+
+impl ColumnSource {
+    pub(crate) fn rpc(stream_id: P2pStreamId) -> Self {
+        Self {
+            stream_id,
+            ssz_cache: SszCache::Rpc,
+            domain: None,
+            gossip_subnet: None,
+            recv_ts: IngestionTime::now(),
+        }
+    }
 }
 
 pub(crate) enum ColumnOutcome {
@@ -230,7 +247,7 @@ impl ColumnValidator {
         tracker: &mut ColumnTracker,
         verify_held: bool,
     ) -> ColumnOutcome {
-        let PendingColumn { stream_id, gossip_subnet, recv_ts, .. } = *column;
+        let ColumnSource { stream_id, gossip_subnet, recv_ts, .. } = column.source;
         let parent_root = DataColumnSidecarFuluView::parent_root(buffer);
         let slot = DataColumnSidecarFuluView::slot(buffer);
 
@@ -420,7 +437,7 @@ impl ColumnValidator {
         tracker: &ColumnTracker,
         verify_held: bool,
     ) -> ColumnOutcome {
-        let PendingColumn { stream_id, gossip_subnet, .. } = *column;
+        let ColumnSource { stream_id, gossip_subnet, .. } = column.source;
         let slot = DataColumnSidecarGloasView::slot(buffer);
         let block_root = *DataColumnSidecarGloasView::beacon_block_root(buffer);
 
