@@ -858,6 +858,15 @@ impl Tile<SilverSpine> for Controller {
             })
         });
 
+        self.peer_manager.poll_dial_addresses(&mut |evt| {
+            handle_peer_control(
+                &mut self.gossip_handler,
+                &mut self.rpc_producer,
+                evt,
+                &mut adapter.producers,
+            )
+        });
+
         if mem::take(&mut self.redial_due) {
             self.peer_manager.redial_known_peers(now, &mut |evt| {
                 handle_peer_control(

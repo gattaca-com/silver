@@ -1,11 +1,16 @@
-use std::{net::SocketAddr, time::Instant};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Instant,
+};
 
+use flux_dns::Resolver;
 use fxhash::{FxHashMap, FxHashSet};
 use silver_common::{
     ALL_PROTOCOLS, Enr, Identify, NUMBER_OF_CUSTODY_GROUPS, NodeId, PeerId, PeerStatus,
     StreamProtocol,
     ssz_view::{METADATA_SIZE, MetadataView},
 };
+use silver_config::{DialAddress, TrustedPeer};
 use slab::Slab;
 
 pub struct PeerDatabase {
@@ -15,6 +20,8 @@ pub struct PeerDatabase {
     by_p2p_id: FxHashMap<usize, usize>,
     by_protocol: FxHashMap<StreamProtocol, FxHashSet<usize>>,
     trusted: Vec<usize>,
+    /// Opened by the first configured dial address.
+    resolver: Option<Resolver>,
 }
 
 impl Default for PeerDatabase {
@@ -26,6 +33,7 @@ impl Default for PeerDatabase {
             by_p2p_id: Default::default(),
             by_protocol: Default::default(),
             trusted: Vec::new(),
+            resolver: None,
         }
     }
 }
@@ -33,24 +41,51 @@ impl Default for PeerDatabase {
 impl PeerDatabase {
     /// Returns `true` if this was a preiously unknown peer.
     pub fn add_enr(&mut self, enr: Enr) -> bool {
-        self.upsert_enr(enr, false)
+        self.upsert_enr(enr, false).1
     }
 
-    pub fn add_trusted_peer(&mut self, enr: Enr) -> bool {
-        self.upsert_enr(enr, true)
+    pub fn add_trusted_peer(&mut self, peer: TrustedPeer) {
+        let (index, _) = self.upsert_enr(peer.enr, true);
+        if peer.dial_address.is_some() && self.resolver.is_none() {
+            match Resolver::system() {
+                Ok(resolver) => self.resolver = Some(resolver),
+                Err(error) => silver_log::warn!(?error, "dial addresses will not be re-resolved"),
+            }
+        }
+        self.peers[index].config_dial = peer.dial_address;
     }
 
-    fn upsert_enr(&mut self, enr: Enr, trusted: bool) -> bool {
+    /// Calls `f` with each trusted peer whose dial address moved to a new IP.
+    pub fn poll_dial_addresses(&mut self, mut f: impl FnMut(PeerId, SocketAddr)) {
+        let Some(resolver) = &mut self.resolver else {
+            return;
+        };
+        resolver.poll(|index, ips| {
+            let record = &mut self.peers[index];
+            let (Some(peer_id), Some(dial)) = (record.peer_id, &mut record.config_dial) else {
+                return;
+            };
+            if ips.is_empty() || ips.iter().any(|&ip| dial.addr.ip() == ip) {
+                return;
+            }
+            dial.addr.set_ip(IpAddr::V4(ips[0]));
+            f(peer_id, dial.addr);
+        });
+    }
+
+    /// Returns the record's index, and `true` if it is new.
+    fn upsert_enr(&mut self, enr: Enr, trusted: bool) -> (usize, bool) {
         let compressed = enr.public_key().serialize();
         let peer_id = PeerId::from_secp256k1_pubkey(&compressed);
 
-        match self.by_node_id.get(&enr.node_id()).and_then(|idx| self.peers.get_mut(*idx)) {
-            Some(record) => {
+        match self.by_node_id.get(&enr.node_id()).copied() {
+            Some(index) => {
+                let record = &mut self.peers[index];
                 record.node_id.replace(enr.node_id());
                 record.peer_id.replace(peer_id);
                 record.enr.replace(enr);
                 record.refresh_custody();
-                false
+                (index, false)
             }
             None => {
                 let mut record = PeerRecord::default();
@@ -69,7 +104,7 @@ impl PeerDatabase {
                     self.trusted.push(index);
                 }
 
-                true
+                (index, true)
             }
         }
     }
@@ -188,11 +223,16 @@ impl PeerDatabase {
     }
 
     pub fn dial_failed(&mut self, peer_id: &PeerId, until: Instant) {
-        if let Some(record) = self.by_peer_id.get(peer_id).and_then(|idx| self.peers.get_mut(*idx))
+        let Some(&index) = self.by_peer_id.get(peer_id) else {
+            return;
+        };
+        let record = &mut self.peers[index];
+        if !record.is_trusted {
+            record.dial_backoff_until = Some(until);
+        } else if let (Some(dial), Some(resolver)) = (&record.config_dial, &mut self.resolver) &&
+            let Err(error) = resolver.query(index, &dial.host)
         {
-            if !record.is_trusted {
-                record.dial_backoff_until = Some(until);
-            }
+            silver_log::warn!(?error, host = dial.host, "dial address lookup failed");
         }
     }
 
@@ -315,6 +355,7 @@ pub struct PeerRecord {
     /// Trusted peer
     pub is_trusted: bool,
     trusted_by_config: bool,
+    config_dial: Option<DialAddress>,
     cluster_addr: Option<SocketAddr>,
     /// Connections in `by_p2p_id` naming this record; more than one while a
     /// duplicate connection is open.
@@ -333,7 +374,7 @@ impl PeerRecord {
     }
 
     pub(crate) fn dial_addr(&self) -> Option<SocketAddr> {
-        self.cluster_addr.or_else(|| {
+        self.cluster_addr.or(self.config_dial.as_ref().map(|dial| dial.addr)).or_else(|| {
             let enr = self.enr.as_ref()?;
             enr.quic4_socket().or_else(|| enr.quic6_socket())
         })

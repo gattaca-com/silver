@@ -19,6 +19,7 @@ use silver_common::{
     rpc_rate_limit::DEFAULT_MAX_INBOUND_STREAMS_PER_SECOND,
 };
 pub use syncing_config::{PendingBounds, SyncingConfig};
+pub use trusted_peer::{DialAddress, TrustedPeer};
 
 mod chain_config;
 mod cluster_config;
@@ -29,6 +30,7 @@ mod network;
 mod pbs_config;
 mod peer_score_params;
 mod syncing_config;
+mod trusted_peer;
 
 const fn default_usize<const N: usize>() -> usize {
     N
@@ -232,7 +234,7 @@ pub struct Config {
     #[serde(default)]
     surround_epochs: Option<u8>,
     #[serde(default)]
-    trusted_peers: Vec<Enr>,
+    trusted_peers: Vec<TrustedPeer>,
     #[serde(default)]
     cluster_config: Option<ClusterConfig>,
     #[serde(default, deserialize_with = "optional_address::deserialize")]
@@ -547,7 +549,7 @@ impl Config {
         self.sync_committee_subnets
     }
 
-    pub fn trusted_peers(&self) -> &[Enr] {
+    pub fn trusted_peers(&self) -> &[TrustedPeer] {
         &self.trusted_peers
     }
 

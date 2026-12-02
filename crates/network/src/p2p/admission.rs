@@ -3,7 +3,8 @@ use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
 };
 
-use fxhash::{FxHashMap, FxHashSet};
+use fxhash::FxHashMap;
+use silver_common::PeerId;
 
 /// Handshakes finish within a round trip, so few are ever in flight. Beyond
 /// this many, or this close to the cap, a source must prove its address
@@ -26,21 +27,25 @@ pub(crate) struct InboundAdmission {
     /// Hard transport-level connection cap; inbound accepts refused beyond
     /// it. Outbound dials are bounded separately by the peer manager.
     max_connections: usize,
-    trusted_ips: FxHashSet<IpAddr>,
+    trusted_peer_ips: FxHashMap<PeerId, IpAddr>,
     cluster_member_ips: FxHashMap<u64, IpAddr>,
     handshaking: usize,
     inbound_per_ip: FxHashMap<IpAddr, u32>,
 }
 
 impl InboundAdmission {
-    pub(crate) fn new(max_connections: usize, trusted_ips: FxHashSet<IpAddr>) -> Self {
+    pub(crate) fn new(max_connections: usize, trusted_peer_ips: FxHashMap<PeerId, IpAddr>) -> Self {
         Self {
             max_connections,
-            trusted_ips,
+            trusted_peer_ips,
             cluster_member_ips: FxHashMap::default(),
             handshaking: 0,
             inbound_per_ip: FxHashMap::default(),
         }
+    }
+
+    pub(crate) fn set_trusted_peer_ip(&mut self, peer_id: PeerId, ip: IpAddr) {
+        self.trusted_peer_ips.insert(peer_id, ip);
     }
 
     pub(crate) fn set_cluster_member_ip(&mut self, node_id: u64, ip: IpAddr) {
@@ -60,7 +65,7 @@ impl InboundAdmission {
         validated: bool,
         population: usize,
     ) -> Admission {
-        let trusted = self.trusted_ips.contains(&remote.ip()) ||
+        let trusted = self.trusted_peer_ips.values().any(|ip| *ip == remote.ip()) ||
             self.cluster_member_ips.values().any(|ip| *ip == remote.ip());
         if trusted {
             silver_log::info!(peer_addr=?remote, validated, "inbound connection from trusted peer");
@@ -123,7 +128,8 @@ mod tests {
     const OTHER: Ipv4Addr = Ipv4Addr::new(5, 6, 7, 8);
 
     fn admission(max_connections: usize) -> InboundAdmission {
-        InboundAdmission::new(max_connections, FxHashSet::from_iter([IpAddr::from(TRUSTED)]))
+        let trusted = FxHashMap::from_iter([(PeerId::default(), IpAddr::from(TRUSTED))]);
+        InboundAdmission::new(max_connections, trusted)
     }
 
     fn addr(ip: impl Into<IpAddr>) -> SocketAddr {
@@ -136,6 +142,14 @@ mod tests {
         assert_eq!(admission.decide(addr(TRUSTED), false, 4), Admission::Retry);
         assert_eq!(admission.decide(addr(TRUSTED), true, 4), Admission::Accept);
         assert_eq!(admission.decide(addr(OTHER), true, 4), Admission::Refuse);
+    }
+
+    #[test]
+    fn trusted_peer_address_follows_its_latest_ip() {
+        let mut admission = admission(4);
+        admission.set_trusted_peer_ip(PeerId::default(), OTHER.into());
+        assert_eq!(admission.decide(addr(OTHER), true, 4), Admission::Accept);
+        assert_eq!(admission.decide(addr(TRUSTED), true, 4), Admission::Refuse);
     }
 
     #[test]

@@ -1,7 +1,6 @@
 use std::{
     error::Error,
     io,
-    net::IpAddr,
     path::Path,
     sync::Arc,
     thread,
@@ -24,8 +23,8 @@ use silver_columns::tile::DataColumnsTile;
 use silver_common::metrics::CountingAllocator;
 use silver_common::{
     APP_NAME, ClientVersion, GossipTopic, Keypair, MAX_BLOBS_PER_BLOCK, MAX_CLUSTER_MESSAGE_BYTES,
-    PersistedCustody, ProtoIdentify, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheReader,
-    TCacheTable,
+    PeerId, PersistedCustody, ProtoIdentify, SilverSpine, TCache, TCacheId, TCacheProducer,
+    TCacheReader, TCacheTable,
     cell_store::{CellStoreConfig, GOSSIP_DELIVERY_RETENTION},
     column_util::data_column_sidecar_len,
     profiler::enable_profiler,
@@ -218,9 +217,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         DiscV5::new(config.discovery_config(), *keypair.secret_key(), local_enr, fork_digest);
 
     let trusted_peers = config.trusted_peers().to_vec();
-    let trusted_ips = trusted_peers
+    let trusted_peer_ips = trusted_peers
         .iter()
-        .filter_map(|enr| enr.ip4().map(IpAddr::from).or(enr.ip6().map(IpAddr::from)))
+        .filter_map(|peer| {
+            Some((PeerId::from_secp256k1_pubkey(&peer.enr.public_key().serialize()), peer.ip()?))
+        })
         .collect();
 
     let server_config = silver_network::create_server_config(&keypair)?;
@@ -233,7 +234,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             None,
         ),
         config.max_connections(),
-        trusted_ips,
+        trusted_peer_ips,
         InboundLimits {
             gossip_bytes_per_second: config.gossip_max_bytes_per_second(),
             streams_per_second: config.max_inbound_streams_per_second(),

@@ -1685,7 +1685,7 @@ mod tests {
                 keypair,
                 self.client_ep,
                 16,
-                FxHashSet::default(),
+                FxHashMap::default(),
                 InboundLimits::default(),
             );
             endpoint.peers.insert(self.client_peer.handle, self.client_peer);
@@ -2141,7 +2141,7 @@ mod tests {
                 client_keypair,
                 client_ep,
                 16,
-                FxHashSet::default(),
+                FxHashMap::default(),
                 InboundLimits::default(),
             );
             p2p.peers.insert(handle, client_peer);
@@ -2181,7 +2181,7 @@ mod tests {
         let PeerPair { client_ep, client_peer, .. } = pair;
         let client_keypair = Keypair::from_secret(&[2; 32]).unwrap();
         let mut p2p =
-            P2p::new(client_keypair, client_ep, 16, FxHashSet::default(), InboundLimits::default());
+            P2p::new(client_keypair, client_ep, 16, FxHashMap::default(), InboundLimits::default());
         p2p.peers.insert(handle, client_peer);
         assert_eq!(context.raft_id(handle.0), None);
 
