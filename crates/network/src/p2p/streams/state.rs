@@ -493,7 +493,7 @@ impl StreamState {
                                 io,
                                 id,
                                 now,
-                                &mut context.rpc_producer,
+                                context.response_producer(id.protocol()),
                                 &mut codec.dec,
                             )? {
                                 RpcReadResponse::Complete { app_id, chunk, msg } => {

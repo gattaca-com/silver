@@ -1603,6 +1603,7 @@ mod tests {
                 context: Context {
                     gossip_producer: gossip_in_p,
                     rpc_producer: rpc_in_p,
+                    rpc_columns_producer: TCache::producer(TCacheId::RpcColumns, TCACHE_BYTES),
                     identify: None,
                     cluster_nodes: None,
                     cluster_inbound_producer: cluster_in,

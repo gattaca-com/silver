@@ -364,6 +364,8 @@ impl Controller {
             TReadMode::Sliding,
         )?;
         self.reader.declare(TCacheId::NetworkProcessing, &[TileId::BeaconState, TileId::Columns]);
+        self.reader.open(TCacheId::RpcColumns, "ctl_rpc_columns", TReadMode::Sliding)?;
+        self.reader.declare(TCacheId::RpcColumns, &[TileId::Columns]);
         self.reader.open(TCacheId::ProposedColumns, "ctl_proposed_columns", TReadMode::Sliding)?;
         self.reader.open(
             TCacheId::BeaconStateHandoff,
