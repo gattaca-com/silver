@@ -300,7 +300,7 @@ fn a_blob_block_is_relayed_once_across_staging_and_import() {
     assert!(imported.relays().is_empty(), "DA completion does not relay the block again");
 }
 
-/// `drain_awaiting_payload` disables relay when retrying a Gloas block.
+/// `replay_blocked` disables relay when retrying a Gloas block.
 /// No fixture covers that retry, so this checks the handler's flag directly.
 #[test]
 fn disabling_relay_suppresses_the_gossip_notification() {
@@ -539,7 +539,7 @@ fn equivocation_check_refuses_another_root_from_the_same_proposer_and_slot() {
     assert_eq!(rig.drain().verdicts(), [Ok(())], "plain consensus does not check equivocation");
 }
 
-/// `drain_awaiting_payload` relays a retried block only if its broadcast
+/// `replay_blocked` relays a retried block only if its broadcast
 /// level held the relay back at parse.
 #[test]
 fn payload_parked_block_is_relayed_on_retry_only_if_parse_did_not_relay_it() {
@@ -559,7 +559,7 @@ fn payload_parked_block_is_relayed_on_retry_only_if_parse_did_not_relay_it() {
             ..gossip_msg(&mut rig.gossip, &block_ssz, GossipTopic::BeaconBlock)
         };
         let parked = BlockSourceMsg::Gossip(m, pin.clone());
-        assert_eq!(parked.relayed_once_parsed(), relayed, "{validation:?}");
+        assert_eq!(parked.into_parts().0.relayed_once_parsed(), relayed, "{validation:?}");
     }
 }
 

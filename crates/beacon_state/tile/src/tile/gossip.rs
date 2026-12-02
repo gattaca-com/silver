@@ -37,7 +37,7 @@ use super::{
     attestation_pool::{InsertOutcome, Participants},
     block::lookahead_proposer,
     fork_data_roots::ForkDataRoots,
-    pending_blocks::BlockSourceMsg,
+    pending_blocks::{BlockBlocker, BlockSourceMsg},
     pending_envelopes::{BLOCK_WAIT_SLOTS, ParkedEnvelope, ParkedKind, UnverifiedEnvelope},
     seen_aggregates::Coverage,
     seen_proposer_preferences::ProposerPreferences,
@@ -1416,7 +1416,8 @@ impl BeaconStateTile {
         if status != PayloadValidationStatus::Invalid {
             Self::emit_envelope_available(&read, source, slot, block_root, true, producers);
         }
-        self.drain_awaiting_payload(block_root, producers);
+        debug_assert!(self.met(BlockBlocker::ParentPayloadVerified(block_root)));
+        self.replay_blocked(BlockBlocker::ParentPayloadVerified(block_root), producers);
         self.recompute_head(|event| producers.produce(event));
     }
 
