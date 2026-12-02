@@ -44,10 +44,10 @@ use crate::{
         exit_pool::ExitPool,
         fork_data_roots::ForkDataRoots,
         gossip::BatchedVote,
-        held_blocks::{HeldBlocks, StagedVerdict},
         payload_attestation_pool::PayloadAttestationPool,
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
+        pending_blocks::{PendingBlocks, StagedVerdict},
         pending_envelopes::{BLOCK_WAIT_SLOTS, PendingEnvelopes},
         precomputed_epochs::PrecomputedEpochs,
         proposer_preparations::ProposerPreparations,
@@ -74,12 +74,12 @@ mod finalize;
 mod fork_choice;
 mod fork_data_roots;
 mod gossip;
-mod held_blocks;
 mod orphan_pool;
 mod payload_attestation_pool;
 mod payload_attributes;
 mod payload_execution_requests;
 mod payload_publication;
+mod pending_blocks;
 mod pending_envelopes;
 mod proposer_preparations;
 mod seen_aggregates;
@@ -269,7 +269,7 @@ pub struct BeaconStateTile {
     /// reasons: no two of them are ever live at once, and sharing lets them
     /// reuse each other's cache of hashed signing roots.
     sig_batch: bls::SigBatch,
-    held: HeldBlocks,
+    pending_blocks: PendingBlocks,
     /// Gloas: payload envelopes seen before their block entered fork choice.
     pending_envelopes: PendingEnvelopes,
     /// Signature → block root.
@@ -377,7 +377,7 @@ impl BeaconStateTile {
             cached_fork_digest: None,
             stf_scratch: stf::StfScratch::new(val_cap),
             sig_batch: bls::SigBatch::new(),
-            held: HeldBlocks::new(&syncing.pending),
+            pending_blocks: PendingBlocks::new(&syncing.pending),
             pending_envelopes: PendingEnvelopes::new(syncing.pending.max_dc),
             el_rejected_envelopes: FxHashMap::default(),
             envelope_arrivals: EnvelopeArrivals::default(),
@@ -936,7 +936,7 @@ impl BeaconStateTile {
     fn handle_engine_response(&mut self, eng_resp: EngineResp, producers: &mut Producers) {
         match eng_resp {
             EngineResp::NewPayload(r) => {
-                match self.held.on_payload_verdict(&r.block_root, r.status) {
+                match self.pending_blocks.on_payload_verdict(&r.block_root, r.status) {
                     StagedVerdict::Rejected(source) => {
                         silver_log::warn!(
                             block = hex32(&r.block_root),
@@ -1000,7 +1000,7 @@ impl BeaconStateTile {
             silver_log::trace!(
                 topic = ?m.topic,
                 p2p_peer = ?m.stream_id.peer(),
-                staged_len = self.held.staged_len(),
+                staged_len = self.pending_blocks.staged_len(),
                 head_slot = self.head_state_slot(),
                 "gossip dropped: BeaconState in Syncing mode"
             );
@@ -1163,7 +1163,7 @@ impl BeaconStateTile {
         }
         self.sync_target = target;
         if !self.da_required() {
-            let dropped = self.held.drop_all_staged();
+            let dropped = self.pending_blocks.drop_all_staged();
             if dropped > 0 {
                 silver_log::warn!(dropped, "staged blocks dropped: chasing a finalized target");
             }
@@ -1299,7 +1299,7 @@ impl BeaconStateTile {
         status: PayloadValidationStatus,
         latest_valid_hash: Option<B256>,
     ) {
-        if matches!(self.held.on_payload_verdict(&block_root, status), StagedVerdict::NotStaged) {
+        if matches!(self.pending_blocks.on_payload_verdict(&block_root, status), StagedVerdict::NotStaged) {
             self.on_payload_verdict(&block_root, latest_valid_hash, status, |_| {});
         }
     }
@@ -1307,7 +1307,7 @@ impl BeaconStateTile {
     /// A setup block the vector declares failed: recorded as a failed
     /// transition, as importing it would.
     pub fn ef_mark_block_failed(&mut self, block_root: B256, slot: Slot) {
-        self.held.reject(block_root, slot, RejectReason::FailedTransition);
+        self.pending_blocks.reject(block_root, slot, RejectReason::FailedTransition);
     }
 
     /// An envelope seen on gossip and verified against its bid, with the EL
@@ -1418,7 +1418,7 @@ impl BeaconStateTile {
                 Feedback::Accept
             }
             gossip::EnvelopeCheck::AwaitBlock(block_root)
-                if self.held.failed_transition(&block_root) =>
+                if self.pending_blocks.failed_transition(&block_root) =>
             {
                 Feedback::reject("envelope block failed validation")
             }

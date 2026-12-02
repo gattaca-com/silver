@@ -42,7 +42,7 @@ impl BeaconStateTile {
         self.fork_choice.prune();
         let fork_choice = &self.fork_choice;
         let finalized_slot = fork_choice.finalized_checkpoint().epoch * SLOTS_PER_EPOCH;
-        self.held
+        self.pending_blocks
             .drop_outdated(finalized_slot, |parent| fork_choice.find_node_idx(parent).is_some());
         self.precomputed_epochs.drop_outdated(fork_choice);
         self.block_production.drop_outdated(|parent| fork_choice.find_node_idx(parent).is_some());
@@ -66,7 +66,7 @@ impl BeaconStateTile {
                     .live_state_ids_mut()
                     .chain(iter::once(&mut self.last_applied))
                     .chain(self.precomputed_epochs.state_ids_mut())
-                    .chain(self.held.state_ids_mut())
+                    .chain(self.pending_blocks.state_ids_mut())
                     .chain(self.block_production.state_ids_mut()),
             );
             guard.set_state_id(self.last_applied);
