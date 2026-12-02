@@ -119,10 +119,68 @@ pub fn process_sync_aggregate(
         if bits[i / 8] & (1 << (i % 8)) != 0 {
             proposer_reward_sum += proposer_reward_per;
             balances.add_at(vi, participant_reward as i64);
+            // Per seat, as in the spec: a penalty on a seat the proposer holds
+            // saturates against the rewards credited before it, not after.
+            balances.add_at(proposer_index, proposer_reward_per as i64);
         } else {
             balances.add_at(vi, -(participant_reward as i64));
         }
     }
-    balances.add_at(proposer_index, proposer_reward_sum as i64);
     Ok(proposer_reward_sum)
+}
+
+#[cfg(test)]
+mod tests {
+    use silver_beacon_state_data::{EpochStateFinalized, SyncCommittee, ValSeed};
+
+    use super::*;
+    use crate::test_state::TestState;
+
+    const MAX_EFFECTIVE_BALANCE: u64 = 32 * EFFECTIVE_BALANCE_INCREMENT;
+
+    /// The proposer holds seat 1, misses it, and has a zero balance. Seat 0
+    /// credits one proposer reward, the penalty of seat 1 takes the balance
+    /// back to zero, and every later seat credits one proposer reward.
+    #[test]
+    fn proposer_reward_is_credited_seat_by_seat() {
+        const PROPOSER: u32 = 7;
+        let validators = 2 * SYNC_COMMITTEE_SIZE as u32;
+        let seeds: Vec<_> = (0..validators)
+            .map(|i| {
+                let mut pubkey = [0; 48];
+                pubkey[..4].copy_from_slice(&i.to_le_bytes());
+                ValSeed {
+                    pubkey,
+                    effective_balance: MAX_EFFECTIVE_BALANCE,
+                    balance: if i == PROPOSER { 0 } else { MAX_EFFECTIVE_BALANCE },
+                    activation_epoch: 0,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let mut st = TestState::new(EpochStateFinalized::default(), &seeds);
+
+        let mut indices = std::array::from_fn(|seat| PROPOSER + 1 + seat as u32);
+        indices[1] = PROPOSER;
+        let longtail_idx = {
+            let mut longtail = st.bs.longtail.roll_fresh();
+            longtail.rotate_sync_committees(&SyncCommittee::default(), indices);
+            longtail.commit()
+        };
+
+        let mut sync_agg = [0; SYNC_AGGREGATE_SIZE];
+        sync_agg[..SYNC_COMMITTEE_SIZE / 8].fill(0xFF);
+        sync_agg[0] &= !(1 << 1);
+
+        let (mut view, _, longtail) = st.view();
+        let proposer_rewards =
+            process_sync_aggregate(&mut view, longtail.view(longtail_idx), &sync_agg, PROPOSER)
+                .unwrap();
+
+        let participants = SYNC_COMMITTEE_SIZE as u64 - 1;
+        let proposer_reward = proposer_rewards / participants;
+        assert!(proposer_reward > 0);
+        assert_eq!(proposer_rewards, participants * proposer_reward);
+        assert_eq!(view.balances.get(PROPOSER as usize), (participants - 1) * proposer_reward);
+    }
 }
