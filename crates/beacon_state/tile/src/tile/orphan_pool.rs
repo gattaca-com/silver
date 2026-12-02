@@ -1,22 +1,22 @@
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::{B256, SLOTS_PER_EPOCH, Slot};
 use silver_common::{
-    BeaconStateEvent, BlockSource, BlockStage, P2pStreamId, PeerEvent, RpcOffence, RpcSeverity,
-    SyncNeed, TCacheRead, hex32,
+    BeaconStateEvent, BlockSource, BlockStage, P2pStreamId, PeerEvent, Pending, RpcOffence,
+    RpcSeverity, SyncNeed, TCacheRead, Unblocked, hex32,
     metrics::timed,
     ssz_view::{ExecutionPayloadBidView, SignedBeaconBlockView},
 };
 
 use super::{
     BeaconStateTile, Feedback, Producers,
-    pending_blocks::{BlockSourceMsg, Orphan},
+    pending_blocks::{BlockArrival, BlockBlocker, BlockMeta, BlockSourceMsg},
 };
 
 impl BeaconStateTile {
     #[timed]
     pub(super) fn clear_finalized_held(&mut self, finalized_slot: u64) {
         silver_log::debug!(
-            orphan_parents = self.pending_blocks.orphans.parents(),
+            orphan_parents = self.pending_blocks.blockers().count(),
             finalized_slot,
             "clear held blocks at finalization"
         );
@@ -26,13 +26,12 @@ impl BeaconStateTile {
         self.pending_envelopes.drop_evicted();
     }
 
-    pub(super) fn replay_orphans(&mut self, parent_root: B256, producers: &mut Producers) {
-        for child in self.pending_blocks.orphans.take(&parent_root) {
-            // First successful validation of an orphan held on a missing
-            // parent: relay it now. Recursively applies chained orphans.
-            // Not pre-verified: the signature was checked against the head's
-            // registry and lookahead, not the parent's.
-            self.replay_pending_block(child, false, producers);
+    pub(super) fn met(&self, blocker: BlockBlocker) -> bool {
+        match blocker {
+            BlockBlocker::ParentImported(root) => self.fork_choice.find_node_idx(&root).is_some(),
+            BlockBlocker::ParentPayloadVerified(root) => {
+                self.fork_choice.is_payload_verified(&root)
+            }
         }
     }
 
@@ -64,9 +63,9 @@ impl BeaconStateTile {
             return false;
         }
 
-        let parked_at = self.ticker.current_slot();
-        let orphan = Orphan { block_root, slot: block_slot, msg, parked_at };
-        if !self.pending_blocks.orphans.park(parent_root, orphan) {
+        let blocker = BlockBlocker::ParentImported(parent_root);
+        debug_assert!(!self.met(blocker));
+        if !self.pending_blocks.park(blocker, self.pending_block(block_root, block_slot, msg)) {
             return false;
         }
         if !self.pending_blocks.holds(&parent_root) {
@@ -87,13 +86,21 @@ impl BeaconStateTile {
     /// Following only: while syncing, parents arrive by range, not by root,
     /// and an orphan may legitimately wait for the range to reach it.
     pub(super) fn expire_orphans(&mut self, wall_slot: Slot, producers: &mut Producers) {
-        self.pending_blocks.orphans.expire(wall_slot, |parent, slot| {
-            producers.produce(SyncNeed::missing_block(*parent, slot));
-        });
         let envelopes = &self.pending_envelopes;
-        self.pending_blocks.payload_orphans.expire(wall_slot, |parent, slot| {
-            envelopes.request(*parent, slot, producers);
+        self.pending_blocks.expire(wall_slot, |blocker, slot| match blocker {
+            BlockBlocker::ParentImported(parent) => {
+                producers.produce(SyncNeed::missing_block(parent, slot))
+            }
+            BlockBlocker::ParentPayloadVerified(parent) => {
+                envelopes.request(parent, slot, producers)
+            }
         });
+    }
+
+    fn pending_block(&self, root: B256, slot: Slot, msg: BlockSourceMsg) -> Pending<BlockMeta> {
+        let (arrival, read) = msg.into_parts();
+        let parked_at = self.ticker.current_slot();
+        Pending { read, meta: BlockMeta { root, slot, arrival, parked_at } }
     }
 
     pub(super) fn buffer_awaiting_payload(
@@ -104,49 +111,56 @@ impl BeaconStateTile {
         msg: BlockSourceMsg,
         producers: &mut Producers,
     ) -> bool {
-        let parked_at = self.ticker.current_slot();
-        let orphan = Orphan { block_root, slot: block_slot, msg, parked_at };
-        if !self.pending_blocks.payload_orphans.park(parent_root, orphan) {
+        let blocker = BlockBlocker::ParentPayloadVerified(parent_root);
+        debug_assert!(!self.met(blocker));
+        if !self.pending_blocks.park(blocker, self.pending_block(block_root, block_slot, msg)) {
             return false;
         }
         self.pending_envelopes.request(parent_root, block_slot, producers);
         true
     }
 
-    pub(super) fn drain_awaiting_payload(
-        &mut self,
-        verified_root: B256,
-        producers: &mut Producers,
-    ) {
-        for child in self.pending_blocks.payload_orphans.take(&verified_root) {
-            // Pre-verified: the parking check read the same parent state.
-            self.replay_pending_block(child, true, producers);
+    pub(super) fn replay_blocked(&mut self, blocker: BlockBlocker, producers: &mut Producers) {
+        for child in self.pending_blocks.unblock(&blocker) {
+            self.replay_pending_block(blocker, child, producers);
         }
     }
 
+    /// An orphan held on a missing parent passes validation for the first time
+    /// here, so it is relayed now; chained orphans apply recursively. Its
+    /// signature was checked against the head's registry and lookahead, not
+    /// the parent's. A block that waited on its parent's payload was parsed,
+    /// and checked against the same parent state, at the park.
     fn replay_pending_block(
         &mut self,
-        orphan: Orphan,
-        pre_verified: bool,
+        blocker: BlockBlocker,
+        child: Unblocked<BlockMeta>,
         producers: &mut Producers,
     ) {
-        let Orphan { block_root, slot, msg, .. } = orphan;
-        let replayed = match msg {
-            BlockSourceMsg::Gossip(g, pin) => {
-                self.handle_gossip(pin.to_read(), g, pre_verified, producers)
+        let pre_verified = matches!(blocker, BlockBlocker::ParentPayloadVerified(_));
+        let meta = match child {
+            Unblocked::Ready(Pending { read, meta }) => {
+                let replayed = match meta.arrival {
+                    BlockArrival::Gossip(g) => {
+                        self.handle_gossip(read.to_read(), g, pre_verified, producers)
+                    }
+                    BlockArrival::Rpc(stream_id) => {
+                        self.handle_rpc_block(stream_id, read.to_read(), pre_verified, producers)
+                    }
+                };
+                if replayed {
+                    return;
+                }
+                meta
             }
-            BlockSourceMsg::Rpc(stream_id, pin) => {
-                self.handle_rpc_block(stream_id, pin.to_read(), pre_verified, producers)
-            }
+            Unblocked::Lost(meta) => meta,
         };
-        if !replayed {
-            silver_log::warn!(
-                block = hex32(&block_root),
-                slot,
-                "parked block lapped in the tcache before its dependency arrived; re-requesting"
-            );
-            producers.produce(SyncNeed::missing_block(block_root, slot));
-        }
+        silver_log::warn!(
+            block = hex32(&meta.root),
+            slot = meta.slot,
+            "parked block lapped in the tcache before its dependency arrived; re-requesting"
+        );
+        producers.produce(SyncNeed::missing_block(meta.root, meta.slot));
     }
 
     pub(super) fn park_block(

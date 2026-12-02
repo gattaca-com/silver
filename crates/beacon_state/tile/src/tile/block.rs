@@ -14,6 +14,7 @@ use silver_common::{
 use super::{
     BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers,
     gossip::EnvelopeCheck,
+    pending_blocks::BlockBlocker,
     pending_envelopes::{ParkedEnvelope, ParkedKind},
 };
 use crate::{
@@ -264,7 +265,8 @@ impl BeaconStateTile {
         self.publish_status(producers);
         self.maybe_finalize();
 
-        self.replay_orphans(block_root, producers);
+        debug_assert!(self.met(BlockBlocker::ParentImported(block_root)));
+        self.replay_blocked(BlockBlocker::ParentImported(block_root), producers);
         self.precompute_for_next_block();
     }
 

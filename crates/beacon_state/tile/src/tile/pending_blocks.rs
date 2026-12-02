@@ -1,10 +1,10 @@
-use std::collections::hash_map::Entry;
+use std::{collections::hash_map::Entry, mem};
 
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot, StateId};
 use silver_common::{
-    BlockSource, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, P2pStreamId, PayloadValidationStatus, TRead,
-    hex32,
+    BlockSource, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, P2pStreamId, PayloadValidationStatus,
+    Pending, TRead, Unblocked, Waiting, hex32,
 };
 use silver_config::PendingBounds;
 
@@ -16,17 +16,36 @@ const MAX_ORPHANS_PER_PARENT: usize = 4;
 /// over gossip; sync fetches it and the pins stop holding the ring.
 pub(super) const ORPHAN_TIMEOUT_SLOTS: Slot = 2;
 
-pub(super) struct Orphan {
-    pub(super) block_root: B256,
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) enum BlockBlocker {
+    ParentImported(B256),
+    ParentPayloadVerified(B256),
+}
+
+impl BlockBlocker {
+    fn parent(self) -> B256 {
+        match self {
+            Self::ParentImported(root) | Self::ParentPayloadVerified(root) => root,
+        }
+    }
+}
+
+pub(super) struct BlockMeta {
+    pub(super) root: B256,
     pub(super) slot: Slot,
-    pub(super) msg: BlockSourceMsg,
+    pub(super) arrival: BlockArrival,
     pub(super) parked_at: Slot,
 }
 
-impl Orphan {
+impl BlockMeta {
     fn expired(&self, wall_slot: Slot) -> bool {
         wall_slot > self.parked_at + ORPHAN_TIMEOUT_SLOTS
     }
+}
+
+pub(super) enum BlockArrival {
+    Gossip(NewGossipMsg),
+    Rpc(P2pStreamId),
 }
 
 /// The block's bytes stay pinned until it is replayed or dropped.
@@ -43,87 +62,12 @@ impl BlockSourceMsg {
             Self::Rpc(..) => BlockSource::Rpc,
         }
     }
-}
 
-/// Blocks parked on a dependency, keyed by the root they wait for.
-pub(super) struct OrphanPool {
-    by_parent: FxHashMap<B256, Vec<Orphan>>,
-    max_parents: usize,
-}
-
-impl OrphanPool {
-    fn new(max_parents: usize) -> Self {
-        Self { by_parent: FxHashMap::default(), max_parents }
-    }
-
-    pub(super) fn parents(&self) -> usize {
-        self.by_parent.len()
-    }
-
-    /// True when the orphan is held afterwards, including one already held.
-    pub(super) fn park(&mut self, parent_root: B256, orphan: Orphan) -> bool {
-        let existing = self.by_parent.get(&parent_root);
-        if existing.is_some_and(|v| v.iter().any(|held| held.block_root == orphan.block_root)) {
-            return true;
+    pub(super) fn into_parts(self) -> (BlockArrival, TRead) {
+        match self {
+            Self::Gossip(m, read) => (BlockArrival::Gossip(m), read),
+            Self::Rpc(stream_id, read) => (BlockArrival::Rpc(stream_id), read),
         }
-
-        let at_parent_cap = existing.is_some_and(|v| v.len() >= MAX_ORPHANS_PER_PARENT);
-        let new_parent = existing.is_none();
-        if at_parent_cap || (new_parent && self.by_parent.len() >= self.max_parents) {
-            silver_log::warn!(
-                parent = hex32(&parent_root),
-                block = hex32(&orphan.block_root),
-                at_parent_cap,
-                parents = self.by_parent.len(),
-                cap = self.max_parents,
-                "orphan buffer full; dropping orphan"
-            );
-            return false;
-        }
-
-        self.by_parent.entry(parent_root).or_default().push(orphan);
-        true
-    }
-
-    fn holds(&self, block_root: &B256) -> bool {
-        self.by_parent.values().flatten().any(|orphan| orphan.block_root == *block_root)
-    }
-
-    pub(super) fn take(&mut self, parent_root: &B256) -> Vec<Orphan> {
-        self.by_parent.remove(parent_root).unwrap_or_default()
-    }
-
-    fn drop_children(&mut self, parent_root: &B256) {
-        self.by_parent.remove(parent_root);
-    }
-
-    fn clear_outdated(&mut self, finalized_slot: Slot) {
-        self.by_parent.retain(|_, orphans| {
-            orphans.retain(|orphan| orphan.slot > finalized_slot);
-            !orphans.is_empty()
-        });
-    }
-
-    /// Drops orphans parked longer than `ORPHAN_TIMEOUT_SLOTS`; `expired` is
-    /// called once per parent left with no children, with a dropped child's
-    /// slot, so the parent can be requested again.
-    pub(super) fn expire(&mut self, wall_slot: Slot, mut expired: impl FnMut(&B256, Slot)) {
-        self.by_parent.retain(|parent, orphans| {
-            let Some(first) = orphans.iter().find(|o| o.expired(wall_slot)) else { return true };
-            let slot = first.slot;
-            silver_log::warn!(
-                parent = hex32(parent),
-                dropped = orphans.iter().filter(|o| o.expired(wall_slot)).count(),
-                wall_slot,
-                "orphans expired: parent still missing"
-            );
-            orphans.retain(|o| !o.expired(wall_slot));
-            if orphans.is_empty() {
-                expired(parent, slot);
-                return false;
-            }
-            true
-        });
     }
 }
 
@@ -140,11 +84,12 @@ pub(super) enum StagedVerdict {
 }
 
 /// Every block held for a dependency, and what travels with it. Orphans wait on
-/// a parent (or its payload envelope); staged blocks wait on their data
-/// columns. A staged root is in at most one of `staged` / `available` at rest.
+/// a parent's import or its payload; staged blocks wait on their data columns.
+/// A staged root is in at most one of `staged` / `available` at rest.
 pub(super) struct PendingBlocks {
-    pub(super) orphans: OrphanPool,
-    pub(super) payload_orphans: OrphanPool,
+    waiting: Waiting<BlockBlocker, BlockMeta>,
+    max_parents: usize,
+    max_payload_parents: usize,
     staged: FxHashMap<B256, StagedBlock>,
     available: FxHashMap<B256, Slot>,
     /// Roots whose block failed the state transition or the EL, so a re-fetch
@@ -155,12 +100,90 @@ pub(super) struct PendingBlocks {
 impl PendingBlocks {
     pub(super) fn new(bounds: &PendingBounds) -> Self {
         Self {
-            orphans: OrphanPool::new(bounds.max_parents),
-            payload_orphans: OrphanPool::new(bounds.max_dc),
+            waiting: Waiting::new(bounds.max_parents + bounds.max_dc),
+            max_parents: bounds.max_parents,
+            max_payload_parents: bounds.max_dc,
             staged: FxHashMap::default(),
             available: FxHashMap::default(),
             rejected: FxHashMap::default(),
         }
+    }
+
+    /// True when the block waits afterwards, including one already waiting.
+    /// Orphans and payload waiters have their own key caps, so neither crowds
+    /// out the other.
+    pub(super) fn park(&mut self, blocker: BlockBlocker, pending: Pending<BlockMeta>) -> bool {
+        let siblings = self.waiting.waiting_on(&blocker);
+        if siblings.iter().any(|sibling| sibling.meta.root == pending.meta.root) {
+            return true;
+        }
+
+        let at_parent_cap = siblings.len() >= MAX_ORPHANS_PER_PARENT;
+        let kind = mem::discriminant(&blocker);
+        let parents = self.blockers().filter(|on| mem::discriminant(*on) == kind).count();
+        let cap = match blocker {
+            BlockBlocker::ParentImported(_) => self.max_parents,
+            BlockBlocker::ParentPayloadVerified(_) => self.max_payload_parents,
+        };
+        if at_parent_cap || (siblings.is_empty() && parents >= cap) {
+            silver_log::warn!(
+                parent = hex32(&blocker.parent()),
+                block = hex32(&pending.meta.root),
+                at_parent_cap,
+                parents,
+                cap,
+                "orphan buffer full; dropping orphan"
+            );
+            return false;
+        }
+
+        self.waiting.park(blocker, pending)
+    }
+
+    pub(super) fn unblock(
+        &mut self,
+        blocker: &BlockBlocker,
+    ) -> impl Iterator<Item = Unblocked<BlockMeta>> + use<> {
+        self.waiting.unblock(blocker)
+    }
+
+    /// Drops orphans parked longer than `ORPHAN_TIMEOUT_SLOTS`; `expired` is
+    /// called once per blocker left with no children, with a dropped child's
+    /// slot, so the dependency can be requested again.
+    pub(super) fn expire(&mut self, wall_slot: Slot, mut expired: impl FnMut(BlockBlocker, Slot)) {
+        let mut emptied = Vec::new();
+        for (blocker, children) in self.waiting.iter() {
+            let Some(first) = children.iter().find(|p| p.meta.expired(wall_slot)) else {
+                continue;
+            };
+            let dropped = children.iter().filter(|p| p.meta.expired(wall_slot)).count();
+            silver_log::warn!(
+                parent = hex32(&blocker.parent()),
+                dropped,
+                wall_slot,
+                "orphans expired: parent still missing"
+            );
+            if dropped == children.len() {
+                emptied.push((*blocker, first.meta.slot));
+            }
+        }
+        self.waiting.retain(|_, pending| !pending.meta.expired(wall_slot));
+        for (blocker, slot) in emptied {
+            expired(blocker, slot);
+        }
+    }
+
+    pub(super) fn blockers(&self) -> impl Iterator<Item = &BlockBlocker> {
+        self.waiting.iter().map(|(blocker, _)| blocker)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len_of(&self, blocker: &BlockBlocker) -> usize {
+        self.waiting.waiting_on(blocker).len()
+    }
+
+    fn drop_children(&mut self, parent_root: &B256) {
+        drop(self.waiting.unblock(&BlockBlocker::ParentImported(*parent_root)));
     }
 
     pub(super) fn staged_len(&self) -> usize {
@@ -175,8 +198,10 @@ impl PendingBlocks {
     pub(super) fn holds(&self, block_root: &B256) -> bool {
         self.staged.contains_key(block_root) ||
             self.available.contains_key(block_root) ||
-            self.orphans.holds(block_root) ||
-            self.payload_orphans.holds(block_root)
+            self.waiting
+                .iter()
+                .flat_map(|(_, children)| children)
+                .any(|p| p.meta.root == *block_root)
     }
 
     pub(super) fn is_available(&self, block_root: &B256) -> bool {
@@ -199,7 +224,7 @@ impl PendingBlocks {
     pub(super) fn reject(&mut self, block_root: B256, slot: Slot, reason: RejectReason) {
         let payload_processed = reason == RejectReason::InvalidPayload;
         self.rejected.insert(block_root, Rejected { slot, reason, payload_processed });
-        self.orphans.drop_children(&block_root);
+        self.drop_children(&block_root);
     }
 
     pub(super) fn stage(&mut self, staged: StagedBlock) -> B256 {
@@ -269,8 +294,8 @@ impl PendingBlocks {
         finalized_slot: Slot,
         parent_known: impl Fn(&B256) -> bool,
     ) {
-        let Self { staged, orphans, .. } = self;
-        staged.retain(|root, block| {
+        let mut dropped = Vec::new();
+        self.staged.retain(|root, block| {
             let header = &block.parsed.header;
             if header.slot > finalized_slot && parent_known(&header.parent_root) {
                 return true;
@@ -279,28 +304,29 @@ impl PendingBlocks {
                 block = hex32(root),
                 "held block dropped at finalization: it conflicts with the finalized block"
             );
-            orphans.drop_children(root);
+            dropped.push(*root);
             false
         });
+        for root in &dropped {
+            self.drop_children(root);
+        }
     }
 
     /// Below a finalized target no block waits for its columns, and range sync
     /// re-delivers the staged ones; a copy left staged would shadow that
     /// delivery.
     pub(super) fn drop_all_staged(&mut self) -> usize {
-        for root in self.staged.keys() {
-            self.orphans.drop_children(root);
+        let staged = mem::take(&mut self.staged);
+        for root in staged.keys() {
+            self.drop_children(root);
         }
-        let dropped = self.staged.len();
-        self.staged.clear();
-        dropped
+        staged.len()
     }
 
     pub(super) fn clear_outdated(&mut self, finalized_slot: Slot) {
         self.available.retain(|_, slot| *slot > finalized_slot);
         self.rejected.retain(|_, r| r.slot > finalized_slot);
-        self.orphans.clear_outdated(finalized_slot);
-        self.payload_orphans.clear_outdated(finalized_slot);
+        self.waiting.retain(|_, pending| pending.meta.slot > finalized_slot);
     }
 
     pub(super) fn state_ids_mut(&mut self) -> impl Iterator<Item = &mut StateId> {

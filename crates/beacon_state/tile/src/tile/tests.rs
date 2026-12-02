@@ -42,7 +42,7 @@ use super::block_production::Operations;
 use super::{
     block::{ParsedBlock, StagedBlock, lookahead_proposer},
     block_production::Proposal,
-    pending_blocks::{BlockSourceMsg, ORPHAN_TIMEOUT_SLOTS},
+    pending_blocks::{BlockBlocker, BlockSourceMsg, ORPHAN_TIMEOUT_SLOTS},
     pending_envelopes::{ParkedEnvelope, ParkedKind, UnverifiedEnvelope},
     shuffling_cache::ShufflingRequest,
     *,
@@ -201,6 +201,11 @@ fn make_tile_with_producers(
     );
     tile.open_tcaches().unwrap();
     (tile, gossip_p, event_p, delivery_p)
+}
+
+fn orphan_parents(tile: &BeaconStateTile) -> usize {
+    let blockers = tile.pending_blocks.blockers();
+    blockers.filter(|blocker| matches!(blocker, BlockBlocker::ParentImported(_))).count()
 }
 
 /// Publish a minimal block (slot at offset 100) into `producer` and wrap it
@@ -2315,9 +2320,34 @@ fn parked_orphan_pins_its_bytes_until_replay() {
 
     // The parent is still unknown here, so the intact child parks again and
     // chases it; a lapped child would have had to ask for itself.
-    tile.replay_orphans(parent_root, &mut adapter.producers);
+    tile.replay_blocked(BlockBlocker::ParentImported(parent_root), &mut adapter.producers);
     assert_eq!(missing_blocks(&mut sink), [(parent_root, 11)], "the replayed child is intact");
-    assert_eq!(tile.pending_blocks.orphans.parents(), 1);
+    assert_eq!(orphan_parents(&tile), 1);
+}
+
+/// Once its reader runs most of a ring ahead, a parked child's pin is dropped
+/// and its bytes go. Its parent's import then asks for it by root.
+#[test]
+fn lapped_orphan_is_requested_at_its_parents_import() {
+    const JUNK_BYTES: usize = 1 << 12;
+    let (mut tile, _gp, mut rp, mut spine, mut adapter) = tile_with_producers(200);
+    seed_tile_with_keys(&mut tile, 4, 10);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    let parent_root = [0xAAu8; 32];
+    let child = empty_block_at(11, parent_root);
+    let (_, ssz) = publish_block_bytes(&mut rp, &child);
+    tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
+
+    for _ in 0..2 * TEST_RING_BYTES / JUNK_BYTES {
+        let (_, ssz) = publish_block_bytes(&mut rp, &[0; JUNK_BYTES]);
+        tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
+        tile.reader.free();
+    }
+    missing_blocks(&mut sink);
+    tile.replay_blocked(BlockBlocker::ParentImported(parent_root), &mut adapter.producers);
+    let child_root = silver_common::block_root_fulu(&child);
+    assert_eq!(missing_blocks(&mut sink), [(child_root, 11)], "the lost child is fetched again");
+    assert_eq!(orphan_parents(&tile), 0);
 }
 
 /// An orphan whose parent never arrives is dropped `ORPHAN_TIMEOUT_SLOTS`
@@ -2337,11 +2367,11 @@ fn orphans_expire_while_following() {
     let parked_at = tile.ticker.current_slot();
 
     tile.expire_orphans(parked_at + ORPHAN_TIMEOUT_SLOTS, &mut adapter.producers);
-    assert_eq!(tile.pending_blocks.orphans.parents(), 1, "kept within the timeout");
+    assert_eq!(orphan_parents(&tile), 1, "kept within the timeout");
     assert!(missing_blocks(&mut sink).is_empty());
 
     tile.expire_orphans(parked_at + ORPHAN_TIMEOUT_SLOTS + 1, &mut adapter.producers);
-    assert_eq!(tile.pending_blocks.orphans.parents(), 0, "dropped after the timeout");
+    assert_eq!(orphan_parents(&tile), 0, "dropped after the timeout");
     assert_eq!(missing_blocks(&mut sink), [(parent, slot)], "the parent is requested again");
 }
 
@@ -2387,17 +2417,14 @@ fn backfill_block_response_is_not_parked() {
     for kind in [DataKind::Block, DataKind::Envelope] {
         let ssz = rpc_block(&mut rp, 11, unknown_parent);
         tile.on_rpc_inbound(response(kind, Origin::Backfill, ssz), &mut adapter.producers);
-        assert!(
-            tile.pending_blocks.orphans.parents() == 0,
-            "backfill {kind:?} response not parked"
-        );
+        assert!(orphan_parents(&tile) == 0, "backfill {kind:?} response not parked");
     }
 
     // Control: the live origin on the same bytes *does* park, so the
     // assertions above are about the guard and not about malformed input.
     let ssz = rpc_block(&mut rp, 11, unknown_parent);
     tile.on_rpc_inbound(response(DataKind::Block, Origin::Live, ssz), &mut adapter.producers);
-    assert_eq!(tile.pending_blocks.orphans.parents(), 1, "live block parks on its missing parent");
+    assert_eq!(orphan_parents(&tile), 1, "live block parks on its missing parent");
 }
 
 /// Storage's historical envelopes ride the same response queue. Their block
@@ -2448,10 +2475,10 @@ fn orphan_below_cap_is_buffered() {
     for i in 0..cap as u64 - 1 {
         buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, i);
     }
-    assert_eq!(tile.pending_blocks.orphans.parents(), cap - 1);
+    assert_eq!(orphan_parents(&tile), cap - 1);
     // A new distinct missing parent while below the cap is buffered.
     buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, u64::MAX);
-    assert_eq!(tile.pending_blocks.orphans.parents(), cap, "orphan buffered below cap");
+    assert_eq!(orphan_parents(&tile), cap, "orphan buffered below cap");
 }
 
 #[test]
@@ -2462,10 +2489,10 @@ fn orphan_at_cap_is_refused() {
     for i in 0..cap as u64 {
         buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, i);
     }
-    assert_eq!(tile.pending_blocks.orphans.parents(), cap);
+    assert_eq!(orphan_parents(&tile), cap);
     // At the cap, a new distinct missing parent is refused — chain capped.
     buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, u64::MAX);
-    assert_eq!(tile.pending_blocks.orphans.parents(), cap, "orphan refused at cap");
+    assert_eq!(orphan_parents(&tile), cap, "orphan refused at cap");
 }
 
 #[test]
@@ -2479,13 +2506,13 @@ fn orphan_too_far_ahead_falls_back_to_syncing() {
     let edge = head + limit;
     let msg = gossip_pending(&mut tile, &mut gp, edge);
     tile.buffer_orphan(root_with(0, 0x00), root_with(0, 0xFF), msg, edge, &mut adapter.producers);
-    assert_eq!(tile.pending_blocks.orphans.parents(), 1, "edge orphan buffered");
+    assert_eq!(orphan_parents(&tile), 1, "edge orphan buffered");
 
     // One slot past the gap: refused before insert, syncing takes over.
     let beyond = head + limit + 1;
     let msg = gossip_pending(&mut tile, &mut gp, beyond);
     tile.buffer_orphan(root_with(1, 0x00), root_with(1, 0xFF), msg, beyond, &mut adapter.producers);
-    assert_eq!(tile.pending_blocks.orphans.parents(), 1, "too-far orphan not buffered");
+    assert_eq!(orphan_parents(&tile), 1, "too-far orphan not buffered");
 }
 
 /// The gap bound is not a Following-only courtesy: syncing is when the tip is
@@ -2501,10 +2528,7 @@ fn orphan_too_far_ahead_is_refused_while_syncing_too() {
     let msg = gossip_pending(&mut tile, &mut gp, beyond);
     tile.buffer_orphan(root_with(1, 0x00), root_with(1, 0xFF), msg, beyond, &mut adapter.producers);
 
-    assert!(
-        tile.pending_blocks.orphans.parents() == 0,
-        "a far-ahead orphan is left to the range walk"
-    );
+    assert!(orphan_parents(&tile) == 0, "a far-ahead orphan is left to the range walk");
 }
 
 #[test]
@@ -2519,8 +2543,12 @@ fn duplicate_orphan_not_rebuffered() {
     };
     buffer(&mut tile, &mut gp, &mut adapter.producers);
     buffer(&mut tile, &mut gp, &mut adapter.producers);
-    assert_eq!(tile.pending_blocks.orphans.parents(), 1, "same parent");
-    assert_eq!(tile.pending_blocks.orphans.take(&parent).len(), 1, "duplicate block_root dropped");
+    assert_eq!(orphan_parents(&tile), 1, "same parent");
+    assert_eq!(
+        tile.pending_blocks.len_of(&BlockBlocker::ParentImported(parent)),
+        1,
+        "duplicate block_root dropped"
+    );
 }
 
 /// The payload-orphan pool is the same pool under another dependency: a
@@ -2537,10 +2565,28 @@ fn duplicate_payload_orphan_not_rebuffered() {
         tile.buffer_awaiting_payload(parent, block_root, slot, pending, &mut adapter.producers);
     }
     assert_eq!(
-        tile.pending_blocks.payload_orphans.take(&parent).len(),
+        tile.pending_blocks.len_of(&BlockBlocker::ParentPayloadVerified(parent)),
         1,
         "duplicate block_root dropped"
     );
+}
+
+/// A full orphan pool leaves room for a block waiting on its parent's payload.
+#[test]
+fn payload_waiters_are_not_crowded_out_by_orphans() {
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
+    seed_tile(&mut tile, 4, 10);
+    let cap = tile.pending_bounds.max_parents;
+    for i in 0..cap as u64 {
+        buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, i);
+    }
+    assert_eq!(orphan_parents(&tile), cap);
+
+    let (parent, block_root) = (root_with(u64::MAX, 0x00), root_with(u64::MAX, 0xFF));
+    let slot = tile.head_state_slot() + 1;
+    let pending = gossip_pending(&mut tile, &mut gp, slot);
+    let producers = &mut adapter.producers;
+    assert!(tile.buffer_awaiting_payload(parent, block_root, slot, pending, producers));
 }
 
 // ── gossip handlers ──
@@ -5742,7 +5788,11 @@ fn pruned_staged_block_takes_its_children() {
     forks.tile.maybe_finalize();
 
     assert!(!forks.tile.pending_blocks.is_staged(&S2_ROOT), "S2 dropped with F2");
-    assert!(forks.tile.pending_blocks.orphans.take(&S2_ROOT).is_empty(), "its child goes with it");
+    assert_eq!(
+        forks.tile.pending_blocks.len_of(&BlockBlocker::ParentImported(S2_ROOT)),
+        0,
+        "its child goes with it"
+    );
 }
 
 /// Availability is announced once, so it must outlive a release the caller
