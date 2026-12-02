@@ -1904,6 +1904,60 @@ fn just_finalized_data_is_served_once_promoted() {
     assert_eq!(tally(&sent), [2, 2, 3, 0], "both blocks, both columns, no error: {sent:?}");
 }
 
+/// A range request lists columns out of order and repeats one: each slot
+/// serves its columns once, in ascending index order.
+#[test]
+fn columns_by_range_are_served_once_in_column_order() {
+    use silver_common::{
+        P2pSend, RpcOutbound, RpcResponse, RpcResponseOutbound, StreamProtocol, TCache,
+        TCacheProducer,
+    };
+
+    let (slot, parent) = (42, [0x31; 32]);
+    let block = blob_block(slot, parent);
+    let root = block_root_fulu(&block);
+    // Declared first so they outlive the reads `store` holds, panics included.
+    let mut staged = stage("column_order", &block, 1);
+    let mut column_3 = stage("column_order_3", &[0x03; 64], 1);
+    let mut column_5 = stage("column_order_5", &[0x05; 64], 1);
+    let requests = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
+    let mut consumer =
+        TCacheReader::single(requests.cache_ref(), "column_order_req", TReadMode::Sliding).unwrap();
+    let dir = TempDir::new().unwrap();
+    let mut store = load_fulu_custodying(dir.path().to_str().unwrap().to_owned(), u128::MAX);
+
+    store.sync_update(SyncUpdate::Following);
+    store.add_block(root, staged.consumer.acquire(staged.reads[0]), slot, parent);
+    store.add_data_column(root, 3, column_3.consumer.acquire(column_3.reads[0]), slot, false);
+    store.add_data_column(root, 5, column_5.consumer.acquire(column_5.reads[0]), slot, false);
+    drain(&mut store).unwrap();
+    store.update_head(slot, root, PayloadResolution::Full, 0, [0u8; 32]);
+
+    let range = columns_by_range(slot, 1, &[5, 3, 5]);
+    request(&mut store, &mut consumer, 1, StreamProtocol::DataColumnSidecarsByRange, range);
+    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
+    let sent = serve_peers(&mut store, |_| [0u8; 4], &mut producer);
+
+    let mut read_consumer =
+        TCacheReader::single(producer.cache_ref(), "column_order_read", TReadMode::Sliding)
+            .unwrap();
+    let served: Vec<u8> = sent
+        .iter()
+        .filter_map(|send| match send {
+            P2pSend::Rpc(RpcOutbound::Response(RpcResponseOutbound {
+                response: RpcResponse::DataColumnSidecar { ssz, .. },
+                ..
+            })) => {
+                let acquired = read_consumer.acquire(*ssz);
+                Some(acquired.buffer().unwrap().0[0])
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(served, [3, 5], "columns 3 then 5, once each: {sent:?}");
+    assert_eq!(tally(&sent), [0, 2, 1, 0]);
+}
+
 /// Promotions land in any order: columns down before their block still
 /// count once the block lands.
 #[test]

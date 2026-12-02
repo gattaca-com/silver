@@ -904,11 +904,15 @@ impl Store {
                     let count = DataColumnSidecarsByRangeRequestView::count(&ssz[..len])
                         .min(MAX_REQUEST_BLOCKS);
                     let end = start.saturating_add(count);
-                    let columns: Vec<u64> =
+                    let mut columns: Vec<u64> =
                         DataColumnSidecarsByRangeRequestView::columns(&ssz[..len])
                             .chunks_exact(8)
                             .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
                             .collect();
+                    // Each slot serves its columns in ascending index order, once
+                    // each, whatever order and repeats the request lists.
+                    columns.sort_unstable();
+                    columns.dedup();
 
                     silver_log::info!(?stream_id, start, count, "storage query");
 
