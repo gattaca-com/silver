@@ -5,7 +5,7 @@ use crate::{
     body_offsets::Payload,
     merkle::{
         B256, FixedContainer, MerkleStack, ZERO_HASH, hash_bytelist, hash_fixed_bytes, merkleize,
-        merkleize_bytes, mix_in_length, uint64_chunk,
+        merkleize_bytes, mix_in_length, uint64_chunk, variable_containers,
     },
     ssz_view::{
         ExecutionPayloadHeaderFuluView, ExecutionPayloadView, MAX_BYTES_PER_TRANSACTION,
@@ -123,37 +123,14 @@ pub fn hash_execution_payload_header_fulu(data: &[u8]) -> B256 {
 /// hash_tree_root for List[Transaction, MAX_TRANSACTIONS_PER_PAYLOAD].
 #[timed]
 fn hash_transactions(data: &[u8]) -> B256 {
-    const EMPTY_LIST_ROOT: B256 = MerkleStack::empty_root(MAX_TRANSACTIONS_PER_PAYLOAD);
     let tx_chunk_capacity = MAX_BYTES_PER_TRANSACTION.div_ceil(32);
-
-    if data.len() < 4 {
-        return mix_in_length(&EMPTY_LIST_ROOT, 0);
-    }
-
-    let first_off = u32::from_le_bytes(data[..4].try_into().unwrap_or([0; 4])) as usize;
-    if first_off == 0 || !first_off.is_multiple_of(4) || first_off > data.len() {
-        return mix_in_length(&EMPTY_LIST_ROOT, 0);
-    }
-    let count = first_off / 4;
-
     let mut outer = MerkleStack::new(MAX_TRANSACTIONS_PER_PAYLOAD);
-    for i in 0..count {
-        let off_start = u32::from_le_bytes(data[i * 4..(i + 1) * 4].try_into().unwrap()) as usize;
-        let off_end = if i + 1 < count {
-            u32::from_le_bytes(data[(i + 1) * 4..(i + 2) * 4].try_into().unwrap()) as usize
-        } else {
-            data.len()
-        };
-        let tx_bytes = if off_start <= off_end && off_end <= data.len() {
-            &data[off_start..off_end]
-        } else {
-            &[]
-        };
-        outer.push(hash_bytelist(MerkleStack::new(tx_chunk_capacity), tx_bytes));
+    let mut count = 0;
+    for tx in variable_containers(data) {
+        outer.push(hash_bytelist(MerkleStack::new(tx_chunk_capacity), tx.unwrap_or(&[])));
+        count += 1;
     }
-
-    let root = outer.finalize();
-    mix_in_length(&root, count)
+    mix_in_length(&outer.finalize(), count)
 }
 
 /// hash_tree_root for List[Withdrawal, 16].

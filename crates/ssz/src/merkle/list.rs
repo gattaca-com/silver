@@ -36,10 +36,8 @@ pub fn pack_bitlist_chunks(data: &[u8], bit_len: usize, mut push: impl FnMut(B25
     push(tail);
 }
 
-/// Iterate a variable-size SSZ list's elements through its offset table,
-/// yielding `None` for a malformed offset pair; empty or malformed input
-/// yields nothing. Callers map each element (and any `None`) to a leaf and feed
-/// the result to [`hash_list`].
+/// Yields `None` from the first malformed offset pair on. Elements before it
+/// never overlap, so overlapping offsets cannot make hashing quadratic.
 pub fn variable_containers(data: &[u8]) -> impl Iterator<Item = Option<&[u8]>> {
     let count = if data.len() < 4 {
         0
@@ -51,6 +49,7 @@ pub fn variable_containers(data: &[u8]) -> impl Iterator<Item = Option<&[u8]>> {
             first_offset / 4
         }
     };
+    let mut malformed = false;
     (0..count).map(move |i| {
         let start = u32::from_le_bytes(data[i * 4..(i + 1) * 4].try_into().unwrap()) as usize;
         let end = if i + 1 < count {
@@ -58,7 +57,8 @@ pub fn variable_containers(data: &[u8]) -> impl Iterator<Item = Option<&[u8]>> {
         } else {
             data.len()
         };
-        (start <= end && end <= data.len()).then(|| &data[start..end])
+        malformed |= start > end || end > data.len();
+        (!malformed).then(|| &data[start..end])
     })
 }
 
