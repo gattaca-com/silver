@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="864" viewBox="0 0 1180 864" role="img" aria-labelledby="title desc">
+  <title id="title">Inbound and outbound gossip inside the Network tile</title>
+  <desc id="desc">Follow inbound gossip down the left side. The P2P UDP socket receives datagrams, the QUIC endpoint routes them to a peer, and the stream reader assembles a frame in the NetworkIngress TCache. The tile publishes its handle on gossip_in. Follow outbound gossip up the right side. The tile consumes p2p_send, acquires the frame and queues it on the target peer’s outbound stream. The stream writer feeds QUIC, and the socket sends the resulting datagrams.</desc>
+  <defs>
+    <marker id="in-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#2264a5"/></marker>
+    <marker id="out-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#157157"/></marker>
+    <style>
+      text { font-family: "Inter", "Liberation Sans", Arial, sans-serif; fill: #172b40; }
+      .heading { font-size: 32px; font-weight: 700; }
+      .component { font-size: 20px; font-weight: 700; }
+      .body { font-size: 16px; }
+      .direction { font-size: 16px; font-weight: 700; }
+      .queue { font-family: "IBM Plex Mono", "Liberation Mono", monospace; font-size: 19px; font-weight: 600; }
+      .in-label { fill: #205c97; }
+      .out-label { fill: #126449; }
+      .in, .out { fill: none; stroke-width: 2.5; }
+      .in { stroke: #2264a5; marker-end: url(#in-arrow); }
+      .out { stroke: #157157; marker-end: url(#out-arrow); }
+      .shared { fill: #edf3f9; stroke: #829bb3; }
+      .box { fill: #fff; stroke: #a1aebe; }
+    </style>
+  </defs>
+  <rect width="1180" height="864" fill="#fff"/>
+  <text x="46" y="53" class="heading">Inbound and outbound gossip inside the Network tile</text>
+
+  <rect x="226" y="77" width="728" height="42" rx="21" fill="#f0f3f6" stroke="#acb9c6"/>
+  <text x="590" y="104" text-anchor="middle" class="component">Remote peer · QUIC over UDP</text>
+
+  <rect x="76" y="161" width="1028" height="560" rx="9" fill="#f5f7fa" stroke="#829bb3" stroke-width="1.5"/>
+  <text x="101" y="190" class="component">Network tile</text>
+  <text x="349" y="148" class="direction in-label">Inbound</text>
+  <text x="859" y="148" class="direction out-label">Outbound</text>
+
+  <rect x="103" y="204" width="974" height="65" rx="6" class="shared"/>
+  <text x="590" y="230" text-anchor="middle" class="component">P2P UDP socket</text>
+  <text x="124" y="254" class="body">Receive a batch of datagrams when the socket is readable.</text>
+  <text x="639" y="254" class="body">Batch and flush QUIC datagrams to the peer.</text>
+  <path d="M334 120V202" class="in"/>
+  <path d="M844 203V121" class="out"/>
+
+  <rect x="103" y="299" width="459" height="79" rx="6" class="box"/>
+  <text x="124" y="325" class="component">QUIC endpoint and peer connection</text>
+  <text x="124" y="349" class="body">P2p routes each datagram to its Peer by connection handle.</text>
+  <text x="124" y="369" class="body">The connection exposes readable GossipSub stream bytes.</text>
+  <rect x="618" y="299" width="459" height="79" rx="6" class="box"/>
+  <text x="639" y="325" class="component">Peer QUIC connection</text>
+  <text x="639" y="349" class="body">Quinn forms packets from stream data. P2p drains ready</text>
+  <text x="639" y="369" class="body">transmits into the socket’s send batch.</text>
+  <path d="M334 270V297" class="in"/>
+  <path d="M844 298V271" class="out"/>
+
+  <rect x="103" y="408" width="459" height="79" rx="6" class="box"/>
+  <text x="124" y="434" class="component">GossipReadState</text>
+  <text x="124" y="458" class="body">Read the varint frame length and check the byte budget.</text>
+  <text x="124" y="478" class="body">Read the body into an ingress reservation.</text>
+  <rect x="618" y="408" width="459" height="79" rx="6" class="box"/>
+  <text x="639" y="434" class="component">GossipWriteState</text>
+  <text x="639" y="458" class="body">Write the queued frame to the negotiated stream in chunks.</text>
+  <text x="639" y="478" class="body">Resume a partial write when QUIC has capacity.</text>
+  <path d="M334 379V406" class="in"/>
+  <path d="M844 407V380" class="out"/>
+
+  <rect x="103" y="517" width="459" height="79" rx="6" class="box"/>
+  <text x="124" y="543" class="component">NetworkIngress TCache</text>
+  <text x="124" y="567" class="body">The reservation holds the stream ID and encoded body.</text>
+  <text x="124" y="587" class="body">On completion the reader emits NetEvent::Gossip.</text>
+  <rect x="618" y="517" width="459" height="79" rx="6" class="box"/>
+  <text x="639" y="543" class="component">Peer’s outbound gossip stream queue</text>
+  <text x="639" y="567" class="body">Acquire the TCache data and queue the frame on the</text>
+  <text x="639" y="587" class="body">peer’s existing outbound stream, or open one first.</text>
+  <path d="M334 488V515" class="in"/>
+  <path d="M844 516V489" class="out"/>
+
+  <rect x="103" y="626" width="974" height="73" rx="6" class="shared"/>
+  <text x="590" y="653" text-anchor="middle" class="component">NetworkTile · Spine adapter</text>
+  <text x="124" y="682" class="body">Publish GossipMsgIn with the stream ID and TCache handle.</text>
+  <text x="639" y="682" class="body">Dispatch P2pSend::Gossip or P2pSend::SegmentedGossip.</text>
+  <path d="M334 597V624" class="in"/>
+  <path d="M844 625V598" class="out"/>
+
+  <rect x="103" y="755" width="459" height="75" rx="6" fill="#edf4fb" stroke="#9bb8d3"/>
+  <text x="124" y="785" class="queue in-label">gossip_in</text>
+  <text x="124" y="812" class="body">Control’s GossipHandler reads the encoded frame.</text>
+  <rect x="618" y="755" width="459" height="75" rx="6" fill="#edf6f2" stroke="#94baae"/>
+  <text x="639" y="785" class="queue out-label">p2p_send</text>
+  <text x="639" y="812" class="body">Control supplies a target peer and a frame reference.</text>
+  <path d="M334 700V753" class="in"/>
+  <path d="M844 754V701" class="out"/>
+</svg>
