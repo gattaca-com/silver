@@ -22,6 +22,7 @@ impl BeaconStateTile {
         );
         self.held.clear_outdated(finalized_slot);
 
+        self.pending_envelopes.drop_synced_through(finalized_slot);
         self.pending_envelopes.drop_evicted();
     }
 

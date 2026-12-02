@@ -1455,7 +1455,12 @@ impl BeaconStateTile {
         let (block_root, state_id) = match self.validate_execution_payload_envelope(ssz) {
             EnvelopeCheck::Ready { block_root, state_id } => (block_root, state_id),
             EnvelopeCheck::AwaitBlock(block_root) => {
-                return self.park_signed_envelope(block_root, acquired, ssz);
+                return match source {
+                    BlockSource::Rpc => self.park_synced_envelope(block_root, acquired, ssz),
+                    BlockSource::Gossip | BlockSource::LocalGossip => {
+                        self.park_signed_envelope(block_root, acquired, ssz)
+                    }
+                };
             }
             EnvelopeCheck::Ignore => return Feedback::Ignore,
             EnvelopeCheck::Reject => return Feedback::reject("envelope invalid"),
@@ -1576,6 +1581,21 @@ impl BeaconStateTile {
         Feedback::Ignore
     }
 
+    /// Every check runs when its block imports, and a copy that fails it is
+    /// refetched by root. The first copy parked stays.
+    fn park_synced_envelope(&mut self, block_root: B256, acquired: TRead, ssz: &[u8]) -> Feedback {
+        if !SignedPayload::check_canonical(ssz) {
+            return Feedback::reject("envelope malformed");
+        }
+        if !self.pending_envelopes.holds(&block_root) {
+            let envelope = SignedPayload::message(ssz);
+            let slot = ExecutionPayloadView::slot_number(Envelope::payload(envelope));
+            let parked = ParkedEnvelope { read: acquired, kind: ParkedKind::Synced { slot } };
+            self.pending_envelopes.park(block_root, parked);
+        }
+        Feedback::Ignore
+    }
+
     pub(super) fn drain_pending_envelope(
         &mut self,
         block_root: B256,
@@ -1605,6 +1625,10 @@ impl BeaconStateTile {
             ParkedKind::Signed { .. } => {
                 let read = parked.read.clone();
                 self.handle_execution_payload_envelope(read, ssz, BlockSource::Gossip, producers)
+            }
+            ParkedKind::Synced { .. } => {
+                let read = parked.read.clone();
+                self.handle_execution_payload_envelope(read, ssz, BlockSource::Rpc, producers)
             }
             ParkedKind::Verified => {
                 let Some(idx) = self.fork_choice.find_node_idx(&block_root) else { return };
