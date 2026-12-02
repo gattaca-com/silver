@@ -8,14 +8,12 @@ use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
     SyncNeed, SyncUpdate, TCacheRead, TRead, hex32,
     ssz_hash::{BlockFork, HashedBody},
-    ssz_view::{self, SignedBeaconBlockView},
+    ssz_view::{self, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView},
 };
 
 use super::{
-    BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers,
-    gossip::EnvelopeCheck,
-    pending_blocks::BlockBlocker,
-    pending_envelopes::{ParkedEnvelope, ParkedKind},
+    BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, gossip::EnvelopeCheck,
+    pending_blocks::BlockBlocker, pending_envelopes::EnvelopeArrival,
 };
 use crate::{
     Error,
@@ -261,7 +259,7 @@ impl BeaconStateTile {
         self.send_fcu(producers);
 
         self.promote_unknown_root_votes(producers);
-        self.drain_pending_envelope(block_root, slot, producers);
+        self.drain_pending_envelope(block_root, producers);
         self.publish_status(producers);
         self.maybe_finalize();
 
@@ -395,8 +393,12 @@ impl BeaconStateTile {
                     block = hex32(&block_root),
                     "replayed envelope parked until its block imports"
                 );
-                let parked = ParkedEnvelope { read: acquired, kind: ParkedKind::FromDisk };
-                self.pending_envelopes.park(block_root, parked);
+                if !SignedExecutionPayloadEnvelopeView::check_canonical(data) {
+                    silver_log::warn!("replayed on-disk envelope rejected");
+                    return;
+                }
+                let arrival = EnvelopeArrival::Disk;
+                self.park_unchecked_envelope(block_root, acquired.clone(), data, arrival);
             }
             EnvelopeCheck::Ignore | EnvelopeCheck::Reject => {
                 silver_log::warn!("replayed on-disk envelope rejected")
@@ -519,7 +521,7 @@ impl BeaconStateTile {
     ) {
         let Some(staged) = self.pending_blocks.mark_available(block_root, slot) else {
             silver_log::debug!(block = hex32(&block_root), slot, "DataColumnsAvailable received");
-            self.drain_pending_envelope(block_root, slot, producers);
+            self.release_available_envelope(block_root, producers);
             self.publish_status(producers);
             return;
         };

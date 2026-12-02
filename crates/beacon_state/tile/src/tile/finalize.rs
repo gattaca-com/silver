@@ -49,7 +49,7 @@ impl BeaconStateTile {
         self.payload_execution_requests
             .drop_outdated(|root| fork_choice.find_node_idx(root).is_some());
         self.pending_envelopes
-            .drop_verdicts_unless(|root| fork_choice.find_node_idx(root).is_some());
+            .drop_checked_unless(|root| fork_choice.find_node_idx(root).is_some());
         self.el_rejected_envelopes.retain(|_, root| fork_choice.find_node_idx(root).is_some());
 
         {
