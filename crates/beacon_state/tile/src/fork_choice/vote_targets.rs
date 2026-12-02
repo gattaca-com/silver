@@ -10,6 +10,7 @@ pub(super) const MIN_COMPACT_AT: usize = 4096;
 const UNSET: VoteTarget = VoteTarget {
     block_root: [0; 32],
     target_epoch: 0,
+    target_root: [0; 32],
     attestation_slot: 0,
     payload_present: false,
 };
@@ -111,6 +112,7 @@ mod tests {
         VoteTarget {
             block_root: [i; 32],
             target_epoch: i as u64,
+            target_root: [0; 32],
             attestation_slot: i as u64 * 32,
             payload_present: false,
         }

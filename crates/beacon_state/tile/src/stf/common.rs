@@ -10,6 +10,7 @@ pub(crate) const MIN_ACTIVATION_BALANCE: u64 = 32_000_000_000;
 pub struct VoteTarget {
     pub block_root: B256,
     pub target_epoch: Epoch,
+    pub target_root: B256,
     // [New in Gloas]
     pub attestation_slot: Slot,
     pub payload_present: bool,

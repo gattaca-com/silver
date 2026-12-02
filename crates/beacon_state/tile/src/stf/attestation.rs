@@ -342,6 +342,7 @@ impl<'a> BlockAttestations<'a> {
         let target = VoteTarget {
             block_root: *parsed.beacon_block_root,
             target_epoch: parsed.target_epoch,
+            target_root: *parsed.target_root,
             attestation_slot: parsed.att_slot,
             payload_present: parsed.payload_present(),
         };
