@@ -2593,6 +2593,21 @@ fn ps_mismatched_proposer_rejected() {
     }));
 }
 
+/// Spec `proposer_slashing`: the seen-proposer IGNORE comes before every
+/// REJECT, so a second slashing for that proposer is ignored even if invalid.
+#[test]
+fn ps_seen_proposer_ignored_before_validation() {
+    let mut tile = make_tile();
+    seed_tile_with_keys(&mut tile, 4, 0);
+    let imm = seed_immutable(&tile);
+    let buf = test_signing::sign_proposer_slashing(0, 0, 0, &imm);
+    assert_eq!(tile.handle_proposer_slashing(&buf), Feedback::Accept);
+
+    let mut identical = buf;
+    identical[208..416].copy_from_slice(&buf[0..208]);
+    assert_eq!(tile.handle_proposer_slashing(&identical), Feedback::AlreadySeen);
+}
+
 /// IndexedAttestation with `attesting_indices = indices`, zero sig — for
 /// structural / state-derived reject tests only.
 fn build_ia_with_indices(target_epoch: u64, bbr_marker: u8, indices: &[u64]) -> Vec<u8> {
