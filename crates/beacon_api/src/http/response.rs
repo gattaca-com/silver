@@ -1,15 +1,18 @@
 use std::{io::Write, mem, str};
 
 use serde::Deserialize;
+use silver_beacon_state_data::B256;
 use silver_common::{
     BeaconApiRequest, BroadcastValidation, GossipTopic, LocalGossipFailure, TCacheProducer,
-    TCacheRead, TProducer, ssz_hash::HashedBody,
+    TCacheRead, TProducer,
 };
 use silver_httpcore::{ClientResponse, frame_chunked_head, frame_response_with_headers};
 use silver_pbs::{PreferenceFailures, SidecarCall};
 
 use crate::{
-    beacon::{debug_state::StateStream, validators::RegistryStream},
+    beacon::{
+        block_submission::VerifiedBlock, debug_state::StateStream, validators::RegistryStream,
+    },
     ctx::ApiCtx,
     entry_signatures::{EntrySignatures, Refused, SignatureCheck},
     events::ChannelSet,
@@ -112,12 +115,12 @@ impl<'a> Response<'a> {
         body: &[u8],
         validation: BroadcastValidation,
         import: Integration,
-        hashed_body: Option<HashedBody>,
+        verified: VerifiedBlock,
     ) {
         self.await_published(GossipTopic::BeaconBlock, body, validation);
         let submission = self.submission();
         submission.integration = import;
-        submission.hashed_body = hashed_body;
+        submission.block = Some(verified);
     }
 
     fn await_published(
@@ -183,9 +186,9 @@ impl<'a> Response<'a> {
         }
     }
 
-    pub(crate) fn await_blinded_block_lock(&mut self, block: &[u8]) {
+    pub(crate) fn await_blinded_block_lock(&mut self, block: &[u8], block_root: B256) {
         match self.submissions.write_with(block.len(), |out| out.copy_from_slice(block)) {
-            Some(ssz) => self.outcome = Outcome::AwaitingBlindedBlockLock { ssz },
+            Some(ssz) => self.outcome = Outcome::AwaitingBlindedBlockLock { ssz, block_root },
             None => self.error(500, "api submissions cache full"),
         }
     }

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use silver_beacon_state_data::B256;
 use silver_common::{BeaconApiRequest, TCacheRead, TProducer};
 use silver_httpcore::{ParsedRequest, Query};
 use silver_pbs::SidecarCall;
@@ -54,7 +55,7 @@ pub(crate) enum Outcome {
     AwaitingVerdicts(Submission),
     AwaitingSidecarResponse(SidecarCall),
     AwaitingBuilderPreferences { is_json: bool },
-    AwaitingBlindedBlockLock { ssz: TCacheRead },
+    AwaitingBlindedBlockLock { ssz: TCacheRead, block_root: B256 },
 }
 
 impl Default for Outcome {

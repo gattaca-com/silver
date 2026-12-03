@@ -51,8 +51,8 @@ pub(crate) fn post_block_v2(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response
     else {
         return resp.error(400, "invalid block body");
     };
-    let hashed = match verify_proposer_signature(ctx, signed_block, &offsets) {
-        Ok(hashed) => hashed,
+    let verified = match verify_proposer_signature(ctx, signed_block, &offsets) {
+        Ok(verified) => verified,
         Err(message) => return resp.error(400, message),
     };
 
@@ -60,7 +60,7 @@ pub(crate) fn post_block_v2(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response
         body,
         validation,
         Integration::import_of_block(slot, &ctx.spec, Instant::now()),
-        hashed,
+        verified,
     );
     if let Some(url) = req.eth_builder_url.filter(|_| SignedBeaconBlockView::check_size(body)) {
         match plain_http_url(url.as_bytes()).filter(|url| url.starts_with("http://")) {
@@ -103,10 +103,10 @@ pub(crate) fn post_blinded_block_v2(req: &Request<'_>, ctx: &ApiCtx, resp: &mut 
     else {
         return resp.error(400, "invalid SignedBlindedBeaconBlock");
     };
-    if let Err(message) = verify_proposer_signature(ctx, block, &body) {
-        return resp.error(400, message);
+    match verify_proposer_signature(ctx, block, &body) {
+        Ok(verified) => resp.await_blinded_block_lock(block, verified.root),
+        Err(message) => resp.error(400, message),
     }
-    resp.await_blinded_block_lock(block);
 }
 
 /// The block this node last produced, pinned in the tcache for a slot.
@@ -148,19 +148,25 @@ impl ProducedBody {
     }
 }
 
-/// The hashed body, unless the body is the one this node produced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedBlock {
+    pub(crate) root: B256,
+    /// `None` when the body is the one this node produced.
+    pub(crate) hashed_body: Option<HashedBody>,
+}
+
 fn verify_proposer_signature(
     ctx: &ApiCtx,
     signed_block: &[u8],
     body: &BodyOffsets<'_>,
-) -> Result<Option<HashedBody>, &'static str> {
+) -> Result<VerifiedBlock, &'static str> {
     let proposer = SignedBeaconBlockView::proposer_index(signed_block);
     let pubkey = ctx
         .read_state(|view| signing_key(&view, proposer))
         .ok_or("proposer_index is past the validator count")?;
     let epoch = SignedBeaconBlockView::slot(signed_block) / SLOTS_PER_EPOCH;
     let domain = ctx.domain(bls::DOMAIN_BEACON_PROPOSER, epoch);
-    let (body_root, hashed) =
+    let (body_root, hashed_body) =
         match ctx.produced_body.root_of(SignedBeaconBlockView::body(signed_block)) {
             Some(root) => (root, None),
             None => {
@@ -168,10 +174,12 @@ fn verify_proposer_signature(
                 (hashed.root, Some(hashed))
             }
         };
-    if !bls::verify_block_signature(signed_block, &pubkey, &body_root, &domain) {
+    let root = bls::block_root(signed_block, &body_root);
+    let signing_root = bls::compute_signing_root(&root, &domain);
+    if !bls::verify_one(&pubkey, SignedBeaconBlockView::signature(signed_block), &signing_root) {
         return Err("invalid block signature");
     }
-    Ok(hashed)
+    Ok(VerifiedBlock { root, hashed_body })
 }
 
 #[cfg(test)]
@@ -548,8 +556,22 @@ pub(crate) mod tests {
         let mut submissions = submissions();
         let (outcome, out) = dispatch_into(&ctx, &request, &mut submissions);
         assert!(out.is_empty(), "answered once the sidecar has");
-        let Outcome::AwaitingBlindedBlockLock { ssz } = outcome else { panic!("{outcome:?}") };
+        let Outcome::AwaitingBlindedBlockLock { ssz, block_root } = outcome else {
+            panic!("{outcome:?}")
+        };
         assert_eq!(submissions.read_buffer(ssz).unwrap(), body);
+        let blinded_body = SignedBeaconBlockView::body(&body);
+        let header = BeaconBlockHeader {
+            slot: SignedBeaconBlockView::slot(&body),
+            proposer_index: SignedBeaconBlockView::proposer_index(&body),
+            parent_root: *SignedBeaconBlockView::parent_root(&body),
+            state_root: *SignedBeaconBlockView::state_root(&body),
+            body_root: HashedBody::of(
+                &BodyOffsets::validated(blinded_body, BodyFork::FuluBlinded).unwrap(),
+            )
+            .root,
+        };
+        assert_eq!(block_root, hash_tree_root_block_header(&header));
 
         for refused in [
             ParsedRequest { query: "broadcast_validation=full", ..request },

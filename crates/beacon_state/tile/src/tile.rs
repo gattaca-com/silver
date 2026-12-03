@@ -1040,7 +1040,7 @@ impl BeaconStateTile {
                     producers,
                 );
             }
-            BeaconApiRequest::LocalGossip { ssz, hashed_body: Some(body), .. } => {
+            BeaconApiRequest::PublishBlock { ssz, hashed_body: Some(body), .. } => {
                 self.hold_submitted_body(ssz, body)
             }
             BeaconApiRequest::AggregateAttestation {

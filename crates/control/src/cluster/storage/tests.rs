@@ -265,12 +265,12 @@ fn sync_failure_keeps_storage_failed() {
 fn committed_epoch_locks_can_be_rebuilt_without_applying_the_uncommitted_suffix() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("raft.wal");
-    let mut command = AttestationLockCommand {
+    let command = AttestationLockCommand {
         key: AttestationKey { attester_index: 7, slot: 100 },
-        subnet: 0,
-        ssz: [0; silver_common::ssz_view::SINGLE_ATT_SIZE],
+        source: 0,
+        target: 100 / SLOTS_PER_EPOCH,
+        data_hash: [0; 32],
     };
-    command.ssz[104..112].copy_from_slice(&(command.key.slot / SLOTS_PER_EPOCH).to_le_bytes());
     let mut later = command;
     later.key.attester_index = 8;
     let entries = [
@@ -305,7 +305,7 @@ fn committed_epoch_locks_can_be_rebuilt_without_applying_the_uncommitted_suffix(
     }
     let mut conflict = command;
     conflict.key.slot = 105;
-    conflict.ssz[32] = 1;
+    conflict.data_hash = [1; 32];
     assert_eq!(locks.apply(&command), LockResult::AlreadyAcceptedSame);
     assert_eq!(locks.apply(&conflict), LockResult::Conflicting);
     assert_eq!(locks.apply(&later), LockResult::Accepted);
