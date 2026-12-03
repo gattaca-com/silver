@@ -19,7 +19,7 @@ use silver_common::{
     RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine, SyncNeed,
     SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheTable,
     TProducer, TReadMode, TileId, hex32,
-    ssz_view::{STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
+    ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
 };
 use silver_config::{PendingBounds, SyncingConfig};
@@ -227,6 +227,7 @@ pub struct BeaconStateTile {
     seen_bls_changes: SeenIndices,
     seen_proposer_slashings: SeenIndices,
     seen_attester_slashed: SeenIndices,
+    attester_slashing_sort_buf: Vec<u64>,
     slashing_pool: SlashingPool,
     detection: SlashingDetection,
     proof_handoff_stalled: bool,
@@ -351,6 +352,7 @@ impl BeaconStateTile {
             seen_bls_changes: SeenIndices::new(val_cap),
             seen_proposer_slashings: SeenIndices::new(val_cap),
             seen_attester_slashed: SeenIndices::new(val_cap),
+            attester_slashing_sort_buf: Vec::with_capacity(2 * MAX_ATTESTING_INDICES),
             slashing_pool: SlashingPool::default(),
             detection,
             proof_handoff_stalled: false,

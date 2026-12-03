@@ -2644,6 +2644,32 @@ fn as_zero_intersection_ignored() {
     assert_eq!(tile.handle_attester_slashing(&buf), Feedback::Ignore);
 }
 
+/// Spec: the IGNORE reads the attesting indices as sets, so an unsorted list
+/// whose intersection names an unseen validator reaches its REJECT.
+#[test]
+fn as_unsorted_indices_rejected() {
+    let mut tile = make_tile();
+    seed_tile(&mut tile, 4, 0);
+    let ia1 = build_ia_with_indices(0, 0xAA, &[3, 1]);
+    let ia2 = build_ia_with_indices(0, 0xBB, &[1]);
+    let buf = wrap_attester_slashing(&ia1, &ia2);
+    assert!(matches!(tile.handle_attester_slashing(&buf), Feedback::Reject {
+        block_root: None,
+        ..
+    }));
+}
+
+#[test]
+fn as_unsorted_indices_seen_ignored() {
+    let mut tile = make_tile();
+    seed_tile(&mut tile, 4, 0);
+    tile.seen_attester_slashed.mark(1);
+    let ia1 = build_ia_with_indices(0, 0xAA, &[3, 1]);
+    let ia2 = build_ia_with_indices(0, 0xBB, &[1, 0]);
+    let buf = wrap_attester_slashing(&ia1, &ia2);
+    assert_eq!(tile.handle_attester_slashing(&buf), Feedback::Ignore);
+}
+
 #[test]
 fn as_accept() {
     let (mut tile, mut gossip, _rpc) = make_tile_with_gossip(1, BeaconState::empty_test(0));

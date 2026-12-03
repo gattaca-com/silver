@@ -1895,7 +1895,11 @@ impl BeaconStateTile {
             // Spec order: no validator left to slash is an IGNORE before any
             // validity REJECT.
             let seen = |vi| self.seen_attester_slashed.contains(vi);
-            match stf::attester_slashing_names_unseen(data, seen) {
+            match stf::attester_slashing_names_unseen(
+                data,
+                seen,
+                &mut self.attester_slashing_sort_buf,
+            ) {
                 None => Feedback::reject("attester slashing invalid"),
                 Some(false) => Feedback::Ignore,
                 Some(true) => {
