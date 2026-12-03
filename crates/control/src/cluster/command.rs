@@ -17,7 +17,7 @@ const BLOCK_LOCK_TAG: u8 = 2;
 const ANNOUNCE_ADDRESS_TAG: u8 = 3;
 const ENCODED_LOCK_COMMAND_LEN: usize = 1 + 8 + 8 + 8 + 8 + SIGNATURE_PREFIX_LEN;
 const ENCODED_ADVANCE_MINIMUM_SLOT_LEN: usize = 1 + 8;
-const ENCODED_BLOCK_LOCK_LEN: usize = 1 + 8 + 8 + SIGNATURE_PREFIX_LEN;
+const ENCODED_BLOCK_LOCK_LEN: usize = 1 + 8 + 8 + 32;
 const ENCODED_ANNOUNCE_ADDRESS_LEN: usize = 1 + MEMBER_ADDRESS_LEN;
 const SIGNATURE_PREFIX_LEN: usize = 96 / 3;
 
@@ -70,7 +70,7 @@ pub struct BlockKey {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct BlockLockCommand {
     pub key: BlockKey,
-    pub signature: SignaturePrefix,
+    pub root: [u8; 32],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +106,7 @@ impl ReplicatedCommand {
                 encoded.push(BLOCK_LOCK_TAG);
                 encoded.extend_from_slice(&command.key.proposer_index.to_le_bytes());
                 encoded.extend_from_slice(&command.key.slot.to_le_bytes());
-                encoded.extend_from_slice(&command.signature.0);
+                encoded.extend_from_slice(&command.root);
                 encoded
             }
             Self::AnnounceAddress(address) => {
@@ -136,19 +136,18 @@ impl ReplicatedCommand {
         let u64_at = |offset: usize| {
             u64::from_le_bytes(payload[offset..offset + 8].try_into().expect("slice is 8 bytes"))
         };
-        let signature_at = |offset: usize| {
-            SignaturePrefix(payload[offset..].try_into().expect("slice is one signature prefix"))
-        };
         Ok(match tag {
             LOCK_COMMAND_TAG => Self::Lock(AttestationLockCommand {
                 key: AttestationKey { attester_index: u64_at(0), slot: u64_at(8) },
                 source: u64_at(16),
                 target: u64_at(24),
-                signature: signature_at(32),
+                signature: SignaturePrefix(
+                    payload[32..].try_into().expect("slice is one signature prefix"),
+                ),
             }),
             BLOCK_LOCK_TAG => Self::BlockLock(BlockLockCommand {
                 key: BlockKey { proposer_index: u64_at(0), slot: u64_at(8) },
-                signature: signature_at(16),
+                root: payload[16..].try_into().expect("slice is one block root"),
             }),
             ANNOUNCE_ADDRESS_TAG => Self::AnnounceAddress(
                 MemberAddress::decode(payload.try_into().expect("slice is one member address"))
@@ -273,10 +272,8 @@ mod tests {
 
     #[test]
     fn replicated_commands_round_trip() {
-        let block = BlockLockCommand {
-            key: BlockKey { proposer_index: 5, slot: 42 },
-            signature: SignaturePrefix([9; SIGNATURE_PREFIX_LEN]),
-        };
+        let block =
+            BlockLockCommand { key: BlockKey { proposer_index: 5, slot: 42 }, root: [9; 32] };
         for command in [
             ReplicatedCommand::Lock(command(42, 3)),
             ReplicatedCommand::AdvanceMinimumSlot(37),

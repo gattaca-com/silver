@@ -1688,9 +1688,9 @@ mod tests {
         cluster.campaign().unwrap();
 
         let mut results = Vec::new();
-        for (proposer_index, signature) in [(4, 1), (4, 1), (4, 2), (5, 2)] {
+        for (proposer_index, root) in [(4, 1), (4, 1), (4, 2), (5, 2)] {
             let key = BlockKey { proposer_index, slot: 10 };
-            let command = BlockLockCommand { key, signature: SignaturePrefix([signature; 32]) };
+            let command = BlockLockCommand { key, root: [root; 32] };
             let proposal_id = cluster.propose_block(command, 10, now).unwrap();
             cluster
                 .spin(now, 10, |event| {
@@ -1848,10 +1848,7 @@ mod tests {
         }
         clusters[1]
             .propose_block(
-                BlockLockCommand {
-                    key: BlockKey { proposer_index: 4, slot: 10 },
-                    signature: SignaturePrefix([1; 32]),
-                },
+                BlockLockCommand { key: BlockKey { proposer_index: 4, slot: 10 }, root: [1; 32] },
                 10,
                 now,
             )

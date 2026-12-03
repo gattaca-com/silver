@@ -4,10 +4,11 @@ use serde::Deserialize;
 use silver_beacon_state_data::{B256, Slot, SpecConfig};
 use silver_common::{
     BroadcastValidation, GossipTopic, LocalGossipFailure, PayloadValidationStatus, TCacheRead,
-    json_fields::each_array_entry, ssz_hash::HashedBody,
+    json_fields::each_array_entry,
 };
 
 use crate::{
+    beacon::block_submission::VerifiedBlock,
     ctx::ApiCtx,
     entry_signatures::SignatureCheck,
     http::{response::Response, router::Request},
@@ -118,7 +119,7 @@ pub(crate) struct Submission {
     pub(crate) validation: BroadcastValidation,
     pub(crate) envelope: Option<EnvelopePublication>,
     pub(crate) integration: Integration,
-    pub(crate) hashed_body: Option<HashedBody>,
+    pub(crate) block: Option<VerifiedBlock>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -150,6 +150,33 @@ impl Controller {
         })
     }
 
+    fn on_local_block(
+        &mut self,
+        request_id: u64,
+        ssz_read: TCacheRead,
+        validation: BroadcastValidation,
+        block_root: [u8; 32],
+        now: Instant,
+        producers: &mut SilverSpineProducers,
+    ) {
+        let contents = self.reader.acquire(ssz_read);
+        let Ok((ssz, _)) = contents.buffer() else {
+            silver_log::error!(request_id, "submitted block overwritten before it was read");
+            return produce_response(producers, request_id, Err(LocalGossipFailure::Internal));
+        };
+        let block = SubmittedBlock::framed(ssz, validation);
+        self.slashing_protection.on_local_block(
+            request_id,
+            contents,
+            block,
+            block_root,
+            now,
+            &mut self.local_gossip,
+            &mut self.gossip_handler,
+            producers,
+        );
+    }
+
     fn on_local_gossip(
         &mut self,
         request_id: u64,
@@ -267,18 +294,6 @@ impl Controller {
                 };
                 let preferences = SignedProposerPreferencesView::message(signed);
                 (Some(ssz_read), ProposerPreferencesView::proposal_slot(preferences))
-            }
-            GossipTopic::BeaconBlock => {
-                let block = SubmittedBlock::framed(ssz, validation);
-                return self.slashing_protection.on_local_block(
-                    request_id,
-                    acquired,
-                    block,
-                    now,
-                    &mut self.local_gossip,
-                    &mut self.gossip_handler,
-                    producers,
-                );
             }
             GossipTopic::VoluntaryExit |
             GossipTopic::BlsToExecutionChange |
@@ -680,14 +695,18 @@ impl Tile<SilverSpine> for Controller {
         }
 
         adapter.consume(|request: BeaconApiRequest, producers| match request {
-            BeaconApiRequest::LocalGossip { request_id, topic, ssz, validation, .. } => {
+            BeaconApiRequest::LocalGossip { request_id, topic, ssz, validation } => {
                 self.on_local_gossip(request_id, topic, ssz, validation, now, producers)
             }
-            BeaconApiRequest::LockBlindedBlock { request_id, ssz } => {
+            BeaconApiRequest::PublishBlock { request_id, ssz, validation, block_root, .. } => {
+                self.on_local_block(request_id, ssz, validation, block_root, now, producers)
+            }
+            BeaconApiRequest::LockBlindedBlock { request_id, ssz, block_root } => {
                 self.slashing_protection.on_local_block(
                     request_id,
                     self.reader.acquire(ssz),
                     SubmittedBlock::Blinded,
+                    block_root,
                     now,
                     &mut self.local_gossip,
                     &mut self.gossip_handler,

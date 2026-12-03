@@ -89,7 +89,15 @@ pub enum BeaconApiRequest {
         topic: GossipTopic,
         ssz: TCacheRead,
         validation: BroadcastValidation,
-        /// The body the API hashed to check a block's signature, so Beacon
+    },
+    /// A block a validator client asked this node to publish. `ssz` points
+    /// into the `boundary_processing` tcache.
+    PublishBlock {
+        request_id: u64,
+        ssz: TCacheRead,
+        validation: BroadcastValidation,
+        block_root: B256,
+        /// The body the API hashed to check the block's signature, so Beacon
         /// State need not hash it again.
         hashed_body: Option<HashedBody>,
     },
@@ -141,6 +149,7 @@ pub enum BeaconApiRequest {
     LockBlindedBlock {
         request_id: u64,
         ssz: TCacheRead,
+        block_root: B256,
     },
     ExecutionPayloadEnvelope {
         request_id: u64,

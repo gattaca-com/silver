@@ -15,7 +15,7 @@ const LOCK_RING_SIZE: usize = 2;
 /// Every snapshot, sent or journaled, fits one cluster message.
 pub(super) const MAX_SNAPSHOT_BYTES: usize = MAX_CLUSTER_MESSAGE_BYTES - 1024;
 const SNAPSHOT_MAGIC: &[u8; 8] = b"SLVLOCK\x04";
-const SNAPSHOT_BLOCK_LEN: usize = 8 + 8 + size_of::<SignaturePrefix>();
+const SNAPSHOT_BLOCK_LEN: usize = 8 + 8 + 32;
 const SNAPSHOT_FIXED_LEN: usize = 8 + 8 + 8 + LOCK_RING_SIZE * SNAPSHOT_BUCKET_LEN + 4 + 4;
 const SNAPSHOT_BUCKET_LEN: usize = 1 + 8 + 4;
 const SNAPSHOT_VOTE_LEN: usize = 8 + size_of::<SignaturePrefix>() + 8;
@@ -58,7 +58,7 @@ pub(crate) struct SlashingLockStore {
     /// refused, so a new vote surrounds an evicted vote exactly when its
     /// source is lower.
     evicted_sources: FxHashMap<u64, u64>,
-    blocks: FxHashMap<BlockKey, SignaturePrefix>,
+    blocks: FxHashMap<BlockKey, [u8; 32]>,
 }
 
 #[derive(Debug, Default)]
@@ -151,12 +151,10 @@ impl SlashingLockStore {
         }
         match self.blocks.entry(cmd.key) {
             Entry::Vacant(entry) => {
-                entry.insert(cmd.signature);
+                entry.insert(cmd.root);
                 LockResult::Accepted
             }
-            Entry::Occupied(entry) if entry.get() == &cmd.signature => {
-                LockResult::AlreadyAcceptedSame
-            }
+            Entry::Occupied(entry) if entry.get() == &cmd.root => LockResult::AlreadyAcceptedSame,
             Entry::Occupied(_) => LockResult::Conflicting,
         }
     }
@@ -201,10 +199,10 @@ impl SlashingLockStore {
             bytes.extend_from_slice(&source.to_le_bytes());
         }
         bytes.extend_from_slice(&(self.blocks.len() as u32).to_le_bytes());
-        for (key, signature) in &self.blocks {
+        for (key, root) in &self.blocks {
             bytes.extend_from_slice(&key.proposer_index.to_le_bytes());
             bytes.extend_from_slice(&key.slot.to_le_bytes());
-            bytes.extend_from_slice(&signature.0);
+            bytes.extend_from_slice(root);
         }
         Ok(())
     }
@@ -275,7 +273,7 @@ impl SlashingLockStore {
                 return Err(invalid_snapshot("snapshot block is below the minimum slot"));
             }
             let key = BlockKey { proposer_index, slot };
-            if self.blocks.insert(key, SignaturePrefix(cursor.take()?)).is_some() {
+            if self.blocks.insert(key, cursor.take()?).is_some() {
                 return Err(invalid_snapshot("duplicate block in snapshot"));
             }
         }
@@ -663,9 +661,8 @@ mod tests {
         assert_eq!(store.apply(&command(40, 3)), LockResult::Conflicting);
     }
 
-    fn block(slot: u64, proposer_index: u64, signature: u8) -> BlockLockCommand {
-        let signature = SignaturePrefix([signature; 32]);
-        BlockLockCommand { key: BlockKey { proposer_index, slot }, signature }
+    fn block(slot: u64, proposer_index: u64, root: u8) -> BlockLockCommand {
+        BlockLockCommand { key: BlockKey { proposer_index, slot }, root: [root; 32] }
     }
 
     #[test]

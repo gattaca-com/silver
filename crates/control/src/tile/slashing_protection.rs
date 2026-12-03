@@ -19,7 +19,7 @@ use super::local_gossip::{LocalGossipHandler, LocalMessage, produce_response};
 use crate::cluster::{
     AdmissionError, AttestationDecision, AttestationLockCommand, BlockDecision, BlockKey,
     BlockLockCommand, ClusterCounters, ClusterError, ClusterEvent, DutyTimers, LockResult, LoopGap,
-    Member, ProposalId, ProposeError, SignaturePrefix, SlashingAdmission, SlashingLockStore,
+    Member, ProposalId, ProposeError, SlashingAdmission, SlashingLockStore,
     SlashingProtectionCluster, SlashingProtectionConfig, decode_message, encode_message,
 };
 
@@ -522,6 +522,7 @@ impl SlashingProtectionHandler {
         request_id: u64,
         contents: TRead,
         block: SubmittedBlock,
+        block_root: [u8; 32],
         now: Instant,
         local_gossip: &mut LocalGossipHandler,
         gossip_handler: &mut GossipHandler,
@@ -540,8 +541,7 @@ impl SlashingProtectionHandler {
             proposer_index: SignedBeaconBlockView::proposer_index(signed_block),
             slot: SignedBeaconBlockView::slot(signed_block),
         };
-        let signature = SignaturePrefix::new(SignedBeaconBlockView::signature(signed_block));
-        let command = BlockLockCommand { key, signature };
+        let command = BlockLockCommand { key, root: block_root };
         let wall_slot = self.current_wall_slot();
         if let Err(error) = self.admission.validate(key.slot, wall_slot) {
             error.count();
@@ -883,6 +883,7 @@ mod tests {
             request_id,
             contents,
             block,
+            merkle::sha256(bytes),
             now,
             local_gossip,
             gossip,

@@ -217,20 +217,23 @@ impl Pending {
                 for &AcceptedEntry { body_index, topic, ssz } in &submission.accepted {
                     let request_id = first_id + body_index as u64;
                     let validation = submission.validation;
-                    emit(match submission.envelope {
-                        Some(publication) => BeaconApiRequest::PublishPayloadEnvelope {
+                    emit(match (submission.envelope, submission.block) {
+                        (Some(publication), _) => BeaconApiRequest::PublishPayloadEnvelope {
                             request_id,
                             ssz,
                             blob_data_included: publication.blob_data_included,
                             validation,
                         },
-                        None => BeaconApiRequest::LocalGossip {
+                        (None, Some(block)) => BeaconApiRequest::PublishBlock {
                             request_id,
-                            topic,
                             ssz,
                             validation,
-                            hashed_body: submission.hashed_body,
+                            block_root: block.root,
+                            hashed_body: block.hashed_body,
                         },
+                        (None, None) => {
+                            BeaconApiRequest::LocalGossip { request_id, topic, ssz, validation }
+                        }
                     });
                 }
                 let body_len = submission.body_len();
@@ -250,8 +253,8 @@ impl Pending {
             Outcome::AwaitingBuilderPreferences { .. } => {
                 (Self::BuilderPreferences { request_id: first_id }, 1)
             }
-            Outcome::AwaitingBlindedBlockLock { ssz } => {
-                emit(BeaconApiRequest::LockBlindedBlock { request_id: first_id, ssz });
+            Outcome::AwaitingBlindedBlockLock { ssz, block_root } => {
+                emit(BeaconApiRequest::LockBlindedBlock { request_id: first_id, ssz, block_root });
                 (Self::BlindedBlockLock { request_id: first_id, ssz }, 1)
             }
             Outcome::Response(_) | Outcome::Stream(_) | Outcome::Download(_) => {
@@ -3569,6 +3572,7 @@ mod tests {
             BeaconApiRequest::StoredEnvelope { request_id, .. } |
             BeaconApiRequest::PublishPayloadEnvelope { request_id, .. } |
             BeaconApiRequest::LocalGossip { request_id, .. } |
+            BeaconApiRequest::PublishBlock { request_id, .. } |
             BeaconApiRequest::AggregateAttestation { request_id, .. } |
             BeaconApiRequest::SyncCommitteeContribution { request_id, .. } |
             BeaconApiRequest::ProduceBlock { request_id, .. } |
@@ -3735,7 +3739,7 @@ mod tests {
         )
         .unwrap();
         client.write_all(&block).unwrap();
-        let BeaconApiRequest::LockBlindedBlock { request_id, ssz } = deferred_request(server)
+        let BeaconApiRequest::LockBlindedBlock { request_id, ssz, .. } = deferred_request(server)
         else {
             panic!("the block is locked first")
         };
@@ -3794,12 +3798,17 @@ mod tests {
             )
             .unwrap();
             client.write_all(&block).unwrap();
-            let BeaconApiRequest::LocalGossip { request_id, hashed_body, .. } =
-                deferred_request(&mut server)
+            let BeaconApiRequest::PublishBlock {
+                request_id,
+                hashed_body,
+                block_root: locked_root,
+                ..
+            } = deferred_request(&mut server)
             else {
                 panic!("the block is published locally")
             };
             assert!(hashed_body.is_some(), "Beacon State need not hash the body again");
+            assert_eq!(locked_root, root, "Control locks the proposal on its root");
             let deliver = |server: &mut Server| match import {
                 Some(Ok(event)) => server.api.handle_beacon_state_event(event),
                 Some(Err(resp)) => server.api.handle_engine_resp(resp),

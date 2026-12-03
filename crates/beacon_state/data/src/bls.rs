@@ -111,17 +111,19 @@ pub fn verify_block_signature(
     }
 
     let sig = SignedBeaconBlockView::signature(block_ssz);
-    let header = BeaconBlockHeader {
+    let signing_root = compute_signing_root(&block_root(block_ssz, body_root), domain);
+
+    verify_one(proposer_pubkey, sig, &signing_root)
+}
+
+pub fn block_root(block_ssz: &[u8], body_root: &B256) -> B256 {
+    hash_tree_root_block_header(&BeaconBlockHeader {
         slot: SignedBeaconBlockView::slot(block_ssz),
         proposer_index: SignedBeaconBlockView::proposer_index(block_ssz),
         parent_root: *SignedBeaconBlockView::parent_root(block_ssz),
         state_root: *SignedBeaconBlockView::state_root(block_ssz),
         body_root: *body_root,
-    };
-    let object_root = hash_tree_root_block_header(&header);
-    let signing_root = compute_signing_root(&object_root, domain);
-
-    verify_one(proposer_pubkey, sig, &signing_root)
+    })
 }
 
 /// Verify a deposit proof-of-possession. Pubkey comes from the deposit
