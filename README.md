@@ -169,6 +169,7 @@ tile_cores = [1, 2, 3, 4, 5, 6]  # default; each core listed once, within the pr
 
 Tiles on one thread take turns, so one long turn delays the rest.
 On one core, a request can wait out an epoch transition, about 250 ms on mainnet.
+[Tile layout](docs/tile-layout.md) gives the reason for each split.
 
 Threads that are not tiles (logging, DNS lookups, disk I/O workers) share one core: a seventh core listed in `tile_cores`,
 else the first core of the process's CPU set that `tile_cores` leaves out, else the core that runs Storage.

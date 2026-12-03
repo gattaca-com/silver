@@ -25,8 +25,13 @@ reason about and faster to run.
   balances, participation, …), each a finalized base plus per-fork state: a ring of
   deltas, or page-table snapshots for tree groups.
 - Terms (use these, not their synonyms):
-  - **Tile**: a component on its own pinned thread, implementing `loop_body`
-    against `SpineAdapter<SilverSpine>`. Not "service", "actor" or "worker".
+  - **Tile**: a component implementing `loop_body` against
+    `SpineAdapter<SilverSpine>`, run on a pinned thread of its own or in a stack.
+    Not "service", "actor" or "worker".
+  - **Stack**: tiles sharing one pinned thread, run in turn each round. Which
+    tiles share depends on the core count; see `docs/tile-layout.md`. A tile
+    must never block in `loop_body` and must report every fd and timer in
+    `wait_sources`.
   - **Spine**: `SilverSpine`, the process-wide typed message fabric. Not "bus".
   - **Spine queue**: a fixed-size lock-free ring of `Copy` messages, broadcast to
     every consumer. Not "channel".
@@ -36,7 +41,8 @@ reason about and faster to run.
     `beacon_api`, `engine_api` and `pbs` in the application-boundary tile.
 - Read `docs/beacon-state-architecture.md` and `docs/delta-rebase-invariant.md` before
   touching state storage. Other refs: `docs/perf-regression-test.md`,
-  `docs/telemetry-counters.md` (investigating node errors).
+  `docs/telemetry-counters.md` (investigating node errors), `docs/tile-layout.md`
+  (threads, cores and waking).
 
 ## Build / test / lint
 
