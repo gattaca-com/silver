@@ -381,14 +381,13 @@ impl Tile<SilverSpine> for StorageTile {
         adapter.subscribe_broadcast::<SyncUpdate>();
     }
 
-    fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {
+    fn try_init(&mut self, _adapter: &mut SpineAdapter<SilverSpine>) -> bool {
         self.open_tcaches().expect("tcache wiring");
         if !self.io_worker_cores.is_empty() &&
             let Err(error) = flux_disk::pin_io_workers(self.io_worker_cores)
         {
             silver_log::warn!(?error, cores = ?self.io_worker_cores, "io workers not pinned");
         }
-        let _ = adapter;
         true
     }
 

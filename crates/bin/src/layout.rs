@@ -158,16 +158,34 @@ fn take<T>(tile: &mut Option<T>) -> T {
     tile.take().expect("a layout places a tile twice")
 }
 
-pub fn background_core(tile_cores: &[usize]) -> usize {
-    if let Some(&core) = tile_cores.get(6) {
-        return core;
+pub struct CpuSet(Vec<usize>);
+
+impl CpuSet {
+    pub fn of_process() -> Result<Self, String> {
+        let cores =
+            flux::core_affinity::get_core_ids().ok_or("cannot read the process's CPU set")?;
+        Ok(Self(cores.into_iter().map(|core| core.id).collect()))
     }
-    flux::core_affinity::get_core_ids()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|core| core.id)
-        .find(|core| !tile_cores.contains(core))
-        .unwrap_or_else(|| storage_core(tile_cores))
+
+    pub fn check(&self, tile_cores: &[usize]) -> Result<(), String> {
+        match tile_cores.iter().find(|core| !self.0.contains(core)) {
+            Some(core) => {
+                Err(format!("tile_cores lists core {core}, outside the CPU set {:?}", self.0))
+            }
+            None => Ok(()),
+        }
+    }
+
+    pub fn background_core(&self, tile_cores: &[usize]) -> usize {
+        if let Some(&core) = tile_cores.get(6) {
+            return core;
+        }
+        self.0
+            .iter()
+            .copied()
+            .find(|core| !tile_cores.contains(core))
+            .unwrap_or_else(|| storage_core(tile_cores))
+    }
 }
 
 fn storage_core(cores: &[usize]) -> usize {

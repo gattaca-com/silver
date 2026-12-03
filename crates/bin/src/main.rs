@@ -35,7 +35,12 @@ use silver_network::{ClusterNodes, Context, InboundLimits, NetworkTile, P2p};
 use silver_peer::PeerManager;
 use silver_storage::tile::StorageTile;
 
-use crate::{args::Args, checkpoint::BootCheckpoint, cluster::ClusterStartup, layout::Tiles};
+use crate::{
+    args::Args,
+    checkpoint::BootCheckpoint,
+    cluster::ClusterStartup,
+    layout::{CpuSet, Tiles},
+};
 
 mod args;
 mod checkpoint;
@@ -92,7 +97,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let config = args.config()?;
-    let background_core = layout::background_core(config.tile_cores());
+    let cpu_set = CpuSet::of_process()?;
+    cpu_set.check(config.tile_cores())?;
+    let background_core = cpu_set.background_core(config.tile_cores());
     silver_log::set_background_core(background_core);
 
     let build_info_log = format!("silver build info: {BUILD_INFO}");

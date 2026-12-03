@@ -24,7 +24,7 @@ pub fn consume_sample<T: Copy>(reader: &mut Consumer<T>, record: impl FnOnce(&T)
             true
         }
         Err(ReadError::SpedPast) => {
-            reader.recover_after_error();
+            reader.reset();
             true
         }
         Err(ReadError::Empty) => false,
