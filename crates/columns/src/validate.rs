@@ -350,8 +350,7 @@ impl ColumnValidator {
             // snapshot's lookahead vouches for a sidecar only on its own
             // branch, at most one epoch past the parent. An unseen parent keeps
             // the mismatch: the snapshot's lookahead is its only stand-in.
-            if state.proposer == ProposerCheck::Mismatch &&
-                parent != ParentCheck::Unseen &&
+            if parent != ParentCheck::Unseen &&
                 !snapshot_parent_slot().is_some_and(|parent_slot| {
                     slot / SLOTS_PER_EPOCH <= parent_slot / SLOTS_PER_EPOCH + 1
                 })
