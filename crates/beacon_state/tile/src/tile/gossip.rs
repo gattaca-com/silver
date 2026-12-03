@@ -1836,14 +1836,13 @@ impl BeaconStateTile {
             return Feedback::reject("proposer slashing size");
         }
         let buf: &[u8; PROPOSER_SLASHING_SIZE] = data[..PROPOSER_SLASHING_SIZE].try_into().unwrap();
-        if let Err(e) = validate::validate_proposer_slashing(buf) {
-            silver_log::debug!(error = %e, "proposer_slashing gossip rejected");
-            return Feedback::reject("proposer slashing invalid");
-        }
-
         let proposer_index = ProposerSlashingView::h1_proposer_index(buf) as usize;
         if self.seen_proposer_slashings.contains(proposer_index) {
             return Feedback::AlreadySeen;
+        }
+        if let Err(e) = validate::validate_proposer_slashing(buf) {
+            silver_log::debug!(error = %e, "proposer_slashing gossip rejected");
+            return Feedback::reject("proposer slashing invalid");
         }
         let canon_id = self.canonical_state_id();
         let view = self.state.read_view(canon_id);
