@@ -4830,6 +4830,44 @@ fn agg_failed_validation_does_not_mark_aggregator() {
     assert_eq!(tile.handle_aggregate_and_proof(&buf, false), Feedback::Accept);
 }
 
+#[test]
+fn agg_bits_length_mismatch_rejected() {
+    let mut tile = make_tile_at_wall_slot(31);
+    seed_tile_with_keys(&mut tile, 128, 0);
+    let imm = seed_immutable(&tile);
+    let root = tile.head_block_root();
+    let (slot, ci, pos, committee_len) = find_committee_for_vi0(&tile);
+    let epoch = slot / SLOTS_PER_EPOCH;
+    let sign = |vi: u32, pos, bitlist_len| {
+        let key = vi as usize % 3;
+        test_signing::sign_aggregate_and_proof(
+            key,
+            vi as u64,
+            slot,
+            epoch,
+            root,
+            root,
+            ci,
+            pos,
+            bitlist_len,
+            &imm,
+        )
+    };
+
+    let short_len = committee_len - 2;
+    let sentinel_member = committee_of(&tile, slot, ci)[short_len];
+    let short = sign(sentinel_member, short_len, short_len);
+    let long = sign(0, pos, committee_len + 1);
+    for wrong in [short, long] {
+        assert!(matches!(tile.handle_aggregate_and_proof(&wrong, false), Feedback::Reject {
+            block_root: None,
+            ..
+        }));
+    }
+    let exact = sign(0, pos, committee_len);
+    assert_eq!(tile.handle_aggregate_and_proof(&exact, false), Feedback::Accept);
+}
+
 /// First committee (skipping the wall slot) holding two members whose
 /// registry keys differ (vi % 3), so the aggregate is genuinely multi-key.
 fn find_committee_with_two_signers(tile: &BeaconStateTile) -> (Slot, usize, u32, u32) {
