@@ -119,9 +119,8 @@ impl BeaconStateTile {
         producers: &mut Producers,
     ) {
         for child in self.held.payload_orphans.take(&verified_root) {
-            let do_relay = !child.msg.relayed_once_parsed();
             // Pre-verified: the parking check read the same parent state.
-            self.replay_pending_block(child, do_relay, true, producers);
+            self.replay_pending_block(child, true, true, producers);
         }
     }
 
