@@ -1743,7 +1743,7 @@ impl BeaconStateTile {
         if self.fork_choice.node(idx).slot <= att_slot {
             Ok(Some(idx))
         } else {
-            Err(Feedback::reject("attestation block newer than slot"))
+            Err(Feedback::Ignore)
         }
     }
 
