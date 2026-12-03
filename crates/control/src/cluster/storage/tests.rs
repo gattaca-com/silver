@@ -9,7 +9,7 @@ use silver_common::SLOTS_PER_EPOCH;
 
 use super::*;
 use crate::cluster::{
-    AttestationKey, AttestationLockCommand, LockResult, SignaturePrefix, SlashingLockStore,
+    AttestationKey, AttestationLockCommand, LockResult, SlashingLockStore,
     command::ReplicatedCommand,
 };
 
@@ -269,7 +269,7 @@ fn committed_epoch_locks_can_be_rebuilt_without_applying_the_uncommitted_suffix(
         key: AttestationKey { attester_index: 7, slot: 100 },
         source: 0,
         target: 100 / SLOTS_PER_EPOCH,
-        signature: SignaturePrefix([0; 32]),
+        data_hash: [0; 32],
     };
     let mut later = command;
     later.key.attester_index = 8;
@@ -305,7 +305,7 @@ fn committed_epoch_locks_can_be_rebuilt_without_applying_the_uncommitted_suffix(
     }
     let mut conflict = command;
     conflict.key.slot = 105;
-    conflict.signature = SignaturePrefix([1; 32]);
+    conflict.data_hash = [1; 32];
     assert_eq!(locks.apply(&command), LockResult::AlreadyAcceptedSame);
     assert_eq!(locks.apply(&conflict), LockResult::Conflicting);
     assert_eq!(locks.apply(&later), LockResult::Accepted);

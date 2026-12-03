@@ -1315,8 +1315,8 @@ mod tests {
 
     use super::*;
     use crate::cluster::{
-        AttestationKey, BlockKey, BlockLockCommand, LockResult, SignaturePrefix, SlashingLockStore,
-        StorageIdentity, test_address,
+        AttestationKey, BlockKey, BlockLockCommand, LockResult, SlashingLockStore, StorageIdentity,
+        test_address,
     };
 
     fn command(slot: u64, root: u8) -> AttestationLockCommand {
@@ -1324,7 +1324,7 @@ mod tests {
             key: AttestationKey { attester_index: 9, slot },
             source: 0,
             target: slot / SLOTS_PER_EPOCH,
-            signature: SignaturePrefix([root; 32]),
+            data_hash: [root; 32],
         }
     }
 

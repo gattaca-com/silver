@@ -5,7 +5,7 @@ use fxhash::FxHashMap;
 use silver_common::{MAX_CLUSTER_MESSAGE_BYTES, SLOTS_PER_EPOCH};
 
 use super::{
-    command::{AttestationLockCommand, BlockKey, BlockLockCommand, SignaturePrefix},
+    command::{AttestationLockCommand, BlockKey, BlockLockCommand},
     metrics::ClusterCounters,
 };
 
@@ -14,11 +14,11 @@ use super::{
 const LOCK_RING_SIZE: usize = 2;
 /// Every snapshot, sent or journaled, fits one cluster message.
 pub(super) const MAX_SNAPSHOT_BYTES: usize = MAX_CLUSTER_MESSAGE_BYTES - 1024;
-const SNAPSHOT_MAGIC: &[u8; 8] = b"SLVLOCK\x04";
+const SNAPSHOT_MAGIC: &[u8; 8] = b"SLVLOCK\x05";
 const SNAPSHOT_BLOCK_LEN: usize = 8 + 8 + 32;
 const SNAPSHOT_FIXED_LEN: usize = 8 + 8 + 8 + LOCK_RING_SIZE * SNAPSHOT_BUCKET_LEN + 4 + 4;
 const SNAPSHOT_BUCKET_LEN: usize = 1 + 8 + 4;
-const SNAPSHOT_VOTE_LEN: usize = 8 + size_of::<SignaturePrefix>() + 8;
+const SNAPSHOT_VOTE_LEN: usize = 8 + 32 + 8;
 const SNAPSHOT_EVICTED_LEN: usize = 8 + 8;
 // `encode_snapshot` checks the size before any count cast, so every count is
 // below this.
@@ -71,7 +71,7 @@ struct EpochLocks {
 
 #[derive(Debug, Clone, Copy)]
 struct Vote {
-    signature: SignaturePrefix,
+    data_hash: [u8; 32],
     source: u64,
 }
 
@@ -100,7 +100,7 @@ impl SlashingLockStore {
 
         let validator = cmd.key.attester_index;
         match self.locks[bucket].attestations.get(&validator) {
-            Some(vote) if vote.signature == cmd.signature => {
+            Some(vote) if vote.data_hash == cmd.data_hash => {
                 return LockResult::AlreadyAcceptedSame;
             }
             Some(_) => return LockResult::Conflicting,
@@ -111,7 +111,7 @@ impl SlashingLockStore {
         }
         self.locks[bucket]
             .attestations
-            .insert(validator, Vote { signature: cmd.signature, source });
+            .insert(validator, Vote { data_hash: cmd.data_hash, source });
         LockResult::Accepted
     }
 
@@ -189,7 +189,7 @@ impl SlashingLockStore {
             bytes.extend_from_slice(&(bucket.attestations.len() as u32).to_le_bytes());
             for (validator, vote) in &bucket.attestations {
                 bytes.extend_from_slice(&validator.to_le_bytes());
-                bytes.extend_from_slice(&vote.signature.0);
+                bytes.extend_from_slice(&vote.data_hash);
                 bytes.extend_from_slice(&vote.source.to_le_bytes());
             }
         }
@@ -237,10 +237,8 @@ impl SlashingLockStore {
             bucket.attestations.reserve(count);
             for _ in 0..count {
                 let validator = u64::from_le_bytes(cursor.take()?);
-                let vote = Vote {
-                    signature: SignaturePrefix(cursor.take()?),
-                    source: u64::from_le_bytes(cursor.take()?),
-                };
+                let vote =
+                    Vote { data_hash: cursor.take()?, source: u64::from_le_bytes(cursor.take()?) };
                 if bucket.attestations.insert(validator, vote).is_some() {
                     return Err(invalid_snapshot("duplicate validator in snapshot epoch"));
                 }
@@ -307,7 +305,7 @@ impl SlashingLockStore {
         let bucket = &mut store.locks[1];
         bucket.epoch = Some(1);
         let votes = (MAX_SNAPSHOT_BYTES / SNAPSHOT_VOTE_LEN) as u64 + 1;
-        let vote = Vote { signature: SignaturePrefix([0; 32]), source: 0 };
+        let vote = Vote { data_hash: [0; 32], source: 0 };
         bucket.attestations.extend((0..votes).map(|validator| (validator, vote)));
         store
     }
@@ -383,7 +381,7 @@ mod tests {
             key: AttestationKey { attester_index: validator, slot },
             source: 0,
             target: slot / SLOTS_PER_EPOCH,
-            signature: SignaturePrefix([root; 32]),
+            data_hash: [root; 32],
         }
     }
 

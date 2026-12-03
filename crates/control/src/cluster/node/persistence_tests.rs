@@ -2,7 +2,7 @@ use raft::eraftpb::MessageType;
 use silver_common::SLOTS_PER_EPOCH;
 
 use super::*;
-use crate::cluster::{AttestationKey, SignaturePrefix, test_address};
+use crate::cluster::{AttestationKey, test_address};
 
 fn config(node_id: u64, voters: Vec<u64>) -> SlashingProtectionConfig {
     SlashingProtectionConfig::new(
@@ -19,7 +19,7 @@ fn command(slot: u64, root: u8) -> AttestationLockCommand {
         key: AttestationKey { attester_index: 7, slot },
         source: 0,
         target: slot / SLOTS_PER_EPOCH,
-        signature: SignaturePrefix([root; 32]),
+        data_hash: [root; 32],
     }
 }
 

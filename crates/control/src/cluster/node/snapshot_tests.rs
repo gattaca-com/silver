@@ -7,7 +7,7 @@ use silver_common::SLOTS_PER_EPOCH;
 
 use super::*;
 use crate::cluster::{
-    AttestationKey, SignaturePrefix, SlashingLockStore, membership::ClusterMembership,
+    AttestationKey, SlashingLockStore, membership::ClusterMembership,
     raft_storage::validate_snapshot, test_address,
 };
 
@@ -29,7 +29,7 @@ fn command(validator: u64, root: u8) -> AttestationLockCommand {
         key: AttestationKey { attester_index: validator, slot },
         source: 0,
         target: slot / SLOTS_PER_EPOCH,
-        signature: SignaturePrefix([root; 32]),
+        data_hash: [root; 32],
     }
 }
 

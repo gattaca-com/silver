@@ -9,7 +9,7 @@ use silver_common::{
 
 use super::*;
 use crate::cluster::{
-    AttestationKey, SignaturePrefix,
+    AttestationKey,
     membership::{Member, member_ids},
     membership_operation::membership_change,
     test_address,
@@ -49,7 +49,7 @@ fn command(attester_index: u64) -> AttestationLockCommand {
         key: AttestationKey { attester_index, slot: WALL_SLOT },
         source: 0,
         target: WALL_SLOT / SLOTS_PER_EPOCH,
-        signature: SignaturePrefix([0; 32]),
+        data_hash: [0; 32],
     }
 }
 

@@ -1297,11 +1297,7 @@ mod tests {
             self.submit_ssz(request_id, ssz, now);
         }
 
-        /// Signing is deterministic, so a hash of the signed data stands in for
-        /// the signature.
-        fn submit_ssz(&mut self, request_id: u64, mut ssz: [u8; SINGLE_ATT_SIZE], now: Instant) {
-            let signature = merkle::sha256(&ssz[16..144]);
-            ssz[144..176].copy_from_slice(&signature);
+        fn submit_ssz(&mut self, request_id: u64, ssz: [u8; SINGLE_ATT_SIZE], now: Instant) {
             let Harness { local_gossip, gossip, adapter, .. } = &mut self.harness;
             self.handler.on_local_attestation(
                 PendingAttestation::new(request_id, 0, ssz, now),
