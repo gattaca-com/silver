@@ -1,0 +1,40 @@
+view: L1-MOCK
+kind: focus
+caption: "L1 · `MockedPqTile` · in system"
+aria: "MockedPqTile: how recorded votes become the messages the beacon-state tile expects"
+
+lines:
+  pairs:
+    - problem: "The beacon-state tile accepts a vote only as the controller delivers it: bytes in a shared buffer, and a message carrying the receive time."
+      decision: "`MockedPqTile` releases each recorded vote or block at its recorded time and writes votes the way the controller does."
+    - problem: "It accepts duties and aggregate reads only as API requests, at the times a validator client sends them."
+      decision: "`MockedPqTile` asks for duties and aggregates the way a validator client does."
+  expected: >-
+    the beacon-state tile runs the same code as on a live node, so the delays it reports are the ones a node would see.
+  goals: [1, 3]
+
+picture:
+  tile: MockedPqTile
+  areas:
+    - {name: GossipCapture, col: 1, row: 1}
+    - {name: Delivery, col: 2, row: 1}
+    - {name: record cursor, col: 1, row: 2}
+    - {name: gossip writer, col: 2, row: 2}
+    - {name: API stand-in, col: 2, row: 3}
+  in:
+    # An input that is no queue is `external`: a dashed box on the left edge.
+    - {external: fixture files, to: GossipCapture}
+    - {queues: [beacon_api_responses], to: API stand-in}
+  flow:
+    - {from: GossipCapture, to: record cursor}
+    - {from: Delivery, to: record cursor}
+    - {from: record cursor, to: gossip writer}
+  out:
+    - {queue: new_gossip, from: [gossip writer], far: "→ BeaconStateTile"}
+    # A write into a tcache leaves as a thick line with a flat chip.
+    - {tcache: ControlProcessing, from: [gossip writer], carries: their bytes}
+    - {queue: beacon_api_requests, from: [API stand-in], carries: "duties, reads", far: "→ BeaconStateTile"}
+  legend:
+    area: part of the tile
+    external: file
+

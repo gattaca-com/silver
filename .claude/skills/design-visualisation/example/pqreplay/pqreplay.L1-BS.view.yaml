@@ -1,0 +1,48 @@
+view: L1-BS
+kind: focus
+caption: "L1 · `BeaconStateTile` · in system"
+aria: "BeaconStateTile: a vote waits for its batch verify, and a committee's aggregate waits for its merge start, its proof and its read"
+
+lines:
+  pairs:
+    - problem: "The planner inside `PqAggregator` sends the first merge job at the first stored vote."
+      decision: "A `MergeStart` setting decides when a committee's first merge job goes out, with `AtFirstVote` as today's behaviour."
+    - problem: "It refuses a first job as large as a whole committee, so one late proof cannot be tried."
+      decision: "The new value starts it as late as the read allows, with room for top-up merges, and lifts the size limit."
+    - problem: "How long a vote waits in the batch has never been measured."
+      decision: "`ReplayReport` subtracts the vote's write time from the time of its `pq_events: Vote`."
+  expected: >-
+    each strategy runs on the same replayed votes. The report shows each vote's batch wait and the share of votes in the 7.2 s read.
+  goals: [1, 2]
+
+picture:
+  tile: BeaconStateTile
+  areas:
+    - name: vote batch
+      note: "rejected → counted"
+      waits:
+        - batch verified
+        - {name: block imported, skip: "head known"}
+    - name: PqAggregator
+      note: "a read takes the current proof"
+      waits:
+        # A wait takes its own status when it differs from its area's.
+        - {name: MergeStart, skip: "`AtFirstVote`", status: proposed}
+        - Proven
+        - read
+  in:
+    - {queues: [new_gossip], to: {vote batch: votes}}
+    - {queue: leanvm_resps, releases: Proven}
+    - {queue: beacon_api_requests, releases: read}
+  flow:
+    - {from: vote batch, releases: MergeStart, label: stored votes}
+  out:
+    # The tile already sends these events; only their reader is new, so the stub is not orange here.
+    - {queue: pq_events, from: [vote batch, PqAggregator], far: "→ ReplayReport", status: existing}
+    - {queue: leanvm_reqs, after: MergeStart, far: "→ LeanVmTile"}
+    - {queue: beacon_api_responses, end: PqAggregator, far: "→ MockedPqTile"}
+  legend:
+    holder: part of the tile
+    wait: waits for this event; skipped if recorded
+    skip: wait skipped
+

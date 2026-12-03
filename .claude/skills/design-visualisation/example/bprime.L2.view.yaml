@@ -1,0 +1,63 @@
+view: L2
+kind: type
+caption: "L2 · `Waiting<Blocker, Meta>` · in silver_common"
+aria: "Waiting type: items park behind a blocker, unblock yields Ready or Lost, proposed"
+
+lines:
+  pairs:
+    - problem: "Three holders keep buffer references, release and clean them up, each with its own code."
+      decision: "One type parks each item behind one blocker, such as its parent's import, and each owner keeps its rules for duplicates and expiry."
+    - problem: "Only one holder notices when the buffer overwrote what it kept."
+      decision: "Unblocking returns overwritten items as a separate case the caller must handle."
+    - problem: "Each item's data copies fields that its bytes, its blocker or a record already hold."
+      decision: "An item keeps only how it arrived and what a re-fetch needs, and reads the rest from its bytes."
+  expected: >-
+    unblocking is one map lookup with no allocation, and an overwritten item comes back as `Lost` instead of being dropped.
+  goals: [3]
+
+picture:
+  type: "Waiting<Blocker, Meta>"
+  item: "Pending<Meta>"
+  in: park
+  # The stored layout: one row per key. An item enters the last row, and a release hands that row back.
+  rows:
+    - {key: blocker y, items: 1}
+    - {key: blocker x, items: 2}
+  out:
+    method: "unblock"
+    cases:
+      - name: Ready
+        then:
+          - {label: park on next blocker, back: true}
+          - {label: owner continues}
+      - name: Lost
+        then:
+          - {label: re-fetch, queue: sync_needs, far: "`Missing` → Control"}
+  owners:
+    - {name: PendingBlocks, text: "Waiting<BlockBlocker, BlockMeta>"}
+    - {name: PendingEnvelopes, text: "Waiting<EnvelopeBlocker, EnvelopeMeta>"}
+    - {name: PendingColumns, text: "Waiting<BlockRoot, ColumnMeta>"}
+  legend:
+    pair: a blocker and its parked items
+    move: an item moves
+    inst: holds one instance
+
+code: |
+  pub struct Waiting<Blocker, Meta> {
+      blocked_on: FxHashMap<Blocker, Vec<Pending<Meta>>>,
+      max_keys: usize,
+  }
+
+  pub struct Pending<Meta> { pub read: TRead, pub meta: Meta }
+
+  #[must_use]
+  pub enum Unblocked<Meta> { Ready(Pending<Meta>), Lost(Meta) }
+
+  impl<Blocker: Copy + Eq + Hash, Meta> Waiting<Blocker, Meta> {
+      pub fn new(max_keys: usize) -> Self;
+      pub fn park(&mut self, blocker: Blocker, pending: Pending<Meta>) -> bool;
+      pub fn unblock(&mut self, blocker: &Blocker) -> impl Iterator<Item = Unblocked<Meta>> + use<Blocker, Meta>;
+      pub fn retain(&mut self, keep: impl FnMut(&Blocker, &Pending<Meta>) -> bool);
+      pub fn waiting_on(&self, blocker: &Blocker) -> &[Pending<Meta>];
+      pub fn iter(&self) -> impl Iterator<Item = (&Blocker, &[Pending<Meta>])>;
+  }
