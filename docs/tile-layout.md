@@ -10,7 +10,8 @@ With fewer, several tiles share a thread as a **stack** (flux `TileStack`).
 
 - A stack's loop runs each member's `loop_body` once per round, in a fixed order.
 - Members run producer before consumer, so a message from one member to a later one lands in the same round.
-- Each member keeps its own spine adapter, `tilemetrics-<tile>` and log span. The stack adds `tilemetrics-<stack>` for the whole round.
+- Each member keeps its own spine adapter and `tilemetrics-<tile>`. The stack adds `tilemetrics-<stack>` for the whole round.
+- Logs from a member's `loop_body` carry the stack's name, not the tile's. Entering a span per member per round costs ~100 ns once two stacks contend.
 - A stack cannot preempt a member. One long turn delays every member of its stack.
 
 ## Layouts

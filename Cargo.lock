@@ -689,10 +689,12 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "byte-stable"
 version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
 
 [[package]]
 name = "byte-stable-derive"
 version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1628,6 +1630,7 @@ dependencies = [
 [[package]]
 name = "flux"
 version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
 dependencies = [
  "bitcode",
  "byte-stable",
@@ -1650,6 +1653,7 @@ dependencies = [
 [[package]]
 name = "flux-clickhouse"
 version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
 dependencies = [
  "cityhash-rs",
  "flux-network",
@@ -1662,6 +1666,7 @@ dependencies = [
 [[package]]
 name = "flux-communication"
 version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
 dependencies = [
  "directories",
  "flux-timing",
@@ -1679,6 +1684,7 @@ dependencies = [
 [[package]]
 name = "flux-disk"
 version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
 dependencies = [
  "flux-timing",
  "flux-utils",
@@ -1690,6 +1696,7 @@ dependencies = [
 [[package]]
 name = "flux-dns"
 version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
 dependencies = [
  "flux-timing",
  "flux-utils",
@@ -1699,6 +1706,7 @@ dependencies = [
 [[package]]
 name = "flux-network"
 version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
 dependencies = [
  "base64 0.22.1",
  "byte-stable",
@@ -1721,6 +1729,7 @@ dependencies = [
 [[package]]
 name = "flux-profiler"
 version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
 dependencies = [
  "bytesize",
  "clap",
@@ -1741,6 +1750,7 @@ dependencies = [
 [[package]]
 name = "flux-profiler-macros"
 version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
 dependencies = [
  "quote",
  "syn 2.0.118",
@@ -1749,6 +1759,7 @@ dependencies = [
 [[package]]
 name = "flux-timing"
 version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
 dependencies = [
  "bitcode",
  "byte-stable",
@@ -1767,6 +1778,7 @@ dependencies = [
 [[package]]
 name = "flux-utils"
 version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
 dependencies = [
  "byte-stable",
  "bytes",
@@ -5597,6 +5609,7 @@ dependencies = [
 [[package]]
 name = "spine-derive"
 version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6120,10 +6133,12 @@ checksum = "5283634e518fe9e82c7b20520bb4bc209009fd16c82077c802f8111ecbb0117a"
 [[package]]
 name = "type-hash"
 version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
 
 [[package]]
 name = "type-hash-derive"
 version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
