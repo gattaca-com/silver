@@ -45,7 +45,7 @@ use super::{
 };
 use crate::{
     counters::BeaconStateCounters,
-    error::{EnvelopeError, VoluntaryExitError},
+    error::{EnvelopeError, RejectReason, VoluntaryExitError},
     fork_choice::{
         ExecutionStatus, PTC_MASK_WORDS, PayloadAxis, compute_shuffling_dependent_slot,
         compute_shuffling_lookahead_start_slot,
@@ -1725,8 +1725,12 @@ impl BeaconStateTile {
             return Err(Feedback::reject("attestation target epoch mismatch"));
         }
         let Some(idx) = self.fork_choice.find_node_idx(data.beacon_block_root()) else {
-            if self.held.rejected_reason(data.beacon_block_root()).is_some() {
-                return Err(Feedback::Ignore);
+            match self.held.rejected_reason(data.beacon_block_root()) {
+                Some(RejectReason::FailedTransition) => {
+                    return Err(Feedback::reject("attested block failed validation"));
+                }
+                Some(RejectReason::InvalidPayload) => return Err(Feedback::Ignore),
+                None => {}
             }
             BeaconStateCounters::AttestationUnknownRoot.inc();
             return Ok(None);

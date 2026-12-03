@@ -4531,6 +4531,38 @@ fn agg_unknown_block_root_requests_the_block() {
     );
 }
 
+/// Spec `beacon_attestation_{subnet_id}` and `beacon_aggregate_and_proof`:
+/// a vote for a block that failed validation is a REJECT, not an unknown root.
+#[test]
+fn vote_for_transition_failed_block_is_rejected() {
+    let mut tile = make_tile_at_wall_slot(31);
+    seed_tile_with_keys(&mut tile, 128, 0);
+    let (slot, ci, _, _) = find_committee_for_vi0(&tile);
+    let subnet = expected_subnet(&tile, slot, ci);
+    let failed = [0xAA; 32];
+    tile.held.reject(failed, slot);
+    let single = test_signing::sign_single_attestation(
+        0,
+        0,
+        ci as u64,
+        slot,
+        failed,
+        slot / SLOTS_PER_EPOCH,
+        tile.head_block_root(),
+        &seed_immutable(&tile),
+    );
+    let aggregate = build_agg_for_vi0_voting(&tile, failed);
+
+    assert!(matches!(tile.handle_attestation(&single, subnet), Feedback::Reject {
+        block_root: None,
+        ..
+    }));
+    assert!(matches!(tile.handle_aggregate_and_proof(&aggregate, false), Feedback::Reject {
+        block_root: None,
+        ..
+    }));
+}
+
 /// The vote is held, not pooled or counted, until its block imports; then it
 /// lands in both.
 #[test]
