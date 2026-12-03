@@ -1315,18 +1315,16 @@ mod tests {
 
     use super::*;
     use crate::cluster::{
-        AttestationKey, BlockKey, BlockLockCommand, LockResult, SlashingLockStore, StorageIdentity,
-        test_address,
+        AttestationKey, BlockKey, BlockLockCommand, LockResult, SignaturePrefix, SlashingLockStore,
+        StorageIdentity, test_address,
     };
 
     fn command(slot: u64, root: u8) -> AttestationLockCommand {
-        let mut ssz = [0; silver_common::ssz_view::SINGLE_ATT_SIZE];
-        ssz[32] = root;
-        ssz[104..112].copy_from_slice(&(slot / SLOTS_PER_EPOCH).to_le_bytes());
         AttestationLockCommand {
             key: AttestationKey { attester_index: 9, slot },
-            subnet: u64::from(root) % silver_common::ATTESTATION_SUBNETS as u64,
-            ssz,
+            source: 0,
+            target: slot / SLOTS_PER_EPOCH,
+            signature: SignaturePrefix([root; 32]),
         }
     }
 
@@ -1692,7 +1690,7 @@ mod tests {
         let mut results = Vec::new();
         for (proposer_index, signature) in [(4, 1), (4, 1), (4, 2), (5, 2)] {
             let key = BlockKey { proposer_index, slot: 10 };
-            let command = BlockLockCommand { key, signature: [signature; 96] };
+            let command = BlockLockCommand { key, signature: SignaturePrefix([signature; 32]) };
             let proposal_id = cluster.propose_block(command, 10, now).unwrap();
             cluster
                 .spin(now, 10, |event| {
@@ -1852,7 +1850,7 @@ mod tests {
             .propose_block(
                 BlockLockCommand {
                     key: BlockKey { proposer_index: 4, slot: 10 },
-                    signature: [1; 96],
+                    signature: SignaturePrefix([1; 32]),
                 },
                 10,
                 now,

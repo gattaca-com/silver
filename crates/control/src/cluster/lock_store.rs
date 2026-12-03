@@ -2,12 +2,10 @@ use std::{collections::hash_map::Entry, io};
 
 use bytes::{BufMut, BytesMut};
 use fxhash::FxHashMap;
-use silver_common::{
-    MAX_CLUSTER_MESSAGE_BYTES, SLOTS_PER_EPOCH, merkle, ssz_view::SingleAttestationView,
-};
+use silver_common::{MAX_CLUSTER_MESSAGE_BYTES, SLOTS_PER_EPOCH};
 
 use super::{
-    command::{AttestationLockCommand, BlockKey, BlockLockCommand},
+    command::{AttestationLockCommand, BlockKey, BlockLockCommand, SignaturePrefix},
     metrics::ClusterCounters,
 };
 
@@ -16,16 +14,12 @@ use super::{
 const LOCK_RING_SIZE: usize = 2;
 /// Every snapshot, sent or journaled, fits one cluster message.
 pub(super) const MAX_SNAPSHOT_BYTES: usize = MAX_CLUSTER_MESSAGE_BYTES - 1024;
-const SNAPSHOT_MAGIC: &[u8; 8] = b"SLVLOCK\x03";
-const SNAPSHOT_BLOCK_LEN: usize = 8 + 8 + 96;
+const SNAPSHOT_MAGIC: &[u8; 8] = b"SLVLOCK\x04";
+const SNAPSHOT_BLOCK_LEN: usize = 8 + 8 + size_of::<SignaturePrefix>();
 const SNAPSHOT_FIXED_LEN: usize = 8 + 8 + 8 + LOCK_RING_SIZE * SNAPSHOT_BUCKET_LEN + 4 + 4;
 const SNAPSHOT_BUCKET_LEN: usize = 1 + 8 + 4;
-const SNAPSHOT_VOTE_LEN: usize = 8 + 32 + 8;
+const SNAPSHOT_VOTE_LEN: usize = 8 + size_of::<SignaturePrefix>() + 8;
 const SNAPSHOT_EVICTED_LEN: usize = 8 + 8;
-/// `committee_index` and `attester_index` precede the signed `data` and
-/// signature. The signature leaves `committee_index` out, so a vote naming
-/// another committee is still the same vote.
-const SIGNED_VOTE_START: usize = 8 + 8;
 // `encode_snapshot` checks the size before any count cast, so every count is
 // below this.
 const _: () = assert!(MAX_SNAPSHOT_BYTES / SNAPSHOT_EVICTED_LEN <= u32::MAX as usize);
@@ -64,7 +58,7 @@ pub(crate) struct SlashingLockStore {
     /// refused, so a new vote surrounds an evicted vote exactly when its
     /// source is lower.
     evicted_sources: FxHashMap<u64, u64>,
-    blocks: FxHashMap<BlockKey, [u8; 96]>,
+    blocks: FxHashMap<BlockKey, SignaturePrefix>,
 }
 
 #[derive(Debug, Default)]
@@ -77,17 +71,16 @@ struct EpochLocks {
 
 #[derive(Debug, Clone, Copy)]
 struct Vote {
-    /// Covers the signature so byte-distinct retries cannot bypass the lock.
-    hash: [u8; 32],
+    signature: SignaturePrefix,
     source: u64,
 }
 
 impl SlashingLockStore {
     pub(crate) fn apply(&mut self, cmd: &AttestationLockCommand) -> LockResult {
         let target = cmd.key.slot / SLOTS_PER_EPOCH;
-        let source = SingleAttestationView::source_epoch(&cmd.ssz);
+        let source = cmd.source;
         // A malformed source could otherwise block the validator permanently.
-        if SingleAttestationView::target_epoch(&cmd.ssz) != target || source > target {
+        if cmd.target != target || source > target {
             return LockResult::Invalid;
         }
         if cmd.key.slot < self.minimum_slot || target < self.minimum_target {
@@ -106,16 +99,19 @@ impl SlashingLockStore {
         }
 
         let validator = cmd.key.attester_index;
-        let hash = merkle::sha256(&cmd.ssz[SIGNED_VOTE_START..]);
         match self.locks[bucket].attestations.get(&validator) {
-            Some(vote) if vote.hash == hash => return LockResult::AlreadyAcceptedSame,
+            Some(vote) if vote.signature == cmd.signature => {
+                return LockResult::AlreadyAcceptedSame;
+            }
             Some(_) => return LockResult::Conflicting,
             None => {}
         }
         if self.is_surround_vote(validator, source, target) {
             return LockResult::Surrounding;
         }
-        self.locks[bucket].attestations.insert(validator, Vote { hash, source });
+        self.locks[bucket]
+            .attestations
+            .insert(validator, Vote { signature: cmd.signature, source });
         LockResult::Accepted
     }
 
@@ -195,7 +191,7 @@ impl SlashingLockStore {
             bytes.extend_from_slice(&(bucket.attestations.len() as u32).to_le_bytes());
             for (validator, vote) in &bucket.attestations {
                 bytes.extend_from_slice(&validator.to_le_bytes());
-                bytes.extend_from_slice(&vote.hash);
+                bytes.extend_from_slice(&vote.signature.0);
                 bytes.extend_from_slice(&vote.source.to_le_bytes());
             }
         }
@@ -208,7 +204,7 @@ impl SlashingLockStore {
         for (key, signature) in &self.blocks {
             bytes.extend_from_slice(&key.proposer_index.to_le_bytes());
             bytes.extend_from_slice(&key.slot.to_le_bytes());
-            bytes.extend_from_slice(signature);
+            bytes.extend_from_slice(&signature.0);
         }
         Ok(())
     }
@@ -243,8 +239,10 @@ impl SlashingLockStore {
             bucket.attestations.reserve(count);
             for _ in 0..count {
                 let validator = u64::from_le_bytes(cursor.take()?);
-                let vote =
-                    Vote { hash: cursor.take()?, source: u64::from_le_bytes(cursor.take()?) };
+                let vote = Vote {
+                    signature: SignaturePrefix(cursor.take()?),
+                    source: u64::from_le_bytes(cursor.take()?),
+                };
                 if bucket.attestations.insert(validator, vote).is_some() {
                     return Err(invalid_snapshot("duplicate validator in snapshot epoch"));
                 }
@@ -277,7 +275,7 @@ impl SlashingLockStore {
                 return Err(invalid_snapshot("snapshot block is below the minimum slot"));
             }
             let key = BlockKey { proposer_index, slot };
-            if self.blocks.insert(key, cursor.take()?).is_some() {
+            if self.blocks.insert(key, SignaturePrefix(cursor.take()?)).is_some() {
                 return Err(invalid_snapshot("duplicate block in snapshot"));
             }
         }
@@ -311,7 +309,7 @@ impl SlashingLockStore {
         let bucket = &mut store.locks[1];
         bucket.epoch = Some(1);
         let votes = (MAX_SNAPSHOT_BYTES / SNAPSHOT_VOTE_LEN) as u64 + 1;
-        let vote = Vote { hash: [0; 32], source: 0 };
+        let vote = Vote { signature: SignaturePrefix([0; 32]), source: 0 };
         bucket.attestations.extend((0..votes).map(|validator| (validator, vote)));
         store
     }
@@ -383,20 +381,16 @@ mod tests {
     }
 
     fn command_for(slot: u64, validator: u64, root: u8) -> AttestationLockCommand {
-        let mut ssz = [0; silver_common::ssz_view::SINGLE_ATT_SIZE];
-        ssz[32] = root;
-        ssz[104..112].copy_from_slice(&(slot / SLOTS_PER_EPOCH).to_le_bytes());
         AttestationLockCommand {
             key: AttestationKey { attester_index: validator, slot },
-            subnet: u64::from(root) % silver_common::ATTESTATION_SUBNETS as u64,
-            ssz,
+            source: 0,
+            target: slot / SLOTS_PER_EPOCH,
+            signature: SignaturePrefix([root; 32]),
         }
     }
 
     fn vote(validator: u64, source: u64, target: u64) -> AttestationLockCommand {
-        let mut command = command_for(target * SLOTS_PER_EPOCH, validator, 0);
-        command.ssz[64..72].copy_from_slice(&source.to_le_bytes());
-        command
+        AttestationLockCommand { source, ..command_for(target * SLOTS_PER_EPOCH, validator, 0) }
     }
 
     #[test]
@@ -473,8 +467,7 @@ mod tests {
     #[test]
     fn malformed_votes_are_refused_without_a_lock() {
         let mut store = SlashingLockStore::default();
-        let mut wrong_target = vote(7, 3, 5);
-        wrong_target.ssz[104..112].copy_from_slice(&6u64.to_le_bytes());
+        let wrong_target = AttestationLockCommand { target: 6, ..vote(7, 3, 5) };
 
         assert_eq!(store.apply(&vote(7, 6, 5)), LockResult::Invalid, "source after target");
         assert_eq!(store.apply(&wrong_target), LockResult::Invalid);
@@ -573,7 +566,7 @@ mod tests {
         store.advance_minimum_slot(128);
         let restored = SlashingLockStore::decode_snapshot(&store.encoded().unwrap()).unwrap();
         assert_eq!(restored.minimum_slot(), 128);
-        assert_eq!(restored.len(), 0, "expired hashes should not be serialized");
+        assert_eq!(restored.len(), 0, "expired votes should not be serialized");
     }
 
     #[test]
@@ -647,30 +640,6 @@ mod tests {
     }
 
     #[test]
-    fn different_signed_bytes_conflict() {
-        let mut store = SlashingLockStore::default();
-        let first = command(12, 1);
-        let mut different = first;
-        different.ssz[144] = 1;
-
-        assert_eq!(store.apply(&first), LockResult::Accepted);
-        assert_eq!(store.apply(&different), LockResult::Conflicting);
-    }
-
-    /// The signature leaves `committee_index` out, so a resubmission naming
-    /// another committee carries the same vote and must reach validation.
-    #[test]
-    fn another_committee_index_is_the_same_vote() {
-        let mut store = SlashingLockStore::default();
-        let first = command(12, 1);
-        let mut other_committee = first;
-        other_committee.ssz[..8].copy_from_slice(&5u64.to_le_bytes());
-
-        assert_eq!(store.apply(&first), LockResult::Accepted);
-        assert_eq!(store.apply(&other_committee), LockResult::AlreadyAcceptedSame);
-    }
-
-    #[test]
     fn different_slots_in_one_target_epoch_conflict() {
         let mut store = SlashingLockStore::default();
 
@@ -695,7 +664,8 @@ mod tests {
     }
 
     fn block(slot: u64, proposer_index: u64, signature: u8) -> BlockLockCommand {
-        BlockLockCommand { key: BlockKey { proposer_index, slot }, signature: [signature; 96] }
+        let signature = SignaturePrefix([signature; 32]);
+        BlockLockCommand { key: BlockKey { proposer_index, slot }, signature }
     }
 
     #[test]

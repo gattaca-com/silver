@@ -24,7 +24,9 @@ mod wire;
 
 pub use admission::AdmissionError;
 pub(crate) use admission::SlashingAdmission;
-pub use command::{AttestationKey, AttestationLockCommand, BlockKey, BlockLockCommand};
+pub use command::{
+    AttestationKey, AttestationLockCommand, BlockKey, BlockLockCommand, SignaturePrefix,
+};
 pub use lock_store::LockResult;
 pub(crate) use lock_store::SlashingLockStore;
 pub use member_message_check::MemberMessageError;

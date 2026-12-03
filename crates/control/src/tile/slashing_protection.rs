@@ -9,9 +9,7 @@ use silver_common::{
     LocalGossipFailure, LocalGossipResult, LockedProposal, MembershipError, PeerControl, PeerStats,
     SilverSpine, SilverSpineProducers, TCacheProducer, TCacheReader, TProducer, TRead,
     block_contents::SignedBlockContents,
-    ssz_view::{
-        SIGNED_BEACON_BLOCK_MIN, SINGLE_ATT_SIZE, SignedBeaconBlockView, SingleAttestationView,
-    },
+    ssz_view::{SIGNED_BEACON_BLOCK_MIN, SINGLE_ATT_SIZE, SignedBeaconBlockView},
     ticker::SlotTicker,
 };
 use silver_gossip::GossipHandler;
@@ -19,9 +17,9 @@ use silver_peer::PeerManager;
 
 use super::local_gossip::{LocalGossipHandler, LocalMessage, produce_response};
 use crate::cluster::{
-    AdmissionError, AttestationDecision, AttestationKey, AttestationLockCommand, BlockDecision,
-    BlockKey, BlockLockCommand, ClusterCounters, ClusterError, ClusterEvent, DutyTimers,
-    LockResult, LoopGap, Member, ProposalId, ProposeError, SlashingAdmission, SlashingLockStore,
+    AdmissionError, AttestationDecision, AttestationLockCommand, BlockDecision, BlockKey,
+    BlockLockCommand, ClusterCounters, ClusterError, ClusterEvent, DutyTimers, LockResult, LoopGap,
+    Member, ProposalId, ProposeError, SignaturePrefix, SlashingAdmission, SlashingLockStore,
     SlashingProtectionCluster, SlashingProtectionConfig, decode_message, encode_message,
 };
 
@@ -76,6 +74,8 @@ impl PendingRequest {
 pub(super) struct PendingAttestation {
     request: PendingRequest,
     command: AttestationLockCommand,
+    subnet: u64,
+    ssz: [u8; SINGLE_ATT_SIZE],
 }
 
 impl PendingAttestation {
@@ -85,13 +85,22 @@ impl PendingAttestation {
         ssz: [u8; SINGLE_ATT_SIZE],
         received: Instant,
     ) -> Self {
-        let key = AttestationKey {
-            attester_index: SingleAttestationView::attester_index(&ssz),
-            slot: SingleAttestationView::slot(&ssz),
-        };
         Self {
             request: PendingRequest::new(request_id, received),
-            command: AttestationLockCommand { key, subnet, ssz },
+            command: AttestationLockCommand::new(&ssz),
+            subnet,
+            ssz,
+        }
+    }
+
+    fn local_message(&self) -> LocalMessage<'_> {
+        LocalMessage {
+            request_id: self.request.id,
+            topic: GossipTopic::BeaconAttestation(self.subnet),
+            ssz: &self.ssz,
+            ssz_read: None,
+            slot: self.command.key.slot,
+            validation: BroadcastValidation::Gossip,
         }
     }
 
@@ -130,13 +139,7 @@ impl PendingAttestation {
             return;
         }
         duty_timers.released(ClusterDuty::Attestation, self.request.received, now);
-        self.request.release(
-            self.command.local_message(self.request.id),
-            now,
-            local_gossip,
-            gossip_handler,
-            producers,
-        );
+        self.request.release(self.local_message(), now, local_gossip, gossip_handler, producers);
     }
 }
 
@@ -488,12 +491,7 @@ impl SlashingProtectionHandler {
                 return;
             }
             self.duty_timers.released(ClusterDuty::Attestation, attestation.request.received, now);
-            local_gossip.submit(
-                attestation.command.local_message(attestation.request.id),
-                now,
-                gossip_handler,
-                producers,
-            );
+            local_gossip.submit(attestation.local_message(), now, gossip_handler, producers);
             return;
         };
 
@@ -542,7 +540,7 @@ impl SlashingProtectionHandler {
             proposer_index: SignedBeaconBlockView::proposer_index(signed_block),
             slot: SignedBeaconBlockView::slot(signed_block),
         };
-        let signature = *SignedBeaconBlockView::signature(signed_block);
+        let signature = SignaturePrefix::new(SignedBeaconBlockView::signature(signed_block));
         let command = BlockLockCommand { key, signature };
         let wall_slot = self.current_wall_slot();
         if let Err(error) = self.admission.validate(key.slot, wall_slot) {
@@ -780,7 +778,7 @@ mod tests {
     use silver_chain_spec::SpecConfig;
     use silver_common::{
         ClusterAdminCommand, PeerId, SLOTS_PER_EPOCH, TCache, TCacheId, TCacheProducer, TCacheRead,
-        TCacheTable, TReadMode,
+        TCacheTable, TReadMode, merkle,
     };
     use silver_peer::SyncingConfig;
 
@@ -1298,7 +1296,11 @@ mod tests {
             self.submit_ssz(request_id, ssz, now);
         }
 
-        fn submit_ssz(&mut self, request_id: u64, ssz: [u8; SINGLE_ATT_SIZE], now: Instant) {
+        /// Signing is deterministic, so a hash of the signed data stands in for
+        /// the signature.
+        fn submit_ssz(&mut self, request_id: u64, mut ssz: [u8; SINGLE_ATT_SIZE], now: Instant) {
+            let signature = merkle::sha256(&ssz[16..144]);
+            ssz[144..176].copy_from_slice(&signature);
             let Harness { local_gossip, gossip, adapter, .. } = &mut self.harness;
             self.handler.on_local_attestation(
                 PendingAttestation::new(request_id, 0, ssz, now),
@@ -1644,18 +1646,5 @@ fn admission_failure(error: AdmissionError) -> LocalGossipFailure {
         AdmissionError::BeforeStartupFloor { .. } => LocalGossipFailure::BeforeStartupFloor,
         AdmissionError::TooOld { .. } => LocalGossipFailure::TooOld,
         AdmissionError::Future { .. } => LocalGossipFailure::Future,
-    }
-}
-
-impl AttestationLockCommand {
-    fn local_message(&self, request_id: u64) -> LocalMessage<'_> {
-        LocalMessage {
-            request_id,
-            topic: GossipTopic::BeaconAttestation(self.subnet),
-            ssz: &self.ssz,
-            ssz_read: None,
-            slot: self.key.slot,
-            validation: BroadcastValidation::Gossip,
-        }
     }
 }

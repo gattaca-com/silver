@@ -4,12 +4,12 @@ use raft::{
 };
 use silver_common::{
     ClusterAdminCommand, ClusterAdminResult, MemberAddress, MemberRole, MembershipError,
-    MembershipOperation, SLOTS_PER_EPOCH, ssz_view::SINGLE_ATT_SIZE,
+    MembershipOperation, SLOTS_PER_EPOCH,
 };
 
 use super::*;
 use crate::cluster::{
-    AttestationKey,
+    AttestationKey, SignaturePrefix,
     membership::{Member, member_ids},
     membership_operation::membership_change,
     test_address,
@@ -45,12 +45,11 @@ fn member(node_id: u64) -> Member {
 }
 
 fn command(attester_index: u64) -> AttestationLockCommand {
-    let mut ssz = [0; SINGLE_ATT_SIZE];
-    ssz[104..112].copy_from_slice(&(WALL_SLOT / SLOTS_PER_EPOCH).to_le_bytes());
     AttestationLockCommand {
         key: AttestationKey { attester_index, slot: WALL_SLOT },
-        subnet: 0,
-        ssz,
+        source: 0,
+        target: WALL_SLOT / SLOTS_PER_EPOCH,
+        signature: SignaturePrefix([0; 32]),
     }
 }
 

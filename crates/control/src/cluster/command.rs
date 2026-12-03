@@ -1,7 +1,10 @@
 use std::fmt;
 
 use raft::eraftpb::{ConfChangeV2, Entry, EntryType};
-use silver_common::{MEMBER_ADDRESS_LEN, MemberAddress, ssz_view::SINGLE_ATT_SIZE};
+use silver_common::{
+    MEMBER_ADDRESS_LEN, MemberAddress,
+    ssz_view::{SINGLE_ATT_SIZE, SingleAttestationView},
+};
 
 use super::{
     admission::SlashingAdmission, membership::Member, node::ProposalId,
@@ -12,10 +15,23 @@ const LOCK_COMMAND_TAG: u8 = 0;
 const ADVANCE_MINIMUM_SLOT_TAG: u8 = 1;
 const BLOCK_LOCK_TAG: u8 = 2;
 const ANNOUNCE_ADDRESS_TAG: u8 = 3;
-const ENCODED_LOCK_COMMAND_LEN: usize = 1 + 8 + 8 + 8 + SINGLE_ATT_SIZE;
+const ENCODED_LOCK_COMMAND_LEN: usize = 1 + 8 + 8 + 8 + 8 + SIGNATURE_PREFIX_LEN;
 const ENCODED_ADVANCE_MINIMUM_SLOT_LEN: usize = 1 + 8;
-const ENCODED_BLOCK_LOCK_LEN: usize = 1 + 8 + 8 + 96;
+const ENCODED_BLOCK_LOCK_LEN: usize = 1 + 8 + 8 + SIGNATURE_PREFIX_LEN;
 const ENCODED_ANNOUNCE_ADDRESS_LEN: usize = 1 + MEMBER_ADDRESS_LEN;
+const SIGNATURE_PREFIX_LEN: usize = 96 / 3;
+
+/// BLS signing is deterministic, so a verified signature identifies its
+/// message, and so does a prefix of it. A prefix cannot be verified: the
+/// stored log and snapshots hold no slashing evidence.
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
+pub struct SignaturePrefix(pub [u8; SIGNATURE_PREFIX_LEN]);
+
+impl SignaturePrefix {
+    pub fn new(signature: &[u8; 96]) -> Self {
+        Self(signature[..SIGNATURE_PREFIX_LEN].try_into().expect("prefix fits the signature"))
+    }
+}
 
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub struct AttestationKey {
@@ -26,10 +42,23 @@ pub struct AttestationKey {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct AttestationLockCommand {
     pub key: AttestationKey,
-    pub subnet: u64,
-    /// Complete signed attestation selected by Raft. Validation deliberately
-    /// happens only after this command commits.
-    pub ssz: [u8; SINGLE_ATT_SIZE],
+    pub source: u64,
+    pub target: u64,
+    pub signature: SignaturePrefix,
+}
+
+impl AttestationLockCommand {
+    pub fn new(ssz: &[u8; SINGLE_ATT_SIZE]) -> Self {
+        Self {
+            key: AttestationKey {
+                attester_index: SingleAttestationView::attester_index(ssz),
+                slot: SingleAttestationView::slot(ssz),
+            },
+            source: SingleAttestationView::source_epoch(ssz),
+            target: SingleAttestationView::target_epoch(ssz),
+            signature: SignaturePrefix::new(SingleAttestationView::signature(ssz)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
@@ -41,9 +70,7 @@ pub struct BlockKey {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct BlockLockCommand {
     pub key: BlockKey,
-    /// BLS signing is deterministic, so the signature identifies the signed
-    /// block without hashing it.
-    pub signature: [u8; 96],
+    pub signature: SignaturePrefix,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,8 +90,9 @@ impl ReplicatedCommand {
                 encoded.push(LOCK_COMMAND_TAG);
                 encoded.extend_from_slice(&command.key.attester_index.to_le_bytes());
                 encoded.extend_from_slice(&command.key.slot.to_le_bytes());
-                encoded.extend_from_slice(&command.subnet.to_le_bytes());
-                encoded.extend_from_slice(&command.ssz);
+                encoded.extend_from_slice(&command.source.to_le_bytes());
+                encoded.extend_from_slice(&command.target.to_le_bytes());
+                encoded.extend_from_slice(&command.signature.0);
                 encoded
             }
             Self::AdvanceMinimumSlot(slot) => {
@@ -78,7 +106,7 @@ impl ReplicatedCommand {
                 encoded.push(BLOCK_LOCK_TAG);
                 encoded.extend_from_slice(&command.key.proposer_index.to_le_bytes());
                 encoded.extend_from_slice(&command.key.slot.to_le_bytes());
-                encoded.extend_from_slice(&command.signature);
+                encoded.extend_from_slice(&command.signature.0);
                 encoded
             }
             Self::AnnounceAddress(address) => {
@@ -108,15 +136,19 @@ impl ReplicatedCommand {
         let u64_at = |offset: usize| {
             u64::from_le_bytes(payload[offset..offset + 8].try_into().expect("slice is 8 bytes"))
         };
+        let signature_at = |offset: usize| {
+            SignaturePrefix(payload[offset..].try_into().expect("slice is one signature prefix"))
+        };
         Ok(match tag {
             LOCK_COMMAND_TAG => Self::Lock(AttestationLockCommand {
                 key: AttestationKey { attester_index: u64_at(0), slot: u64_at(8) },
-                subnet: u64_at(16),
-                ssz: payload[24..].try_into().expect("slice is one single attestation"),
+                source: u64_at(16),
+                target: u64_at(24),
+                signature: signature_at(32),
             }),
             BLOCK_LOCK_TAG => Self::BlockLock(BlockLockCommand {
                 key: BlockKey { proposer_index: u64_at(0), slot: u64_at(8) },
-                signature: payload[16..].try_into().expect("slice is one signature"),
+                signature: signature_at(16),
             }),
             ANNOUNCE_ADDRESS_TAG => Self::AnnounceAddress(
                 MemberAddress::decode(payload.try_into().expect("slice is one member address"))
@@ -216,19 +248,35 @@ mod tests {
     use crate::cluster::membership::test_address;
 
     fn command(slot: u64, root: u8) -> AttestationLockCommand {
-        let mut ssz = [0; SINGLE_ATT_SIZE];
-        ssz[0] = root;
         AttestationLockCommand {
             key: AttestationKey { attester_index: 7, slot },
-            subnet: u64::from(root),
-            ssz,
+            source: 3,
+            target: 4,
+            signature: SignaturePrefix([root; SIGNATURE_PREFIX_LEN]),
         }
+    }
+
+    /// The signature leaves `committee_index` out, so a resubmission naming
+    /// another committee carries the same vote and must reach validation.
+    #[test]
+    fn another_committee_index_is_the_same_command() {
+        let mut ssz = [0; SINGLE_ATT_SIZE];
+        ssz[144] = 1;
+        let mut other_committee = ssz;
+        other_committee[..8].copy_from_slice(&5u64.to_le_bytes());
+
+        assert_eq!(
+            AttestationLockCommand::new(&ssz),
+            AttestationLockCommand::new(&other_committee)
+        );
     }
 
     #[test]
     fn replicated_commands_round_trip() {
-        let block =
-            BlockLockCommand { key: BlockKey { proposer_index: 5, slot: 42 }, signature: [9; 96] };
+        let block = BlockLockCommand {
+            key: BlockKey { proposer_index: 5, slot: 42 },
+            signature: SignaturePrefix([9; SIGNATURE_PREFIX_LEN]),
+        };
         for command in [
             ReplicatedCommand::Lock(command(42, 3)),
             ReplicatedCommand::AdvanceMinimumSlot(37),

@@ -3,11 +3,11 @@ use raft::{
     Storage,
     eraftpb::{ConfState, HardState, MessageType, Snapshot},
 };
-use silver_common::{SLOTS_PER_EPOCH, ssz_view::SINGLE_ATT_SIZE};
+use silver_common::SLOTS_PER_EPOCH;
 
 use super::*;
 use crate::cluster::{
-    AttestationKey, SlashingLockStore, membership::ClusterMembership,
+    AttestationKey, SignaturePrefix, SlashingLockStore, membership::ClusterMembership,
     raft_storage::validate_snapshot, test_address,
 };
 
@@ -25,13 +25,11 @@ fn config(id: u64) -> SlashingProtectionConfig {
 
 fn command(validator: u64, root: u8) -> AttestationLockCommand {
     let slot = 100;
-    let mut ssz = [root; SINGLE_ATT_SIZE];
-    ssz[64..72].fill(0);
-    ssz[104..112].copy_from_slice(&(slot / SLOTS_PER_EPOCH).to_le_bytes());
     AttestationLockCommand {
         key: AttestationKey { attester_index: validator, slot },
-        subnet: 0,
-        ssz,
+        source: 0,
+        target: slot / SLOTS_PER_EPOCH,
+        signature: SignaturePrefix([root; 32]),
     }
 }
 
