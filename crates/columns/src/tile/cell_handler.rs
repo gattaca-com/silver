@@ -14,7 +14,6 @@ use silver_common::{
     ssz_view::{BYTES_PER_CELL, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF, NUMBER_OF_COLUMNS},
 };
 
-use super::held_columns::HeldColumns;
 use crate::{
     BlockRoot,
     availability::ColumnTracker,
@@ -277,17 +276,10 @@ impl CellHandler {
         self.store.advance(now, min_slot, |_| {});
     }
 
-    pub(super) fn advance_retention(
-        &mut self,
-        event: RetentionEvent,
-        pending: [&mut HeldColumns; 2],
-    ) {
+    pub(super) fn advance_retention(&mut self, event: RetentionEvent) {
         self.store.expire_through(event.expired_slot);
         self.pending.retain_from(event.retain_from);
         self.headers.retain_from(event.retain_from);
-        for pending in pending {
-            pending.retain_from(event.retain_from);
-        }
     }
 
     #[inline]

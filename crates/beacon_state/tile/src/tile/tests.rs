@@ -26,7 +26,7 @@ use silver_common::{
         SINGLE_ATT_SIZE, SYNC_AGGREGATE_SIZE, SignedAggregateAndProofView, SignedBeaconBlockView,
         SignedSyncCommitteeProofView, SignedVoluntaryExitView, SingleAttestationView, StatusView,
     },
-    test_util::ShmemDir,
+    test_util::{ShmemDir, empty_signed_envelope},
 };
 #[cfg(feature = "ef_tests")]
 use silver_common::{ProducedBlock, SidecarBidRequest, SidecarBidResponse};
@@ -42,8 +42,8 @@ use super::block_production::Operations;
 use super::{
     block::{ParsedBlock, StagedBlock},
     block_production::Proposal,
-    held_blocks::{BlockSourceMsg, ORPHAN_TIMEOUT_SLOTS},
-    pending_envelopes::{ParkedEnvelope, ParkedKind, UnverifiedEnvelope},
+    pending_blocks::{BlockBlocker, BlockSourceMsg, ORPHAN_TIMEOUT_SLOTS},
+    pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     shuffling_cache::ShufflingRequest,
     *,
 };
@@ -199,6 +199,11 @@ fn make_tile_with_producers(
     );
     tile.open_tcaches().unwrap();
     (tile, gossip_p, event_p, delivery_p)
+}
+
+fn orphan_parents(tile: &BeaconStateTile) -> usize {
+    let blockers = tile.pending_blocks.blockers();
+    blockers.filter(|blocker| matches!(blocker, BlockBlocker::ParentImported(_))).count()
 }
 
 /// Publish a minimal block (slot at offset 100) into `producer` and wrap it
@@ -864,16 +869,14 @@ impl HeadRig {
 
     /// An envelope as gossip hands it to the EL, its verdict outstanding.
     fn envelope_awaiting_verdict(&mut self, block_root: B256, slot: Slot) {
-        let mut reservation = self.gossip.reserve(1, true).expect("reserve");
-        reservation.increment_offset(1);
+        let len = SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN;
+        let mut reservation = self.gossip.reserve(len, true).expect("reserve");
+        reservation.increment_offset(len);
         let read = self.tile.reader.acquire(reservation.read());
         self.gossip.loop_start();
-        self.tile.pending_envelopes.await_verdict(block_root, UnverifiedEnvelope {
-            read,
-            source: BlockSource::Gossip,
-            slot,
-            signature: [0; 96],
-        });
+        let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
+        let verdict = EnvelopeBlocker::Verdict(block_root);
+        self.tile.pending_envelopes.park(verdict, silver_common::Pending { read, meta });
     }
 
     fn verdict(&mut self, block_root: B256, status: PayloadValidationStatus) {
@@ -1476,9 +1479,11 @@ fn api_block_reaches_storage_through_control_and_beacon_state() {
     let (mut tile, _gp, _rp, _delivery) = make_tile_with_producers(slot, state, spec.clone());
     let mut boundary = TCache::producer(TCacheId::BoundaryProcessing, TEST_RING_BYTES);
     let proposed = TCache::producer(TCacheId::ProposedColumns, TEST_RING_BYTES);
+    let rpc_columns = TCache::producer(TCacheId::RpcColumns, TEST_RING_BYTES);
     let mut table = *tile.reader.table();
     table.set(boundary.cache_ref());
     table.set(proposed.cache_ref());
+    table.set(rpc_columns.cache_ref());
     tile.reader = TCacheReader::new(table);
     tile.open_tcaches().unwrap();
 
@@ -2236,9 +2241,34 @@ fn parked_orphan_pins_its_bytes_until_replay() {
 
     // The parent is still unknown here, so the intact child parks again and
     // chases it; a lapped child would have had to ask for itself.
-    tile.replay_orphans(parent_root, &mut adapter.producers);
+    tile.replay_blocked(BlockBlocker::ParentImported(parent_root), &mut adapter.producers);
     assert_eq!(missing_blocks(&mut sink), [(parent_root, 11)], "the replayed child is intact");
-    assert_eq!(tile.held.orphans.parents(), 1);
+    assert_eq!(orphan_parents(&tile), 1);
+}
+
+/// Once its reader runs most of a ring ahead, a parked child's pin is dropped
+/// and its bytes go. Its parent's import then asks for it by root.
+#[test]
+fn lapped_orphan_is_requested_at_its_parents_import() {
+    const JUNK_BYTES: usize = 1 << 12;
+    let (mut tile, _gp, mut rp, mut spine, mut adapter) = tile_with_producers(200);
+    seed_tile_with_keys(&mut tile, 4, 10);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    let parent_root = [0xAAu8; 32];
+    let child = empty_block_at(11, parent_root);
+    let (_, ssz) = publish_block_bytes(&mut rp, &child);
+    tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
+
+    for _ in 0..2 * TEST_RING_BYTES / JUNK_BYTES {
+        let (_, ssz) = publish_block_bytes(&mut rp, &[0; JUNK_BYTES]);
+        tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
+        tile.reader.free();
+    }
+    missing_blocks(&mut sink);
+    tile.replay_blocked(BlockBlocker::ParentImported(parent_root), &mut adapter.producers);
+    let child_root = silver_common::block_root(&child, false);
+    assert_eq!(missing_blocks(&mut sink), [(child_root, 11)], "the lost child is fetched again");
+    assert_eq!(orphan_parents(&tile), 0);
 }
 
 /// An orphan whose parent never arrives is dropped `ORPHAN_TIMEOUT_SLOTS`
@@ -2258,11 +2288,11 @@ fn orphans_expire_while_following() {
     let parked_at = tile.ticker.current_slot();
 
     tile.expire_orphans(parked_at + ORPHAN_TIMEOUT_SLOTS, &mut adapter.producers);
-    assert_eq!(tile.held.orphans.parents(), 1, "kept within the timeout");
+    assert_eq!(orphan_parents(&tile), 1, "kept within the timeout");
     assert!(missing_blocks(&mut sink).is_empty());
 
     tile.expire_orphans(parked_at + ORPHAN_TIMEOUT_SLOTS + 1, &mut adapter.producers);
-    assert_eq!(tile.held.orphans.parents(), 0, "dropped after the timeout");
+    assert_eq!(orphan_parents(&tile), 0, "dropped after the timeout");
     assert_eq!(missing_blocks(&mut sink), [(parent, slot)], "the parent is requested again");
 }
 
@@ -2283,6 +2313,12 @@ fn rpc_envelope(producer: &mut TProducer, block_root: B256) -> silver_common::TC
     }
     r.increment_offset(bytes.len());
     let read = r.read();
+    producer.loop_start();
+    read
+}
+
+fn write_ssz(producer: &mut TProducer, ssz: &[u8]) -> silver_common::TCacheRead {
+    let read = producer.write_with(ssz.len(), |buf| buf.copy_from_slice(ssz)).expect("reserve");
     producer.loop_start();
     read
 }
@@ -2308,14 +2344,14 @@ fn backfill_block_response_is_not_parked() {
     for kind in [DataKind::Block, DataKind::Envelope] {
         let ssz = rpc_block(&mut rp, 11, unknown_parent);
         tile.on_rpc_inbound(response(kind, Origin::Backfill, ssz), &mut adapter.producers);
-        assert!(tile.held.orphans.parents() == 0, "backfill {kind:?} response not parked");
+        assert!(orphan_parents(&tile) == 0, "backfill {kind:?} response not parked");
     }
 
     // Control: the live origin on the same bytes *does* park, so the
     // assertions above are about the guard and not about malformed input.
     let ssz = rpc_block(&mut rp, 11, unknown_parent);
     tile.on_rpc_inbound(response(DataKind::Block, Origin::Live, ssz), &mut adapter.producers);
-    assert_eq!(tile.held.orphans.parents(), 1, "live block parks on its missing parent");
+    assert_eq!(orphan_parents(&tile), 1, "live block parks on its missing parent");
 }
 
 /// Storage's historical envelopes ride the same response queue. Their block
@@ -2354,7 +2390,7 @@ fn replayed_envelope_before_its_block_imports_parks() {
     seed_tile(&mut tile, 4, 10);
 
     let waiting_root = [0xE6u8; 32];
-    tile.replay_envelope(rpc_envelope(&mut rp, waiting_root), |_| {});
+    tile.replay_envelope(write_ssz(&mut rp, &empty_signed_envelope(11, waiting_root)), |_| {});
     assert!(tile.pending_envelopes.holds(&waiting_root));
 }
 
@@ -2366,10 +2402,10 @@ fn orphan_below_cap_is_buffered() {
     for i in 0..cap as u64 - 1 {
         buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, i);
     }
-    assert_eq!(tile.held.orphans.parents(), cap - 1);
+    assert_eq!(orphan_parents(&tile), cap - 1);
     // A new distinct missing parent while below the cap is buffered.
     buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, u64::MAX);
-    assert_eq!(tile.held.orphans.parents(), cap, "orphan buffered below cap");
+    assert_eq!(orphan_parents(&tile), cap, "orphan buffered below cap");
 }
 
 #[test]
@@ -2380,10 +2416,10 @@ fn orphan_at_cap_is_refused() {
     for i in 0..cap as u64 {
         buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, i);
     }
-    assert_eq!(tile.held.orphans.parents(), cap);
+    assert_eq!(orphan_parents(&tile), cap);
     // At the cap, a new distinct missing parent is refused — chain capped.
     buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, u64::MAX);
-    assert_eq!(tile.held.orphans.parents(), cap, "orphan refused at cap");
+    assert_eq!(orphan_parents(&tile), cap, "orphan refused at cap");
 }
 
 #[test]
@@ -2397,13 +2433,13 @@ fn orphan_too_far_ahead_falls_back_to_syncing() {
     let edge = head + limit;
     let msg = gossip_pending(&mut tile, &mut gp, edge);
     tile.buffer_orphan(root_with(0, 0x00), root_with(0, 0xFF), msg, edge, &mut adapter.producers);
-    assert_eq!(tile.held.orphans.parents(), 1, "edge orphan buffered");
+    assert_eq!(orphan_parents(&tile), 1, "edge orphan buffered");
 
     // One slot past the gap: refused before insert, syncing takes over.
     let beyond = head + limit + 1;
     let msg = gossip_pending(&mut tile, &mut gp, beyond);
     tile.buffer_orphan(root_with(1, 0x00), root_with(1, 0xFF), msg, beyond, &mut adapter.producers);
-    assert_eq!(tile.held.orphans.parents(), 1, "too-far orphan not buffered");
+    assert_eq!(orphan_parents(&tile), 1, "too-far orphan not buffered");
 }
 
 /// The gap bound is not a Following-only courtesy: syncing is when the tip is
@@ -2419,7 +2455,7 @@ fn orphan_too_far_ahead_is_refused_while_syncing_too() {
     let msg = gossip_pending(&mut tile, &mut gp, beyond);
     tile.buffer_orphan(root_with(1, 0x00), root_with(1, 0xFF), msg, beyond, &mut adapter.producers);
 
-    assert!(tile.held.orphans.parents() == 0, "a far-ahead orphan is left to the range walk");
+    assert!(orphan_parents(&tile) == 0, "a far-ahead orphan is left to the range walk");
 }
 
 #[test]
@@ -2434,8 +2470,12 @@ fn duplicate_orphan_not_rebuffered() {
     };
     buffer(&mut tile, &mut gp, &mut adapter.producers);
     buffer(&mut tile, &mut gp, &mut adapter.producers);
-    assert_eq!(tile.held.orphans.parents(), 1, "same parent");
-    assert_eq!(tile.held.orphans.take(&parent).len(), 1, "duplicate block_root dropped");
+    assert_eq!(orphan_parents(&tile), 1, "same parent");
+    assert_eq!(
+        tile.pending_blocks.len_of(&BlockBlocker::ParentImported(parent)),
+        1,
+        "duplicate block_root dropped"
+    );
 }
 
 /// The payload-orphan pool is the same pool under another dependency: a
@@ -2451,7 +2491,29 @@ fn duplicate_payload_orphan_not_rebuffered() {
         let pending = gossip_pending(&mut tile, &mut gp, slot);
         tile.buffer_awaiting_payload(parent, block_root, slot, pending, &mut adapter.producers);
     }
-    assert_eq!(tile.held.payload_orphans.take(&parent).len(), 1, "duplicate block_root dropped");
+    assert_eq!(
+        tile.pending_blocks.len_of(&BlockBlocker::ParentPayloadVerified(parent)),
+        1,
+        "duplicate block_root dropped"
+    );
+}
+
+/// A full orphan pool leaves room for a block waiting on its parent's payload.
+#[test]
+fn payload_waiters_are_not_crowded_out_by_orphans() {
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
+    seed_tile(&mut tile, 4, 10);
+    let cap = tile.pending_bounds.max_parents;
+    for i in 0..cap as u64 {
+        buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, i);
+    }
+    assert_eq!(orphan_parents(&tile), cap);
+
+    let (parent, block_root) = (root_with(u64::MAX, 0x00), root_with(u64::MAX, 0xFF));
+    let slot = tile.head_state_slot() + 1;
+    let pending = gossip_pending(&mut tile, &mut gp, slot);
+    let producers = &mut adapter.producers;
+    assert!(tile.buffer_awaiting_payload(parent, block_root, slot, pending, producers));
 }
 
 // ── gossip handlers ──
@@ -3569,6 +3631,54 @@ fn accepted_local_attestation_is_relayed_and_emits_success() {
     });
     assert_eq!(verdicts, [(MessageId { id: [0x77; 20] }, Ok(()))]);
     assert_eq!(relayed, 1);
+}
+
+/// A verdict that lands before the columns leaves the payload unverified, so
+/// a vote on it stays buffered until the columns release the envelope.
+#[test]
+fn column_release_promotes_votes_on_the_payload() {
+    let spec = SpecConfig { gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
+    let (mut tile, mut gp, mut rp, _spine, mut adapter) =
+        tile_with_producers_on(31, BeaconState::empty_test(0), spec);
+    seed_tile_with_keys(&mut tile, 128, 0);
+    let unseen = [0x42; 32];
+    tile.fork_choice.on_block(BlockImport {
+        bid_block_hash: unseen,
+        payload_verified: false,
+        is_gloas: true,
+        ..anchor_child(unseen, tile.last_applied)
+    });
+    let (mut payload_present, subnet) = batched_att(&tile, 0, 0);
+    payload_present[24] = 1;
+    payload_present[32..64].copy_from_slice(&unseen);
+    let fork_version =
+        tile.spec.fork_version_at(SingleAttestationView::target_epoch(&payload_present));
+    let genesis_validators_root = seed_immutable(&tile).genesis_validators_root;
+    let domain =
+        bls::compute_domain(bls::DOMAIN_BEACON_ATTESTER, fork_version, &genesis_validators_root);
+    let data_root =
+        ssz_hash::hash_attestation_data(SingleAttestationView::data(&payload_present).as_bytes());
+    payload_present[144..240]
+        .copy_from_slice(&test_signing::sign(0, &bls::compute_signing_root(&data_root, &domain)));
+    let slot = SingleAttestationView::slot(&payload_present);
+    tile.unknown_root_votes.on_slot(slot);
+    tile.defer_vote(gossip_att_msg(&mut gp, &payload_present, subnet), &mut adapter.producers);
+    tile.flush_votes(&mut adapter.producers);
+    let buffered = |tile: &BeaconStateTile| {
+        tile.unknown_root_votes.next_with_known_block(0, |root| *root == unseen).is_some()
+    };
+
+    let read = tile.reader.acquire(rpc_envelope(&mut rp, unseen));
+    let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
+    let columns = EnvelopeBlocker::ColumnsAvailable(unseen);
+    assert!(tile.pending_envelopes.park(columns, silver_common::Pending { read, meta }));
+    tile.on_payload_verdict(&unseen, None, PayloadValidationStatus::Valid, |_| {});
+    tile.promote_unknown_root_votes(&mut adapter.producers);
+    assert!(buffered(&tile), "the verdict alone leaves the payload unverified");
+
+    tile.handle_data_columns_available(unseen, slot, &mut adapter.producers);
+    assert!(tile.fork_choice.is_payload_verified(&unseen));
+    assert!(!buffered(&tile), "the column release promotes the vote");
 }
 
 /// A vote naming a payload not yet seen asks for the envelope, and a local
@@ -5224,7 +5334,12 @@ impl ThreeForks {
             parent_payload_status: PayloadStatus::Full,
             relay_eligible: false,
         };
-        self.tile.held.stage(StagedBlock::with_state_id(parsed, id, ssz, BlockSource::Gossip));
+        self.tile.pending_blocks.stage(StagedBlock::with_state_id(
+            parsed,
+            id,
+            ssz,
+            BlockSource::Gossip,
+        ));
         id
     }
 }
@@ -5321,7 +5436,7 @@ fn staged_blocks_follow_finalization() {
 
     forks.tile.maybe_finalize();
 
-    let held = &mut forks.tile.held;
+    let held = &mut forks.tile.pending_blocks;
     assert!(!held.is_staged(&S2_ROOT), "S2 dropped with F2");
     assert!(held.is_staged(&S_ROOT), "S survives");
     let s_rebased = *held.state_ids_mut().next().expect("S is the only staged block");
@@ -5353,7 +5468,7 @@ fn el_invalid_drops_staged_block() {
     });
     forks.tile.handle_engine_response(verdict, &mut adapter.producers);
 
-    assert!(!forks.tile.held.is_staged(&S_ROOT), "no longer waiting");
+    assert!(!forks.tile.pending_blocks.is_staged(&S_ROOT), "no longer waiting");
     let mut rejected = Vec::new();
     sink.consume(|event: BeaconStateEvent, _| {
         if let BeaconStateEvent::BlockRejected { block_root, .. } = event {
@@ -5377,8 +5492,8 @@ fn el_valid_is_kept_on_a_staged_block() {
         latest_valid_hash: None,
     });
     forks.tile.handle_engine_response(verdict, &mut adapter.producers);
-    assert!(forks.tile.held.is_staged(&S_ROOT), "Valid does not drop the hold");
-    let staged = forks.tile.held.mark_available(S_ROOT, 3).expect("released");
+    assert!(forks.tile.pending_blocks.is_staged(&S_ROOT), "Valid does not drop the hold");
+    let staged = forks.tile.pending_blocks.mark_available(S_ROOT, 3).expect("released");
     assert!(staged.el_valid);
 }
 
@@ -5420,7 +5535,7 @@ fn el_invalid_staged_block_is_remembered_as_rejected() {
 fn child_of_transition_failed_block_is_rejected() {
     const X_ROOT: B256 = [0x06; 32];
     let mut forks = ThreeForks::new();
-    forks.tile.held.reject(X_ROOT, 3);
+    forks.tile.pending_blocks.reject(X_ROOT, 3);
 
     let child = empty_block_at(4, X_ROOT);
     let Err(err) = forks.tile.parse_and_verify_block(&child, false) else {
@@ -5448,12 +5563,12 @@ fn a_finalized_target_drops_staged_blocks() {
     forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
 
     forks.tile.on_sync_update(SyncUpdate::SyncingHead { head_root: [9; 32], head_slot: 40 });
-    assert!(forks.tile.held.is_staged(&S_ROOT), "a head target keeps the DA gate");
+    assert!(forks.tile.pending_blocks.is_staged(&S_ROOT), "a head target keeps the DA gate");
 
     forks
         .tile
         .on_sync_update(SyncUpdate::SyncingFinalized { target_epoch: 2, target_root: [8; 32] });
-    assert!(!forks.tile.held.is_staged(&S_ROOT), "a finalized target lifts it");
+    assert!(!forks.tile.pending_blocks.is_staged(&S_ROOT), "a finalized target lifts it");
 }
 
 /// A child parked on a staged block leaves with it when finalization prunes
@@ -5471,8 +5586,12 @@ fn pruned_staged_block_takes_its_children() {
 
     forks.tile.maybe_finalize();
 
-    assert!(!forks.tile.held.is_staged(&S2_ROOT), "S2 dropped with F2");
-    assert!(forks.tile.held.orphans.take(&S2_ROOT).is_empty(), "its child goes with it");
+    assert!(!forks.tile.pending_blocks.is_staged(&S2_ROOT), "S2 dropped with F2");
+    assert_eq!(
+        forks.tile.pending_blocks.len_of(&BlockBlocker::ParentImported(S2_ROOT)),
+        0,
+        "its child goes with it"
+    );
 }
 
 /// Availability is announced once, so it must outlive a release the caller
@@ -5484,7 +5603,7 @@ fn availability_outlives_a_failed_release() {
     let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
     forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
 
-    let held = &mut forks.tile.held;
+    let held = &mut forks.tile.pending_blocks;
     assert!(held.mark_available(S_ROOT, 3).is_some(), "the held block is released");
     assert!(held.is_available(&S_ROOT), "availability is kept until finalization");
 }
@@ -7562,15 +7681,15 @@ fn gloas_block_with_bid_commitments_imports_without_its_columns() {
 fn gloas_columns_available_releases_the_parked_envelope() {
     let mut forks = ThreeForks::new();
     let (_, _gp, mut rp, _spine, mut adapter) = tile_with_producers(2);
-    let read = rpc_envelope(&mut rp, D_ROOT);
-    let parked =
-        ParkedEnvelope { read: forks.tile.reader.acquire(read), kind: ParkedKind::Verified };
-    forks.tile.pending_envelopes.park(D_ROOT, parked);
+    let read = forks.tile.reader.acquire(rpc_envelope(&mut rp, D_ROOT));
+    let meta = EnvelopeMeta { slot: 2, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
+    let columns = EnvelopeBlocker::ColumnsAvailable(D_ROOT);
+    forks.tile.pending_envelopes.park(columns, silver_common::Pending { read, meta });
 
     forks.tile.handle_data_columns_available(D_ROOT, 2, &mut adapter.producers);
 
     assert!(!forks.tile.pending_envelopes.holds(&D_ROOT));
-    assert!(forks.tile.held.is_available(&D_ROOT), "availability outlives the release");
+    assert!(forks.tile.pending_blocks.is_available(&D_ROOT), "availability outlives the release");
 }
 
 /// An envelope verified against its block waits only on columns, so a
@@ -7579,12 +7698,20 @@ fn gloas_columns_available_releases_the_parked_envelope() {
 fn verified_envelope_parks_beside_a_signed_one_from_its_signer() {
     let mut forks = ThreeForks::new();
     let (_, _gp, mut rp, _spine, _adapter) = tile_with_producers(2);
-    let mut park = |root, kind| {
-        let read = forks.tile.reader.acquire(rpc_envelope(&mut rp, root));
-        forks.tile.pending_envelopes.park(root, ParkedEnvelope { read, kind });
+    // The signer is read from the parked bytes, so they must be in this ring.
+    let mut table = *forks.tile.reader.table();
+    table.set(rp.cache_ref());
+    forks.tile.reader = TCacheReader::new(table);
+    forks.tile.open_tcaches().unwrap();
+    let mut park = |blocker, root| {
+        let mut ssz = empty_signed_envelope(2, root);
+        ssz[108..116].copy_from_slice(&7u64.to_le_bytes());
+        let read = forks.tile.reader.acquire(write_ssz(&mut rp, &ssz));
+        let meta = EnvelopeMeta { slot: 2, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
+        forks.tile.pending_envelopes.park(blocker, silver_common::Pending { read, meta });
     };
-    park(F2_ROOT, ParkedKind::Signed { slot: 2, builder_index: 7 });
-    park(D_ROOT, ParkedKind::Verified);
+    park(EnvelopeBlocker::BlockImported(F2_ROOT), F2_ROOT);
+    park(EnvelopeBlocker::ColumnsAvailable(D_ROOT), D_ROOT);
 
     let envelopes = &forks.tile.pending_envelopes;
     assert!(envelopes.holds(&F2_ROOT) && envelopes.holds(&D_ROOT));

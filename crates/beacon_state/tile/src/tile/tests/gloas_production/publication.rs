@@ -685,6 +685,20 @@ fn synced_envelope_parks_past_the_block_wait_and_applies_at_import() {
     assert!(!u.rig.sync_needs().contains(&SyncNeed::missing_envelope(root, slot)));
 }
 
+/// Sync stops owing a stored envelope. It forgets that on a reorg or retarget
+/// and fetches the envelope again, so the second copy reports it again.
+#[test]
+fn synced_envelope_reports_it_waits_for_its_block() {
+    let mut u = UnseenBlockRig::new();
+    let (signed, root, slot) = (u.signed.clone(), u.root, u.rig.proposal.slot);
+    u.rig.sync_needs();
+
+    u.rig.rpc_envelope(&signed);
+    assert_eq!(u.rig.sync_needs(), [SyncNeed::envelope_waiting(root, slot)]);
+    u.rig.rpc_envelope(&signed);
+    assert_eq!(u.rig.sync_needs(), [SyncNeed::envelope_waiting(root, slot)]);
+}
+
 #[test]
 fn synced_forgery_is_refetched_at_import() {
     let mut u = UnseenBlockRig::new();
@@ -739,19 +753,79 @@ fn rejected_envelope_does_not_cover_its_slot() {
     assert!(u.rig.sync_needs().is_empty());
 }
 
+impl ProductionRig {
+    /// A self-built block with one blob, its envelope accepted over gossip.
+    fn gossiped_envelope() -> (Self, Vec<u8>, B256) {
+        let (mut rig, signed, _) = Self::self_build_for_publication(1);
+        let message = SignedExecutionPayloadEnvelopeView::message(&signed);
+        let root = *ExecutionPayloadEnvelopeView::beacon_block_root(message);
+        assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept);
+        (rig, signed, root)
+    }
+
+    fn columns_available(&mut self, root: B256) {
+        let slot = self.proposal.slot;
+        self.tile.handle_data_columns_available(root, slot, &mut self.adapter.producers);
+    }
+}
+
+/// The EL does not need the columns, so it checks the payload while they
+/// arrive; the payload is verified only once both are in.
 #[test]
-fn verified_envelope_reaches_the_el_once_its_columns_arrive() {
-    let (mut rig, signed, _) = ProductionRig::self_build_for_publication(1);
-    let root = *ExecutionPayloadEnvelopeView::beacon_block_root(
-        SignedExecutionPayloadEnvelopeView::message(&signed),
-    );
-
-    assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept);
-    assert!(engine_requests(&mut rig.sink).is_empty(), "waits on columns");
-    assert!(rig.tile.pending_envelopes.holds(&root));
-
-    let slot = rig.proposal.slot;
-    rig.tile.handle_data_columns_available(root, slot, &mut rig.adapter.producers);
+fn verified_envelope_reaches_the_el_before_its_columns_arrive() {
+    let (mut rig, _, root) = ProductionRig::gossiped_envelope();
     assert!(matches!(engine_requests(&mut rig.sink)[..], [EngineReq::NewPayloadEnvelope(_)]));
-    assert!(rig.tile.pending_envelopes.awaits_verdict(&root));
+
+    rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
+    assert!(rig.tile.pending_envelopes.holds(&root), "waits on columns");
+    assert!(!rig.tile.fork_choice.is_payload_verified(&root));
+
+    rig.columns_available(root);
+    assert!(!rig.tile.pending_envelopes.holds(&root));
+    assert!(rig.tile.fork_choice.is_payload_verified(&root));
+}
+
+#[test]
+fn columns_available_before_the_verdict_skip_the_column_wait() {
+    let (mut rig, _, root) = ProductionRig::gossiped_envelope();
+    rig.columns_available(root);
+    assert!(rig.tile.pending_envelopes.awaits_verdict(&root), "the columns end no wait yet");
+
+    rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
+    assert!(!rig.tile.pending_envelopes.holds(&root));
+    assert!(rig.tile.fork_choice.is_payload_verified(&root));
+}
+
+/// `da_required` turning off is no event, so the sync update that turns it
+/// off releases every envelope waiting on columns.
+#[test]
+fn envelope_waiting_on_columns_is_released_once_da_is_not_required() {
+    let (mut rig, signed, root) = ProductionRig::gossiped_envelope();
+    rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
+    rig.tile.on_attach(&mut rig.adapter);
+    rig.tile.consume_shared(&mut rig.adapter);
+    rig.sink.produce(SyncUpdate::SyncingFinalized { target_epoch: 4, target_root: [7; 32] });
+    rig.tile.consume_shared(&mut rig.adapter);
+
+    assert!(rig.tile.fork_choice.is_payload_verified(&root));
+    assert_eq!(rig.available_envelopes(), [signed]);
+}
+
+/// The ring laps the envelope while the EL checks it; the verdict asks for
+/// the envelope again instead of verifying a payload nobody can read.
+#[test]
+fn envelope_lapped_in_its_ring_is_fetched_at_its_verdict() {
+    let (mut rig, _, root) = ProductionRig::gossiped_envelope();
+    rig.sync_needs();
+    const JUNK_BYTES: usize = 1 << 12;
+    for _ in 0..2 * TEST_RING_BYTES / JUNK_BYTES {
+        let (_, read) = publish_block_bytes(&mut rig.gossip, &[0; JUNK_BYTES]);
+        drop(rig.tile.reader.acquire(read));
+        rig.tile.reader.free();
+    }
+    rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
+
+    assert!(!rig.tile.fork_choice.is_payload_verified(&root));
+    let slot = rig.proposal.slot;
+    assert_eq!(rig.sync_needs(), [SyncNeed::missing_envelope(root, slot)]);
 }

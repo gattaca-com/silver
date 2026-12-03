@@ -8,13 +8,15 @@ use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
     SyncNeed, SyncUpdate, TCacheRead, TRead, hex32,
     ssz_hash::{BlockFork, HashedBody},
-    ssz_view::{self, BeaconBlockBodyFuluView, BeaconBlockBodyGloasView, SignedBeaconBlockView},
+    ssz_view::{
+        self, BeaconBlockBodyFuluView, BeaconBlockBodyGloasView, SignedBeaconBlockView,
+        SignedExecutionPayloadEnvelopeView,
+    },
 };
 
 use super::{
-    BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers,
-    gossip::EnvelopeCheck,
-    pending_envelopes::{ParkedEnvelope, ParkedKind},
+    BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, gossip::EnvelopeCheck,
+    pending_blocks::BlockBlocker, pending_envelopes::EnvelopeArrival,
 };
 use crate::{
     Error,
@@ -196,7 +198,7 @@ impl BeaconStateTile {
         };
 
         let waits_for_columns = self.waits_for_columns(&parsed);
-        if waits_for_columns && self.held.staged_len() >= self.pending_bounds.max_dc {
+        if waits_for_columns && self.pending_blocks.staged_len() >= self.pending_bounds.max_dc {
             silver_log::warn!(
                 block = hex32(&parsed.block_root),
                 "too many blocks awaiting data availability; dropped"
@@ -263,11 +265,12 @@ impl BeaconStateTile {
         self.send_fcu(producers);
 
         self.promote_unknown_root_votes(producers);
-        self.drain_pending_envelope(block_root, slot, producers);
+        self.drain_pending_envelope(block_root, producers);
         self.publish_status(producers);
         self.maybe_finalize();
 
-        self.replay_orphans(block_root, producers);
+        debug_assert!(self.met(BlockBlocker::ParentImported(block_root)));
+        self.replay_blocked(BlockBlocker::ParentImported(block_root), producers);
         self.precompute_for_next_block();
     }
 
@@ -331,7 +334,7 @@ impl BeaconStateTile {
     }
 
     pub(super) fn columns_pending(&self, block_root: &B256) -> bool {
-        self.da_required() && !self.held.is_available(block_root)
+        self.da_required() && !self.pending_blocks.is_available(block_root)
     }
 
     pub(super) fn replay_block(&mut self, read: TCacheRead, emit: impl FnMut(BeaconStateEvent)) {
@@ -392,8 +395,12 @@ impl BeaconStateTile {
                     block = hex32(&block_root),
                     "replayed envelope parked until its block imports"
                 );
-                let parked = ParkedEnvelope { read: acquired, kind: ParkedKind::FromDisk };
-                self.pending_envelopes.park(block_root, parked);
+                if !SignedExecutionPayloadEnvelopeView::check_canonical(data) {
+                    silver_log::warn!("replayed on-disk envelope rejected");
+                    return;
+                }
+                let arrival = EnvelopeArrival::Disk;
+                self.park_unchecked_envelope(block_root, acquired.clone(), data, arrival);
             }
             EnvelopeCheck::Ignore | EnvelopeCheck::Reject => {
                 silver_log::warn!("replayed on-disk envelope rejected")
@@ -448,7 +455,8 @@ impl BeaconStateTile {
         let block_root = parsed.block_root;
         match hold {
             Some((ssz, source)) => {
-                self.held.stage(StagedBlock { parsed, applied, ssz, source, el_valid: false });
+                let staged = StagedBlock { parsed, applied, ssz, source, el_valid: false };
+                self.pending_blocks.stage(staged);
                 Feedback::AwaitData(block_root)
             }
             None => {
@@ -473,7 +481,7 @@ impl BeaconStateTile {
                     head_slot = self.head_state_slot(),
                     "block rejected"
                 );
-                self.held.reject(parsed.block_root, parsed.header.slot);
+                self.pending_blocks.reject(parsed.block_root, parsed.header.slot);
                 Err(Feedback::reject_block(parsed.block_root, "block failed transition"))
             }
         }
@@ -485,9 +493,9 @@ impl BeaconStateTile {
         slot: Slot,
         producers: &mut Producers,
     ) {
-        let Some(staged) = self.held.mark_available(block_root, slot) else {
+        let Some(staged) = self.pending_blocks.mark_available(block_root, slot) else {
             silver_log::debug!(block = hex32(&block_root), slot, "DataColumnsAvailable received");
-            self.drain_pending_envelope(block_root, slot, producers);
+            self.release_available_envelope(block_root, producers);
             self.publish_status(producers);
             return;
         };
@@ -737,10 +745,10 @@ impl BeaconStateTile {
         if self.fork_choice.find_node_idx(&block_root).is_some() {
             return Err(PrecheckError::BlockKnown { block_root });
         }
-        if self.held.is_staged(&block_root) {
+        if self.pending_blocks.is_staged(&block_root) {
             return Err(PrecheckError::AwaitingData { block_root });
         }
-        if let Some(reason) = self.held.rejected_reason(&block_root) {
+        if let Some(reason) = self.pending_blocks.rejected_reason(&block_root) {
             return Err(PrecheckError::Rejected { block_root, reason });
         }
 
@@ -749,7 +757,7 @@ impl BeaconStateTile {
             return Err(PrecheckError::PreFinalized { block_slot, finalized_slot });
         }
 
-        if let Some(reason) = self.held.rejected_reason(&parent_root) {
+        if let Some(reason) = self.pending_blocks.rejected_reason(&parent_root) {
             return Err(PrecheckError::ParentRejected { parent_root, block_root, reason });
         }
         let Some(parent_idx) = self.fork_choice.find_node_idx(&parent_root) else {

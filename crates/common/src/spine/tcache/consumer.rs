@@ -364,6 +364,14 @@ impl AcquiredRead {
         consumer.cache.read(self.read.seq).map(|(data, _, ts)| (data, ts))
     }
 
+    /// `buffer().is_ok()` without the stale-read `warn!`, for holders that
+    /// expect to lose some reads.
+    #[inline]
+    pub fn is_live(&self) -> bool {
+        let consumer = unsafe { &*self.consumer };
+        self.read.seq >= consumer.active.tail_seq && consumer.cache.read(self.read.seq).is_ok()
+    }
+
     #[inline]
     pub fn len(&self) -> Result<usize, TCacheError> {
         let consumer = unsafe { &*self.consumer };

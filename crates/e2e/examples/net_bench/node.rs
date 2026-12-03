@@ -70,6 +70,7 @@ impl Node {
         let context = Context {
             gossip_producer: ingress_producer,
             rpc_producer: TCache::producer(TCacheId::NetworkProcessing, 1 << 12),
+            rpc_columns_producer: TCache::producer(TCacheId::RpcColumns, 1 << 12),
             identify: Some(ProtoIdentify::from((&Identify::default(), &keypair))),
             cluster_nodes: None,
             cluster_inbound_producer: TCache::producer(TCacheId::ClusterInbound, 1 << 12),
