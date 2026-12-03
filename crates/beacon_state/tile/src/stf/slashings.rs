@@ -1,4 +1,5 @@
 use core::cmp::max;
+use std::borrow::Cow;
 
 use flux_profiler::timed;
 use silver_beacon_state_data::{
@@ -278,20 +279,32 @@ pub fn process_attester_slashings(
 /// Gossip's dedup, ahead of any validity check: does the intersection of the
 /// two attestations' indices name a validator `seen` has not? Out-of-range
 /// indices count, as in the spec, so a bad index is a REJECT later rather than
-/// an IGNORE here. `None` when the slashing does not parse.
+/// an IGNORE here. Unsorted lists are read as sets for the same reason.
+/// `None` when the slashing does not parse.
 pub fn attester_slashing_names_unseen(
     slashing: &[u8],
     seen: impl Fn(usize) -> bool,
 ) -> Option<bool> {
     let (off1, off2) = attester_slashing_inner_offsets(slashing).ok()?;
-    let i1 = attesting_indices_bytes(slashing, off1, off2);
-    let i2 = attesting_indices_bytes(slashing, off2, slashing.len());
+    let i1 = sorted_indices(attesting_indices_bytes(slashing, off1, off2));
+    let i2 = sorted_indices(attesting_indices_bytes(slashing, off2, slashing.len()));
     let mut unseen = false;
-    for_each_sorted_intersection(i1, i2, |vi| {
+    for_each_sorted_intersection(&i1, &i2, |vi| {
         unseen = !seen(vi);
         unseen
     });
     Some(unseen)
+}
+
+/// Copies only a list that is not already sorted, which no valid slashing has.
+fn sorted_indices(indices: &[u8]) -> Cow<'_, [u8]> {
+    if indices_sorted_unique(indices) {
+        return Cow::Borrowed(indices);
+    }
+    let mut values: Vec<_> =
+        indices.chunks_exact(8).map(|vi| u64::from_le_bytes(vi.try_into().unwrap())).collect();
+    values.sort_unstable();
+    Cow::Owned(values.iter().flat_map(|vi| vi.to_le_bytes()).collect())
 }
 
 /// Gossip-side `AttesterSlashing` validator (single slashing, not the
