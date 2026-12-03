@@ -6,7 +6,7 @@ use silver_beacon_state_data::{
 use silver_common::PayloadResolution;
 
 use super::{vote::branch_voted_for, *};
-use crate::stf::VoteTarget;
+use crate::stf::{BlockVote, VoteTarget};
 
 /// Opaque per-tier bundle for topology/weight tests that never resolve
 /// state. Built field-by-field — `StateId` deliberately has no `Default`.
@@ -148,6 +148,31 @@ fn anchored(validators: usize) -> ForkChoice {
         test_state_id(),
         validators,
     )
+}
+
+#[test]
+fn vote_consistency_follows_validate_on_attestation() {
+    let fin = cp(0, 1);
+    let mut fc = anchored(0);
+    fc.on_block(block(10, root(2), root(1), fin, fin));
+    fc.on_block(block(40, root(3), root(2), fin, fin));
+    fc.on_block(block(20, root(4), root(1), fin, fin));
+    let vote = |block_root, target_root, attestation_slot| BlockVote {
+        target: VoteTarget {
+            block_root,
+            target_epoch: 1,
+            attestation_slot,
+            payload_present: false,
+        },
+        target_root,
+    };
+
+    // The ancestor of `root(3)` at slot 32 is `root(2)`.
+    assert!(fc.is_consistent_vote(&vote(root(3), root(2), 40)));
+    assert!(!fc.is_consistent_vote(&vote(root(3), root(4), 40)), "target off the branch");
+    assert!(!fc.is_consistent_vote(&vote(root(3), root(3), 40)), "target after the epoch start");
+    assert!(!fc.is_consistent_vote(&vote(root(3), root(2), 39)), "block newer than the vote");
+    assert!(fc.is_consistent_vote(&vote(root(9), root(2), 40)), "unknown block");
 }
 
 #[test]

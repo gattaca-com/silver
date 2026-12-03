@@ -608,10 +608,13 @@ impl BeaconStateTile {
         let current_slot = self.ticker.current_slot();
         self.fork_choice.on_tick(current_slot);
 
-        // Fold block-included attestations into the LMD vote tracker.
+        // `process_attestation` leaves the head/target consistency of
+        // `validate_on_attestation` to fork choice.
         let n = self.head_validator_count();
-        for (target, validators) in votes.votes.iter() {
-            self.fork_choice.record_votes(target, validators, n);
+        for (vote, validators) in votes.votes.iter() {
+            if self.fork_choice.is_consistent_vote(vote) {
+                self.fork_choice.record_votes(&vote.target, validators, n);
+            }
         }
 
         // Spec `on_block` takes the head before the new block joins the store.

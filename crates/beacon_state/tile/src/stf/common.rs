@@ -15,22 +15,35 @@ pub struct VoteTarget {
     pub payload_present: bool,
 }
 
-struct VoteGroup {
-    target: VoteTarget,
+/// A block-included vote keeps its FFG target root: fork choice drops the
+/// vote when its head block does not descend from that root.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BlockVote {
+    pub target: VoteTarget,
+    pub target_root: B256,
+}
+
+struct VoteGroup<K> {
+    key: K,
     len: u32,
 }
 
-/// Votes grouped by target: one `VoteTarget` per attestation and a flat run of
+/// Votes grouped by target: one key per attestation and a flat run of
 /// attester indices, instead of a 56-byte copy of the target per attester.
 /// Consecutive pushes of the same target merge, so the single attestations of
 /// one slot collapse into one group.
-#[derive(Default)]
-pub struct VoteBatch {
-    groups: Vec<VoteGroup>,
+pub struct VoteBatch<K = VoteTarget> {
+    groups: Vec<VoteGroup<K>>,
     validators: Vec<u32>,
 }
 
-impl VoteBatch {
+impl<K> Default for VoteBatch<K> {
+    fn default() -> Self {
+        Self { groups: Vec::new(), validators: Vec::new() }
+    }
+}
+
+impl<K: PartialEq> VoteBatch<K> {
     pub fn with_capacity(validators: usize) -> Self {
         Self {
             groups: Vec::with_capacity(MAX_ATTESTATIONS_ELECTRA),
@@ -38,31 +51,31 @@ impl VoteBatch {
         }
     }
 
-    pub fn push(&mut self, target: VoteTarget, validators: &[u32]) {
+    pub fn push(&mut self, key: K, validators: &[u32]) {
         self.validators.extend_from_slice(validators);
         let len = validators.len() as u32;
         match self.groups.last_mut() {
-            Some(last) if last.target == target => last.len += len,
-            _ => self.groups.push(VoteGroup { target, len }),
+            Some(last) if last.key == key => last.len += len,
+            _ => self.groups.push(VoteGroup { key, len }),
         }
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&VoteTarget, &[u32])> {
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &[u32])> {
         let mut start = 0;
         self.groups.iter().map(move |g| {
             let end = start + g.len as usize;
             let validators = &self.validators[start..end];
             start = end;
-            (&g.target, validators)
+            (&g.key, validators)
         })
     }
 
     /// Keep the groups `keep` accepts, compacting the index array in place.
-    pub fn retain(&mut self, mut keep: impl FnMut(&VoteTarget, &[u32]) -> bool) {
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &[u32]) -> bool) {
         let (mut read, mut write) = (0, 0);
         self.groups.retain(|g| {
             let end = read + g.len as usize;
-            let kept = keep(&g.target, &self.validators[read..end]);
+            let kept = keep(&g.key, &self.validators[read..end]);
             if kept {
                 self.validators.copy_within(read..end, write);
                 write += g.len as usize;
@@ -83,7 +96,7 @@ impl VoteBatch {
 /// validators its attester slashings slashed.
 #[derive(Default)]
 pub struct BlockVotes {
-    pub votes: VoteBatch,
+    pub votes: VoteBatch<BlockVote>,
     pub slashed: Vec<u32>,
     /// Gwei.
     pub proposer_reward: u64,
