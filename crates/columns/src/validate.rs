@@ -358,7 +358,7 @@ impl ColumnValidator {
         // No snapshot yet (pre-bootstrap): nothing can be validated.
         let Some((state, parent)) = checks else {
             silver_log::warn!(?stream_id, "sidecar before first beacon state snapshot");
-            return ColumnOutcome::Reject { block_root, slot, column: Some(column_index) };
+            return ColumnOutcome::Skip;
         };
 
         if slot <= state.finalized_slot() {
