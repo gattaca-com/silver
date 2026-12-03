@@ -43,7 +43,7 @@ impl DedupCache {
             self.rotate_full_buckets();
         }
         self.fast_sets[self.current_fast_bucket].insert(fast_hash, msg_id);
-        self.dedup_sets[self.current_bucket].insert(msg_id)
+        !self.has(&msg_id) && self.dedup_sets[self.current_bucket].insert(msg_id)
     }
 
     pub(crate) fn remove(&mut self, fast_hash: u64, msg_id: &MessageId) {
