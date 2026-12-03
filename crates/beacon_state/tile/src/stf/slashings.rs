@@ -1,5 +1,4 @@
-use core::cmp::max;
-use std::borrow::Cow;
+use core::cmp::{Ordering, max};
 
 use flux_profiler::timed;
 use silver_beacon_state_data::{
@@ -196,29 +195,34 @@ pub fn collect_sigs_attester_slashings(
     )
 }
 
-/// Walk two strictly-ascending u64-LE-packed lists in lockstep, invoking
-/// `f(vi)` for each value present in both. O(n+m). Returning `true` from
-/// `f` short-circuits — used by the gossip path on first slashable match;
-/// the block path always returns `false` and traverses the full intersection.
-pub(crate) fn for_each_sorted_intersection(i1: &[u8], i2: &[u8], mut f: impl FnMut(usize) -> bool) {
-    let read = |s: &[u8], i: usize| u64::from_le_bytes(s[i * 8..i * 8 + 8].try_into().unwrap());
-    let (n1, n2) = (i1.len() / 8, i2.len() / 8);
-    let (mut a, mut b) = (0usize, 0usize);
-    while a < n1 && b < n2 {
-        let x = read(i1, a);
-        let y = read(i2, b);
-        match x.cmp(&y) {
-            core::cmp::Ordering::Less => a += 1,
-            core::cmp::Ordering::Greater => b += 1,
-            core::cmp::Ordering::Equal => {
-                if f(x as usize) {
+/// Walk two ascending index sequences in lockstep, invoking `f(vi)` for each
+/// value present in both. O(n+m). Returning `true` from `f` short-circuits —
+/// used by the gossip path on first slashable match; the block path always
+/// returns `false` and traverses the full intersection.
+pub(crate) fn for_each_sorted_intersection(
+    i1: impl IntoIterator<Item = u64>,
+    i2: impl IntoIterator<Item = u64>,
+    mut f: impl FnMut(usize) -> bool,
+) {
+    let (mut i1, mut i2) = (i1.into_iter(), i2.into_iter());
+    let (mut x, mut y) = (i1.next(), i2.next());
+    while let (Some(a), Some(b)) = (x, y) {
+        match a.cmp(&b) {
+            Ordering::Less => x = i1.next(),
+            Ordering::Greater => y = i2.next(),
+            Ordering::Equal => {
+                if f(a as usize) {
                     return;
                 }
-                a += 1;
-                b += 1;
+                x = i1.next();
+                y = i2.next();
             }
         }
     }
+}
+
+fn index_values(indices: &[u8]) -> impl Iterator<Item = u64> + '_ {
+    indices.chunks_exact(8).map(|vi| u64::from_le_bytes(vi.try_into().unwrap()))
 }
 
 /// Pass 2 — validate data + state, slash the intersection. BLS verified.
@@ -258,7 +262,7 @@ pub fn process_attester_slashings(
             // intersection; a no-op slashing makes the block invalid.
             let start = slashed_sink.len();
             let validators = view.validators.reader();
-            for_each_sorted_intersection(i1, i2, |vi| {
+            for_each_sorted_intersection(index_values(i1), index_values(i2), |vi| {
                 if vi < n && validators.is_slashable(vi, current_epoch) {
                     slashed_sink.push(vi as u32);
                 }
@@ -279,32 +283,35 @@ pub fn process_attester_slashings(
 /// Gossip's dedup, ahead of any validity check: does the intersection of the
 /// two attestations' indices name a validator `seen` has not? Out-of-range
 /// indices count, as in the spec, so a bad index is a REJECT later rather than
-/// an IGNORE here. Unsorted lists are read as sets for the same reason.
+/// an IGNORE here. Unsorted lists are read as sets, as in the spec, through
+/// sorted copies in `sort_buf`; no valid slashing needs them.
 /// `None` when the slashing does not parse.
 pub fn attester_slashing_names_unseen(
     slashing: &[u8],
     seen: impl Fn(usize) -> bool,
+    sort_buf: &mut Vec<u64>,
 ) -> Option<bool> {
     let (off1, off2) = attester_slashing_inner_offsets(slashing).ok()?;
-    let i1 = sorted_indices(attesting_indices_bytes(slashing, off1, off2));
-    let i2 = sorted_indices(attesting_indices_bytes(slashing, off2, slashing.len()));
+    let i1 = attesting_indices_bytes(slashing, off1, off2);
+    let i2 = attesting_indices_bytes(slashing, off2, slashing.len());
     let mut unseen = false;
-    for_each_sorted_intersection(&i1, &i2, |vi| {
+    let mut check = |vi| {
         unseen = !seen(vi);
         unseen
-    });
-    Some(unseen)
-}
-
-/// Copies only a list that is not already sorted, which no valid slashing has.
-fn sorted_indices(indices: &[u8]) -> Cow<'_, [u8]> {
-    if indices_sorted_unique(indices) {
-        return Cow::Borrowed(indices);
+    };
+    if indices_sorted_unique(i1) && indices_sorted_unique(i2) {
+        for_each_sorted_intersection(index_values(i1), index_values(i2), check);
+    } else {
+        sort_buf.clear();
+        sort_buf.extend(index_values(i1));
+        sort_buf.sort_unstable();
+        let n1 = sort_buf.len();
+        sort_buf.extend(index_values(i2));
+        sort_buf[n1..].sort_unstable();
+        let (s1, s2) = sort_buf.split_at(n1);
+        for_each_sorted_intersection(s1.iter().copied(), s2.iter().copied(), &mut check);
     }
-    let mut values: Vec<_> =
-        indices.chunks_exact(8).map(|vi| u64::from_le_bytes(vi.try_into().unwrap())).collect();
-    values.sort_unstable();
-    Cow::Owned(values.iter().flat_map(|vi| vi.to_le_bytes()).collect())
+    Some(unseen)
 }
 
 /// Gossip-side `AttesterSlashing` validator (single slashing, not the
@@ -342,7 +349,7 @@ pub fn validate_attester_slashing_for_gossip(
     let validators = view.validators;
     equivocating_out.clear();
     let mut any_slashable = false;
-    for_each_sorted_intersection(i1, i2, |vi| {
+    for_each_sorted_intersection(index_values(i1), index_values(i2), |vi| {
         let vi32 = vi as u32;
         if vi < count {
             equivocating_out.push(vi32);
