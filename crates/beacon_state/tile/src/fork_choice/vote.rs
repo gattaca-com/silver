@@ -246,7 +246,6 @@ mod tests {
         let target = |epoch: u64, slot: u64| VoteTarget {
             block_root: [(slot % 251) as u8; 32],
             target_epoch: epoch,
-            target_root: [0; 32],
             attestation_slot: slot,
             payload_present: false,
         };
@@ -273,7 +272,6 @@ mod tests {
         let target = VoteTarget {
             block_root: [1; 32],
             target_epoch: 1,
-            target_root: [0; 32],
             attestation_slot: 32,
             payload_present: false,
         };

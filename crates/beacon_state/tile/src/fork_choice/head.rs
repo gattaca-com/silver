@@ -5,7 +5,7 @@ use silver_beacon_state_data::{
 use silver_common::PayloadResolution;
 
 use super::{ExecutionStatus, ForkChoice, GENESIS_EPOCH, NULL, PayloadStatus, ROOT};
-use crate::stf::VoteTarget;
+use crate::stf::BlockVote;
 
 impl ForkChoice {
     /// Fold `self.weight_deltas` (staged by the caller) into the node weights.
@@ -133,16 +133,16 @@ impl ForkChoice {
         self.checkpoint_block_of(self.find_node_idx(root)?, epoch_start_slot)
     }
 
-    /// Spec `validate_on_attestation` for a vote whose block is known: the
-    /// block is not newer than the vote, and its ancestor at the start of the
-    /// target epoch is the vote's target. A vote for an unknown block passes.
-    pub fn is_consistent_vote(&self, target: &VoteTarget) -> bool {
+    /// Spec `validate_on_attestation`, except that a vote for an unknown
+    /// block passes.
+    pub fn is_consistent_vote(&self, vote: &BlockVote) -> bool {
+        let target = &vote.target;
         let Some(idx) = self.find_node_idx(&target.block_root) else {
             return true;
         };
         self.nodes[idx].slot <= target.attestation_slot &&
             self.checkpoint_block_of(idx, target.target_epoch * SLOTS_PER_EPOCH) ==
-                Some(target.target_root)
+                Some(vote.target_root)
     }
 
     pub fn shuffling_dependent_root(&self, root: &B256, epoch: Epoch) -> Option<B256> {

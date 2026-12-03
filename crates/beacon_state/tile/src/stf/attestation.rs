@@ -12,8 +12,8 @@ use crate::{
     error::{AttestationError, Result},
     merkle, ssz_hash,
     stf::{
-        BASE_REWARD_FACTOR, EFFECTIVE_BALANCE_INCREMENT, EpochShuffling, PROPOSER_WEIGHT,
-        ShufflingRef, StfScratch, VoteBatch, VoteTarget, WEIGHT_DENOMINATOR,
+        BASE_REWARD_FACTOR, BlockVote, EFFECTIVE_BALANCE_INCREMENT, EpochShuffling,
+        PROPOSER_WEIGHT, ShufflingRef, StfScratch, VoteBatch, VoteTarget, WEIGHT_DENOMINATOR,
         for_each_ssz_list_item, integer_sqrt,
     },
     validate,
@@ -281,7 +281,7 @@ impl<'a> BlockAttestations<'a> {
         view: &mut StateWriterView,
         attestation_data: &[u8],
         proposer_index: u32,
-        votes_sink: &mut VoteBatch,
+        votes_sink: &mut VoteBatch<BlockVote>,
         scratch: &mut StfScratch,
     ) -> Result<u64, AttestationError> {
         if attestation_data.is_empty() {
@@ -314,7 +314,7 @@ impl<'a> BlockAttestations<'a> {
         &self,
         view: &mut StateWriterView,
         att: &[u8],
-        votes_sink: &mut VoteBatch,
+        votes_sink: &mut VoteBatch<BlockVote>,
         scratch: &mut StfScratch,
     ) -> Result<u64, AttestationError> {
         let current_slot = view.slot.state().slot;
@@ -342,12 +342,11 @@ impl<'a> BlockAttestations<'a> {
         let target = VoteTarget {
             block_root: *parsed.beacon_block_root,
             target_epoch: parsed.target_epoch,
-            target_root: *parsed.target_root,
             attestation_slot: parsed.att_slot,
             payload_present: parsed.payload_present(),
         };
         self.collect_participants(view.validators.count(), att, is_current, &mut scratch.active)?;
-        votes_sink.push(target, &scratch.active);
+        votes_sink.push(BlockVote { target, target_root: *parsed.target_root }, &scratch.active);
         let attesters = &scratch.active;
 
         if flags == 0 {

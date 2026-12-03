@@ -6,7 +6,7 @@ use silver_beacon_state_data::{
 use silver_common::PayloadResolution;
 
 use super::{vote::branch_voted_for, *};
-use crate::stf::VoteTarget;
+use crate::stf::{BlockVote, VoteTarget};
 
 /// Opaque per-tier bundle for topology/weight tests that never resolve
 /// state. Built field-by-field — `StateId` deliberately has no `Default`.
@@ -124,13 +124,7 @@ fn install(fc: &mut ForkChoice, group: &ValidatorsGroup, id: ValidatorsId) {
 fn vote(fc: &mut ForkChoice, validator: u32, block_root: B256, target_epoch: Epoch) {
     let n = fc.vote_tracker.votes.len();
     fc.record_votes(
-        &VoteTarget {
-            block_root,
-            target_epoch,
-            target_root: [0; 32],
-            attestation_slot: 0,
-            payload_present: false,
-        },
+        &VoteTarget { block_root, target_epoch, attestation_slot: 0, payload_present: false },
         &[validator],
         n,
     );
@@ -156,8 +150,6 @@ fn anchored(validators: usize) -> ForkChoice {
     )
 }
 
-/// Spec `validate_on_attestation`: a vote counts only when its block is not
-/// newer than it and its target is the block's target-epoch ancestor.
 #[test]
 fn vote_consistency_follows_validate_on_attestation() {
     let fin = cp(0, 1);
@@ -165,12 +157,14 @@ fn vote_consistency_follows_validate_on_attestation() {
     fc.on_block(block(10, root(2), root(1), fin, fin));
     fc.on_block(block(40, root(3), root(2), fin, fin));
     fc.on_block(block(20, root(4), root(1), fin, fin));
-    let vote = |block_root, target_root, attestation_slot| VoteTarget {
-        block_root,
-        target_epoch: 1,
+    let vote = |block_root, target_root, attestation_slot| BlockVote {
+        target: VoteTarget {
+            block_root,
+            target_epoch: 1,
+            attestation_slot,
+            payload_present: false,
+        },
         target_root,
-        attestation_slot,
-        payload_present: false,
     };
 
     // The ancestor of `root(3)` at slot 32 is `root(2)`.
@@ -1540,7 +1534,6 @@ fn invalid_gloas_payload_stops_weighing_only_its_full_side() {
     let present = VoteTarget {
         block_root: root(2),
         target_epoch: 0,
-        target_root: [0; 32],
         attestation_slot: 3,
         payload_present: true,
     };

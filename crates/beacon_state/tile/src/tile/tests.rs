@@ -948,13 +948,7 @@ impl HeadRig {
         let n = self.tile.head_validator_count();
         let validators = validators.collect::<Vec<_>>();
         self.tile.fork_choice.record_votes(
-            &VoteTarget {
-                block_root,
-                target_epoch: 2,
-                target_root: [0; 32],
-                attestation_slot,
-                payload_present,
-            },
+            &VoteTarget { block_root, target_epoch: 2, attestation_slot, payload_present },
             &validators,
             n,
         );
@@ -4404,7 +4398,6 @@ fn equivocator_excluded_from_votes() {
         &VoteTarget {
             block_root: anchor,
             target_epoch: 0,
-            target_root: [0; 32],
             attestation_slot: 0,
             payload_present: false,
         },
@@ -4421,7 +4414,6 @@ fn equivocator_excluded_from_votes() {
         &VoteTarget {
             block_root: anchor,
             target_epoch: 5,
-            target_root: [0; 32],
             attestation_slot: 5,
             payload_present: false,
         },
@@ -4437,13 +4429,7 @@ fn vote_all_for(tile: &mut BeaconStateTile, block_root: B256) {
     let n = tile.head_validator_count();
     let validators = (0..n as u32).collect::<Vec<_>>();
     tile.fork_choice.record_votes(
-        &VoteTarget {
-            block_root,
-            target_epoch: 0,
-            target_root: [0; 32],
-            attestation_slot: 0,
-            payload_present: false,
-        },
+        &VoteTarget { block_root, target_epoch: 0, attestation_slot: 0, payload_present: false },
         &validators,
         n,
     );
@@ -4739,7 +4725,6 @@ fn agg_respects_epoch_monotonicity() {
         &VoteTarget {
             block_root: [0x99u8; 32],
             target_epoch: 1,
-            target_root: [0; 32],
             attestation_slot: 0,
             payload_present: false,
         },

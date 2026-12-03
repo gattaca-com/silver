@@ -312,7 +312,6 @@ impl BeaconStateTile {
             target: stf::VoteTarget {
                 block_root,
                 target_epoch,
-                target_root: *SingleAttestationView::data(buf).target_root(),
                 attestation_slot: att_slot,
                 payload_present: attested == AttestedBlock::Ready { payload_present: true },
             },
@@ -468,7 +467,6 @@ impl BeaconStateTile {
         let target = stf::VoteTarget {
             block_root,
             target_epoch: data.target_epoch(),
-            target_root: *data.target_root(),
             attestation_slot: att_slot,
             payload_present,
         };
@@ -1210,7 +1208,6 @@ impl BeaconStateTile {
         let target = stf::VoteTarget {
             block_root: *data.beacon_block_root(),
             target_epoch: data.target_epoch(),
-            target_root: *data.target_root(),
             attestation_slot: data.slot(),
             payload_present: data.index() == 1,
         };
