@@ -1,0 +1,50 @@
+view: L1-BS
+kind: focus
+caption: "L1 · BEACON STATE · in system"
+aria: "Beacon state: how blocks and envelopes wait, proposed"
+
+lines:
+  pairs:
+    - problem: "Waiting blocks sit in two `OrphanPool`s and envelopes in two maps, one `awaiting_verdict`, each with its own clean-up."
+      decision: "Blocks and envelopes each wait in one `Waiting` holder, for one event at a time."
+    - problem: "An overwritten envelope is only logged."
+      decision: "An overwritten block or envelope is fetched again by root."
+    - problem: "The EL check of a payload waits for its columns, which it does not need."
+      decision: "newPayload goes out when the block imports, before the columns arrive."
+  expected: >-
+    one piece of code stores, releases and re-fetches blocks and envelopes, and the EL check no longer waits for columns.
+  goals: [3, 1]
+
+picture:
+  tile: Beacon state
+  # Areas with `waits` are chains: an item moves through its waits left to right, one event each.
+  areas:
+    - name: PendingBlocks
+      note: "overwritten while waiting → `Missing`"
+      waits:
+        - ParentImported
+        - {name: ParentPayloadVerified, skip: "not on parent's payload"}
+    - name: PendingEnvelopes
+      note: "synced envelope stored → `Waiting` · overwritten → `Missing`"
+      waits:
+        - BlockImported
+        - Verdict
+        - {name: ColumnsAvailable, skip: "no blobs"}
+  in:
+    - queues: [new_gossip, rpc_inbound, replay_blocks]
+      to: {PendingBlocks: blocks, PendingEnvelopes: envelopes}
+    - {queue: engine_resps, releases: Verdict}
+    - {queue: data_columns, releases: ColumnsAvailable}
+  flow:
+    - {from: PendingBlocks, releases: BlockImported, label: block imports}
+  out:
+    # The far line under a stub is its cargo, then where it goes. The cargo comes from the Interfaces row, or from `carries`.
+    - {queue: sync_needs, from: [PendingBlocks, PendingEnvelopes], far: "→ Control"}
+    # The queue exists; sending newPayload at block import is the change, so this view marks it by hand.
+    - {queue: engine_reqs, after: BlockImported, far: "→ Boundary", status: proposed}
+    - {queue: beacon_events, end: PendingEnvelopes, carries: available envelope, far: "→ Storage"}
+  legend:
+    holder: "`Waiting` holder"
+    wait: waits for this event; skipped if recorded
+    skip: wait skipped
+

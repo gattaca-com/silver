@@ -1,0 +1,32 @@
+view: L1-CTL
+kind: focus
+caption: "L1 · CONTROL · in system"
+aria: "Control: reports from the tiles mark slots covered, ranges fetch only what is owed, and by-root requests fetch lost items"
+
+lines:
+  pairs:
+    - problem: "A stored envelope or column set stays owed in sync's window until earlier blocks import, so sync fetches its batch again every 2 s."
+      decision: "`Waiting` or `Arrived` marks the envelope as covered and adds pending columns to the slot's received mask."
+    - problem: "A re-issued range asks again for columns already stored."
+      decision: "A re-issued range asks only for the columns missing from the slot's received mask."
+    - problem: "An item overwritten after it was reported would never be fetched again."
+      decision: "`Missing` asks for just that item by root and leaves the slot covered."
+  expected: >-
+    no pauses, no repeated fetches, and no stall when pending data is overwritten.
+  goals: [1, 2]
+
+picture:
+  tile: Control
+  areas:
+    - {name: SyncWindow, col: 1, row: 1, note: "received mask per slot · reorg → owed"}
+    - {name: Ranges, col: 2, row: 1, note: "asks only for columns not received"}
+    - {name: ByRootRequests, col: 1, row: 2, note: "columns wait while a range covers the slot"}
+  in:
+    - {queues: [sync_needs], to: SyncWindow, carries: "`Waiting`, `Arrived`"}
+    - {queues: [sync_needs], to: ByRootRequests, carries: "`Missing`"}
+  flow:
+    - {from: SyncWindow, to: Ranges}
+  out:
+    - {queue: p2p_send, from: [Ranges, ByRootRequests], far: "→ Network"}
+  legend:
+    area: subcomponent

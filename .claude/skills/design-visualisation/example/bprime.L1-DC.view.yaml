@@ -1,0 +1,40 @@
+view: L1-DC
+kind: focus
+caption: "L1 · DATA COLUMNS · in system"
+aria: "Data columns: how sidecars wait for their block, proposed"
+
+lines:
+  pairs:
+    - problem: "Column data waits in `gloas_pending_columns` or its Fulu twin, each with its own expiry wheel."
+      decision: "One `Waiting` holder keyed by the block a sidecar waits for, with one hold time for every sidecar."
+    - problem: "An overwritten sidecar is only logged."
+      decision: "When a block validates, overwritten sidecars leave the received mask, and the tile sends `Missing` for every custody column not received."
+    - problem: "Sync hears of a slot's columns only once all are validated, so it fetches received columns again every 2 s."
+      decision: "`ColumnTracker` keeps one received mask per block and sends it in `Waiting{Columns}` whenever it grows."
+  expected: >-
+    no column is lost silently; each lost column is fetched once by root.
+  goals: [2]
+
+picture:
+  tile: Data columns
+  # Areas without `waits` sit in a grid. A flow goes right, straight down, or down and across.
+  areas:
+    - {name: ColumnValidator, col: 1, row: 1}
+    - {name: PendingColumns, col: 2, row: 1}
+    - {name: KzgBatch, col: 1, row: 2}
+    - {name: ColumnTracker, col: 2, row: 2, note: "received mask: pending, in batch, validated"}
+  in:
+    - {queues: [rpc_inbound, new_gossip], to: ColumnValidator}
+    - {queue: beacon_events, to: PendingColumns}
+  flow:
+    - {from: ColumnValidator, to: PendingColumns}
+    - {from: ColumnValidator, to: KzgBatch, label: block already validated, skip: true}
+    - {from: PendingColumns, to: KzgBatch}
+    - {from: KzgBatch, to: ColumnTracker}
+  out:
+    - {queue: sync_needs, from: [ColumnTracker], far: "→ Control"}
+    - {queue: data_columns, from: [ColumnTracker, KzgBatch], far: "→ Storage, …"}
+  legend:
+    area: subcomponent
+    skip: wait skipped
+
