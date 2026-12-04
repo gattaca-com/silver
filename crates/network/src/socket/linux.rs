@@ -257,9 +257,8 @@ impl TxBatch {
                     return false;
                 }
                 silver_log::error!(error=?err, "sendmmsg");
-                // Try to avoid any issue with specifc packets
-                self.clear();
-                return true;
+                self.send_idx += 1;
+                continue;
             }
             self.send_idx += ret as usize;
         }
