@@ -162,10 +162,13 @@ impl ClusterMembership {
             return Err(MembershipError::NoAddress(node_id));
         };
         let key = learner.address.public_key;
-        match self.addresses.iter().find(|member| member.address.public_key == key) {
-            Some(owner) => Err(MembershipError::KeyInUse { node_id: owner.node_id }),
-            None => Ok(()),
+        if let Some(owner) = self.addresses.iter().find(|member| member.address.public_key == key) {
+            return Err(MembershipError::KeyInUse { node_id: owner.node_id });
         }
+        if self.roles.learners.len() >= MAX_CLUSTER_VOTERS {
+            return Err(MembershipError::TooManyLearners);
+        }
+        Ok(())
     }
 
     pub(super) fn apply_change(
@@ -385,6 +388,31 @@ mod tests {
         full.roles.learners = vec![8];
         let (promote, _) = conf_change(MembershipOperation::Promote { node_id: 8 });
         assert_eq!(full.check(&promote, None), Err(MembershipError::TooManyVoters));
+    }
+
+    #[test]
+    fn learners_are_capped_at_what_a_snapshot_holds() {
+        let mut membership = ClusterMembership::new(&[1, 2, 3]);
+        for node_id in 4..4 + MAX_CLUSTER_VOTERS as u64 {
+            let (change, added_learner) =
+                conf_change(MembershipOperation::Add { node_id, address: test_address(node_id) });
+            membership.check(&change, added_learner).unwrap();
+            let learners: Vec<_> = (4..=node_id).collect();
+            membership.apply_change(&change, added_learner, roles(&[1, 2, 3], &learners));
+        }
+
+        let next = 4 + MAX_CLUSTER_VOTERS as u64;
+        let (add, added_learner) =
+            conf_change(MembershipOperation::Add { node_id: next, address: test_address(next) });
+        assert_eq!(membership.check(&add, added_learner), Err(MembershipError::TooManyLearners));
+        for operation in
+            [MembershipOperation::Promote { node_id: 4 }, MembershipOperation::Remove {
+                node_id: 4,
+            }]
+        {
+            let (change, _) = conf_change(operation);
+            assert_eq!(membership.check(&change, None), Ok(()), "{operation:?}");
+        }
     }
 
     #[test]

@@ -41,9 +41,10 @@ pub enum MemberMessageError {
 /// node's clock reaches that entry, its leadership messages go unanswered. It
 /// loses its quorum, and its longer log cannot win it the next election.
 ///
-/// A joint config replacing one of 7 voters has 8 distinct voters.
+/// Any member can send leadership messages: a joint config replacing one of 7
+/// voters has 8 distinct voters, beside at most 7 learners.
 #[derive(Default)]
-pub(super) struct LeaderBoycott(ArrayVec<BoycottedLeader, { MAX_CLUSTER_VOTERS + 1 }>);
+pub(super) struct LeaderBoycott(ArrayVec<BoycottedLeader, { 2 * MAX_CLUSTER_VOTERS + 1 }>);
 
 #[derive(Debug, Clone, Copy)]
 struct BoycottedLeader {
@@ -76,12 +77,15 @@ impl LeaderBoycott {
         match self.0.iter_mut().find(|leader| leader.id == id) {
             Some(leader) => leader.slot = leader.slot.max(slot),
             None => {
-                let overflow = self.0.try_push(BoycottedLeader { id, slot });
-                debug_assert!(
-                    overflow.is_none(),
-                    "leaders are among at most {} voters",
-                    MAX_CLUSTER_VOTERS + 1
-                );
+                if self.0.try_push(BoycottedLeader { id, slot }).is_some() {
+                    silver_log::warn!(
+                        leader = id,
+                        term,
+                        slot,
+                        "leader boycott full; not boycotted"
+                    );
+                    return;
+                }
             }
         }
         ClusterCounters::LeadersBoycotted.inc();

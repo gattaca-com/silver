@@ -16,7 +16,7 @@ pub const MAX_CLUSTER_VOTERS: usize = 7;
 pub const PUBLIC_KEY_LEN: usize = 33;
 const SOCKET_ADDR_LEN: usize = 1 + 16 + 2;
 pub const MEMBER_ADDRESS_LEN: usize = PUBLIC_KEY_LEN + SOCKET_ADDR_LEN;
-/// Learners have no cap, so a listing can be cut short.
+/// The 8 voters of a joint config and 7 learners fit.
 const MAX_LISTED_MEMBERS: usize = 16;
 
 /// Where a member is dialled. Its key never changes: a new key is a new
@@ -120,6 +120,7 @@ pub enum MembershipError {
     NotAVoter(u64),
     NotCaughtUp(u64),
     TooManyVoters,
+    TooManyLearners,
     LeaderTargeted,
     ProposalDropped,
 }
@@ -152,6 +153,9 @@ impl fmt::Display for MembershipError {
             Self::NotAVoter(id) => write!(f, "node {id} is not another voter"),
             Self::NotCaughtUp(id) => write!(f, "node {id} has not caught up with the log"),
             Self::TooManyVoters => write!(f, "a cluster has at most {MAX_CLUSTER_VOTERS} voters"),
+            Self::TooManyLearners => {
+                write!(f, "a cluster has at most {MAX_CLUSTER_VOTERS} learners")
+            }
             Self::LeaderTargeted => {
                 f.write_str("the leader cannot remove itself; transfer leadership first")
             }
