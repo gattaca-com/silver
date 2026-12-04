@@ -38,7 +38,6 @@ pub(super) struct ParsedBlock {
     pub(super) parent_state_id: StateId,
     pub(super) fork: BlockFork,
     pub(super) parent_payload_status: PayloadStatus,
-    pub(super) relay_eligible: bool,
 }
 
 pub(super) struct AppliedBlock {
@@ -157,9 +156,7 @@ impl BeaconStateTile {
         let slot = SignedBeaconBlockView::slot(data);
         let parsed = match self.admit_block(data, source, pre_verified) {
             Ok(parsed) => {
-                if parsed.relay_eligible {
-                    send_gossip(parsed.block_root, producers);
-                }
+                send_gossip(parsed.block_root, producers);
                 parsed
             }
             Err(PrecheckError::AwaitingData { block_root }) => {
@@ -427,7 +424,32 @@ impl BeaconStateTile {
             return Err(PrecheckError::InvalidSignature { block_root: parsed.block_root });
         }
 
+        if let Err(err) = self.check_distant_proposer(&parsed) {
+            silver_log::warn!(head_slot = self.head_state_slot(), "{err}");
+            return Err(err);
+        }
         Ok(parsed)
+    }
+
+    /// The parent's lookahead ends with the epoch after it, so a block further
+    /// out has its proposer read from its own epoch-start state.
+    fn check_distant_proposer(&mut self, parsed: &ParsedBlock) -> Result<(), PrecheckError> {
+        let slot = parsed.header.slot;
+        if lookahead_proposer(&self.state.read_view(parsed.parent_state_id), slot).is_some() {
+            return Ok(());
+        }
+        let epoch_start = self.epoch_start_state(parsed.parent_state_id, slot);
+        let expected = lookahead_proposer(&self.state.read_view(epoch_start), slot)
+            .expect("an epoch-start state's lookahead covers its own epoch");
+        let got = parsed.header.proposer_index;
+        if got != expected {
+            return Err(PrecheckError::ProposerLookaheadMismatch {
+                expected,
+                got,
+                block_root: parsed.block_root,
+            });
+        }
+        Ok(())
     }
 
     /// The STF, then the fork-choice import, unless the block still waits for
@@ -796,24 +818,15 @@ impl BeaconStateTile {
             });
         }
 
-        let relay_eligible = match lookahead_proposer(&rv, block_slot) {
-            Some(expected) if proposer_index != expected => {
-                return Err(PrecheckError::ProposerLookaheadMismatch {
-                    expected,
-                    got: proposer_index,
-                    block_root,
-                });
-            }
-            Some(_) => true,
-            None => {
-                silver_log::debug!(
-                    block_slot,
-                    parent_slot,
-                    "proposer lookahead does not reach this block — not relayed"
-                );
-                false
-            }
-        };
+        if let Some(expected) = lookahead_proposer(&rv, block_slot) &&
+            proposer_index != expected
+        {
+            return Err(PrecheckError::ProposerLookaheadMismatch {
+                expected,
+                got: proposer_index,
+                block_root,
+            });
+        }
 
         let validator_count = rv.validators.count();
         if proposer_index as usize >= validator_count {
@@ -837,7 +850,6 @@ impl BeaconStateTile {
             parent_state_id,
             fork,
             parent_payload_status,
-            relay_eligible,
         })
     }
 

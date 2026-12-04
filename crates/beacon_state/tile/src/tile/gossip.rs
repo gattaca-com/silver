@@ -2002,7 +2002,7 @@ impl BeaconStateTile {
         let feedback = match m.topic {
             GossipTopic::BeaconBlock if self.sync_target.is_syncing() => {
                 match self.admit_block(data, source, pre_verified) {
-                    Ok(parsed) if do_relay && parsed.relay_eligible => {
+                    Ok(parsed) if do_relay => {
                         Self::relay_gossip(&m, Some(parsed.block_root), producers)
                     }
                     Ok(_) => {}
