@@ -7,8 +7,10 @@ use silver_common::SLOTS_PER_EPOCH;
 
 use super::*;
 use crate::cluster::{
-    AttestationKey, SlashingLockStore, membership::ClusterMembership,
-    raft_storage::validate_snapshot, test_address,
+    AttestationKey, SlashingLockStore,
+    membership::{ClusterMembership, member_ids},
+    raft_storage::validate_snapshot,
+    test_address,
 };
 
 fn config(id: u64) -> SlashingProtectionConfig {
@@ -34,12 +36,16 @@ fn command(validator: u64, root: u8) -> AttestationLockCommand {
 }
 
 fn snapshot(index: u64) -> Snapshot {
+    snapshot_of(index, 68, ConfState { voters: vec![1, 2, 3], ..ConfState::default() })
+}
+
+fn snapshot_of(index: u64, minimum_slot: u64, members: ConfState) -> Snapshot {
     let mut state = SlashingLockStore::default();
-    state.advance_minimum_slot(68);
+    state.advance_minimum_slot(minimum_slot);
     state.apply(&command(7, 1));
-    let members = ConfState { voters: vec![1, 2, 3], ..ConfState::default() };
     let mut data = BytesMut::new();
-    ReplicatedState { locks: state, membership: ClusterMembership::new(&members.voters) }
+    let member_ids: Vec<_> = member_ids(&members).collect();
+    ReplicatedState { locks: state, membership: ClusterMembership::new(&member_ids) }
         .encode_snapshot(&mut data)
         .unwrap();
     let mut snapshot = Snapshot { data: data.freeze(), ..Snapshot::default() };
@@ -104,6 +110,55 @@ fn snapshot_below_the_commit_index_is_not_decoded() {
     node.spin(now, 100, |_| {}).unwrap();
     assert!(!node.is_failed());
     assert_eq!(node.state.locks.len(), 1);
+}
+
+#[test]
+fn snapshot_with_a_floor_past_the_clock_is_refused() {
+    let now = Instant::now();
+    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
+    node.set_startup_wall_slot(99);
+    let members = ConfState { voters: vec![1, 2, 3], ..ConfState::default() };
+    for minimum_slot in [102, u64::MAX] {
+        let ahead = snapshot_of(10, minimum_slot, members.clone());
+        assert!(matches!(
+            node.step(snapshot_message(ahead), now, 100),
+            Err(ClusterError::MemberMessage(MemberMessageError::SnapshotAheadOfClock { .. }))
+        ));
+    }
+    node.step(snapshot_message(snapshot_of(10, 101, members)), now, 100).unwrap();
+    node.spin(now, 100, |_| {}).unwrap();
+    assert_eq!(node.state.locks.minimum_slot(), 101);
+}
+
+#[test]
+fn senders_are_checked_against_their_role() {
+    let now = Instant::now();
+    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
+    node.set_startup_wall_slot(99);
+    let members = ConfState { voters: vec![1, 2, 3], learners: vec![4], ..ConfState::default() };
+    node.step(snapshot_message(snapshot_of(10, 68, members)), now, 100).unwrap();
+    node.spin(now, 100, |_| {}).unwrap();
+    assert_eq!(node.node.raft.leader_id, 2);
+
+    let message = |msg_type, from| Message { msg_type, from, to: 1, term: 3, ..Message::default() };
+    let refused = [
+        (message(MessageType::MsgHeartbeat, 9), MemberMessageError::NotAMember { from: 9 }),
+        (message(MessageType::MsgRequestVote, 4), MemberMessageError::NotAVoter { from: 4 }),
+        (message(MessageType::MsgRequestPreVote, 4), MemberMessageError::NotAVoter { from: 4 }),
+        (message(MessageType::MsgTimeoutNow, 3), MemberMessageError::NotTheLeader {
+            from: 3,
+            leader_id: 2,
+        }),
+    ];
+    for (message, expected) in refused {
+        let result = node.step(message, now, 100);
+        assert!(
+            matches!(result, Err(ClusterError::MemberMessage(error)) if error == expected),
+            "expected {expected:?}, got {result:?}"
+        );
+    }
+    assert_eq!(node.node.raft.term, 2, "no refused message moved the term");
+    node.step(message(MessageType::MsgAppendResponse, 4), now, 100).unwrap();
 }
 
 /// raft-rs panics on a follower when an append claims a committed index with

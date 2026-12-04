@@ -536,7 +536,11 @@ impl SlashingProtectionCluster {
         message: &Message,
         wall_slot: u64,
     ) -> Result<(), ClusterError> {
-        let check = MemberMessageCheck { log: &self.node.raft.raft_log, wall_slot };
+        let check = MemberMessageCheck {
+            raft: &self.node.raft,
+            membership: &self.state.membership,
+            wall_slot,
+        };
         let Err(error) = check.check(message) else {
             return Ok(());
         };
@@ -1413,6 +1417,11 @@ mod tests {
         cluster.campaign().unwrap();
         cluster.spin(now, 10, |_| {}).unwrap();
         assert!(cluster.is_leader());
+        let learner = MembershipOperation::Add { node_id: 2, address: test_address(2) };
+        cluster.propose_membership(learner).unwrap();
+        while !cluster.state.membership.is_member(2) {
+            cluster.spin(now, 10, |_| {}).unwrap();
+        }
         let lock = ReplicatedCommand::Lock(command(10, 1));
         let mut conf_change = forwarded(lock, 2);
         conf_change.set_entry_type(EntryType::EntryConfChange);
