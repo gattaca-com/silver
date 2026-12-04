@@ -1,0 +1,199 @@
+use flux::{
+    spine::ScopedSpine,
+    tile::{TileConfig, TileStack, attach_stack, attach_tile},
+    utils::ThreadNiceness,
+};
+use silver_application_boundary::ApplicationBoundaryTile;
+use silver_beacon_state::BeaconStateTile;
+use silver_columns::tile::DataColumnsTile;
+use silver_common::SilverSpine;
+use silver_control::Controller;
+use silver_network::NetworkTile;
+use silver_storage::tile::StorageTile;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Network,
+    Control,
+    State,
+    Columns,
+    Storage,
+    Api,
+}
+
+use Kind::*;
+
+fn threads(cores: usize) -> &'static [(&'static str, &'static [Kind])] {
+    match cores {
+        0 => unreachable!("tile_cores is validated non-empty"),
+        // An epoch transition delays every tile.
+        1 => &[("Silver", &[Network, Control, State, Columns, Storage, Api])],
+        // An epoch transition delays only Storage, which no hot path waits on.
+        2 => &[
+            ("StateStorage", &[State, Storage]),
+            ("NetCtlDcApi", &[Network, Control, Columns, Api]),
+        ],
+        // DataColumns alone: its KZG batches no longer wait behind the API's
+        // `get_blobs` parse.
+        3 => &[
+            ("StateStorage", &[State, Storage]),
+            ("", &[Columns]),
+            ("NetCtlApi", &[Network, Control, Api]),
+        ],
+        // The long turns (BeaconState, DataColumns) and the busiest tile
+        // (Network) alone; Controller with DataColumns would stall both under
+        // supernode load.
+        4 => &[
+            ("", &[State]),
+            ("", &[Network]),
+            ("", &[Columns]),
+            ("CtlStApi", &[Control, Storage, Api]),
+        ],
+        // Control alone: gossip no longer waits behind Storage serving or
+        // API encoding, and they no longer wait behind gossip bursts.
+        5 => &[
+            ("", &[State]),
+            ("", &[Network]),
+            ("", &[Columns]),
+            ("", &[Control]),
+            ("StApi", &[Storage, Api]),
+        ],
+        _ => &[
+            ("", &[Control]),
+            ("", &[Network]),
+            ("", &[State]),
+            ("", &[Storage]),
+            ("", &[Api]),
+            ("", &[Columns]),
+        ],
+    }
+}
+
+pub struct Tiles {
+    pub network: NetworkTile,
+    pub control: Controller,
+    pub beacon_state: BeaconStateTile,
+    pub data_columns: DataColumnsTile,
+    pub storage: StorageTile,
+    pub api: ApplicationBoundaryTile,
+}
+
+impl Tiles {
+    pub fn attach(self, cores: &[usize], spine: &mut ScopedSpine<'_, '_, SilverSpine>) {
+        let mut network = Some(self.network);
+        let mut control = Some(self.control);
+        let mut state = Some(self.beacon_state);
+        let mut columns = Some(self.data_columns);
+        let mut storage = Some(self.storage);
+        let mut api = Some(self.api);
+        let on = |core| TileConfig::new(core, Some(ThreadNiceness::Highest));
+
+        for (&(name, group), &core) in threads(cores.len()).iter().zip(cores) {
+            silver_log::info!(core, tiles = ?group, "tile thread");
+            let stack = || TileStack::new(name, on(core));
+            match group {
+                [Network] => attach_tile(take(&mut network), spine, on(core)),
+                [Control] => attach_tile(take(&mut control), spine, on(core)),
+                [State] => attach_tile(take(&mut state), spine, on(core)),
+                [Columns] => attach_tile(take(&mut columns), spine, on(core)),
+                [Storage] => attach_tile(take(&mut storage), spine, on(core)),
+                [Api] => attach_tile(take(&mut api), spine, on(core)),
+                [Network, Control, State, Columns, Storage, Api] => attach_stack(
+                    stack()
+                        .add(take(&mut network), spine)
+                        .add(take(&mut control), spine)
+                        .add(take(&mut state), spine)
+                        .add(take(&mut columns), spine)
+                        .add(take(&mut storage), spine)
+                        .add(take(&mut api), spine),
+                    spine,
+                ),
+                [State, Storage] => attach_stack(
+                    stack().add(take(&mut state), spine).add(take(&mut storage), spine),
+                    spine,
+                ),
+                [Network, Control, Columns, Api] => attach_stack(
+                    stack()
+                        .add(take(&mut network), spine)
+                        .add(take(&mut control), spine)
+                        .add(take(&mut columns), spine)
+                        .add(take(&mut api), spine),
+                    spine,
+                ),
+                [Network, Control, Api] => attach_stack(
+                    stack()
+                        .add(take(&mut network), spine)
+                        .add(take(&mut control), spine)
+                        .add(take(&mut api), spine),
+                    spine,
+                ),
+                [Control, Storage, Api] => attach_stack(
+                    stack()
+                        .add(take(&mut control), spine)
+                        .add(take(&mut storage), spine)
+                        .add(take(&mut api), spine),
+                    spine,
+                ),
+                [Storage, Api] => attach_stack(
+                    stack().add(take(&mut storage), spine).add(take(&mut api), spine),
+                    spine,
+                ),
+                _ => unreachable!("no thread for {group:?}"),
+            }
+        }
+
+        assert!(
+            network.is_none() &&
+                control.is_none() &&
+                state.is_none() &&
+                columns.is_none() &&
+                storage.is_none() &&
+                api.is_none(),
+            "the {}-core layout leaves a tile out",
+            cores.len()
+        );
+    }
+}
+
+fn take<T>(tile: &mut Option<T>) -> T {
+    tile.take().expect("a layout places a tile twice")
+}
+
+#[derive(Debug)]
+pub struct CpuSet(Vec<usize>);
+
+impl CpuSet {
+    pub fn of_process() -> Result<Self, String> {
+        let cores =
+            flux::core_affinity::get_core_ids().ok_or("cannot read the process's CPU set")?;
+        Ok(Self(cores.into_iter().map(|core| core.id).collect()))
+    }
+
+    pub fn check(&self, tile_cores: &[usize]) -> Result<(), String> {
+        match tile_cores.iter().find(|core| !self.0.contains(core)) {
+            Some(core) => {
+                Err(format!("tile_cores lists core {core}, outside the CPU set {:?}", self.0))
+            }
+            None => Ok(()),
+        }
+    }
+
+    pub fn background_core(&self, tile_cores: &[usize]) -> usize {
+        if let Some(&core) = tile_cores.get(6) {
+            return core;
+        }
+        self.0
+            .iter()
+            .copied()
+            .find(|core| !tile_cores.contains(core))
+            .unwrap_or_else(|| storage_core(tile_cores))
+    }
+}
+
+fn storage_core(cores: &[usize]) -> usize {
+    let thread = threads(cores.len())
+        .iter()
+        .position(|(_, group)| group.contains(&Storage))
+        .expect("every layout places Storage");
+    cores[thread]
+}

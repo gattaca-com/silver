@@ -110,15 +110,15 @@ silver_peer = {path = "crates/peer" }
 silver_preset = { path = "crates/preset" }
 silver_storage = { path = "crates/storage" }
 silver_engine_api = { path = "crates/engine_api" }
-flux = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f"}
-flux-clickhouse = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f"}
-flux-disk = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f"}
-flux-dns = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f"}
-flux-network = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f"}
-flux-utils = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f", features = ["bytes"]}
-flux-profiler = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f"}
-type-hash = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f"}
-type-hash-derive = { git = "https://github.com/gattaca-com/flux", rev = "53e86f30d2836880fe40f76bdf47d3c15f3a727f"}
+flux = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
+flux-clickhouse = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
+flux-disk = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
+flux-dns = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
+flux-network = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
+flux-utils = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3", features = ["bytes"]}
+flux-profiler = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
+type-hash = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
+type-hash-derive = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
 
 # External
 backtrace = "0.3"

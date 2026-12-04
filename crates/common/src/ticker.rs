@@ -249,6 +249,18 @@ impl SlotTicker {
         self.last = None;
     }
 
+    pub fn next_tick_at(&self) -> Instant {
+        let next_ms = match self.last {
+            Some((slot, phase)) => match PHASES.get(phase + 1) {
+                Some(&next) => slot * self.slot_ms + self.offset(next, slot),
+                None => (slot + 1) * self.slot_ms,
+            },
+            None => self.millis_since_genesis(),
+        };
+        let after_anchor = (next_ms as i64).saturating_sub(self.anchor_genesis_ms);
+        self.anchor + Duration::from_millis(after_anchor.max(0) as u64)
+    }
+
     pub fn tick(&mut self) -> TickEvent {
         let Some(since_genesis) = self.since_genesis(self.elapsed()) else {
             return TickEvent::None;

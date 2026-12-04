@@ -3,16 +3,11 @@ use std::{
     io,
     path::Path,
     sync::Arc,
-    thread,
     time::{Duration, Instant, SystemTime},
 };
 
 use clap::Parser;
-use flux::{
-    spine::ScopedSpine,
-    tile::{Tile, TileConfig, TileName, tile_runner},
-    utils::{ThreadNiceness, directories::shmem_dir_queues},
-};
+use flux::utils::directories::shmem_dir_queues;
 use mimalloc::MiMalloc;
 use quinn_proto::{Endpoint, EndpointConfig};
 use silver_application_boundary::ApplicationBoundaryTile;
@@ -40,12 +35,18 @@ use silver_network::{ClusterNodes, Context, InboundLimits, NetworkTile, P2p};
 use silver_peer::PeerManager;
 use silver_storage::tile::StorageTile;
 
-use crate::{args::Args, checkpoint::BootCheckpoint, cluster::ClusterStartup};
+use crate::{
+    args::Args,
+    checkpoint::BootCheckpoint,
+    cluster::ClusterStartup,
+    layout::{CpuSet, Tiles},
+};
 
 mod args;
 mod checkpoint;
 mod cluster;
 mod cluster_admin;
+mod layout;
 
 #[cfg(not(feature = "alloc-profile"))]
 #[global_allocator]
@@ -73,9 +74,6 @@ const _: () = assert!(
     "two held proposals must fit without wrapping"
 );
 
-/// Free core allocated for blocking disk io operations.
-const DISK_IO_CORE: usize = 0;
-
 /// The commit stays first: telemetry reads the first field as the commit.
 const BUILD_INFO: &str = concat!(env!("SILVER_BUILD_COMMIT"), " · ", env!("SILVER_RELEASE_TAG"));
 
@@ -98,30 +96,38 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    let config = args.config()?;
+    let cpu_set = CpuSet::of_process()?;
+    cpu_set.check(config.tile_cores())?;
+    let background_core = cpu_set.background_core(config.tile_cores());
+    silver_log::set_background_core(background_core);
+
     let build_info_log = format!("silver build info: {BUILD_INFO}");
     let _tracing = initialise_tracing_log_on_core(
         "silver",
         10,
         None,
         false,
-        Some(silver_log::LOG_CORE),
+        Some(background_core),
         Some(&build_info_log),
     );
     if let Err(e) = silver_log::counts::enable(APP_NAME) {
         silver_log::error!(%e, "log counts disabled");
     }
     silver_log::debug!("start");
+    silver_log::info!(background_core, ?cpu_set, "threads that are not tiles run here");
+    config.log_warnings();
 
     // `#[timed]` is inert until a process opts in.
     enable_profiler(APP_NAME);
 
-    let config = args.config()?;
     #[cfg(not(feature = "metrics"))]
     if config.metrics.enabled {
         return Err("metrics.enabled requires building silver with --features metrics".into());
     }
     let chain_config = config.chain()?;
     chain_config.claim_data_dir_preset()?;
+    let io_worker_cores: &'static [usize] = Box::leak(Box::new([background_core]));
 
     let boot_checkpoint = BootCheckpoint::load(&chain_config)
         .inspect_err(|e| silver_log::error!(%e, "no boot checkpoint"))?;
@@ -327,7 +333,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         long_lived_syncnets,
     )?;
     control_tile = control_tile
-        .with_io_worker_cores(&[DISK_IO_CORE])
+        .with_io_worker_cores(io_worker_cores)
         .with_data_columns_cache(
             cell_config.clone(),
             das_custody_groups,
@@ -364,7 +370,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         spec.clone(),
         chain_config.data_dir.clone(),
         booting_from_local_checkpoint,
-        &[DISK_IO_CORE],
+        io_worker_cores,
     )?;
 
     let state_reader = beacon_state_tile.reader();
@@ -409,34 +415,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         tile
     };
 
-    // Spine
-    let spine = SilverSpine::new(None);
-    spine.start(None, None, |scoped_spine| {
-        let tiles = [
-            attached(control_tile, scoped_spine, 1),
-            attached(network_tile, scoped_spine, 2),
-            attached(beacon_state_tile, scoped_spine, 3),
-            attached(storage_tile, scoped_spine, 4),
-            attached(application_boundary_tile, scoped_spine, 5),
-            attached(data_columns_tile, scoped_spine, 6),
-        ];
-        for (name, run) in tiles {
-            thread::Builder::new()
-                .name(name.as_str().to_owned())
-                .spawn_scoped(scoped_spine.scope, run)
-                .expect("spawn tile thread");
-        }
-    });
+    let tiles = Tiles {
+        network: network_tile,
+        control: control_tile,
+        beacon_state: beacon_state_tile,
+        data_columns: data_columns_tile,
+        storage: storage_tile,
+        api: application_boundary_tile,
+    };
+    SilverSpine::new(None).start(None, None, |spine| tiles.attach(config.tile_cores(), spine));
 
     Ok(())
-}
-
-fn attached<'a, T: Tile<SilverSpine> + 'a>(
-    tile: T,
-    spine: &mut ScopedSpine<'a, '_, SilverSpine>,
-    core: usize,
-) -> (TileName, Box<dyn FnOnce() + Send + 'a>) {
-    let name = tile.name();
-    let config = TileConfig::new(core, Some(ThreadNiceness::Highest));
-    (name, Box::new(tile_runner(tile, spine, config)))
 }

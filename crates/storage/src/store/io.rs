@@ -19,7 +19,7 @@ use silver_beacon_state_data::SLOTS_PER_EPOCH;
 use silver_common::{DataKind, Enr, PeerEvent, TProducer, TRead, hex32, merkle::B256};
 
 use super::{
-    CheckpointWriter, Payload, PendingWrite, QueryUnit, SLOTS_PER_DIR, Store,
+    Payload, PendingWrite, QueryUnit, SLOTS_PER_DIR, Store,
     backfill::BlockFacts,
     block_index, block_path, column_path,
     coverage::{self, Block},
@@ -460,26 +460,9 @@ impl Store {
         started
     }
 
-    /// Blocks until a completion waits on any ring, `wake` turns readable, or
-    /// `timeout` passes.
-    #[cfg_attr(not(feature = "thread_park"), allow(dead_code))]
-    pub(crate) fn wait(&mut self, wake: Option<RawFd>, timeout: Duration) {
-        let checkpoint = self.checkpoint.as_mut().map_or(-1, CheckpointWriter::ring_fd);
-        let descriptors = [
-            self.writer.ring_fd(),
-            self.reader.ring_fd(),
-            self.remover.ring_fd(),
-            checkpoint,
-            wake.unwrap_or(-1),
-        ];
-        let mut fds = descriptors.map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
-        let timeout = libc::timespec {
-            tv_sec: timeout.as_secs() as libc::time_t,
-            tv_nsec: timeout.subsec_nanos() as libc::c_long,
-        };
-        // SAFETY: `fds` and `timeout` outlive the call. An interrupted wait
-        // only returns early.
-        unsafe { libc::ppoll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, &timeout, ptr::null()) };
+    pub(crate) fn add_wait_fds(&mut self, fds: &mut Vec<RawFd>) {
+        fds.extend([self.writer.ring_fd(), self.reader.ring_fd(), self.remover.ring_fd()]);
+        fds.extend(self.checkpoint.as_mut().map(|checkpoint| checkpoint.ring_fd()));
     }
 
     pub(crate) fn file_io<F>(

@@ -1,5 +1,6 @@
 use std::{
     mem,
+    os::fd::RawFd,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,7 +16,7 @@ use silver_common::{
     PeerStats, RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound, RpcResponse,
     RpcResponseInbound, SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers, SlotSubnets, SyncNeed,
     SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheTable,
-    TProducer, TReadMode, TileId,
+    TILE_IDLE_WAIT, TProducer, TReadMode, TileId,
     cell_store::{CellStoreConfig, CellStoreEvent, PartialColumnsMode, StoreError},
     ssz_view::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, METADATA_SIZE,
@@ -997,6 +998,10 @@ impl Tile<SilverSpine> for Controller {
                 self.peer_manager.on_broken_partial_offer(peer);
             }
         }
+    }
+
+    fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
+        Some(Instant::now() + TILE_IDLE_WAIT)
     }
 
     fn try_init(&mut self, _adapter: &mut SpineAdapter<SilverSpine>) -> bool {
