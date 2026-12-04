@@ -1402,6 +1402,10 @@ mod tests {
         }
     }
 
+    fn unexpected_message(msg_type: MessageType) -> Message {
+        Message { msg_type, from: 2, to: 1, ..Message::default() }
+    }
+
     fn forwarded(command: ReplicatedCommand, origin_node_id: u64) -> Entry {
         let id = ProposalId { origin_node_id, sequence: 0, incarnation: [0; 16] };
         Entry { data: command.encode().into(), context: id.encode().into(), ..Entry::default() }
@@ -1428,6 +1432,22 @@ mod tests {
         let mut membership_change = Entry::default();
         membership_change.set_entry_type(EntryType::EntryConfChangeV2);
         let refused = [
+            (
+                unexpected_message(MessageType::MsgReadIndex),
+                MemberMessageError::UnexpectedType(MessageType::MsgReadIndex),
+            ),
+            (
+                unexpected_message(MessageType::MsgReadIndexResp),
+                MemberMessageError::UnexpectedType(MessageType::MsgReadIndexResp),
+            ),
+            (
+                unexpected_message(MessageType::MsgTransferLeader),
+                MemberMessageError::UnexpectedType(MessageType::MsgTransferLeader),
+            ),
+            (
+                unexpected_message(MessageType::MsgHup),
+                MemberMessageError::UnexpectedType(MessageType::MsgHup),
+            ),
             (propose_message(2, vec![]), MemberMessageError::EmptyProposal),
             (
                 propose_message(2, vec![conf_change]),
@@ -1610,6 +1630,34 @@ mod tests {
             !clusters[1].leader_boycott.boycotts(1, 1_000),
             "the boycott ends once the clock catches up"
         );
+    }
+
+    /// raft-rs reads the first entry of a read index request once the leader
+    /// has committed in its term and has peers.
+    #[test]
+    fn empty_read_index_is_refused_by_a_leader_with_peers() {
+        let now = Instant::now();
+        let voters = vec![1, 2, 3];
+        let mut clusters: Vec<_> = voters
+            .iter()
+            .map(|node_id| initialized_cluster(test_config(*node_id, voters.clone()), 9, now))
+            .collect();
+        clusters[0].campaign().unwrap();
+        let mut decisions = Vec::new();
+        for _ in 0..10 {
+            pump(&mut clusters, now, 9, &mut decisions);
+        }
+        assert!(clusters[0].is_leader());
+
+        let result = clusters[0].step(unexpected_message(MessageType::MsgReadIndex), now, 9);
+
+        assert!(matches!(
+            result,
+            Err(ClusterError::MemberMessage(MemberMessageError::UnexpectedType(
+                MessageType::MsgReadIndex
+            )))
+        ));
+        assert!(clusters[0].is_leader() && !clusters[0].is_failed());
     }
 
     /// raft-rs drops proposals while leadership is being transferred; the

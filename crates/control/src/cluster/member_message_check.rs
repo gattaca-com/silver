@@ -21,6 +21,7 @@ const CLOCK_SLACK_SLOTS: u64 = 1;
 /// node on each replay, so both are stopped here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberMessageError {
+    UnexpectedType(MessageType),
     NotAMember { from: u64 },
     NotAVoter { from: u64 },
     NotTheLeader { from: u64, leader_id: u64 },
@@ -130,7 +131,16 @@ impl MemberMessageCheck<'_> {
             MessageType::MsgAppend => self.check_append(message),
             MessageType::MsgHeartbeat => self.check_heartbeat_commit(message.commit),
             MessageType::MsgSnapshot => self.check_snapshot(message),
-            _ => Ok(()),
+            MessageType::MsgAppendResponse |
+            MessageType::MsgHeartbeatResponse |
+            MessageType::MsgRequestVote |
+            MessageType::MsgRequestVoteResponse |
+            MessageType::MsgRequestPreVote |
+            MessageType::MsgRequestPreVoteResponse |
+            MessageType::MsgTimeoutNow => Ok(()),
+            // Silver uses neither read index nor remote leader transfer, and
+            // raft-rs indexes an empty `MsgReadIndex`'s entries.
+            msg_type => Err(MemberMessageError::UnexpectedType(msg_type)),
         }
     }
 
