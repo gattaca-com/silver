@@ -223,6 +223,12 @@ impl SlotTicker {
         if self.is_current_slot_with_disparity(next, disparity) { next } else { wall }
     }
 
+    /// Whether `slot` is current and its `StateAdvance` phase has not fired.
+    pub fn is_before_state_advance(&self, slot: Slot) -> bool {
+        let ms = self.millis_since_genesis();
+        ms / self.slot_ms == slot && ms % self.slot_ms < self.offset(Phase::StateAdvance, slot)
+    }
+
     pub fn is_before_attesting_interval(&self, is_gloas: bool) -> bool {
         let due_ms = slot_component_ms(self.slot_ms, attestation_due_bps(is_gloas));
         self.millis_since_genesis() % self.slot_ms < due_ms

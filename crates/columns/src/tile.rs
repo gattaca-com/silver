@@ -845,14 +845,12 @@ impl DataColumnsTile {
                     cells.reject(block_root, producers);
                 }
             }
-            BeaconStateEvent::PersistBlock { ssz, .. } => {
+            BeaconStateEvent::PersistBlock { ssz, slot, block_root, .. } => {
                 let t_read = self.persist_reader.acquire(ssz);
 
                 match t_read.buffer() {
                     Ok((buf, _)) => {
-                        let slot = SignedBeaconBlockView::slot(buf);
                         let is_gloas = self.spec.is_gloas_at_slot(slot);
-                        let block_root = block_root(buf, is_gloas);
                         self.validator.cache_parent_state_root(block_root, buf);
                         if !SignedBeaconBlockView::has_data_columns(buf, is_gloas) {
                             self.tracker.record_columnless(block_root, slot, producers);
