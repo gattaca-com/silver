@@ -1,12 +1,13 @@
 use flux::utils::ArrayVec;
 use raft::{
-    RaftLog,
+    Raft,
     eraftpb::{Message, MessageType},
 };
 use silver_common::MAX_CLUSTER_VOTERS;
 
 use super::{
     command::{DecodedEntry, EntryError},
+    membership::ClusterMembership,
     metrics::ClusterCounters,
     raft_storage::RaftStorage,
     replicated_state::ReplicatedState,
@@ -20,6 +21,9 @@ const CLOCK_SLACK_SLOTS: u64 = 1;
 /// node on each replay, so both are stopped here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberMessageError {
+    NotAMember { from: u64 },
+    NotAVoter { from: u64 },
+    NotTheLeader { from: u64, leader_id: u64 },
     EmptyProposal,
     Entry(EntryError),
     ForwardedMembershipChange,
@@ -30,6 +34,7 @@ pub enum MemberMessageError {
     EntryIndexGap { expected: u64, actual: u64 },
     CommitPastLog { commit: u64, last_index: u64 },
     Snapshot,
+    SnapshotAheadOfClock { minimum_slot: u64, wall_slot: u64 },
 }
 
 /// A member that appended an entry ahead of this node's clock. Until this
@@ -112,12 +117,14 @@ fn is_ahead_of_clock(slot: u64, wall_slot: u64) -> bool {
 }
 
 pub(super) struct MemberMessageCheck<'a> {
-    pub log: &'a RaftLog<RaftStorage>,
+    pub raft: &'a Raft<RaftStorage>,
+    pub membership: &'a ClusterMembership,
     pub wall_slot: u64,
 }
 
 impl MemberMessageCheck<'_> {
     pub(super) fn check(&self, message: &Message) -> Result<(), MemberMessageError> {
+        self.check_sender(message)?;
         match message.get_msg_type() {
             MessageType::MsgPropose => self.check_proposal(message),
             MessageType::MsgAppend => self.check_append(message),
@@ -127,16 +134,44 @@ impl MemberMessageCheck<'_> {
         }
     }
 
+    fn check_sender(&self, message: &Message) -> Result<(), MemberMessageError> {
+        let from = message.from;
+        if self.membership.is_empty() {
+            return Ok(());
+        }
+        if !self.membership.is_member(from) {
+            return Err(MemberMessageError::NotAMember { from });
+        }
+        match message.get_msg_type() {
+            MessageType::MsgRequestVote | MessageType::MsgRequestPreVote
+                if !self.membership.is_voter(from) =>
+            {
+                Err(MemberMessageError::NotAVoter { from })
+            }
+            MessageType::MsgTimeoutNow if from != self.raft.leader_id => {
+                Err(MemberMessageError::NotTheLeader { from, leader_id: self.raft.leader_id })
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// raft-rs ignores a snapshot below its commit index, so only a newer one
     /// is decoded.
     fn check_snapshot(&self, message: &Message) -> Result<(), MemberMessageError> {
         let snapshot = message.get_snapshot();
-        if snapshot.get_metadata().index < self.log.committed {
+        if snapshot.get_metadata().index < self.raft.raft_log.committed {
             return Ok(());
         }
-        ReplicatedState::decode_snapshot(snapshot)
-            .map(|_| ())
-            .map_err(|_| MemberMessageError::Snapshot)
+        let restored =
+            ReplicatedState::decode_snapshot(snapshot).map_err(|_| MemberMessageError::Snapshot)?;
+        let minimum_slot = restored.locks.minimum_slot();
+        if is_ahead_of_clock(minimum_slot, self.wall_slot) {
+            return Err(MemberMessageError::SnapshotAheadOfClock {
+                minimum_slot,
+                wall_slot: self.wall_slot,
+            });
+        }
+        Ok(())
     }
 
     /// Only followers forward proposals, each carrying its own context. The
@@ -198,7 +233,7 @@ impl MemberMessageCheck<'_> {
     }
 
     fn check_heartbeat_commit(&self, commit: u64) -> Result<(), MemberMessageError> {
-        let last_index = self.log.last_index();
+        let last_index = self.raft.raft_log.last_index();
         if commit > last_index {
             return Err(MemberMessageError::CommitPastLog { commit, last_index });
         }

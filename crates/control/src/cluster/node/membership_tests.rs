@@ -205,7 +205,12 @@ impl Cluster {
             if let Some(node) =
                 self.nodes.iter_mut().find(|node| node.node_id() == message.to && node.is_ready())
             {
-                node.step(message, self.now, WALL_SLOT).unwrap();
+                match node.step(message, self.now, WALL_SLOT) {
+                    // A removed node talks until it applies its own removal.
+                    Ok(()) |
+                    Err(ClusterError::MemberMessage(MemberMessageError::NotAMember { .. })) => {}
+                    Err(error) => panic!("{error:?}"),
+                }
             }
         }
         if self.nodes.iter().all(|node| !node.persistence.is_pending()) {

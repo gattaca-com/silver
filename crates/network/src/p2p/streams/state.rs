@@ -403,6 +403,9 @@ impl StreamState {
                 }
             }
             StreamState::Cluster { mut read, mut write } => {
+                if context.raft_id(id.peer()).is_none() {
+                    return Err(StreamError::StreamRejected);
+                }
                 read = read.spin(io, &mut context.cluster_inbound_producer, id, now, emit)?;
                 write = write.spin(io, id)?;
 

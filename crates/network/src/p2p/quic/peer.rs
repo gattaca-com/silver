@@ -2075,6 +2075,58 @@ mod tests {
     }
 
     #[test]
+    fn removed_member_cluster_stream_delivers_nothing_more() {
+        let mut client_h = PeerHarness::new();
+        let mut server_h = PeerHarness::new();
+        let mut pair = PeerPair::new();
+        let client_key = Keypair::from_secret(&[2; 32]).unwrap();
+        let server_key = Keypair::from_secret(&[1; 32]).unwrap();
+        let mut client_nodes = ClusterNodes::default();
+        client_nodes.set_member(2, server_key.peer_id());
+        client_nodes.connected(pair.client_peer.id());
+        client_h.context.cluster_nodes = Some(client_nodes);
+        let mut server_nodes = ClusterNodes::default();
+        server_nodes.set_member(1, client_key.peer_id());
+        server_nodes.connected(pair.server_peer.id());
+        server_h.context.cluster_nodes = Some(server_nodes);
+
+        let now = Instant::now();
+        let mut received = 0;
+        let mut closed = false;
+        let step = |pair: &mut PeerPair,
+                    client_h: &mut PeerHarness,
+                    server_h: &mut PeerHarness,
+                    received: &mut usize,
+                    closed: &mut bool| {
+            for tick in 0..100 {
+                pair.step(
+                    now + Duration::from_millis(tick * 2),
+                    client_h,
+                    server_h,
+                    &mut |_| {},
+                    &mut |event| match event {
+                        NetEvent::Cluster { .. } => *received += 1,
+                        NetEvent::StreamClosed { stream }
+                            if stream.protocol() == StreamProtocol::Cluster =>
+                        {
+                            *closed = true
+                        }
+                        _ => {}
+                    },
+                );
+            }
+        };
+        assert!(matches!(client_h.send_cluster(b"before", &mut pair.client_peer), SendResult::Ok));
+        step(&mut pair, &mut client_h, &mut server_h, &mut received, &mut closed);
+        assert_eq!((received, closed), (1, false));
+
+        server_h.context.cluster_nodes.as_mut().unwrap().remove(1);
+        let _ = client_h.send_cluster(b"after", &mut pair.client_peer);
+        step(&mut pair, &mut client_h, &mut server_h, &mut received, &mut closed);
+        assert_eq!((received, closed), (1, true));
+    }
+
+    #[test]
     fn stopped_cluster_stream_reopens_and_shutdown_clears_it() {
         let mut client_h = PeerHarness::new();
         let mut pair = PeerPair::new();
