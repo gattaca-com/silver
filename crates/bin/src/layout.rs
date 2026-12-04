@@ -89,6 +89,7 @@ impl Tiles {
         let on = |core| TileConfig::new(core, Some(ThreadNiceness::Highest));
 
         for (&(name, group), &core) in threads(cores.len()).iter().zip(cores) {
+            silver_log::info!(core, tiles = ?group, "tile thread");
             let stack = || TileStack::new(name, on(core));
             match group {
                 [Network] => attach_tile(take(&mut network), spine, on(core)),
@@ -158,6 +159,7 @@ fn take<T>(tile: &mut Option<T>) -> T {
     tile.take().expect("a layout places a tile twice")
 }
 
+#[derive(Debug)]
 pub struct CpuSet(Vec<usize>);
 
 impl CpuSet {

@@ -115,7 +115,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         silver_log::error!(%e, "log counts disabled");
     }
     silver_log::debug!("start");
-    silver_log::info!(background_core, "threads that are not tiles run here");
+    silver_log::info!(background_core, ?cpu_set, "threads that are not tiles run here");
     config.log_warnings();
 
     // `#[timed]` is inert until a process opts in.
