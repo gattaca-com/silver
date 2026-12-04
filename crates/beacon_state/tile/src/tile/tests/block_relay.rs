@@ -724,8 +724,11 @@ fn block_beyond_the_lookahead_takes_the_place() {
 
     let published = rig.drain();
     assert!(published.relays().is_empty());
-    assert_eq!(published.rejected(&unrelayable), [BlockSource::Gossip], "the fixture is sound");
-    assert!(published.rejected(&equivocation).is_empty(), "no STF ran");
+    assert_eq!(published.invalid_msgs, 1, "the wrong proposer is refused before the STF");
+    assert!(
+        published.rejected(&unrelayable).is_empty() && published.rejected(&equivocation).is_empty(),
+        "no STF ran"
+    );
     assert!(matches!(&published.originated[..], [(GossipTopic::ProposerSlashing, _)]));
 }
 

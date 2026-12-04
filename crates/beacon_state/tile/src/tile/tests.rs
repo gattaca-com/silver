@@ -40,7 +40,7 @@ use silver_ssz::ssz_view::{
 #[cfg(feature = "ef_tests")]
 use super::block_production::Operations;
 use super::{
-    block::{ParsedBlock, StagedBlock},
+    block::{ParsedBlock, StagedBlock, lookahead_proposer},
     block_production::Proposal,
     held_blocks::{BlockSourceMsg, ORPHAN_TIMEOUT_SLOTS},
     pending_envelopes::{ParkedEnvelope, ParkedKind, UnverifiedEnvelope},
@@ -2024,42 +2024,57 @@ fn block_at_the_finalized_start_slot_is_ignored() {
 }
 
 /// Fixture bypass: signature checking is skipped to isolate proposer lookup.
+/// Past the parent's lookahead the proposer comes from the block's epoch-start
+/// state, and a wrong one is rejected before the transition.
 #[test]
-fn block_relay_requires_a_resolved_proposer() {
+fn block_relay_requires_the_expected_proposer() {
     const PARENT_SLOT: u64 = 10;
+    const VALIDATORS: u64 = 4;
     let last_in_window = PROPOSER_LOOKAHEAD_SIZE as u64 - 1;
     for target in
         [SyncUpdate::Following, SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] }]
     {
-        for (slot, want_relay) in [
-            (PARENT_SLOT + 1, true),
-            (last_in_window, true),
-            (last_in_window + 1, false),
-            (last_in_window + SLOTS_PER_EPOCH, false),
-        ] {
-            let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(slot);
-            seed_tile(&mut tile, 4, PARENT_SLOT);
-            tile.sync_target = target;
-            adapter.consume(|_: PeerEvent, _| {});
+        for slot in
+            [PARENT_SLOT + 1, last_in_window, last_in_window + 1, last_in_window + SLOTS_PER_EPOCH]
+        {
+            for want_relay in [true, false] {
+                let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(slot);
+                seed_tile(&mut tile, VALIDATORS as usize, PARENT_SLOT);
+                tile.sync_target = target;
+                adapter.consume(|_: PeerEvent, _| {});
 
-            let stamp = slot * SpecConfig::mainnet().seconds_per_slot();
-            let bytes = fulu_block_with_payload(slot, stamp, 0);
-            let msg = gossip_msg(&mut gp, &bytes, GossipTopic::BeaconBlock);
-            let msg_seq = msg.ssz.seq();
-            assert!(tile.handle_gossip(msg.ssz, msg, true, true, &mut adapter.producers));
+                let epoch_start = tile.epoch_start_state(tile.last_applied, slot);
+                let expected =
+                    lookahead_proposer(&tile.state.read_view(epoch_start), slot).unwrap();
+                let proposer = if want_relay { expected } else { (expected + 1) % VALIDATORS };
 
-            let mut relays = Vec::new();
-            adapter.consume(|event: PeerEvent, _| {
-                if let PeerEvent::SendGossip { topic, ssz, .. } = event {
-                    assert_eq!(topic, GossipTopic::BeaconBlock);
-                    relays.push(ssz.seq());
-                }
-            });
-            assert_eq!(
-                relays,
-                if want_relay { vec![msg_seq] } else { vec![] },
-                "{target:?}, slot {slot}"
-            );
+                let stamp = slot * SpecConfig::mainnet().seconds_per_slot();
+                let mut bytes = fulu_block_with_payload(slot, stamp, 0);
+                bytes[108..116].copy_from_slice(&proposer.to_le_bytes());
+                let msg = gossip_msg(&mut gp, &bytes, GossipTopic::BeaconBlock);
+                let msg_seq = msg.ssz.seq();
+                let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+                engine_requests(&mut sink);
+                assert!(tile.handle_gossip(msg.ssz, msg, true, true, &mut adapter.producers));
+
+                let mut relays = Vec::new();
+                adapter.consume(|event: PeerEvent, _| {
+                    if let PeerEvent::SendGossip { topic, ssz, .. } = event {
+                        assert_eq!(topic, GossipTopic::BeaconBlock);
+                        relays.push(ssz.seq());
+                    }
+                });
+                assert_eq!(
+                    relays,
+                    if want_relay { vec![msg_seq] } else { vec![] },
+                    "{target:?}, slot {slot}, proposer {proposer}"
+                );
+                let sent_payload = engine_requests(&mut sink)
+                    .iter()
+                    .any(|request| matches!(request, EngineReq::NewPayload(_)));
+                let applies = want_relay && target == SyncUpdate::Following;
+                assert_eq!(sent_payload, applies, "{target:?}, slot {slot}, proposer {proposer}");
+            }
         }
     }
 }
@@ -5354,7 +5369,6 @@ impl ThreeForks {
             parent_state_id: parent,
             fork: BlockFork::Fulu { payload_roots: Default::default() },
             parent_payload_status: PayloadStatus::Full,
-            relay_eligible: false,
         };
         self.tile.held.stage(StagedBlock::with_state_id(parsed, id, ssz, BlockSource::Gossip));
         id
@@ -7668,7 +7682,6 @@ fn block_with_columns(tile: &BeaconStateTile, fork: BlockFork) -> ParsedBlock {
         parent_state_id: tile.last_applied,
         fork,
         parent_payload_status: PayloadStatus::Full,
-        relay_eligible: false,
     }
 }
 
