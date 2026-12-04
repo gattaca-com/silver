@@ -128,34 +128,23 @@ impl ClusterMembership {
         added_learner: Option<Member>,
     ) -> Result<(), MembershipError> {
         let mut voters = self.roles.voters.len();
-        let mut learners = self.roles.learners.len();
         for single in change.get_changes() {
             let node_id = single.node_id;
             match single.get_change_type() {
-                ConfChangeType::AddLearnerNode => {
-                    self.check_learner(node_id, added_learner)?;
-                    learners += 1;
-                }
+                ConfChangeType::AddLearnerNode => self.check_learner(node_id, added_learner)?,
                 ConfChangeType::AddNode if !self.is_learner(node_id) => {
                     return Err(MembershipError::NotALearner(node_id));
                 }
-                ConfChangeType::AddNode => {
-                    voters += 1;
-                    learners = learners.saturating_sub(1);
-                }
+                ConfChangeType::AddNode => voters += 1,
                 ConfChangeType::RemoveNode if self.is_voter(node_id) => voters -= 1,
                 ConfChangeType::RemoveNode if !self.is_learner(node_id) => {
                     return Err(MembershipError::NotAMember(node_id));
                 }
-                ConfChangeType::RemoveNode => learners = learners.saturating_sub(1),
+                ConfChangeType::RemoveNode => {}
             }
         }
         if voters > MAX_CLUSTER_VOTERS {
             return Err(MembershipError::TooManyVoters);
-        }
-        // A snapshot's conf state holds at most this many learners.
-        if learners > MAX_CLUSTER_VOTERS {
-            return Err(MembershipError::TooManyLearners);
         }
         Ok(())
     }
@@ -173,10 +162,13 @@ impl ClusterMembership {
             return Err(MembershipError::NoAddress(node_id));
         };
         let key = learner.address.public_key;
-        match self.addresses.iter().find(|member| member.address.public_key == key) {
-            Some(owner) => Err(MembershipError::KeyInUse { node_id: owner.node_id }),
-            None => Ok(()),
+        if let Some(owner) = self.addresses.iter().find(|member| member.address.public_key == key) {
+            return Err(MembershipError::KeyInUse { node_id: owner.node_id });
         }
+        if self.roles.learners.len() >= MAX_CLUSTER_VOTERS {
+            return Err(MembershipError::TooManyLearners);
+        }
+        Ok(())
     }
 
     pub(super) fn apply_change(
