@@ -424,16 +424,15 @@ impl BeaconStateTile {
             return Err(PrecheckError::InvalidSignature { block_root: parsed.block_root });
         }
 
-        if let Err(err) = self.check_distant_proposer(&parsed) {
-            silver_log::warn!(head_slot = self.head_state_slot(), "{err}");
-            return Err(err);
-        }
         Ok(parsed)
     }
 
     /// The parent's lookahead ends with the epoch after it, so a block further
     /// out has its proposer read from its own epoch-start state.
-    fn check_distant_proposer(&mut self, parsed: &ParsedBlock) -> Result<(), PrecheckError> {
+    pub(super) fn check_distant_proposer(
+        &mut self,
+        parsed: &ParsedBlock,
+    ) -> Result<(), PrecheckError> {
         let slot = parsed.header.slot;
         if lookahead_proposer(&self.state.read_view(parsed.parent_state_id), slot).is_some() {
             return Ok(());

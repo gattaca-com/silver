@@ -37,17 +37,25 @@ impl BeaconStateTile {
         let parsed = self.parse_and_verify_block(data, pre_verified)?;
         let (slot, proposer_index) = (parsed.header.slot, parsed.header.proposer_index);
         let header = SignedHeader::of_block(data, &parsed.header.body_root);
-        if !self.detection.proposals.observe(header, source == BlockSource::LocalGossip) {
-            return Ok(parsed);
-        }
-        match source {
-            BlockSource::Rpc => Ok(parsed),
-            BlockSource::LocalGossip => {
-                refuse_local(Offence::DoubleProposal, proposer_index, slot);
-                Err(PrecheckError::SlashableProposal { slot, proposer_index })
+        if self.detection.proposals.observe(header, source == BlockSource::LocalGossip) {
+            match source {
+                BlockSource::Rpc => {}
+                BlockSource::LocalGossip => {
+                    refuse_local(Offence::DoubleProposal, proposer_index, slot);
+                    return Err(PrecheckError::SlashableProposal { slot, proposer_index });
+                }
+                BlockSource::Gossip => {
+                    return Err(PrecheckError::SecondProposal { slot, proposer_index });
+                }
             }
-            BlockSource::Gossip => Err(PrecheckError::SecondProposal { slot, proposer_index }),
         }
+        // After `observe`, so a refused block still closes its slot to the
+        // proposer's next block.
+        if let Err(err) = self.check_distant_proposer(&parsed) {
+            silver_log::warn!(head_slot = self.head_state_slot(), "{err}");
+            return Err(err);
+        }
+        Ok(parsed)
     }
 
     /// The API verified a local vote's signature under the spec's fork
