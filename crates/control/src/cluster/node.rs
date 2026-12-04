@@ -1632,6 +1632,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn leadership_transfer_passes_the_member_message_check() {
+        let now = Instant::now();
+        let voters = vec![1, 2, 3];
+        let mut clusters: Vec<_> = voters
+            .iter()
+            .map(|node_id| initialized_cluster(test_config(*node_id, voters.clone()), 9, now))
+            .collect();
+        clusters[0].campaign().unwrap();
+        let mut decisions = Vec::new();
+        for _ in 0..10 {
+            pump(&mut clusters, now, 9, &mut decisions);
+        }
+        assert!(clusters[0].is_leader());
+
+        clusters[0].transfer_leader(2).unwrap();
+        for _ in 0..10 {
+            pump(&mut clusters, now, 9, &mut decisions);
+        }
+
+        assert!(clusters[1].is_leader());
+        assert!(clusters.iter().all(|cluster| !cluster.is_failed()));
+    }
+
     /// raft-rs reads the first entry of a read index request once the leader
     /// has committed in its term and has peers.
     #[test]
