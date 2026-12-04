@@ -128,23 +128,34 @@ impl ClusterMembership {
         added_learner: Option<Member>,
     ) -> Result<(), MembershipError> {
         let mut voters = self.roles.voters.len();
+        let mut learners = self.roles.learners.len();
         for single in change.get_changes() {
             let node_id = single.node_id;
             match single.get_change_type() {
-                ConfChangeType::AddLearnerNode => self.check_learner(node_id, added_learner)?,
+                ConfChangeType::AddLearnerNode => {
+                    self.check_learner(node_id, added_learner)?;
+                    learners += 1;
+                }
                 ConfChangeType::AddNode if !self.is_learner(node_id) => {
                     return Err(MembershipError::NotALearner(node_id));
                 }
-                ConfChangeType::AddNode => voters += 1,
+                ConfChangeType::AddNode => {
+                    voters += 1;
+                    learners = learners.saturating_sub(1);
+                }
                 ConfChangeType::RemoveNode if self.is_voter(node_id) => voters -= 1,
                 ConfChangeType::RemoveNode if !self.is_learner(node_id) => {
                     return Err(MembershipError::NotAMember(node_id));
                 }
-                ConfChangeType::RemoveNode => {}
+                ConfChangeType::RemoveNode => learners = learners.saturating_sub(1),
             }
         }
         if voters > MAX_CLUSTER_VOTERS {
             return Err(MembershipError::TooManyVoters);
+        }
+        // A snapshot's conf state holds at most this many learners.
+        if learners > MAX_CLUSTER_VOTERS {
+            return Err(MembershipError::TooManyLearners);
         }
         Ok(())
     }
@@ -385,6 +396,31 @@ mod tests {
         full.roles.learners = vec![8];
         let (promote, _) = conf_change(MembershipOperation::Promote { node_id: 8 });
         assert_eq!(full.check(&promote, None), Err(MembershipError::TooManyVoters));
+    }
+
+    #[test]
+    fn learners_are_capped_at_what_a_snapshot_holds() {
+        let mut membership = ClusterMembership::new(&[1, 2, 3]);
+        for node_id in 4..4 + MAX_CLUSTER_VOTERS as u64 {
+            let (change, added_learner) =
+                conf_change(MembershipOperation::Add { node_id, address: test_address(node_id) });
+            membership.check(&change, added_learner).unwrap();
+            let learners: Vec<_> = (4..=node_id).collect();
+            membership.apply_change(&change, added_learner, roles(&[1, 2, 3], &learners));
+        }
+
+        let next = 4 + MAX_CLUSTER_VOTERS as u64;
+        let (add, added_learner) =
+            conf_change(MembershipOperation::Add { node_id: next, address: test_address(next) });
+        assert_eq!(membership.check(&add, added_learner), Err(MembershipError::TooManyLearners));
+        for operation in
+            [MembershipOperation::Promote { node_id: 4 }, MembershipOperation::Remove {
+                node_id: 4,
+            }]
+        {
+            let (change, _) = conf_change(operation);
+            assert_eq!(membership.check(&change, None), Ok(()), "{operation:?}");
+        }
     }
 
     #[test]
