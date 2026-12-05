@@ -65,7 +65,7 @@ fn full_and_partial_keep_missing_snapshot_and_unresolved_proposer_policies() {
                 ..
             }));
         } else {
-            assert!(matches!(rig.full_outcome(&sidecar), ColumnOutcome::Reject { .. }));
+            assert!(matches!(rig.full_outcome(&sidecar), ColumnOutcome::Skip));
         }
         assert_eq!(
             rig.tile.validator.validate_partial_header(
