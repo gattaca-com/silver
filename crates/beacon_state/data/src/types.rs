@@ -12,12 +12,12 @@ pub use silver_state_hashing::HashFormat;
 
 use crate::{
     BalancesId, BlockRootsId, BuildersId, CurrentParticipationId, DecomposeError, EpochId, Eth1Id,
-    InactivityId, LongtailId, PayloadWithdrawals, PendingId, PreviousParticipationId,
+    ForkName, InactivityId, LongtailId, PayloadWithdrawals, PendingId, PreviousParticipationId,
     RandaoMixesId, SlashingsId, SlotStateId, StateRootsId, ValidatorsId,
     decompose::common::{b256, u32_le, u64_le},
     gloas::{
         BUILDER_PENDING_PAYMENTS_LEN, BuilderPendingPayment, EXECUTION_PAYLOAD_AVAILABILITY_BYTES,
-        ExecutionPayloadBid, GLOAS_FORK_VERSION,
+        ExecutionPayloadBid, GLOAS_FORK_VERSION, HEZE_FORK_VERSION,
     },
     merkle::{
         MerkleStack, ZERO_HASHES, const_hash_concat, hash_concat, hash_fixed_bytes, hash_vector,
@@ -226,6 +226,7 @@ pub struct Immutable {
     pub genesis_fork_version: Version,
     pub capella_fork_version: Version,
     pub gloas_fork_version: Version,
+    pub heze_fork_version: Version,
 }
 
 impl Default for Immutable {
@@ -238,6 +239,19 @@ impl Default for Immutable {
             genesis_fork_version: Version::default(),
             capella_fork_version: Version::default(),
             gloas_fork_version: GLOAS_FORK_VERSION,
+            heze_fork_version: HEZE_FORK_VERSION,
+        }
+    }
+}
+
+impl Immutable {
+    pub fn fork_name(&self, version: Version) -> ForkName {
+        if version == self.heze_fork_version {
+            ForkName::Heze
+        } else if version == self.gloas_fork_version {
+            ForkName::Gloas
+        } else {
+            ForkName::Fulu
         }
     }
 }

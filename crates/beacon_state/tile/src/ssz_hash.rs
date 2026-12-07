@@ -49,7 +49,11 @@ pub fn hash_checkpoint(cp: &Checkpoint) -> B256 {
 #[inline]
 #[timed]
 pub fn hash_tree_root_state(rv: &StateView) -> B256 {
-    if rv.is_gloas() { BeaconStateGloas::hash_tree_root(rv) } else { hash_tree_root_state_fulu(rv) }
+    if rv.since_gloas() {
+        BeaconStateGloas::hash_tree_root(rv)
+    } else {
+        hash_tree_root_state_fulu(rv)
+    }
 }
 
 /// State fields 0..=37, shared by the Fulu and Gloas layouts. Field 24 is the

@@ -104,6 +104,11 @@ impl ForkName {
             Self::Heze => "heze",
         }
     }
+
+    /// Later forks keep Gloas' message formats unless they change them.
+    pub const fn since_gloas(self) -> bool {
+        self as u8 >= Self::Gloas as u8
+    }
 }
 
 /// Per-network spec parameters that vary across mainnet / testnets / devnets.
@@ -517,13 +522,13 @@ impl SpecConfig {
 
     /// Whether `epoch` is at or past the Gloas activation.
     #[inline]
-    pub fn is_gloas_at(&self, epoch: u64) -> bool {
+    pub fn gloas_active_at(&self, epoch: u64) -> bool {
         epoch >= self.gloas_fork_epoch
     }
 
     #[inline]
-    pub fn is_gloas_at_slot(&self, slot: u64) -> bool {
-        self.is_gloas_at(slot / SLOTS_PER_EPOCH)
+    pub fn gloas_active_at_slot(&self, slot: u64) -> bool {
+        self.gloas_active_at(slot / SLOTS_PER_EPOCH)
     }
 
     #[inline]
@@ -539,7 +544,7 @@ impl SpecConfig {
 
     #[inline]
     pub fn min_epochs_for_block_requests(&self, epoch: u64) -> u64 {
-        let churn_limit_quotient = if self.is_gloas_at(epoch) {
+        let churn_limit_quotient = if self.gloas_active_at(epoch) {
             let exit = self.churn_limit_quotient_gloas;
             let consolidation = self.consolidation_churn_limit_quotient;
             3 * exit * consolidation / (2 * consolidation + 3 * exit)

@@ -509,12 +509,12 @@ impl BeaconStateTile {
         let (anchor_is_gloas, block_root, execution_block_hash) = {
             let rv = self.state.read_view(anchor);
             let slot_state = rv.slot.state();
-            let execution_block_hash = if rv.is_gloas() {
+            let execution_block_hash = if rv.since_gloas() {
                 slot_state.latest_execution_payload_bid.block_hash
             } else {
                 slot_state.latest_execution_payload_header.block_hash
             };
-            (rv.is_gloas(), slot_state.latest_block_root, execution_block_hash)
+            (rv.since_gloas(), slot_state.latest_block_root, execution_block_hash)
         };
 
         let trusted = Checkpoint { epoch: slot.div_ceil(SLOTS_PER_EPOCH), root: block_root };
@@ -575,7 +575,7 @@ impl BeaconStateTile {
 
         let ws_period = {
             let view = self.state.read_view(self.last_applied);
-            if view.is_gloas() {
+            if view.since_gloas() {
                 weak_subjectivity_period_gloas(&self.spec, &view, &mut self.stf_scratch.active)
             } else {
                 weak_subjectivity_period_fulu(&self.spec, &view, &mut self.stf_scratch.active)

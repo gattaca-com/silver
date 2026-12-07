@@ -722,7 +722,7 @@ impl BeaconStateTile {
         debug_assert!(SignedBeaconBlockView::check_size(data));
         let block_slot = SignedBeaconBlockView::slot(data);
         let body = SignedBeaconBlockView::body(data);
-        let is_gloas = self.spec.is_gloas_at(block_slot / SLOTS_PER_EPOCH);
+        let is_gloas = self.spec.gloas_active_at(block_slot / SLOTS_PER_EPOCH);
 
         let canonical = if is_gloas {
             BeaconBlockBodyGloasView::check_canonical(body)
@@ -749,7 +749,7 @@ impl BeaconStateTile {
 
         let body = SignedBeaconBlockView::body(data);
         let offsets = self.decode_body(data)?;
-        let is_gloas = self.spec.is_gloas_at(block_epoch);
+        let is_gloas = self.spec.gloas_active_at(block_epoch);
         let HashedBody { root: body_root, fork } =
             self.built_body_hash(block_slot, body).unwrap_or_else(|| HashedBody::of(&offsets));
 

@@ -39,7 +39,7 @@ pub(crate) fn post_payload_envelope(req: &Request<'_>, ctx: &ApiCtx, resp: &mut 
     }
     let envelope = SignedExecutionPayloadEnvelopeView::message(signed);
     let slot = ExecutionPayloadView::slot_number(ExecutionPayloadEnvelopeView::payload(envelope));
-    if !ctx.spec.is_gloas_at_slot(slot) {
+    if !ctx.spec.gloas_active_at_slot(slot) {
         return resp.error(400, "execution payload envelopes require Gloas");
     }
     resp.await_payload_envelope(req.body, EnvelopePublication { blob_data_included }, validation);

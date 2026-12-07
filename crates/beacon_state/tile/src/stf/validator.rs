@@ -90,7 +90,7 @@ pub(crate) fn get_balance_churn_limit(
     slot: &SlotStateWriteView,
     current_epoch: Epoch,
 ) -> u64 {
-    let quotient = if cfg.is_gloas_at(current_epoch) {
+    let quotient = if cfg.gloas_active_at(current_epoch) {
         cfg.churn_limit_quotient_gloas
     } else {
         cfg.churn_limit_quotient
@@ -115,7 +115,7 @@ fn get_activation_exit_churn_limit(
 /// shares the activation/exit cap.
 fn get_exit_churn_limit(cfg: &SpecConfig, slot: &SlotStateWriteView, current_epoch: Epoch) -> u64 {
     let base = get_balance_churn_limit(cfg, slot, current_epoch);
-    if cfg.is_gloas_at(current_epoch) {
+    if cfg.gloas_active_at(current_epoch) {
         base
     } else {
         min(cfg.max_per_epoch_activation_exit_churn_limit, base)
@@ -128,7 +128,7 @@ pub(crate) fn get_consolidation_churn_limit(
     current_epoch: Epoch,
 ) -> u64 {
     // EIP-8061 (Gloas): independently derived from total active balance.
-    if cfg.is_gloas_at(current_epoch) {
+    if cfg.gloas_active_at(current_epoch) {
         let total_active = slot.total_active_balance(current_epoch);
         let churn = total_active / cfg.consolidation_churn_limit_quotient;
         return churn - churn % EFFECTIVE_BALANCE_INCREMENT;

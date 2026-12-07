@@ -27,7 +27,7 @@ pub(crate) fn post_block_v2(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response
     // Gloas blocks are posted bare, Fulu blocks as `SignedBlockContents`; the
     // leading offset (100 or 12) tells the two apart.
     let (signed_block, body_fork) = if SignedBeaconBlockView::check_size(body) {
-        if !ctx.spec.is_gloas_at_slot(SignedBeaconBlockView::slot(body)) {
+        if !ctx.spec.gloas_active_at_slot(SignedBeaconBlockView::slot(body)) {
             return resp.error(400, "only Gloas blocks are published without their blobs");
         }
         if !BeaconBlockBodyGloasView::check_canonical(SignedBeaconBlockView::body(body)) {
@@ -38,7 +38,7 @@ pub(crate) fn post_block_v2(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response
         let Some(contents) = SignedBlockContents::parse(body) else {
             return resp.error(400, "invalid SignedBlockContents");
         };
-        if ctx.spec.is_gloas_at_slot(SignedBeaconBlockView::slot(contents.signed_block)) {
+        if ctx.spec.gloas_active_at_slot(SignedBeaconBlockView::slot(contents.signed_block)) {
             return resp.error(400, "Gloas blocks are published without their blobs");
         }
         (contents.signed_block, BodyFork::Fulu)
@@ -90,7 +90,7 @@ pub(crate) fn post_blinded_block_v2(req: &Request<'_>, ctx: &ApiCtx, resp: &mut 
         return resp.error(400, "invalid SignedBlindedBeaconBlock");
     }
     let slot = SignedBeaconBlockView::slot(block);
-    if ctx.spec.is_gloas_at_slot(slot) {
+    if ctx.spec.gloas_active_at_slot(slot) {
         return resp.error(400, "only Fulu blinded blocks are published");
     }
     if req.eth_consensus_version != Some(ctx.spec.fork_at_slot(slot).name()) {

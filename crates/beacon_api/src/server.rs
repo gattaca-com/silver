@@ -951,7 +951,7 @@ impl BeaconApi {
         if let Some(imports) = self.watched_imports() {
             imports.on_execution(&r.block_root, r.status);
         }
-        let gloas_head = self.ctx.spec.is_gloas_at_slot(self.ctx.node_status.head.slot);
+        let gloas_head = self.ctx.spec.gloas_active_at_slot(self.ctx.node_status.head.slot);
         if !self.ctx.node_status.is_following() || gloas_head {
             return;
         }
@@ -1096,7 +1096,7 @@ impl BeaconApi {
         match block.buffer() {
             Ok((buf, _)) => {
                 let slot = SignedBeaconBlockView::slot(buf);
-                let root = block_root(buf, self.ctx.spec.is_gloas_at_slot(slot));
+                let root = block_root(buf, self.ctx.spec.gloas_active_at_slot(slot));
                 self.publish_block_gossip(slot, &root);
             }
             Err(e) => silver_log::warn!(?e, "relayed block unavailable to block_gossip"),

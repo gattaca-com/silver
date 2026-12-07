@@ -159,7 +159,7 @@ impl Integration {
     pub(crate) fn import_of_block(slot: Slot, spec: &SpecConfig, now: Instant) -> Self {
         Self::AwaitingImport {
             block_root: None,
-            awaits_execution: !spec.is_gloas_at_slot(slot),
+            awaits_execution: !spec.gloas_active_at_slot(slot),
             deadline: now + Duration::from_millis(spec.seconds_per_slot() * 1000 / 4),
         }
     }

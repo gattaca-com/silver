@@ -255,9 +255,8 @@ fn run_attestation(s: &mut LoadedState, op: &[u8]) -> bool {
         return false;
     }
     s.with_view_and_epoch(|view, e| {
-        let parent_slot = e
-            .is_gloas(view.imm.gloas_fork_version)
-            .then(|| view.slot.state().latest_block_header.slot);
+        let parent_slot =
+            e.since_gloas(view.imm).then(|| view.slot.state().latest_block_header.slot);
         stf::BlockAttestations::new(&view.slot, *e, block_slot, parent_slot, &sref)
             .process_body(view, &list, proposer_index, &mut votes_sink, &mut scratch)
             .is_ok()

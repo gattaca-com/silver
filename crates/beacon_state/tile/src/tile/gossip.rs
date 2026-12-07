@@ -257,7 +257,7 @@ impl BeaconStateTile {
         // `committee_index`, so `AttestationData.index` must be 0. Gloas widens
         // it to a payload-status bit (`index == 1` ⇒ payload present).
         let data_index = SingleAttestationView::data_index(buf);
-        let is_gloas = self.spec.is_gloas_at(target_epoch);
+        let is_gloas = self.spec.gloas_active_at(target_epoch);
         if !validate::attestation_index_ok(is_gloas, data_index) {
             return Err(Feedback::reject("attestation data index"));
         }
@@ -1099,7 +1099,7 @@ impl BeaconStateTile {
             return Feedback::AlreadySeen;
         }
         let proposal_epoch = proposal_slot / SLOTS_PER_EPOCH;
-        if !self.spec.is_gloas_at(proposal_epoch) {
+        if !self.spec.gloas_active_at(proposal_epoch) {
             return Feedback::Ignore;
         }
         if self.ticker.is_past_slot(proposal_slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
@@ -1130,10 +1130,9 @@ impl BeaconStateTile {
             return Feedback::reject("proposer preferences wrong proposer");
         }
 
-        // `compute_fork_version(proposal_epoch)`: Gloas is the last scheduled fork.
         let domain = bls::compute_domain(
             bls::DOMAIN_PROPOSER_PREFERENCES,
-            view.imm.gloas_fork_version,
+            self.spec.fork_version_at(proposal_slot / SLOTS_PER_EPOCH),
             &view.imm.genesis_validators_root,
         );
         let signing_root = bls::compute_signing_root(&Prefs::hash_tree_root(prefs), &domain);
@@ -1227,7 +1226,7 @@ impl BeaconStateTile {
 
         // Gossip-rule checks (no state access). Pre-Gloas requires index 0;
         // Gloas widens it to the payload-status bit (`index < 2`).
-        let is_gloas = self.spec.is_gloas_at(parsed.att_epoch);
+        let is_gloas = self.spec.gloas_active_at(parsed.att_epoch);
         let index_ok = validate::attestation_index_ok(is_gloas, parsed.agg_data_index);
         if !index_ok || parsed.agg_data.target_epoch() != parsed.att_epoch {
             return Feedback::reject("aggregate data index");
@@ -1666,7 +1665,7 @@ impl BeaconStateTile {
         if !self.fork_choice.shares_shuffling(block_root, shuffling) {
             return Err(Feedback::Ignore);
         }
-        if !self.spec.is_gloas_at(data.target_epoch()) || data.index() != 1 {
+        if !self.spec.gloas_active_at(data.target_epoch()) || data.index() != 1 {
             return Ok(AttestedBlock::Ready { payload_present: false });
         }
         if self.fork_choice.node(idx).slot == data.slot() {
@@ -1769,7 +1768,7 @@ impl BeaconStateTile {
             parsed.aggregate_bytes,
             data_root,
             parsed.selection_proof,
-            fork_version == view.imm.gloas_fork_version,
+            view.imm.fork_name(fork_version).since_gloas(),
         );
         let sr_aap =
             bls::compute_signing_root(&agg_proof_root, &domain(bls::DOMAIN_AGGREGATE_AND_PROOF));

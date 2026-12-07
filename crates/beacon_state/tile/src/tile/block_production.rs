@@ -520,7 +520,7 @@ impl BeaconStateTile {
         if let Some(block) = self.cached_block(&proposal) {
             return answer(producers, request_id, Ok(block));
         }
-        if self.spec.is_gloas_at_slot(proposal.slot) {
+        if self.spec.gloas_active_at_slot(proposal.slot) {
             return self.start_gloas_proposal(request_id, proposal, producers);
         }
         let local = self.start_local_payload(&proposal, producers);
@@ -645,7 +645,7 @@ impl BeaconStateTile {
         proposal: &Proposal,
         producers: &mut Producers,
     ) -> Result<(), ProduceBlockFailure> {
-        if self.spec.is_gloas_at_slot(proposal.slot) {
+        if self.spec.gloas_active_at_slot(proposal.slot) {
             if proposal.parent_root != self.head_block_root() {
                 return Err(ProduceBlockFailure::PayloadUnavailable);
             }
@@ -660,7 +660,7 @@ impl BeaconStateTile {
         match self.block_production.building_on(proposal.slot, proposal.parent_root) {
             Some(build) if build.stage != PayloadStage::Idle => {
                 if let PayloadStage::Prepared { payload_id } = build.stage &&
-                    (build.local.is_none() || !self.spec.is_gloas_at_slot(proposal.slot))
+                    (build.local.is_none() || !self.spec.gloas_active_at_slot(proposal.slot))
                 {
                     build.fetch(payload_id, producers);
                 }
@@ -923,7 +923,7 @@ impl BeaconStateTile {
         };
         let pre_state = self.state.read_view(parent);
         self.slashing_pool.select(&pre_state, &mut packed.slashings);
-        let gloas = self.spec.is_gloas_at_slot(proposal.slot);
+        let gloas = self.spec.gloas_active_at_slot(proposal.slot);
         let epoch = proposal.slot / SLOTS_PER_EPOCH;
         match self.shuffling_cache.for_block(&pre_state, epoch) {
             Some(shuffling) => {
@@ -1014,7 +1014,7 @@ impl BeaconStateTile {
 
         let without_exits = Operations { voluntary_exits: &[], ..operations };
         let retry_without_exits =
-            self.spec.is_gloas_at_slot(proposal.slot) && without_exits != operations;
+            self.spec.gloas_active_at_slot(proposal.slot) && without_exits != operations;
         let last_tried = if retry_without_exits { without_exits } else { operations };
         let built = build(self, operations)
             .or_else(|failure| match failure {

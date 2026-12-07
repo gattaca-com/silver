@@ -60,7 +60,7 @@ pub fn process_epoch(
     scratch: &mut StfScratch,
 ) {
     let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
-    let is_gloas = epoch.reader().is_gloas(view.imm.gloas_fork_version);
+    let is_gloas = epoch.reader().since_gloas(view.imm);
 
     // Longtail boundary roll: once iff either rotation gate fires, derived
     // from the inherited entry (fresh off the base when no ancestor rotated).
@@ -801,7 +801,7 @@ pub fn process_proposer_lookahead(
         DOMAIN_BEACON_PROPOSER,
     );
     view.validators.reader().active_indices_into(target_epoch, active_scratch);
-    if epoch.reader().is_gloas(view.imm.gloas_fork_version) {
+    if epoch.reader().since_gloas(view.imm) {
         retain_unslashed(active_scratch, &view.validators.reader());
     }
     eff_scratch.clear();
@@ -828,7 +828,7 @@ fn get_deposit_churn_limit(
     slot: &SlotStateWriteView,
     current_epoch: Epoch,
 ) -> u64 {
-    let cap = if cfg.is_gloas_at(current_epoch) {
+    let cap = if cfg.gloas_active_at(current_epoch) {
         cfg.max_per_epoch_activation_churn_limit_gloas
     } else {
         cfg.max_per_epoch_activation_exit_churn_limit

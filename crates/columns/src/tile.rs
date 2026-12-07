@@ -195,7 +195,7 @@ impl DataColumnsTile {
             return None;
         }
 
-        let is_gloas = self.spec.is_gloas_at_slot(slot);
+        let is_gloas = self.spec.gloas_active_at_slot(slot);
         if is_gloas && !SignedBeaconBlockView::check_gloas_size(buffer) {
             silver_log::warn!(slot, ?stream_id, "beacon block bid out of bounds");
             return None;
@@ -399,7 +399,7 @@ impl DataColumnsTile {
         let context = CommitmentContext {
             block_root,
             slot,
-            format: ForkName::Gloas,
+            format: domain.format(),
             blob_count: commitments.len() / BYTES_PER_KZG_COMMITMENT,
         };
         let data = ContextData::Gloas { commitments };
@@ -749,7 +749,7 @@ impl DataColumnsTile {
         let block = self.reader.acquire(ssz);
         if let Ok((buf, _)) = block.buffer() {
             let slot = SignedBeaconBlockView::slot(buf);
-            let is_gloas = self.spec.is_gloas_at_slot(slot);
+            let is_gloas = self.spec.gloas_active_at_slot(slot);
             let root = block_root(buf, is_gloas);
             self.validator.note_validated(root, slot);
             self.validator.cache_parent_state_root(root, buf);
@@ -857,7 +857,7 @@ impl DataColumnsTile {
 
                 match t_read.buffer() {
                     Ok((buf, _)) => {
-                        let is_gloas = self.spec.is_gloas_at_slot(slot);
+                        let is_gloas = self.spec.gloas_active_at_slot(slot);
                         self.validator.cache_parent_state_root(block_root, buf);
                         if !SignedBeaconBlockView::has_data_columns(buf, is_gloas) {
                             self.tracker.record_columnless(block_root, slot, producers);
@@ -1248,7 +1248,7 @@ mod tests {
 
         fn persist(&mut self, bytes: &[u8]) {
             let slot = SignedBeaconBlockView::slot(bytes);
-            let block_root = block_root(bytes, self.tile.spec.is_gloas_at_slot(slot));
+            let block_root = block_root(bytes, self.tile.spec.gloas_active_at_slot(slot));
             let ssz = tcache_write(&mut self.gossip_p, bytes);
             self.tile.handle_beacon_state_event(
                 BeaconStateEvent::PersistBlock {
