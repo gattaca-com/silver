@@ -1,9 +1,10 @@
 use silver_beacon_state_data::{
-    BuilderPendingWithdrawal, EpochView, SLOTS_PER_EPOCH, Slot, SpecConfig, StateWriterView,
+    BodyOffsets, BuilderPendingWithdrawal, EpochView, SLOTS_PER_EPOCH, Slot, SpecConfig,
+    StateWriterView,
 };
 use silver_common::{
     ssz_hash_gloas::{EMPTY_EXECUTION_REQUESTS_ROOT, ExecutionRequestsView},
-    ssz_view::{BeaconBlockBodyGloasView, ExecutionPayloadBidView, SignedExecutionPayloadBidView},
+    ssz_view::{ExecutionPayloadBidView, SignedExecutionPayloadBidView},
 };
 
 use super::builders::{
@@ -25,10 +26,11 @@ pub fn process_parent_execution_payload(
     view: &mut StateWriterView,
     epoch: &EpochView,
     cfg: &SpecConfig,
-    body: &[u8],
+    body: &BodyOffsets<'_>,
     parent_slot: Slot,
 ) -> Result<(), E> {
-    let (signed_bid, requests) = body_sections(body)?;
+    let signed_bid = body.signed_bid().filter(|bid| bid.len() >= 132).ok_or(E::Malformed)?;
+    let requests = body.parent_execution_requests();
     let bid_parent_block_hash: [u8; 32] = *ExecutionPayloadBidView::parent_block_hash(
         SignedExecutionPayloadBidView::message(signed_bid),
     );
@@ -107,21 +109,4 @@ pub(crate) fn apply_parent_execution_payload(
     let slot = view.slot.state_mut();
     slot.set_payload_available(parent_slot, true);
     slot.latest_block_hash = parent_block_hash;
-}
-
-/// Bound the `signed_execution_payload_bid` and `parent_execution_requests`
-/// fields within a Gloas block body (the bid ends where `payload_attestations`
-/// starts; the requests run to the body end).
-fn body_sections(body: &[u8]) -> Result<(&[u8], &[u8]), E> {
-    let bid_off = BeaconBlockBodyGloasView::signed_execution_payload_bid_offset(body) as usize;
-    let pa_off = BeaconBlockBodyGloasView::payload_attestations_offset(body) as usize;
-    let req_off = BeaconBlockBodyGloasView::parent_execution_requests_offset(body) as usize;
-    if bid_off > pa_off || pa_off > body.len() || req_off > body.len() {
-        return Err(E::Malformed);
-    }
-    let signed_bid = &body[bid_off..pa_off];
-    if signed_bid.len() < 132 {
-        return Err(E::Malformed);
-    }
-    Ok((signed_bid, &body[req_off..]))
 }

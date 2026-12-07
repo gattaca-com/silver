@@ -11,10 +11,12 @@ use crate::{
         B256, FixedContainer, MerkleStack, ZERO_HASH, hash_concat, hash_fixed_bytes, hash_list,
         hash_variable_list, merkleize, uint64_chunk,
     },
+    progressive::ProgressiveContainer,
+    ssz_hash_gloas::gloas_body_field_roots,
     ssz_view::{
-        BeaconBlockBodyGloasView, DepositView, ExecutionPayloadHeaderFuluView,
-        ProposerSlashingView, SYNC_COMMITTEE_BITS_SIZE, SignedBlsToExecutionChangeView,
-        SignedVoluntaryExitView,
+        BeaconBlockBodyGloasView, BeaconBlockBodyHezeView, DepositView,
+        ExecutionPayloadHeaderFuluView, ProposerSlashingView, SYNC_COMMITTEE_BITS_SIZE,
+        SignedBlsToExecutionChangeView, SignedVoluntaryExitView,
     },
 };
 
@@ -55,11 +57,12 @@ pub enum BlockFork {
     Fulu { payload_roots: PayloadRoots },
     FuluBlinded,
     Gloas,
+    Heze,
 }
 
 impl BlockFork {
-    pub fn is_gloas(self) -> bool {
-        matches!(self, Self::Gloas)
+    pub fn since_gloas(self) -> bool {
+        matches!(self, Self::Gloas | Self::Heze)
     }
 
     pub fn body_fork(self) -> BodyFork {
@@ -67,6 +70,7 @@ impl BlockFork {
             Self::Fulu { .. } => BodyFork::Fulu,
             Self::FuluBlinded => BodyFork::FuluBlinded,
             Self::Gloas => BodyFork::Gloas,
+            Self::Heze => BodyFork::Heze,
         }
     }
 }
@@ -80,13 +84,14 @@ pub struct HashedBody {
 impl HashedBody {
     pub fn of(offsets: &BodyOffsets<'_>) -> Self {
         match offsets.fork() {
-            BodyFork::Gloas => {
-                let body = offsets.serialized().expect("a Gloas body is parsed whole");
-                Self {
-                    root: BeaconBlockBodyGloasView::hash_tree_root(body),
-                    fork: BlockFork::Gloas,
-                }
-            }
+            BodyFork::Heze => Self {
+                root: BeaconBlockBodyHezeView::progressive_root(&gloas_body_field_roots(offsets)),
+                fork: BlockFork::Heze,
+            },
+            BodyFork::Gloas => Self {
+                root: BeaconBlockBodyGloasView::progressive_root(&gloas_body_field_roots(offsets)),
+                fork: BlockFork::Gloas,
+            },
             BodyFork::Fulu => {
                 let (root, payload_roots) = hash_tree_root_body_fulu_with_roots(offsets);
                 Self { root, fork: BlockFork::Fulu { payload_roots } }

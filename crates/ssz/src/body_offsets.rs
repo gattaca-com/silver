@@ -1,11 +1,12 @@
 use crate::{
     ssz_hash_gloas::{ExecutionRequestsView, RequestCountOutOfBounds},
     ssz_view::{
-        BEACON_BLOCK_BODY_FIXED, BeaconBlockBodyFuluView, BeaconBlockBodyGloasView, DEPOSIT_SIZE,
-        EXECUTION_PAYLOAD_FIXED, EXECUTION_PAYLOAD_HEADER_FIXED, MAX_ATTESTATIONS_ELECTRA,
-        MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_BLS_TO_EXECUTION_CHANGES, MAX_PAYLOAD_ATTESTATIONS,
-        MAX_PROPOSER_SLASHINGS, MAX_VOLUNTARY_EXITS, PAYLOAD_ATTESTATION_SIZE,
-        PROPOSER_SLASHING_SIZE, SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE,
+        BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_BODY_HEZE_FIXED, BeaconBlockBodyFuluView,
+        BeaconBlockBodyHezeView, DEPOSIT_SIZE, ETH1_DATA_SIZE, EXECUTION_PAYLOAD_FIXED,
+        EXECUTION_PAYLOAD_HEADER_FIXED, MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTER_SLASHINGS_ELECTRA,
+        MAX_BLS_TO_EXECUTION_CHANGES, MAX_PAYLOAD_ATTESTATIONS, MAX_PROPOSER_SLASHINGS,
+        MAX_VOLUNTARY_EXITS, PAYLOAD_ATTESTATION_SIZE, PROPOSER_SLASHING_SIZE,
+        SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE, SYNC_AGGREGATE_SIZE,
     },
 };
 
@@ -64,6 +65,89 @@ pub enum BodyFork {
     Fulu,
     FuluBlinded,
     Gloas,
+    Heze,
+}
+
+impl BodyFork {
+    #[inline]
+    pub fn since_gloas(self) -> bool {
+        matches!(self, Self::Gloas | Self::Heze)
+    }
+
+    fn fixed_len(self) -> usize {
+        match self {
+            Self::Heze => BEACON_BLOCK_BODY_HEZE_FIXED,
+            Self::Fulu | Self::FuluBlinded | Self::Gloas => BEACON_BLOCK_BODY_FIXED,
+        }
+    }
+
+    /// Fixed-part position of each variable field's offset, in serialization
+    /// order.
+    fn offset_positions(self) -> &'static [usize] {
+        match self {
+            Self::Heze => &BeaconBlockBodyHezeView::VARIABLE_OFFSETS,
+            Self::Fulu | Self::FuluBlinded | Self::Gloas => {
+                &BeaconBlockBodyFuluView::VARIABLE_OFFSETS
+            }
+        }
+    }
+
+    /// The [`BodyOffsets`] slot each variable field fills, in serialization
+    /// order. Heze has no `deposits`, so slot 3 stays empty.
+    fn field_slots(self) -> &'static [usize] {
+        match self {
+            Self::Heze => &[0, 1, 2, 4, 5, 6, 7, 8],
+            Self::Fulu | Self::FuluBlinded | Self::Gloas => &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+        }
+    }
+
+    fn field_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Fulu => &[
+                "proposer_slashings",
+                "attester_slashings",
+                "attestations",
+                "deposits",
+                "voluntary_exits",
+                "execution_payload",
+                "bls_to_execution_changes",
+                "blob_kzg_commitments",
+                "execution_requests",
+            ],
+            Self::FuluBlinded => &[
+                "proposer_slashings",
+                "attester_slashings",
+                "attestations",
+                "deposits",
+                "voluntary_exits",
+                "execution_payload_header",
+                "bls_to_execution_changes",
+                "blob_kzg_commitments",
+                "execution_requests",
+            ],
+            Self::Gloas => &[
+                "proposer_slashings",
+                "attester_slashings",
+                "attestations",
+                "deposits",
+                "voluntary_exits",
+                "bls_to_execution_changes",
+                "signed_execution_payload_bid",
+                "payload_attestations",
+                "parent_execution_requests",
+            ],
+            Self::Heze => &[
+                "proposer_slashings",
+                "attester_slashings",
+                "attestations",
+                "voluntary_exits",
+                "bls_to_execution_changes",
+                "signed_execution_payload_bid",
+                "payload_attestations",
+                "parent_execution_requests",
+            ],
+        }
+    }
 }
 
 impl From<RequestCountOutOfBounds> for BlockBodyError {
@@ -108,21 +192,19 @@ pub struct BodyOffsets<'a> {
 
 impl<'a> BodyOffsets<'a> {
     pub fn new(body: &'a [u8], fork: BodyFork) -> Result<Self, BlockBodyError> {
-        if body.len() < BEACON_BLOCK_BODY_FIXED {
-            return Err(BlockBodyError::BodyTooShort {
-                len: body.len(),
-                min: BEACON_BLOCK_BODY_FIXED,
-            });
+        let fixed_len = fork.fixed_len();
+        if body.len() < fixed_len {
+            return Err(BlockBodyError::BodyTooShort { len: body.len(), min: fixed_len });
         }
-        let fixed = &body[..BEACON_BLOCK_BODY_FIXED];
-        let offset = |i: usize| {
-            let at = BeaconBlockBodyFuluView::VARIABLE_OFFSETS[i];
-            u32::from_le_bytes(fixed[at..at + 4].try_into().expect("4 bytes")) as usize
-        };
-        let fields = std::array::from_fn(|i| {
-            let (start, end) = (offset(i), if i + 1 < 9 { offset(i + 1) } else { body.len() });
-            (start <= end && end <= body.len()).then(|| &body[start..end])
-        });
+        let fixed = &body[..fixed_len];
+        let positions = fork.offset_positions();
+        let offset = |i: usize| read_offset(fixed, positions[i]);
+        let mut fields = [None; 9];
+        for (i, &slot) in fork.field_slots().iter().enumerate() {
+            let end = if i + 1 < positions.len() { offset(i + 1) } else { body.len() };
+            let start = offset(i);
+            fields[slot] = (start <= end && end <= body.len()).then(|| &body[start..end]);
+        }
         let offsets = Self { fork, fixed, fields, len: body.len(), serialized: Some(body) };
         offsets.check_execution_field()?;
         Ok(offsets)
@@ -136,7 +218,7 @@ impl<'a> BodyOffsets<'a> {
         fork: BodyFork,
     ) -> Result<Self, BlockBodyError> {
         assert_eq!(fixed.len(), BEACON_BLOCK_BODY_FIXED, "the fixed part is exactly fixed-size");
-        assert_ne!(fork, BodyFork::Gloas, "a Gloas body is parsed whole");
+        assert!(!fork.since_gloas(), "a Gloas body is parsed whole");
         let len = BEACON_BLOCK_BODY_FIXED + fields.iter().map(|field| field.len()).sum::<usize>();
         let offsets = Self { fork, fixed, fields: fields.map(Some), len, serialized: None };
         offsets.check_execution_field()?;
@@ -154,7 +236,7 @@ impl<'a> BodyOffsets<'a> {
                     min: EXECUTION_PAYLOAD_HEADER_FIXED,
                 })
             }
-            BodyFork::FuluBlinded | BodyFork::Gloas => Ok(()),
+            BodyFork::FuluBlinded | BodyFork::Gloas | BodyFork::Heze => Ok(()),
         }
     }
 
@@ -170,10 +252,29 @@ impl<'a> BodyOffsets<'a> {
     }
 
     /// `randao_reveal`, `eth1_data`, `graffiti`, the offsets and
-    /// `sync_aggregate`: every accessor of the fixed layout reads it.
+    /// `sync_aggregate`.
     #[inline]
     pub fn fixed(&self) -> &'a [u8] {
         self.fixed
+    }
+
+    #[inline]
+    pub fn randao_reveal(&self) -> &'a [u8; 96] {
+        BeaconBlockBodyFuluView::randao_reveal(self.fixed)
+    }
+
+    /// `None` from Heze (EIP-8015).
+    #[inline]
+    pub fn eth1_data(&self) -> Option<&'a [u8; ETH1_DATA_SIZE]> {
+        (self.fork != BodyFork::Heze).then(|| BeaconBlockBodyFuluView::eth1_data(self.fixed))
+    }
+
+    #[inline]
+    pub fn graffiti(&self) -> &'a [u8; 32] {
+        match self.fork {
+            BodyFork::Heze => BeaconBlockBodyHezeView::graffiti(self.fixed),
+            _ => BeaconBlockBodyFuluView::graffiti(self.fixed),
+        }
     }
 
     /// The body as one buffer, when it was parsed from one.
@@ -206,12 +307,15 @@ impl<'a> BodyOffsets<'a> {
     pub fn bls_changes(&self) -> Option<&'a [u8]> {
         match self.fork {
             BodyFork::Fulu | BodyFork::FuluBlinded => self.fields[6],
-            BodyFork::Gloas => self.fields[5],
+            BodyFork::Gloas | BodyFork::Heze => self.fields[5],
         }
     }
     #[inline]
-    pub fn sync_aggregate(&self) -> &'a [u8] {
-        &BeaconBlockBodyFuluView::sync_aggregate(self.fixed)[..]
+    pub fn sync_aggregate(&self) -> &'a [u8; SYNC_AGGREGATE_SIZE] {
+        match self.fork {
+            BodyFork::Heze => BeaconBlockBodyHezeView::sync_aggregate(self.fixed),
+            _ => BeaconBlockBodyFuluView::sync_aggregate(self.fixed),
+        }
     }
 
     #[inline]
@@ -254,62 +358,16 @@ impl<'a> BodyOffsets<'a> {
         self.fields[8].unwrap_or(&[])
     }
 
-    /// `(field_name, offset)` of every variable field, in serialization order.
-    /// Names track the fork; byte positions stay inside `ssz_view`'s accessors.
-    fn variable_offsets(&self) -> [(&'static str, usize); 9] {
-        let b = self.fixed;
-        let f = |name, off: u32| (name, off as usize);
-        let execution = if self.fork == BodyFork::FuluBlinded {
-            "execution_payload_header"
-        } else {
-            "execution_payload"
-        };
-        match self.fork {
-            BodyFork::Fulu | BodyFork::FuluBlinded => [
-                f("proposer_slashings", BeaconBlockBodyFuluView::proposer_slashings_offset(b)),
-                f("attester_slashings", BeaconBlockBodyFuluView::attester_slashings_offset(b)),
-                f("attestations", BeaconBlockBodyFuluView::attestations_offset(b)),
-                f("deposits", BeaconBlockBodyFuluView::deposits_offset(b)),
-                f("voluntary_exits", BeaconBlockBodyFuluView::voluntary_exits_offset(b)),
-                f(execution, BeaconBlockBodyFuluView::execution_payload_offset(b)),
-                f(
-                    "bls_to_execution_changes",
-                    BeaconBlockBodyFuluView::bls_to_execution_changes_offset(b),
-                ),
-                f("blob_kzg_commitments", BeaconBlockBodyFuluView::blob_kzg_commitments_offset(b)),
-                f("execution_requests", BeaconBlockBodyFuluView::execution_requests_offset(b)),
-            ],
-            BodyFork::Gloas => [
-                f("proposer_slashings", BeaconBlockBodyGloasView::proposer_slashings_offset(b)),
-                f("attester_slashings", BeaconBlockBodyGloasView::attester_slashings_offset(b)),
-                f("attestations", BeaconBlockBodyGloasView::attestations_offset(b)),
-                f("deposits", BeaconBlockBodyGloasView::deposits_offset(b)),
-                f("voluntary_exits", BeaconBlockBodyGloasView::voluntary_exits_offset(b)),
-                f(
-                    "bls_to_execution_changes",
-                    BeaconBlockBodyGloasView::bls_to_execution_changes_offset(b),
-                ),
-                f(
-                    "signed_execution_payload_bid",
-                    BeaconBlockBodyGloasView::signed_execution_payload_bid_offset(b),
-                ),
-                f("payload_attestations", BeaconBlockBodyGloasView::payload_attestations_offset(b)),
-                f(
-                    "parent_execution_requests",
-                    BeaconBlockBodyGloasView::parent_execution_requests_offset(b),
-                ),
-            ],
-        }
-    }
-
     /// Offset-table (in-bounds + monotone) and operation-count validation. The
     /// structural and shared-cap checks run for both forks; Gloas additionally
     /// caps payload attestations.
     pub fn validate(&self) -> Result<(), BlockBodyError> {
         let body_len = self.len;
-        let table = self.variable_offsets();
-        for (i, &(field, off)) in table.iter().enumerate() {
-            let next_off = table.get(i + 1).map(|&(_, o)| o);
+        let positions = self.fork.offset_positions();
+        let offset = |i: usize| read_offset(self.fixed, positions[i]);
+        for (i, &field) in self.fork.field_names().iter().enumerate() {
+            let off = offset(i);
+            let next_off = (i + 1 < positions.len()).then(|| offset(i + 1));
             if off > body_len || next_off.is_some_and(|n| n < off) {
                 return Err(BlockBodyError::BodyOffsetOutOfRange { field, off, next_off, body_len });
             }
@@ -369,7 +427,7 @@ impl<'a> BodyOffsets<'a> {
             });
         }
 
-        if self.fork == BodyFork::Gloas {
+        if self.fork.since_gloas() {
             check(
                 OperationKind::PayloadAttestations,
                 fixed_count(self.payload_attestations(), PAYLOAD_ATTESTATION_SIZE),
@@ -380,4 +438,9 @@ impl<'a> BodyOffsets<'a> {
 
         Ok(())
     }
+}
+
+#[inline]
+fn read_offset(fixed: &[u8], at: usize) -> usize {
+    u32::from_le_bytes(fixed[at..at + 4].try_into().expect("4 bytes")) as usize
 }

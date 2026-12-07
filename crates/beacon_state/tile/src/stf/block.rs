@@ -9,8 +9,8 @@ use silver_beacon_state_data::{
     hash_tree_root_block_header,
 };
 #[cfg(feature = "ef_tests")]
-use silver_beacon_state_data::{BodyFork, ValidatorsView};
-use silver_common::ssz_view::Eth1DataView;
+use silver_beacon_state_data::{BodyFork, ForkName, ValidatorsView};
+use silver_common::ssz_view::{ETH1_DATA_SIZE, Eth1DataView};
 #[cfg(feature = "ef_tests")]
 use silver_common::{
     ssz_hash::HashedBody,
@@ -170,7 +170,11 @@ pub fn apply_signed_block_debug(
     // epoch view, so a block at the fork boundary uses the upgraded fork (Gloas
     // body layout / signing version), not the parent's.
     let block_epoch = block_slot / SLOTS_PER_EPOCH;
-    let body_fork = if epoch_view.since_gloas(view.imm) { BodyFork::Gloas } else { BodyFork::Fulu };
+    let body_fork = match epoch_view.fork_name(view.imm) {
+        ForkName::Heze => BodyFork::Heze,
+        ForkName::Gloas => BodyFork::Gloas,
+        _ => BodyFork::Fulu,
+    };
     let offsets = BodyOffsets::validated(body, body_fork).map_err(|e| wrap(e.into()))?;
     let HashedBody { root: body_root, fork: block_fork } = HashedBody::of(&offsets);
     if !verify_block_sig(
@@ -461,7 +465,7 @@ pub fn process_block_body(
     out: &mut BlockVotes,
 ) -> Result<()> {
     debug_assert_eq!(
-        input.fork.is_gloas(),
+        input.fork.since_gloas(),
         fork.epoch_view().since_gloas(fork.view.imm),
         "body parsed for one fork, state on another",
     );
@@ -498,14 +502,13 @@ fn apply_block_body(
     let ForkWriter { view, epoch, longtail, epoch_idx, longtail_idx, .. } = fork;
     let epoch = epoch.view_opt(*epoch_idx);
     let longtail = longtail.view_opt(*longtail_idx);
-    let is_gloas = input.fork.is_gloas();
+    let is_gloas = input.fork.since_gloas();
     let block_slot = input.header.slot;
     let proposer_index = input.proposer_index();
 
     match input.fork {
-        BlockFork::Gloas => {
-            let body = offsets.serialized().expect("a Gloas body is parsed whole");
-            process_parent_execution_payload(&mut *view, &epoch, cfg, body, parent_slot)?;
+        BlockFork::Gloas | BlockFork::Heze => {
+            process_parent_execution_payload(&mut *view, &epoch, cfg, offsets, parent_slot)?;
             process_withdrawals_gloas(&mut *view);
             if let Some(bid) = offsets.signed_bid() {
                 process_execution_payload_bid(&mut *view, &epoch, cfg, bid)?;
@@ -530,7 +533,9 @@ fn apply_block_body(
     }
 
     process_randao(view, offsets.fixed(), block_slot / SLOTS_PER_EPOCH);
-    process_eth1_data(&mut view.slot, &mut view.eth1, offsets.fixed());
+    if let Some(eth1_data) = offsets.eth1_data() {
+        process_eth1_data(&mut view.slot, &mut view.eth1, eth1_data);
+    }
 
     let mut proposer_reward = 0;
     if let Some(section) = offsets.proposer_slashings() {
@@ -620,7 +625,7 @@ fn collect_sigs_block_body(
         collect_sigs_bls_to_execution_changes(imm, &validators, section, sig_batch)?;
     }
 
-    if input.fork.is_gloas() {
+    if input.fork.since_gloas() {
         let current_epoch = block_slot / SLOTS_PER_EPOCH;
         if let Some(bid) = offsets.signed_bid() {
             collect_sigs_execution_payload_bid(
@@ -688,9 +693,11 @@ fn process_randao(view: &mut StateWriterView, body: &[u8], block_epoch: Epoch) {
     view.randao_mixes.mix_in_reveal(block_epoch, &merkle::sha256(reveal));
 }
 
-fn process_eth1_data(slot: &mut SlotStateWriteView, eth1: &mut Eth1WriteView, body: &[u8]) {
-    // BeaconBlockBody.eth1_data at body[96..168].
-    let data: &[u8; 72] = body[96..168].try_into().unwrap();
+fn process_eth1_data(
+    slot: &mut SlotStateWriteView,
+    eth1: &mut Eth1WriteView,
+    data: &[u8; ETH1_DATA_SIZE],
+) {
     let deposit_root: B256 = *Eth1DataView::deposit_root(data);
     let deposit_count = Eth1DataView::deposit_count(data);
     let block_hash: B256 = *Eth1DataView::block_hash(data);
@@ -756,22 +763,21 @@ mod tests {
         let (mut view, _, _) = st.view();
         view.slot.state_mut().slot = 32;
 
-        // Build a body with eth1_data at [96..168).
-        let mut body = vec![0u8; 396];
+        let mut eth1_data = [0u8; ETH1_DATA_SIZE];
         let deposit_root = [0xAA; 32];
-        body[96..128].copy_from_slice(&deposit_root);
-        body[128..136].copy_from_slice(&42u64.to_le_bytes());
-        body[136..168].copy_from_slice(&[0xBB; 32]);
+        eth1_data[..32].copy_from_slice(&deposit_root);
+        eth1_data[32..40].copy_from_slice(&42u64.to_le_bytes());
+        eth1_data[40..].copy_from_slice(&[0xBB; 32]);
 
         // slots_per_eth1_voting_period = 64 * 32 = 2048; need > 1024 votes.
-        process_eth1_data(&mut view.slot, &mut view.eth1, &body);
+        process_eth1_data(&mut view.slot, &mut view.eth1, &eth1_data);
         assert_eq!(view.eth1.len(), 1);
         assert_ne!(view.slot.state().eth1_data.deposit_root, deposit_root);
 
         for _ in 0..1024 {
             view.eth1.push(Eth1Data { deposit_root, deposit_count: 42, block_hash: [0xBB; 32] });
         }
-        process_eth1_data(&mut view.slot, &mut view.eth1, &body);
+        process_eth1_data(&mut view.slot, &mut view.eth1, &eth1_data);
         assert_eq!(view.slot.state().eth1_data.deposit_root, deposit_root);
     }
 }
