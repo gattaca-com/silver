@@ -14,7 +14,7 @@ const ROOT: BlockRoot = [7; 32];
 fn local_gloas_block_persistence_reads_boundary_cache() {
     let commitments = [0x42; 48];
     let block = SynthBlock::gloas(SLOT, SynthBid::new(&commitments)).into_bytes();
-    let root = block_root_gloas(&block);
+    let root = block_root(&block, BodyFork::Gloas);
     let mut rig = Box::new(Rig::gloas(CUSTODY_COLUMNS));
     let mut state = TCacheReader::new(*rig.tile.reader.table());
     state

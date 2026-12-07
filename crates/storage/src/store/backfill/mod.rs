@@ -28,14 +28,13 @@ impl PayloadFacts {
             return Self { has_blobs, ..Self::default() };
         }
 
-        if !SignedBeaconBlockView::check_gloas_size(block, fork) {
+        let Some(bid) = SignedBeaconBlockView::gloas_bid(block, fork) else {
             silver_log::error!(
                 slot = SignedBeaconBlockView::slot(block),
                 "gloas block bid out of bounds; taken as missing nothing"
             );
             return Self::default();
-        }
-        let bid = SignedBeaconBlockView::gloas_bid(block, fork);
+        };
         Self {
             has_blobs: !ExecutionPayloadBidView::blob_kzg_commitments(bid).is_empty(),
             payload_hash: *ExecutionPayloadBidView::block_hash(bid),

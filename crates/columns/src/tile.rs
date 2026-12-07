@@ -24,7 +24,9 @@ use silver_common::{
         RetentionEvent, StoreError,
     },
     column_util::{self as util, KzgScratch},
-    ssz_view::{BYTES_PER_KZG_COMMITMENT, SignedBeaconBlockView, StatusView},
+    ssz_view::{
+        BYTES_PER_KZG_COMMITMENT, ExecutionPayloadBidView, SignedBeaconBlockView, StatusView,
+    },
     ticker::SlotTicker,
 };
 
@@ -197,11 +199,15 @@ impl DataColumnsTile {
 
         let fork = self.spec.body_fork_at_slot(slot);
         let is_gloas = fork.since_gloas();
-        if is_gloas && !SignedBeaconBlockView::check_gloas_size(buffer, fork) {
-            silver_log::warn!(slot, ?stream_id, "beacon block bid out of bounds");
-            return None;
-        }
-        let has_columns = SignedBeaconBlockView::has_data_columns(buffer, fork);
+        let has_columns = if is_gloas {
+            let Some(bid) = SignedBeaconBlockView::gloas_bid(buffer, fork) else {
+                silver_log::warn!(slot, ?stream_id, "beacon block bid out of bounds");
+                return None;
+            };
+            !ExecutionPayloadBidView::blob_kzg_commitments(bid).is_empty()
+        } else {
+            SignedBeaconBlockView::has_data_columns_fulu(buffer)
+        };
 
         silver_log::info!(slot, has_columns, "beacon block recv");
 

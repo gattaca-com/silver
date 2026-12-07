@@ -844,7 +844,7 @@ impl BeaconStateTile {
             self.precheck_fulu_payload(body, block_slot, block_epoch, &rv, block_root)?;
         }
 
-        let has_data_columns = SignedBeaconBlockView::has_data_columns(data, offsets.fork());
+        let has_data_columns = offsets.has_blob_commitments();
 
         Ok(ParsedBlock {
             header: block_header,
@@ -949,9 +949,7 @@ impl BeaconStateTile {
         block_root: B256,
     ) -> Result<PayloadStatus, PrecheckError> {
         let bid = body
-            .signed_bid()
-            .filter(|bid| ssz_view::SignedExecutionPayloadBidView::check_size(bid))
-            .map(ssz_view::SignedExecutionPayloadBidView::message)
+            .bid()
             .ok_or(PrecheckError::NonCanonicalBody { block_slot: 0, body_len: body.ssz_len() })?;
 
         let max = self.spec.blob_params_at(block_epoch).max_blobs_per_block as usize;

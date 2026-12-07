@@ -104,10 +104,7 @@ struct Bid {
 
 impl Bid {
     fn of(block: &[u8], fork: BodyFork) -> Option<Self> {
-        if !SignedBeaconBlockView::check_gloas_size(block, fork) {
-            return None;
-        }
-        let bid = SignedBeaconBlockView::gloas_bid(block, fork);
+        let bid = SignedBeaconBlockView::gloas_bid(block, fork)?;
         Some(Self {
             builder_index: ExecutionPayloadBidView::builder_index(bid),
             prev_randao: *ExecutionPayloadBidView::prev_randao(bid),
@@ -401,8 +398,9 @@ mod tests {
         let commitments: Vec<u8> = (0..96u8).map(|i| i.wrapping_add(1)).collect();
         let block = gloas_block_bytes(GLOAS_FORK_SLOT, &commitments);
         assert_eq!(
-            SignedBeaconBlockView::gloas_block_commitments(&block, BodyFork::Gloas),
-            &commitments[..],
+            SignedBeaconBlockView::gloas_bid(&block, BodyFork::Gloas)
+                .map(ExecutionPayloadBidView::blob_kzg_commitments),
+            Some(&commitments[..]),
             "fixture must be a parseable gloas block"
         );
 

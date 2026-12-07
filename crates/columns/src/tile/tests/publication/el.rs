@@ -50,7 +50,7 @@ fn full_column(format: ForkName, column: u64, block: &[u8], blobs: &[BlockBlob])
                 .to_le_bytes(),
         );
         bytes[16..24].copy_from_slice(&SLOT.to_le_bytes());
-        bytes[24..56].copy_from_slice(&block_root_gloas(block));
+        bytes[24..56].copy_from_slice(&block_root(block, BodyFork::Gloas));
     }
     for blob in blobs {
         bytes.extend_from_slice(&blob.cells[column as usize].to_bytes());
@@ -324,7 +324,7 @@ fn complete_el_response_uses_assemblies_for_current_and_late_contexts_on_both_fo
 fn failed_assembly_allocation_retries_without_publishing_unwritten_columns() {
     let blobs = [BlockBlob::counting()];
     let (mut rig, block) = rig_for(ForkName::Gloas, CUSTODY_COLUMNS, &blobs);
-    let root = block_root_gloas(&block);
+    let root = block_root(&block, BodyFork::Gloas);
     let mut allocator = rig.attach_cell_store(SLOT, CUSTODY_COLUMNS);
     rig.follow([0; 32]);
     rig.turn();
@@ -358,7 +358,7 @@ fn failed_assembly_allocation_retries_without_publishing_unwritten_columns() {
 fn el_cannot_overwrite_claimed_gossip_cells() {
     let blobs = [BlockBlob::counting(), BlockBlob::starting_at(1000)];
     let (mut rig, block) = rig_for(ForkName::Gloas, 1 << 3, &blobs);
-    let root = block_root_gloas(&block);
+    let root = block_root(&block, BodyFork::Gloas);
     let mut allocator = rig.attach_cell_store(SLOT, 1 << 3);
     let domain = rig.tile.validator.domain_at(SLOT).unwrap();
     rig.follow([0; 32]);
@@ -408,7 +408,7 @@ fn el_cannot_overwrite_claimed_gossip_cells() {
 fn invalid_el_proof_releases_the_claim_without_penalizing_a_peer() {
     let blobs = [BlockBlob::counting()];
     let (mut rig, block) = rig_for(ForkName::Gloas, 1 << 3, &blobs);
-    let root = block_root_gloas(&block);
+    let root = block_root(&block, BodyFork::Gloas);
     let mut allocator = rig.attach_cell_store(SLOT, 1 << 3);
     rig.follow([0; 32]);
     rig.turn();
@@ -446,7 +446,7 @@ fn invalid_el_proof_releases_the_claim_without_penalizing_a_peer() {
 fn rejected_context_drops_a_response_waiting_for_allocation() {
     let blobs = [BlockBlob::counting(), BlockBlob::starting_at(1000)];
     let (mut rig, block) = rig_for(ForkName::Gloas, CUSTODY_COLUMNS, &blobs);
-    let root = block_root_gloas(&block);
+    let root = block_root(&block, BodyFork::Gloas);
     let mut allocator = rig.attach_cell_store(SLOT, CUSTODY_COLUMNS);
     rig.follow([0; 32]);
     rig.turn();

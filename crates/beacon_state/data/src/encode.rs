@@ -737,10 +737,6 @@ mod tests {
         }
     }
 
-    /// Gloas counterpart: an empty Gloas state (fork forced) must be a
-    /// byte-exact `encode → decompose → encode` fixed point, and the
-    /// chunk-streamed path must match the one-pass path over the 16 Gloas
-    /// sections.
     fn state_at_fork(version: [u8; 4], cfg: &SpecConfig) -> BeaconState {
         let mut bs = BeaconState::empty_test(0);
         bs.immutable.gloas_fork_version = cfg.gloas_fork_version;
@@ -752,7 +748,7 @@ mod tests {
     }
 
     /// One-pass, chunk-streamed and decompose → re-encode must all agree.
-    fn encode_round_trip(bs: &BeaconState, cfg: &SpecConfig) -> Vec<u8> {
+    fn encode_round_trip(bs: &BeaconState, cfg: &SpecConfig) {
         let mut once = Vec::with_capacity(bs.ssz_len());
         bs.encode_ssz(&mut once).expect("encode");
         assert_eq!(once.len(), bs.ssz_len(), "ssz_len disagrees with encoded length");
@@ -775,7 +771,6 @@ mod tests {
             }
         }
         assert_eq!(once, streamed, "chunk-streamed SSZ differs from one-pass");
-        once
     }
 
     #[test]
@@ -783,6 +778,14 @@ mod tests {
         let cfg = SpecConfig::mainnet();
         let bs = state_at_fork(cfg.gloas_fork_version, &cfg);
         assert_eq!(bs.finalized_fork(), ForkName::Gloas);
+        encode_round_trip(&bs, &cfg);
+    }
+
+    #[test]
+    fn encode_decompose_heze_fixed_point() {
+        let cfg = SpecConfig::mainnet();
+        let bs = state_at_fork(cfg.heze_fork_version, &cfg);
+        assert_eq!(bs.finalized_fork(), ForkName::Heze);
         encode_round_trip(&bs, &cfg);
     }
 

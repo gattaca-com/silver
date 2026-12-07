@@ -24,36 +24,12 @@ impl ProgressiveContainer for BeaconBlockBodyGloasView {
     const ACTIVE_FIELDS: B256 = packed_active_fields(13);
 }
 
-impl BeaconBlockBodyGloasView {
-    pub fn check_canonical(body: &[u8]) -> bool {
-        gloas_body_canonical(body, BodyFork::Gloas)
-    }
-
-    #[timed]
-    pub fn hash_tree_root(body: &[u8]) -> B256 {
-        BodyOffsets::new(body, BodyFork::Gloas)
-            .map_or(ZERO_HASH, |offsets| gloas_body_root(&offsets))
-    }
-}
-
 impl ProgressiveContainer for BeaconBlockBodyHezeView {
     const ACTIVE_FIELDS: B256 = packed_active_fields_with_gaps(13, &[1, 6]);
 }
 
-impl BeaconBlockBodyHezeView {
-    pub fn check_canonical(body: &[u8]) -> bool {
-        gloas_body_canonical(body, BodyFork::Heze)
-    }
-
-    #[timed]
-    pub fn hash_tree_root(body: &[u8]) -> B256 {
-        BodyOffsets::new(body, BodyFork::Heze)
-            .map_or(ZERO_HASH, |offsets| gloas_body_root(&offsets))
-    }
-}
-
 /// A Gloas or Heze body; Heze has no `deposits`.
-fn gloas_body_canonical(body: &[u8], fork: BodyFork) -> bool {
+pub(crate) fn gloas_body_canonical(body: &[u8], fork: BodyFork) -> bool {
     const UNCAPPED: usize = usize::MAX;
     let Ok(offsets) = BodyOffsets::new(body, fork) else {
         return false;
@@ -91,6 +67,7 @@ fn gloas_body_canonical(body: &[u8], fork: BodyFork) -> bool {
         ExecutionRequestsView::check_canonical(offsets.parent_execution_requests())
 }
 
+#[timed]
 pub(crate) fn gloas_body_root(offsets: &BodyOffsets<'_>) -> B256 {
     let roots = gloas_body_field_roots(offsets);
     match offsets.fork() {

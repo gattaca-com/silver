@@ -41,10 +41,10 @@ impl BeaconState {
         // `fork.current_version` sits at F3 + 4 (after `previous_version`).
         let version = ssz.get(F3 + 4..F3 + 8);
         if version == Some(cfg.heze_fork_version.as_slice()) {
-            return heze::decompose(ssz, cfg, pubkeys);
+            return gloas::decompose(ssz, cfg, pubkeys, StateLayout::Heze);
         }
         if version == Some(cfg.gloas_fork_version.as_slice()) {
-            return gloas::decompose(ssz, cfg, pubkeys);
+            return gloas::decompose(ssz, cfg, pubkeys, StateLayout::Gloas);
         }
         Self::decompose_fulu(ssz, cfg, pubkeys)
     }
@@ -56,7 +56,7 @@ impl BeaconState {
         cfg: &SpecConfig,
         pubkeys: Option<&[blst::min_pk::PublicKey]>,
     ) -> Result<Self, DecomposeError> {
-        gloas::decompose(ssz, cfg, pubkeys)
+        gloas::decompose(ssz, cfg, pubkeys, StateLayout::Gloas)
     }
 
     /// Force the Heze decoder regardless of the SSZ `fork.current_version`.
@@ -66,7 +66,7 @@ impl BeaconState {
         cfg: &SpecConfig,
         pubkeys: Option<&[blst::min_pk::PublicKey]>,
     ) -> Result<Self, DecomposeError> {
-        heze::decompose(ssz, cfg, pubkeys)
+        gloas::decompose(ssz, cfg, pubkeys, StateLayout::Heze)
     }
 }
 

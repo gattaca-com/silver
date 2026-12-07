@@ -721,8 +721,8 @@ impl SignedBeaconBlockView {
     #[inline]
     pub fn has_data_columns(buf: &[u8], fork: BodyFork) -> bool {
         if fork.since_gloas() {
-            Self::check_gloas_size(buf, fork) &&
-                !Self::gloas_block_commitments(buf, fork).is_empty()
+            Self::gloas_bid(buf, fork)
+                .is_some_and(|bid| !ExecutionPayloadBidView::blob_kzg_commitments(bid).is_empty())
         } else {
             Self::has_data_columns_fulu(buf)
         }
@@ -743,32 +743,14 @@ impl SignedBeaconBlockView {
             kzg_commitments_offset < execution_requests_offset
     }
 
-    /// Bounds every accessor of the bid [`Self::gloas_bid`] returns.
-    #[inline]
-    pub fn check_gloas_size(buf: &[u8], fork: BodyFork) -> bool {
-        Self::check_size(buf) &&
-            Self::signed_bid(buf, fork).is_some_and(|signed_bid| {
-                SignedExecutionPayloadBidView::check_size(signed_bid) &&
-                    ExecutionPayloadBidView::check_size(SignedExecutionPayloadBidView::message(
-                        signed_bid,
-                    ))
-            })
-    }
-
-    #[inline]
-    pub fn gloas_bid(buf: &[u8], fork: BodyFork) -> &[u8] {
-        let signed_bid = Self::signed_bid(buf, fork).expect("checked by check_gloas_size");
-        SignedExecutionPayloadBidView::message(signed_bid)
-    }
-
-    #[inline]
-    pub fn gloas_block_commitments(buf: &[u8], fork: BodyFork) -> &[u8] {
-        ExecutionPayloadBidView::blob_kzg_commitments(Self::gloas_bid(buf, fork))
-    }
-
-    fn signed_bid(buf: &[u8], fork: BodyFork) -> Option<&[u8]> {
+    /// The bid message, when the body bounds it and every accessor of its
+    /// view is in bounds.
+    pub fn gloas_bid(buf: &[u8], fork: BodyFork) -> Option<&[u8]> {
         debug_assert!(fork.since_gloas());
-        BodyOffsets::new(Self::body(buf), fork).ok()?.signed_bid()
+        if !Self::check_size(buf) {
+            return None;
+        }
+        BodyOffsets::new(Self::body(buf), fork).ok()?.bid()
     }
 }
 

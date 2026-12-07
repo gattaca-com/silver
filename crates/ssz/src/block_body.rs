@@ -123,20 +123,6 @@ impl<'a> BeaconBlockBodyGloas<'a> {
         ]
     }
 
-    fn heze_fields(&self) -> [&'a [u8]; 8] {
-        debug_assert!(self.deposits.is_empty(), "Heze has no deposits");
-        [
-            self.proposer_slashings,
-            self.attester_slashings,
-            self.attestations,
-            self.voluntary_exits,
-            self.bls_to_execution_changes,
-            self.signed_execution_payload_bid,
-            self.payload_attestations,
-            self.parent_execution_requests,
-        ]
-    }
-
     fn fixed_len(&self) -> usize {
         if self.eth1_data.is_some() {
             BEACON_BLOCK_BODY_FIXED
@@ -153,17 +139,16 @@ impl<'a> BeaconBlockBodyGloas<'a> {
     pub fn encode(&self, out: &mut [u8]) {
         debug_assert_eq!(out.len(), self.ssz_len());
         let (fixed, mut rest) = out.split_at_mut(self.fixed_len());
-        let (gloas, heze);
-        let fields: &[&[u8]] = match self.eth1_data {
-            Some(_) => {
-                gloas = self.variable_fields();
-                &gloas
-            }
-            None => {
-                heze = self.heze_fields();
-                &heze
-            }
+        const DEPOSITS: usize = 3;
+        let mut fields = self.variable_fields();
+        let count = if self.eth1_data.is_some() {
+            fields.len()
+        } else {
+            debug_assert!(self.deposits.is_empty(), "Heze has no deposits");
+            fields.copy_within(DEPOSITS + 1.., DEPOSITS);
+            fields.len() - 1
         };
+        let fields = &fields[..count];
         encode_fixed(
             fixed,
             self.randao_reveal,
@@ -223,7 +208,7 @@ mod tests {
     use super::*;
     use crate::{
         body_offsets::Payload,
-        ssz_hash::{PayloadRoots, hash_tree_root_body_fulu_with_roots},
+        ssz_hash::{BlockFork, HashedBody, PayloadRoots, hash_tree_root_body_fulu_with_roots},
         ssz_view::{
             BeaconBlockBodyFuluView, EXECUTION_PAYLOAD_FIXED, EXECUTION_PAYLOAD_HEADER_FIXED,
         },
@@ -369,5 +354,9 @@ mod tests {
         assert_eq!(heze.signed_bid(), Some(&bid[..]));
         assert_eq!(heze.parent_execution_requests(), &requests[..]);
         assert_eq!((heze.eth1_data(), heze.deposits()), (None, None));
+
+        let heze_root = HashedBody::of(&heze);
+        assert_eq!(heze_root.fork, BlockFork::Heze);
+        assert_ne!(heze_root.root, HashedBody::of(&gloas).root);
     }
 }

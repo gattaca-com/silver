@@ -10,7 +10,7 @@ use silver_common::{
     ssz_view::{
         BYTES_PER_CELL, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF,
         DATA_COLUMN_SIDECAR_GLOAS_MIN, DataColumnSidecarFuluView, DataColumnSidecarGloasView,
-        NUMBER_OF_COLUMNS, SidecarLayout, SignedBeaconBlockView,
+        ExecutionPayloadBidView, NUMBER_OF_COLUMNS, SidecarLayout, SignedBeaconBlockView,
     },
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
 };
@@ -192,7 +192,11 @@ impl ColumnValidator {
             return;
         }
         let fork = self.spec.body_fork_at_slot(SignedBeaconBlockView::slot(buffer));
-        let commitments = SignedBeaconBlockView::gloas_block_commitments(buffer, fork);
+        let Some(commitments) = SignedBeaconBlockView::gloas_bid(buffer, fork)
+            .map(ExecutionPayloadBidView::blob_kzg_commitments)
+        else {
+            return;
+        };
         if !commitments.is_empty() &&
             commitments.len().is_multiple_of(BYTES_PER_KZG_COMMITMENT) &&
             commitments.len() / BYTES_PER_KZG_COMMITMENT <=

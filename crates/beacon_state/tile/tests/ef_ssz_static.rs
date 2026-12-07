@@ -9,14 +9,14 @@ use silver_beacon_state::ssz_hash;
 use silver_beacon_state_data::hash_tree_root_block_header;
 use silver_common::{
     merkle::FixedContainer,
-    ssz_hash::HashedBody,
+    ssz_hash::{HashedBody, hash_tree_root_body},
     ssz_hash_gloas::ExecutionRequestsView,
     ssz_view::{
         AttestationView, AttesterSlashingView, BEACON_BLOCK_BODY_FIXED, BeaconBlockBodyFuluView,
-        BeaconBlockBodyGloasView, BeaconBlockBodyHezeView, ExecutionPayloadBidView,
-        ExecutionPayloadEnvelopeView, ExecutionPayloadView, IndexedAttestationView,
-        PayloadAttestationView, ProposerPreferencesView, SignedExecutionPayloadBidView,
-        SignedExecutionPayloadEnvelopeView, SignedProposerPreferencesView,
+        BeaconBlockBodyGloasView, ExecutionPayloadBidView, ExecutionPayloadEnvelopeView,
+        ExecutionPayloadView, IndexedAttestationView, PayloadAttestationView,
+        ProposerPreferencesView, SignedExecutionPayloadBidView, SignedExecutionPayloadEnvelopeView,
+        SignedProposerPreferencesView,
     },
 };
 use silver_ssz::{
@@ -127,7 +127,7 @@ fn gloas_beacon_block_body_encodes_from_its_fields() {
         let mut encoded = vec![0; body.ssz_len()];
         body.encode(&mut encoded);
         assert_eq!(encoded, ssz);
-        BeaconBlockBodyGloasView::hash_tree_root(&encoded)
+        hash_tree_root_body(&encoded, BodyFork::Gloas)
     });
 }
 
@@ -213,7 +213,7 @@ fn fulu_attester_slashing() {
 #[test]
 fn gloas_beacon_block_body() {
     run_ssz_static("gloas", "BeaconBlockBody", move |ssz| {
-        BeaconBlockBodyGloasView::hash_tree_root(ssz)
+        hash_tree_root_body(ssz, BodyFork::Gloas)
     });
 }
 
@@ -311,11 +311,6 @@ fn fulu_beacon_block_header() {
         };
         hash_tree_root_block_header(&h)
     });
-}
-
-#[test]
-fn heze_beacon_block_body() {
-    run_ssz_static("heze", "BeaconBlockBody", BeaconBlockBodyHezeView::hash_tree_root);
 }
 
 /// Rebuilt from its fields by the production encoder, every body is
