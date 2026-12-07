@@ -10,9 +10,9 @@ use std::{
 use flux_profiler::timed;
 use rand::seq::SliceRandom;
 use silver_common::{
-    ATTESTATION_SUBNETS, GossipDomain, GossipTopic, IpBytes, P2pSend, PeerControl, PeerId,
-    RpcRequestOutbound, StreamProtocol, column_util::columns_of, rpc_rate_limit::RpcRateLimit,
-    ssz_view::MetadataView,
+    ATTESTATION_SUBNETS, GossipDomain, GossipTopic, IpBytes, P2pSend, PeerConnectionId,
+    PeerControl, PeerId, RpcRequestOutbound, StreamProtocol, column_util::columns_of,
+    rpc_rate_limit::RpcRateLimit, ssz_view::MetadataView,
 };
 
 use super::{
@@ -80,12 +80,12 @@ impl PeerManager {
     }
 
     /// Current cached score. Recomputed on `tick`.
-    pub fn score(&self, conn: usize) -> Option<f64> {
+    pub fn score(&self, conn: PeerConnectionId) -> Option<f64> {
         self.peers.get(&conn).map(|p| p.cached_score)
     }
 
     /// Application-specific score nudge (P5). Negative values penalise.
-    pub fn set_application_score(&mut self, conn: usize, delta: f64) {
+    pub fn set_application_score(&mut self, conn: PeerConnectionId, delta: f64) {
         if let Some(p) = self.peers.get_mut(&conn) {
             p.application_score += delta;
         }
@@ -101,7 +101,7 @@ impl PeerManager {
     #[timed]
     pub(super) fn on_connected(
         &mut self,
-        conn: usize,
+        conn: PeerConnectionId,
         peer_id: PeerId,
         ip: IpBytes,
         port: u16,
@@ -122,8 +122,8 @@ impl PeerManager {
             if keep_new {
                 silver_log::info!(
                     ?peer_id,
-                    old = existing_conn,
-                    new = conn,
+                    old = ?existing_conn,
+                    new = ?conn,
                     "duplicate connection: replacing existing"
                 );
                 self.on_disconnected(existing_conn, now, "duplicate connection", emit);
@@ -131,8 +131,8 @@ impl PeerManager {
             } else {
                 silver_log::info!(
                     ?peer_id,
-                    existing = existing_conn,
-                    refused = conn,
+                    existing = ?existing_conn,
+                    refused = ?conn,
                     "duplicate connection: refusing new"
                 );
                 emit(PeerControl::P2pDisconnect { p2p: peer_id, p2p_connection: conn });
@@ -141,7 +141,7 @@ impl PeerManager {
         }
 
         let Some(state) = self.peers.occupy(conn) else {
-            silver_log::error!(conn, ?peer_id, "connection id beyond the peer table; refused");
+            silver_log::error!(?conn, ?peer_id, "connection id beyond the peer table; refused");
             emit(PeerControl::P2pDisconnect { p2p: peer_id, p2p_connection: conn });
             return;
         };
@@ -171,7 +171,7 @@ impl PeerManager {
         };
 
         if let Some(record) = self.database.by_peer_id(&peer_id) {
-            silver_log::info!(conn, ?addr, "trusted peer connected");
+            silver_log::info!(?conn, ?addr, "trusted peer connected");
             state.is_trusted = record.is_trusted;
         }
 
@@ -212,7 +212,7 @@ impl PeerManager {
     #[timed]
     pub(super) fn on_disconnected(
         &mut self,
-        conn: usize,
+        conn: PeerConnectionId,
         now: Instant,
         reason: &'static str,
         emit: &mut impl FnMut(PeerControl),
@@ -246,7 +246,7 @@ impl PeerManager {
         let user_agent =
             self.database.by_p2p_id(conn).and_then(|r| r.identify.as_ref()).map(|i| i.user_agent());
         silver_log::info!(
-            p2p_peer = conn,
+            p2p_peer = ?conn,
             peer_id = ?state.peer_id,
             addr = ?state.addr,
             reason,
@@ -295,11 +295,16 @@ impl PeerManager {
         self.database.peer_disconnected(conn)
     }
 
-    pub(super) fn add_behaviour_penalty(&mut self, conn: usize, delta: f64, offence: &'static str) {
+    pub(super) fn add_behaviour_penalty(
+        &mut self,
+        conn: PeerConnectionId,
+        delta: f64,
+        offence: &'static str,
+    ) {
         if let Some(peer) = self.peers.get_mut(&conn) {
             peer.behaviour_penalty += delta;
             silver_log::info!(
-                p2p_peer = conn,
+                p2p_peer = ?conn,
                 offence,
                 delta,
                 total = peer.behaviour_penalty,
@@ -310,7 +315,7 @@ impl PeerManager {
     }
 
     /// No log: a flood would write one line per message.
-    pub(super) fn add_out_of_range_delivery(&mut self, conn: usize) {
+    pub(super) fn add_out_of_range_delivery(&mut self, conn: PeerConnectionId) {
         if let Some(peer) = self.peers.get_mut(&conn) {
             peer.behaviour_penalty += OUT_OF_RANGE_PENALTY;
         }
@@ -588,7 +593,7 @@ impl PeerManager {
 
     /// the first (current) sub-mesh's peers for a topic.
     #[cfg(test)]
-    pub(crate) fn test_mesh(&self, topic: GossipTopic) -> &[usize] {
+    pub(crate) fn test_mesh(&self, topic: GossipTopic) -> &[PeerConnectionId] {
         self.mesh
             .get(&topic)
             .and_then(|m| m.iter().next())
@@ -602,7 +607,7 @@ impl PeerManager {
     pub(crate) fn test_mesh_extend(
         &mut self,
         topic: GossipTopic,
-        conns: impl IntoIterator<Item = usize>,
+        conns: impl IntoIterator<Item = PeerConnectionId>,
     ) {
         let digest = self.current_digest();
         let cap = self.params.d_high as usize;
@@ -613,7 +618,7 @@ impl PeerManager {
         }
     }
 
-    pub(super) fn remove_live_peer(&mut self, conn: usize) {
+    pub(super) fn remove_live_peer(&mut self, conn: PeerConnectionId) {
         if let Some(state) = self.peers.vacate(conn) {
             self.subscribers.remove_peer(state.subscriptions.keys(), conn);
         }
@@ -628,7 +633,7 @@ impl PeerManager {
     #[timed]
     pub(super) fn on_subscribe(
         &mut self,
-        conn: usize,
+        conn: PeerConnectionId,
         topic: GossipTopic,
         digest: [u8; 4],
         now: Instant,
@@ -650,7 +655,7 @@ impl PeerManager {
         let we_want = self.our_topics.contains(&topic);
         let mesh_size =
             self.mesh.get(&topic).and_then(|m| m.get(digest)).map(|m| m.peers.len()).unwrap_or(0);
-        silver_log::debug!(p2p_peer = conn, ?topic, we_want, mesh_size, "PM peer subscribed");
+        silver_log::debug!(p2p_peer = ?conn, ?topic, we_want, mesh_size, "PM peer subscribed");
 
         // Opportunistic graft: if this is a topic we care about and our mesh
         // is below d_low, pull the peer in.
@@ -667,7 +672,7 @@ impl PeerManager {
     #[timed]
     pub(super) fn on_unsubscribe(
         &mut self,
-        conn: usize,
+        conn: PeerConnectionId,
         topic: GossipTopic,
         digest: [u8; 4],
         _now: Instant,
@@ -682,7 +687,7 @@ impl PeerManager {
             }
             None => return,
         };
-        silver_log::debug!(p2p_peer = conn, ?topic, "PM peer unsubscribed");
+        silver_log::debug!(p2p_peer = ?conn, ?topic, "PM peer unsubscribed");
         // If peer was in this domain's mesh, remove them.
         if self.leave_mesh_digest(conn, topic, digest) {
             emit(PeerControl::P2pGossipPrune {
@@ -698,7 +703,7 @@ impl PeerManager {
     #[timed]
     pub(super) fn on_remote_graft(
         &mut self,
-        conn: usize,
+        conn: PeerConnectionId,
         topic: GossipTopic,
         digest: [u8; 4],
         now: Instant,
@@ -728,7 +733,7 @@ impl PeerManager {
         if accept {
             crate::PeerCounters::MeshGraftAcceptedByUs.inc();
             self.do_graft(conn, peer_id, topic, digest, now, false, emit);
-            silver_log::debug!(p2p_peer = conn, ?topic, mesh_size, "PM peer GRAFTed us: accepted");
+            silver_log::debug!(p2p_peer = ?conn, ?topic, mesh_size, "PM peer GRAFTed us: accepted");
         } else {
             crate::PeerCounters::MeshGraftRefusedByUs.inc();
             // Violation is judged against the deadline we advertised, not
@@ -747,14 +752,14 @@ impl PeerManager {
                 "graft refused",
                 emit,
             );
-            silver_log::debug!(p2p_peer = conn, ?topic, mesh_size, "PM peer GRAFTed us: refused");
+            silver_log::debug!(p2p_peer = ?conn, ?topic, mesh_size, "PM peer GRAFTed us: refused");
         }
     }
 
     #[timed]
     pub(super) fn on_remote_prune(
         &mut self,
-        conn: usize,
+        conn: PeerConnectionId,
         topic: GossipTopic,
         digest: [u8; 4],
         now: Instant,
@@ -805,7 +810,7 @@ impl PeerManager {
         }
         let user_agent = self.peers.get(&conn).map(|p| p.user_agent).unwrap_or_default();
         silver_log::debug!(
-            p2p_peer = conn,
+            p2p_peer = ?conn,
             ?topic,
             mesh_size,
             user_agent = user_agent.as_str(),
@@ -818,7 +823,7 @@ impl PeerManager {
         );
     }
 
-    pub(super) fn add_invalid_delivery(&mut self, conn: usize, topic: GossipTopic) {
+    pub(super) fn add_invalid_delivery(&mut self, conn: PeerConnectionId, topic: GossipTopic) {
         if let Some(peer) = self.peers.get_mut(&conn) {
             let t = peer.topic_stats.entry(topic).or_default();
             t.invalid_deliveries += 1.0;
@@ -827,7 +832,12 @@ impl PeerManager {
 
     /// Unexpired opportunistic graft: still inside the activation window,
     /// so its score is structurally ~0 and proves nothing yet.
-    fn in_opportunistic_grace(&self, conn: usize, topic: GossipTopic, now: Instant) -> bool {
+    fn in_opportunistic_grace(
+        &self,
+        conn: PeerConnectionId,
+        topic: GossipTopic,
+        now: Instant,
+    ) -> bool {
         let activation = self.params.mesh_message_deliveries_activation_s;
         self.peers.get(&conn).and_then(|p| p.topic_stats.get(&topic)).is_some_and(|t| {
             t.opportunistic &&
@@ -839,15 +849,20 @@ impl PeerManager {
     /// Instant our backoff for this topic expires, if one is recorded. This
     /// is the value we advertise; `is_backed_off` enforces it with a
     /// heartbeat of slack on top.
-    fn backoff_deadline(&self, conn: usize, topic: GossipTopic) -> Option<Instant> {
+    fn backoff_deadline(&self, conn: PeerConnectionId, topic: GossipTopic) -> Option<Instant> {
         self.peers.get(&conn).and_then(|p| p.backoffs.get(&topic)).copied()
     }
 
-    fn advertised_backoff(&self, conn: usize, topic: GossipTopic) -> Option<Instant> {
+    fn advertised_backoff(&self, conn: PeerConnectionId, topic: GossipTopic) -> Option<Instant> {
         self.peers.get(&conn).and_then(|p| p.advertised_backoffs.get(&topic)).copied()
     }
 
-    pub(crate) fn is_backed_off(&self, conn: usize, topic: GossipTopic, now: Instant) -> bool {
+    pub(crate) fn is_backed_off(
+        &self,
+        conn: PeerConnectionId,
+        topic: GossipTopic,
+        now: Instant,
+    ) -> bool {
         let Some(deadline) = self.backoff_deadline(conn, topic) else {
             return false;
         };
@@ -856,10 +871,16 @@ impl PeerManager {
             .map_or(now < deadline, |deadline_with_slack| now < deadline_with_slack)
     }
 
-    fn set_backoff(&mut self, conn: usize, topic: GossipTopic, now: Instant, backoff: Duration) {
+    fn set_backoff(
+        &mut self,
+        conn: PeerConnectionId,
+        topic: GossipTopic,
+        now: Instant,
+        backoff: Duration,
+    ) {
         let Some(deadline) = now.checked_add(backoff) else {
             silver_log::warn!(
-                p2p_peer = conn,
+                p2p_peer = ?conn,
                 ?topic,
                 ?backoff,
                 "ignoring oversized prune backoff"
@@ -876,7 +897,7 @@ impl PeerManager {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn do_graft(
         &mut self,
-        conn: usize,
+        conn: PeerConnectionId,
         peer_id: PeerId,
         topic: GossipTopic,
         digest: [u8; 4],
@@ -903,14 +924,14 @@ impl PeerManager {
             t.mesh_active = false;
             t.opportunistic = opportunistic;
         }
-        silver_log::debug!(?topic, conn, "GRAFT peer");
+        silver_log::debug!(?topic, ?conn, "GRAFT peer");
         emit(PeerControl::P2pGossipGraft { p2p: peer_id, p2p_connection: conn, topic, digest });
     }
 
     #[allow(clippy::too_many_arguments)]
     fn do_prune(
         &mut self,
-        conn: usize,
+        conn: PeerConnectionId,
         peer_id: PeerId,
         topic: GossipTopic,
         digest: [u8; 4],
@@ -950,7 +971,7 @@ impl PeerManager {
         }
         let user_agent = self.peers.get(&conn).map(|p| p.user_agent).unwrap_or_default();
         silver_log::debug!(
-            p2p_peer = conn,
+            p2p_peer = ?conn,
             ?topic,
             reason,
             user_agent = user_agent.as_str(),
@@ -972,7 +993,7 @@ impl PeerManager {
     /// our prune, a remote prune/unsubscribe on one wire topic).
     pub(super) fn leave_mesh_digest(
         &mut self,
-        conn: usize,
+        conn: PeerConnectionId,
         topic: GossipTopic,
         digest: [u8; 4],
     ) -> bool {
@@ -988,7 +1009,7 @@ impl PeerManager {
     }
 
     /// Remove `conn` from every sub-mesh of `topic` (peer gone entirely).
-    pub(super) fn leave_mesh(&mut self, conn: usize, topic: GossipTopic) -> bool {
+    pub(super) fn leave_mesh(&mut self, conn: PeerConnectionId, topic: GossipTopic) -> bool {
         let removed = self.mesh.get_mut(&topic).is_some_and(|m| m.remove(conn));
         self.on_left_mesh(conn, topic, removed)
     }
@@ -997,7 +1018,7 @@ impl PeerManager {
     /// applies once the peer is out of every sub-mesh of the topic — being
     /// dropped from one digest while still meshed on the other is not a
     /// semantic mesh departure.
-    fn on_left_mesh(&mut self, conn: usize, topic: GossipTopic, removed: bool) -> bool {
+    fn on_left_mesh(&mut self, conn: PeerConnectionId, topic: GossipTopic, removed: bool) -> bool {
         let still_meshed = self.mesh.get(&topic).is_some_and(|m| m.contains(conn));
         if removed &&
             !still_meshed &&
@@ -1027,7 +1048,7 @@ impl PeerManager {
                 mesh.peers.retain(|conn| {
                     let live = peers.contains_key(conn);
                     if !live {
-                        silver_log::warn!(conn, ?topic, "dropping mesh entry with no peer state");
+                        silver_log::warn!(?conn, ?topic, "dropping mesh entry with no peer state");
                     }
                     live
                 });
@@ -1143,7 +1164,7 @@ impl PeerManager {
             return;
         }
         // Sort requires a buffer; the emit isn't what forces it.
-        let mut candidates: Vec<usize> = self
+        let mut candidates: Vec<PeerConnectionId> = self
             .subscribers
             .of(digest, topic)
             .iter()
@@ -1221,7 +1242,7 @@ impl PeerManager {
         // set can never dominate the mesh the way blanket grace exemption
         // did.
         // Sort requires a buffer; the emit isn't what forces it.
-        let mut ranked: Vec<(usize, f64, PeerId, bool)> = self
+        let mut ranked: Vec<(PeerConnectionId, f64, PeerId, bool)> = self
             .mesh
             .get(&topic)
             .and_then(|m| m.get(digest))
@@ -1282,7 +1303,7 @@ impl PeerManager {
         emit: &mut impl FnMut(PeerControl),
     ) {
         let Some(mesh) = self.mesh.get(&topic).and_then(|m| m.get(digest)) else { return };
-        let mesh_peers: Vec<usize> = mesh.peers.clone();
+        let mesh_peers: Vec<PeerConnectionId> = mesh.peers.clone();
         if mesh_peers.len() <= 1 {
             return;
         }
@@ -1385,7 +1406,7 @@ mod tests {
     fn connect_with_no_topics_emits_nothing() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         assert!(subscribe_events(&cap).is_empty());
     }
 
@@ -1394,10 +1415,10 @@ mod tests {
         let now = Instant::now();
         let topics = vec![GossipTopic::BeaconBlock, GossipTopic::VoluntaryExit];
         let (mut mgr, mut cap) = fixture(topics.clone(), ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         assert!(matches!(subscribe_events(&cap).as_slice(), [
-            PeerControl::P2pGossipAnnounceSubscriptions { p2p_connection: 1 }
-        ]));
+            PeerControl::P2pGossipAnnounceSubscriptions { p2p_connection }
+        ] if *p2p_connection == connection_id(1)));
         let announced: Vec<_> = mgr.our_subscriptions().map(|(topic, _)| topic).collect();
         assert_eq!(announced, topics);
     }
@@ -1408,9 +1429,9 @@ mod tests {
         let mut params = ScoreParams::default();
         params.d = 1;
         let (mut mgr, mut cap) = fixture(vec![], params);
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         let covered = GossipTopic::BeaconAttestation(5);
-        mgr.on_subscribe(1, covered, [0; 4], now, &mut |c| cap.0.push(c));
+        mgr.on_subscribe(connection_id(1), covered, [0; 4], now, &mut |c| cap.0.push(c));
 
         mgr.update_duty_subnets(1 << 5 | 1 << 6, [], [], now, &mut |c| cap.0.push(c));
         assert_eq!(mgr.required_attnets, (1u64 << 5 | 1 << 6).to_le_bytes());
@@ -1424,17 +1445,17 @@ mod tests {
         let now = Instant::now();
         let topic = GossipTopic::BeaconAttestation(5);
         let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
-        mgr.on_subscribe(1, topic, [0; 4], now, &mut |c| cap.0.push(c));
-        assert_eq!(mgr.test_mesh(topic), &[1]);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
+        mgr.on_subscribe(connection_id(1), topic, [0; 4], now, &mut |c| cap.0.push(c));
+        assert_eq!(mgr.test_mesh(topic), &[connection_id(1)]);
 
         cap.0.clear();
         mgr.update_duty_subnets(0, [], [topic], now, &mut |c| cap.0.push(c));
         mgr.run_sweep(now, &mut |c| cap.0.push(c));
         assert!(matches!(cap.0.as_slice(), [
-            PeerControl::P2pGossipPrune { p2p_connection: 1, backoff_seconds: Some(10), .. },
-            PeerControl::P2pGossipUnsubscribe { p2p_connection: 1, .. },
-        ]));
+            PeerControl::P2pGossipPrune { p2p_connection: pruned, backoff_seconds: Some(10), .. },
+            PeerControl::P2pGossipUnsubscribe { p2p_connection: unsubscribed, .. },
+        ] if *pruned == connection_id(1) && *unsubscribed == connection_id(1)));
         assert!(mgr.our_topics.is_empty());
         assert!(!mgr.mesh.contains_key(&topic));
         assert_eq!(mgr.required_attnets, [0; 8]);
@@ -1518,21 +1539,21 @@ mod tests {
         let now = Instant::now();
         let topic = GossipTopic::DataColumnSidecar(3);
         let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         let mut emit = |c| cap.0.push(c);
         mgr.set_active_domains([0; 4], Some([1; 4]), &mut emit);
         for digest in [[0; 4], [1; 4]] {
-            mgr.on_subscribe(1, topic, digest, now, &mut emit);
+            mgr.on_subscribe(connection_id(1), topic, digest, now, &mut emit);
         }
 
         mgr.handle_event(
-            PeerEvent::P2pGossipExtensions { p2p_peer: 1, partial_messages: true },
+            PeerEvent::P2pGossipExtensions { p2p_peer: connection_id(1), partial_messages: true },
             now,
             &mut emit,
         );
         mgr.handle_event(
             PeerEvent::P2pGossipPartialCaps {
-                p2p_peer: 1,
+                p2p_peer: connection_id(1),
                 digest: [0; 4],
                 subnet: 3,
                 requests: true,
@@ -1541,7 +1562,7 @@ mod tests {
             now,
             &mut emit,
         );
-        let peer = mgr.peers.get(&1).unwrap();
+        let peer = mgr.peers.get(&connection_id(1)).unwrap();
         assert!(peer.partial_extensions);
         assert!(peer.subscriptions[&([0; 4], topic)].requests);
         assert!(peer.subscriptions[&([0; 4], topic)].supports_sending);
@@ -1550,7 +1571,7 @@ mod tests {
         // A later subscription update without flags replaces them.
         mgr.handle_event(
             PeerEvent::P2pGossipPartialCaps {
-                p2p_peer: 1,
+                p2p_peer: connection_id(1),
                 digest: [0; 4],
                 subnet: 3,
                 requests: false,
@@ -1559,14 +1580,14 @@ mod tests {
             now,
             &mut emit,
         );
-        let peer = mgr.peers.get(&1).unwrap();
+        let peer = mgr.peers.get(&connection_id(1)).unwrap();
         assert!(!peer.subscriptions[&([0; 4], topic)].requests);
         assert!(!peer.subscriptions[&([0; 4], topic)].supports_sending);
 
         // Unsubscribe clears whatever the last update set.
         mgr.handle_event(
             PeerEvent::P2pGossipPartialCaps {
-                p2p_peer: 1,
+                p2p_peer: connection_id(1),
                 digest: [1; 4],
                 subnet: 3,
                 requests: true,
@@ -1576,15 +1597,19 @@ mod tests {
             &mut emit,
         );
         mgr.handle_event(
-            PeerEvent::P2pGossipTopicUnsubscribe { p2p_peer: 1, topic, digest: [0; 4] },
+            PeerEvent::P2pGossipTopicUnsubscribe {
+                p2p_peer: connection_id(1),
+                topic,
+                digest: [0; 4],
+            },
             now,
             &mut emit,
         );
-        let peer = mgr.peers.get(&1).unwrap();
+        let peer = mgr.peers.get(&connection_id(1)).unwrap();
         assert!(!peer.subscriptions.contains_key(&([0; 4], topic)));
         assert!(peer.subscriptions[&([1; 4], topic)].requests);
         assert!(peer.subscriptions[&([1; 4], topic)].supports_sending);
-        assert!(mgr.mesh[&topic].get([1; 4]).unwrap().peers.contains(&1));
+        assert!(mgr.mesh[&topic].get([1; 4]).unwrap().peers.contains(&connection_id(1)));
     }
 
     #[test]
@@ -1592,12 +1617,13 @@ mod tests {
         let now = Instant::now();
         let topic = GossipTopic::DataColumnSidecar(3);
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let conn = PeerConnectionId::new(1, 1);
         let mut emit = |c| cap.0.push(c);
         for event in [
-            PeerEvent::P2pGossipExtensions { p2p_peer: 1, partial_messages: true },
-            PeerEvent::P2pGossipTopicSubscribe { p2p_peer: 1, topic, digest: [0; 4] },
+            PeerEvent::P2pGossipExtensions { p2p_peer: conn, partial_messages: true },
+            PeerEvent::P2pGossipTopicSubscribe { p2p_peer: conn, topic, digest: [0; 4] },
             PeerEvent::P2pGossipPartialCaps {
-                p2p_peer: 1,
+                p2p_peer: conn,
                 digest: [0; 4],
                 subnet: 3,
                 requests: true,
@@ -1607,12 +1633,18 @@ mod tests {
             mgr.handle_event(event, now, &mut emit);
         }
 
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        // A late disconnect for the previous generation must preserve this queue.
+        mgr.handle_event(
+            PeerEvent::P2pDisconnect { p2p_peer: connection_id(1), peer_id: peer_id(2) },
+            now,
+            &mut emit,
+        );
+        connect(&mut mgr, &mut cap, conn, 1, now);
 
-        let peer = mgr.peers.get(&1).unwrap();
+        let peer = mgr.peers.get(&conn).unwrap();
         assert!(peer.partial_extensions);
         assert!(peer.subscriptions[&([0; 4], topic)].requests);
-        assert_eq!(mgr.subscribers.of([0; 4], topic), [1]);
+        assert_eq!(mgr.subscribers.of([0; 4], topic), [conn]);
     }
 
     #[test]
@@ -1621,19 +1653,23 @@ mod tests {
         let topic = GossipTopic::DataColumnSidecar(3);
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         mgr.handle_event(
-            PeerEvent::P2pGossipTopicSubscribe { p2p_peer: 1, topic, digest: [0; 4] },
+            PeerEvent::P2pGossipTopicSubscribe {
+                p2p_peer: connection_id(1),
+                topic,
+                digest: [0; 4],
+            },
             now,
             &mut |c| cap.0.push(c),
         );
         mgr.handle_event(
-            PeerEvent::P2pDisconnect { p2p_peer: 1, peer_id: peer_id(1) },
+            PeerEvent::P2pDisconnect { p2p_peer: connection_id(1), peer_id: peer_id(1) },
             now,
             &mut |c| cap.0.push(c),
         );
 
-        connect(&mut mgr, &mut cap, 1, 2, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 2, now);
 
-        assert!(mgr.peers.get(&1).unwrap().subscriptions.is_empty());
+        assert!(mgr.peers.get(&connection_id(1)).unwrap().subscriptions.is_empty());
     }
 
     #[test]
@@ -1641,12 +1677,12 @@ mod tests {
         let now = Instant::now();
         let topics = vec![GossipTopic::BeaconBlock];
         let (mut mgr, mut cap) = fixture(topics, ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         cap.0.clear();
 
         mgr.handle_event(
             PeerEvent::P2pGossipTopicSubscribe {
-                p2p_peer: 1,
+                p2p_peer: connection_id(1),
                 topic: GossipTopic::BeaconBlock,
                 digest: [0; 4],
             },
@@ -1670,12 +1706,16 @@ mod tests {
         let now = Instant::now();
         let topic = GossipTopic::BeaconBlock;
         let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
-        mgr.peers.get_mut(&1).unwrap().cached_score = -0.1;
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
+        mgr.peers.get_mut(&connection_id(1)).unwrap().cached_score = -0.1;
         cap.0.clear();
 
         mgr.handle_event(
-            PeerEvent::P2pGossipTopicSubscribe { p2p_peer: 1, topic, digest: [0; 4] },
+            PeerEvent::P2pGossipTopicSubscribe {
+                p2p_peer: connection_id(1),
+                topic,
+                digest: [0; 4],
+            },
             now,
             &mut |event| cap.0.push(event),
         );
@@ -1684,7 +1724,7 @@ mod tests {
         assert!(!cap.0.iter().any(|event| matches!(event, PeerControl::P2pGossipGraft { .. })));
 
         mgr.handle_event(
-            PeerEvent::P2pGossipTopicGraft { p2p_peer: 1, topic, digest: [0; 4] },
+            PeerEvent::P2pGossipTopicGraft { p2p_peer: connection_id(1), topic, digest: [0; 4] },
             now,
             &mut |event| cap.0.push(event),
         );
@@ -1692,8 +1732,8 @@ mod tests {
         assert_eq!(mgr.mesh_size(topic), 0);
         assert!(cap.0.iter().any(|event| matches!(
             event,
-            PeerControl::P2pGossipPrune { p2p_connection: 1, topic: pruned, .. }
-                if *pruned == topic
+            PeerControl::P2pGossipPrune { p2p_connection, topic: pruned, .. }
+                if *p2p_connection == connection_id(1) && *pruned == topic
         )));
     }
 
@@ -1707,29 +1747,31 @@ mod tests {
         params.d_high = 2;
         let (mut mgr, mut cap) = fixture(vec![topic], params);
         for i in 1..=3u8 {
-            connect(&mut mgr, &mut cap, i as usize, i, now);
+            connect(&mut mgr, &mut cap, connection_id(i as usize), i, now);
             mgr.handle_event(
-                PeerEvent::P2pGossipTopicSubscribe { p2p_peer: i as usize, topic, digest: [0; 4] },
+                PeerEvent::P2pGossipTopicSubscribe {
+                    p2p_peer: connection_id(i as usize),
+                    topic,
+                    digest: [0; 4],
+                },
                 now,
                 &mut |event| cap.0.push(event),
             );
         }
-        mgr.test_mesh_extend(topic, [1, 2]);
+        mgr.test_mesh_extend(topic, [1, 2].map(connection_id));
         cap.0.clear();
 
         mgr.handle_event(
-            PeerEvent::P2pGossipTopicGraft { p2p_peer: 3, topic, digest: [0; 4] },
+            PeerEvent::P2pGossipTopicGraft { p2p_peer: connection_id(3), topic, digest: [0; 4] },
             now,
             &mut |event| cap.0.push(event),
         );
 
         assert_eq!(mgr.mesh_size(topic), 3);
-        assert!(
-            !cap.0.iter().any(|event| matches!(event, PeerControl::P2pGossipPrune {
-                p2p_connection: 3,
+        assert!(!cap.0.iter().any(|event| matches!(event, PeerControl::P2pGossipPrune {
+                p2p_connection,
                 ..
-            }))
-        );
+            } if *p2p_connection == connection_id(3))));
     }
 
     #[test]
@@ -1737,14 +1779,18 @@ mod tests {
         let now = Instant::now();
         let topic = GossipTopic::BeaconBlock;
         let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         mgr.handle_event(
-            PeerEvent::P2pGossipTopicSubscribe { p2p_peer: 1, topic, digest: [0; 4] },
+            PeerEvent::P2pGossipTopicSubscribe {
+                p2p_peer: connection_id(1),
+                topic,
+                digest: [0; 4],
+            },
             now,
             &mut |event| cap.0.push(event),
         );
         assert_eq!(mgr.mesh_size(topic), 1);
-        mgr.peers.get_mut(&1).unwrap().application_score = -1.0;
+        mgr.peers.get_mut(&connection_id(1)).unwrap().application_score = -1.0;
         cap.0.clear();
 
         mgr.run_tick(now + Duration::from_secs(1), &mut |event| cap.0.push(event));
@@ -1752,8 +1798,8 @@ mod tests {
         assert_eq!(mgr.mesh_size(topic), 0);
         assert!(cap.0.iter().any(|event| matches!(
             event,
-            PeerControl::P2pGossipPrune { p2p_connection: 1, topic: pruned, .. }
-                if *pruned == topic
+            PeerControl::P2pGossipPrune { p2p_connection, topic: pruned, .. }
+                if *p2p_connection == connection_id(1) && *pruned == topic
         )));
     }
 
@@ -1766,24 +1812,28 @@ mod tests {
         params.d_low = 0;
         let (mut mgr, mut cap) = fixture(vec![topic], params);
         for conn in 1..=6 {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
             mgr.handle_event(
-                PeerEvent::P2pGossipTopicSubscribe { p2p_peer: conn, topic, digest: [0; 4] },
+                PeerEvent::P2pGossipTopicSubscribe {
+                    p2p_peer: connection_id(conn),
+                    topic,
+                    digest: [0; 4],
+                },
                 now,
                 &mut |event| cap.0.push(event),
             );
-            mgr.peers.get_mut(&conn).unwrap().cached_score = conn as f64;
+            mgr.peers.get_mut(&connection_id(conn)).unwrap().cached_score = conn as f64;
         }
-        mgr.peers.get_mut(&1).unwrap().cached_score = -0.1;
-        mgr.set_backoff(2, topic, now, Duration::from_secs(60));
+        mgr.peers.get_mut(&connection_id(1)).unwrap().cached_score = -0.1;
+        mgr.set_backoff(connection_id(2), topic, now, Duration::from_secs(60));
 
         mgr.ensure_mesh_filled(topic, [0; 4], now, &mut |event| cap.0.push(event));
 
         let mesh = mgr.test_mesh(topic);
         assert_eq!(mesh.len(), 4);
-        assert!(!mesh.contains(&1));
-        assert!(!mesh.contains(&2));
-        assert!(mesh.iter().all(|conn| (3..=6).contains(conn)));
+        assert!(!mesh.contains(&connection_id(1)));
+        assert!(!mesh.contains(&connection_id(2)));
+        assert!(mesh.iter().all(|conn| (connection_id(3)..=connection_id(6)).contains(conn)));
     }
 
     #[test]
@@ -1796,33 +1846,45 @@ mod tests {
         params.d_high = 3;
         let (mut mgr, mut cap) = fixture(vec![topic], params);
         for conn in 1..=4 {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
-            mgr.peers.get_mut(&conn).unwrap().cached_score = conn as f64;
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
+            mgr.peers.get_mut(&connection_id(conn)).unwrap().cached_score = conn as f64;
         }
         // 1..=3 are incumbents; 4 is an opportunistic graft with the lowest
         // effective score — exempt, so the trim falls on incumbent 1.
         for conn in 1..=3 {
-            mgr.do_graft(conn, peer_id(conn as u8), topic, [0; 4], now, false, &mut |event| {
-                cap.0.push(event)
-            });
+            mgr.do_graft(
+                connection_id(conn),
+                peer_id(conn as u8),
+                topic,
+                [0; 4],
+                now,
+                false,
+                &mut |event| cap.0.push(event),
+            );
         }
-        mgr.do_graft(4, peer_id(4), topic, [0; 4], now, true, &mut |event| cap.0.push(event));
-        mgr.peers.get_mut(&4).unwrap().cached_score = 0.0;
+        mgr.do_graft(connection_id(4), peer_id(4), topic, [0; 4], now, true, &mut |event| {
+            cap.0.push(event)
+        });
+        mgr.peers.get_mut(&connection_id(4)).unwrap().cached_score = 0.0;
         cap.0.clear();
 
         mgr.ensure_mesh_capped(topic, [0; 4], now, &mut |event| cap.0.push(event));
         let mesh = mgr.test_mesh(topic);
-        assert!(mesh.contains(&4));
-        assert!(!mesh.contains(&1));
+        assert!(mesh.contains(&connection_id(4)));
+        assert!(!mesh.contains(&connection_id(1)));
 
         // Past the activation window the exemption lapses: lowest score
         // (still peer 4) is evicted like anyone else.
-        mgr.do_graft(1, peer_id(1), topic, [0; 4], now, false, &mut |event| cap.0.push(event));
-        mgr.do_graft(2, peer_id(2), topic, [0; 4], now, false, &mut |event| cap.0.push(event));
+        mgr.do_graft(connection_id(1), peer_id(1), topic, [0; 4], now, false, &mut |event| {
+            cap.0.push(event)
+        });
+        mgr.do_graft(connection_id(2), peer_id(2), topic, [0; 4], now, false, &mut |event| {
+            cap.0.push(event)
+        });
         let settled =
             now + Duration::from_secs_f64(mgr.params.mesh_message_deliveries_activation_s);
         mgr.ensure_mesh_capped(topic, [0; 4], settled, &mut |event| cap.0.push(event));
-        assert!(!mgr.test_mesh(topic).contains(&4));
+        assert!(!mgr.test_mesh(topic).contains(&connection_id(4)));
     }
 
     #[test]
@@ -1835,11 +1897,17 @@ mod tests {
         params.d_high = 12;
         let (mut mgr, mut cap) = fixture(vec![topic], params);
         for conn in 1..=12 {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
-            mgr.do_graft(conn, peer_id(conn as u8), topic, [0; 4], now, false, &mut |event| {
-                cap.0.push(event)
-            });
-            mgr.peers.get_mut(&conn).unwrap().cached_score = conn as f64;
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
+            mgr.do_graft(
+                connection_id(conn),
+                peer_id(conn as u8),
+                topic,
+                [0; 4],
+                now,
+                false,
+                &mut |event| cap.0.push(event),
+            );
+            mgr.peers.get_mut(&connection_id(conn)).unwrap().cached_score = conn as f64;
         }
         cap.0.clear();
 
@@ -1847,9 +1915,11 @@ mod tests {
         assert_eq!(mgr.test_mesh(topic).len(), 12);
         assert!(cap.0.is_empty());
 
-        connect(&mut mgr, &mut cap, 13, 13, now);
-        mgr.do_graft(13, peer_id(13), topic, [0; 4], now, false, &mut |event| cap.0.push(event));
-        mgr.peers.get_mut(&13).unwrap().cached_score = 13.0;
+        connect(&mut mgr, &mut cap, connection_id(13), 13, now);
+        mgr.do_graft(connection_id(13), peer_id(13), topic, [0; 4], now, false, &mut |event| {
+            cap.0.push(event)
+        });
+        mgr.peers.get_mut(&connection_id(13)).unwrap().cached_score = 13.0;
         cap.0.clear();
 
         // Over cap: trims to d immediately — grace-window members are
@@ -1858,7 +1928,7 @@ mod tests {
 
         let mesh = mgr.test_mesh(topic);
         assert_eq!(mesh.len(), 8);
-        assert!((6..=13).all(|conn| mesh.contains(&conn)));
+        assert!((6..=13).all(|conn| mesh.contains(&connection_id(conn))));
         assert_eq!(
             cap.0
                 .iter()
@@ -1875,22 +1945,32 @@ mod tests {
         let params = ScoreParams { d: 8, d_low: 0, d_high: 12, d_out: 2, ..Default::default() };
         let (mut mgr, mut cap) = fixture(vec![topic], params);
         for conn in 1..=13 {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
-            mgr.do_graft(conn, peer_id(conn as u8), topic, [0; 4], now, false, &mut |event| {
-                cap.0.push(event)
-            });
-            mgr.peers.get_mut(&conn).unwrap().cached_score = conn as f64;
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
+            mgr.do_graft(
+                connection_id(conn),
+                peer_id(conn as u8),
+                topic,
+                [0; 4],
+                now,
+                false,
+                &mut |event| cap.0.push(event),
+            );
+            mgr.peers.get_mut(&connection_id(conn)).unwrap().cached_score = conn as f64;
         }
-        mgr.peers.get_mut(&1).unwrap().is_trusted = true;
-        mgr.peers.get_mut(&2).unwrap().local_dialler = true;
-        mgr.peers.get_mut(&3).unwrap().local_dialler = true;
+        mgr.peers.get_mut(&connection_id(1)).unwrap().is_trusted = true;
+        mgr.peers.get_mut(&connection_id(2)).unwrap().local_dialler = true;
+        mgr.peers.get_mut(&connection_id(3)).unwrap().local_dialler = true;
         cap.0.clear();
 
         mgr.ensure_mesh_capped(topic, [0; 4], now, &mut |event| cap.0.push(event));
 
         let mut mesh = mgr.test_mesh(topic).to_vec();
         mesh.sort_unstable();
-        assert_eq!(mesh, [1, 3, 8, 9, 10, 11, 12, 13], "trusted 1 + dialled 3 hold d_out");
+        assert_eq!(
+            mesh,
+            [1, 3, 8, 9, 10, 11, 12, 13].map(connection_id),
+            "trusted 1 + dialled 3 hold d_out"
+        );
     }
 
     #[test]
@@ -1900,22 +1980,26 @@ mod tests {
         let params = ScoreParams { d: 2, d_low: 0, d_high: 12, d_out: 2, ..Default::default() };
         let (mut mgr, mut cap) = fixture(vec![topic], params);
         for conn in 1..=6 {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
             mgr.handle_event(
-                PeerEvent::P2pGossipTopicSubscribe { p2p_peer: conn, topic, digest: [0; 4] },
+                PeerEvent::P2pGossipTopicSubscribe {
+                    p2p_peer: connection_id(conn),
+                    topic,
+                    digest: [0; 4],
+                },
                 now,
                 &mut |c| cap.0.push(c),
             );
         }
-        mgr.test_mesh_extend(topic, [1, 2]);
-        mgr.peers.get_mut(&5).unwrap().local_dialler = true;
-        mgr.peers.get_mut(&6).unwrap().local_dialler = true;
+        mgr.test_mesh_extend(topic, [1, 2].map(connection_id));
+        mgr.peers.get_mut(&connection_id(5)).unwrap().local_dialler = true;
+        mgr.peers.get_mut(&connection_id(6)).unwrap().local_dialler = true;
 
         mgr.ensure_mesh_filled(topic, [0; 4], now, &mut |event| cap.0.push(event));
 
         let mut mesh = mgr.test_mesh(topic).to_vec();
         mesh.sort_unstable();
-        assert_eq!(mesh, [1, 2, 5, 6]);
+        assert_eq!(mesh, [1, 2, 5, 6].map(connection_id));
     }
 
     #[test]
@@ -1926,12 +2010,12 @@ mod tests {
         let now = Instant::now();
         let topic = GossipTopic::BeaconBlock;
         let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
-        connect(&mut mgr, &mut cap, 2, 2, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
+        connect(&mut mgr, &mut cap, connection_id(2), 2, now);
         let backoff = mgr.params.prune_backoff;
         for conn in [1, 2] {
             mgr.do_prune(
-                conn,
+                connection_id(conn),
                 peer_id(conn as u8),
                 topic,
                 [0; 4],
@@ -1943,19 +2027,30 @@ mod tests {
         }
 
         mgr.handle_event(
-            PeerEvent::P2pGossipTopicGraft { p2p_peer: 1, topic, digest: [0; 4] },
+            PeerEvent::P2pGossipTopicGraft { p2p_peer: connection_id(1), topic, digest: [0; 4] },
             now + Duration::from_secs(1),
             &mut |event| cap.0.push(event),
         );
-        assert_eq!(mgr.peers[&1].behaviour_penalty, 1.0, "early re-GRAFT must earn P7");
+        assert_eq!(
+            mgr.peers[&connection_id(1)].behaviour_penalty,
+            1.0,
+            "early re-GRAFT must earn P7"
+        );
 
         mgr.handle_event(
-            PeerEvent::P2pGossipTopicGraft { p2p_peer: 2, topic, digest: [0; 4] },
+            PeerEvent::P2pGossipTopicGraft { p2p_peer: connection_id(2), topic, digest: [0; 4] },
             now + backoff,
             &mut |event| cap.0.push(event),
         );
-        assert_eq!(mgr.peers[&2].behaviour_penalty, 0.0, "honoured backoff must not earn P7");
-        assert!(!mgr.test_mesh(topic).contains(&2), "slack window still refuses the graft");
+        assert_eq!(
+            mgr.peers[&connection_id(2)].behaviour_penalty,
+            0.0,
+            "honoured backoff must not earn P7"
+        );
+        assert!(
+            !mgr.test_mesh(topic).contains(&connection_id(2)),
+            "slack window still refuses the graft"
+        );
     }
 
     #[test]
@@ -1965,12 +2060,14 @@ mod tests {
         let now = Instant::now();
         let topic = GossipTopic::BeaconBlock;
         let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
-        mgr.do_graft(1, peer_id(1), topic, [0; 4], now, false, &mut |event| cap.0.push(event));
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
+        mgr.do_graft(connection_id(1), peer_id(1), topic, [0; 4], now, false, &mut |event| {
+            cap.0.push(event)
+        });
         let pruned_at = now + Duration::from_secs(1);
         mgr.handle_event(
             PeerEvent::P2pGossipTopicPrune {
-                p2p_peer: 1,
+                p2p_peer: connection_id(1),
                 topic,
                 digest: [0; 4],
                 backoff_seconds: Some(60),
@@ -1978,14 +2075,17 @@ mod tests {
             pruned_at,
             &mut |event| cap.0.push(event),
         );
-        assert_eq!(mgr.peers[&1].backoffs[&topic], pruned_at + Duration::from_secs(120));
+        assert_eq!(
+            mgr.peers[&connection_id(1)].backoffs[&topic],
+            pruned_at + Duration::from_secs(120)
+        );
 
         mgr.handle_event(
-            PeerEvent::P2pGossipTopicGraft { p2p_peer: 1, topic, digest: [0; 4] },
+            PeerEvent::P2pGossipTopicGraft { p2p_peer: connection_id(1), topic, digest: [0; 4] },
             pruned_at + Duration::from_secs(61),
             &mut |event| cap.0.push(event),
         );
-        assert_eq!(mgr.peers[&1].behaviour_penalty, 0.0);
+        assert_eq!(mgr.peers[&connection_id(1)].behaviour_penalty, 0.0);
     }
 
     #[test]
@@ -2001,20 +2101,30 @@ mod tests {
         params.d_high = 8;
         let (mut mgr, mut cap) = fixture(vec![topic], params);
         for conn in 1..=4 {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
             mgr.handle_event(
-                PeerEvent::P2pGossipTopicSubscribe { p2p_peer: conn, topic, digest: [0; 4] },
+                PeerEvent::P2pGossipTopicSubscribe {
+                    p2p_peer: connection_id(conn),
+                    topic,
+                    digest: [0; 4],
+                },
                 now,
                 &mut |event| cap.0.push(event),
             );
         }
         for conn in [1, 2] {
-            mgr.do_graft(conn, peer_id(conn as u8), topic, [0; 4], now, false, &mut |event| {
-                cap.0.push(event)
-            });
+            mgr.do_graft(
+                connection_id(conn),
+                peer_id(conn as u8),
+                topic,
+                [0; 4],
+                now,
+                false,
+                &mut |event| cap.0.push(event),
+            );
             // Saturate this topic's P2 (cap 1000 × weight 0.001 = 1.0).
             mgr.peers
-                .get_mut(&conn)
+                .get_mut(&connection_id(conn))
                 .unwrap()
                 .topic_stats
                 .get_mut(&topic)
@@ -2022,7 +2132,7 @@ mod tests {
                 .first_deliveries = 1000.0;
         }
         for conn in [3, 4] {
-            mgr.peers.get_mut(&conn).unwrap().cached_score = 5.0;
+            mgr.peers.get_mut(&connection_id(conn)).unwrap().cached_score = 5.0;
         }
 
         let established = mgr.last_opportunistic_graft +
@@ -2034,7 +2144,7 @@ mod tests {
         // Same mesh with no deliveries falls under the fractional bar.
         for conn in [1, 2] {
             mgr.peers
-                .get_mut(&conn)
+                .get_mut(&connection_id(conn))
                 .unwrap()
                 .topic_stats
                 .get_mut(&topic)
@@ -2058,25 +2168,35 @@ mod tests {
         params.d_high = 8;
         let (mut mgr, mut cap) = fixture(vec![topic], params);
         for conn in 1..=4 {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
             mgr.handle_event(
-                PeerEvent::P2pGossipTopicSubscribe { p2p_peer: conn, topic, digest: [0; 4] },
+                PeerEvent::P2pGossipTopicSubscribe {
+                    p2p_peer: connection_id(conn),
+                    topic,
+                    digest: [0; 4],
+                },
                 now,
                 &mut |event| cap.0.push(event),
             );
         }
         for conn in [1, 2] {
-            mgr.do_graft(conn, peer_id(conn as u8), topic, [0; 4], now, false, &mut |event| {
-                cap.0.push(event)
-            });
-            mgr.peers.get_mut(&conn).unwrap().cached_score = 1.0;
+            mgr.do_graft(
+                connection_id(conn),
+                peer_id(conn as u8),
+                topic,
+                [0; 4],
+                now,
+                false,
+                &mut |event| cap.0.push(event),
+            );
+            mgr.peers.get_mut(&connection_id(conn)).unwrap().cached_score = 1.0;
         }
         // Candidate 3's merit is entirely P2 earned on other topics; 4 sits
         // below the members' global median.
-        let three = mgr.peers.get_mut(&3).unwrap();
+        let three = mgr.peers.get_mut(&connection_id(3)).unwrap();
         three.cached_score = 10.0;
         three.last_breakdown.p2_first_deliveries = 10.0;
-        mgr.peers.get_mut(&4).unwrap().cached_score = 0.5;
+        mgr.peers.get_mut(&connection_id(4)).unwrap().cached_score = 0.5;
 
         let established = mgr.last_opportunistic_graft +
             OPPORTUNISTIC_GRAFT_INTERVAL +
@@ -2084,8 +2204,14 @@ mod tests {
         mgr.manage_mesh(established, &mut |event| cap.0.push(event));
 
         let mesh = mgr.test_mesh(topic);
-        assert!(mesh.contains(&3), "candidate with global delivery merit must be grafted");
-        assert!(!mesh.contains(&4), "candidate below the members' global median must not be");
+        assert!(
+            mesh.contains(&connection_id(3)),
+            "candidate with global delivery merit must be grafted"
+        );
+        assert!(
+            !mesh.contains(&connection_id(4)),
+            "candidate below the members' global median must not be"
+        );
     }
 
     #[test]
@@ -2098,17 +2224,25 @@ mod tests {
         params.d_high = 8;
         let (mut mgr, mut cap) = fixture(vec![topic], params);
         for conn in 1..=5 {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
             mgr.handle_event(
-                PeerEvent::P2pGossipTopicSubscribe { p2p_peer: conn, topic, digest: [0; 4] },
+                PeerEvent::P2pGossipTopicSubscribe {
+                    p2p_peer: connection_id(conn),
+                    topic,
+                    digest: [0; 4],
+                },
                 now,
                 &mut |event| cap.0.push(event),
             );
         }
-        mgr.do_graft(1, peer_id(1), topic, [0; 4], now, false, &mut |event| cap.0.push(event));
-        mgr.do_graft(2, peer_id(2), topic, [0; 4], now, false, &mut |event| cap.0.push(event));
+        mgr.do_graft(connection_id(1), peer_id(1), topic, [0; 4], now, false, &mut |event| {
+            cap.0.push(event)
+        });
+        mgr.do_graft(connection_id(2), peer_id(2), topic, [0; 4], now, false, &mut |event| {
+            cap.0.push(event)
+        });
         for (conn, score) in [(1, 1.0), (2, 2.0), (3, 3.0), (4, 4.0), (5, 1.4)] {
-            mgr.peers.get_mut(&conn).unwrap().cached_score = score;
+            mgr.peers.get_mut(&connection_id(conn)).unwrap().cached_score = score;
         }
         let due = mgr.last_opportunistic_graft + OPPORTUNISTIC_GRAFT_INTERVAL;
 
@@ -2128,9 +2262,9 @@ mod tests {
 
         let mesh = mgr.test_mesh(topic);
         assert_eq!(mesh.len(), 4);
-        assert!(mesh.contains(&3));
-        assert!(mesh.contains(&4));
-        assert!(!mesh.contains(&5));
+        assert!(mesh.contains(&connection_id(3)));
+        assert!(mesh.contains(&connection_id(4)));
+        assert!(!mesh.contains(&connection_id(5)));
     }
 
     #[test]
@@ -2138,15 +2272,17 @@ mod tests {
         let now = Instant::now();
         let topic = GossipTopic::BeaconBlock;
         let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         // Graft, then pruned 1s later (their heartbeat trim): base backoff
         // doubles.
-        mgr.do_graft(1, peer_id(1), topic, [0; 4], now, false, &mut |event| cap.0.push(event));
+        mgr.do_graft(connection_id(1), peer_id(1), topic, [0; 4], now, false, &mut |event| {
+            cap.0.push(event)
+        });
         let pruned_at = now + Duration::from_secs(1);
         mgr.handle_event(
             PeerEvent::P2pGossipTopicPrune {
-                p2p_peer: 1,
+                p2p_peer: connection_id(1),
                 topic,
                 digest: [0; 4],
                 backoff_seconds: Some(60),
@@ -2154,18 +2290,21 @@ mod tests {
             pruned_at,
             &mut |event| cap.0.push(event),
         );
-        assert_eq!(mgr.peers[&1].topic_stats[&topic].quick_prunes, 1);
-        assert_eq!(mgr.peers[&1].backoffs[&topic], pruned_at + Duration::from_secs(120));
+        assert_eq!(mgr.peers[&connection_id(1)].topic_stats[&topic].quick_prunes, 1);
+        assert_eq!(
+            mgr.peers[&connection_id(1)].backoffs[&topic],
+            pruned_at + Duration::from_secs(120)
+        );
 
         // Second quick trim: ×4.
-        mgr.peers.get_mut(&1).unwrap().backoffs.clear();
-        mgr.do_graft(1, peer_id(1), topic, [0; 4], pruned_at, false, &mut |event| {
+        mgr.peers.get_mut(&connection_id(1)).unwrap().backoffs.clear();
+        mgr.do_graft(connection_id(1), peer_id(1), topic, [0; 4], pruned_at, false, &mut |event| {
             cap.0.push(event)
         });
         let pruned_again = pruned_at + Duration::from_secs(1);
         mgr.handle_event(
             PeerEvent::P2pGossipTopicPrune {
-                p2p_peer: 1,
+                p2p_peer: connection_id(1),
                 topic,
                 digest: [0; 4],
                 backoff_seconds: Some(60),
@@ -2173,18 +2312,27 @@ mod tests {
             pruned_again,
             &mut |event| cap.0.push(event),
         );
-        assert_eq!(mgr.peers[&1].topic_stats[&topic].quick_prunes, 2);
-        assert_eq!(mgr.peers[&1].backoffs[&topic], pruned_again + Duration::from_secs(240));
+        assert_eq!(mgr.peers[&connection_id(1)].topic_stats[&topic].quick_prunes, 2);
+        assert_eq!(
+            mgr.peers[&connection_id(1)].backoffs[&topic],
+            pruned_again + Duration::from_secs(240)
+        );
 
         // A graft that outlives the window resets the escalation.
-        mgr.peers.get_mut(&1).unwrap().backoffs.clear();
-        mgr.do_graft(1, peer_id(1), topic, [0; 4], pruned_again, false, &mut |event| {
-            cap.0.push(event)
-        });
+        mgr.peers.get_mut(&connection_id(1)).unwrap().backoffs.clear();
+        mgr.do_graft(
+            connection_id(1),
+            peer_id(1),
+            topic,
+            [0; 4],
+            pruned_again,
+            false,
+            &mut |event| cap.0.push(event),
+        );
         let pruned_late = pruned_again + QUICK_PRUNE_WINDOW + Duration::from_secs(1);
         mgr.handle_event(
             PeerEvent::P2pGossipTopicPrune {
-                p2p_peer: 1,
+                p2p_peer: connection_id(1),
                 topic,
                 digest: [0; 4],
                 backoff_seconds: Some(60),
@@ -2192,8 +2340,11 @@ mod tests {
             pruned_late,
             &mut |event| cap.0.push(event),
         );
-        assert_eq!(mgr.peers[&1].topic_stats[&topic].quick_prunes, 0);
-        assert_eq!(mgr.peers[&1].backoffs[&topic], pruned_late + Duration::from_secs(60));
+        assert_eq!(mgr.peers[&connection_id(1)].topic_stats[&topic].quick_prunes, 0);
+        assert_eq!(
+            mgr.peers[&connection_id(1)].backoffs[&topic],
+            pruned_late + Duration::from_secs(60)
+        );
     }
 
     #[test]
@@ -2203,10 +2354,10 @@ mod tests {
         let params = ScoreParams::default();
         let heartbeat = params.heartbeat_interval;
         let (mut mgr, mut cap) = fixture(vec![topic], params);
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         mgr.handle_event(
             PeerEvent::P2pGossipTopicPrune {
-                p2p_peer: 1,
+                p2p_peer: connection_id(1),
                 topic,
                 digest: [0; 4],
                 backoff_seconds: Some(7200),
@@ -2214,11 +2365,11 @@ mod tests {
             now,
             &mut |event| cap.0.push(event),
         );
-        let original_deadline = mgr.peers[&1].backoffs[&topic];
+        let original_deadline = mgr.peers[&connection_id(1)].backoffs[&topic];
 
         mgr.handle_event(
             PeerEvent::P2pGossipTopicPrune {
-                p2p_peer: 1,
+                p2p_peer: connection_id(1),
                 topic,
                 digest: [0; 4],
                 backoff_seconds: Some(60),
@@ -2227,15 +2378,19 @@ mod tests {
             &mut |event| cap.0.push(event),
         );
 
-        assert_eq!(mgr.peers[&1].backoffs[&topic], original_deadline);
+        assert_eq!(mgr.peers[&connection_id(1)].backoffs[&topic], original_deadline);
         let end_with_slack = now + Duration::from_secs(7200) + heartbeat;
-        assert!(mgr.is_backed_off(1, topic, end_with_slack - Duration::from_nanos(1)));
-        assert!(!mgr.is_backed_off(1, topic, end_with_slack));
+        assert!(mgr.is_backed_off(
+            connection_id(1),
+            topic,
+            end_with_slack - Duration::from_nanos(1)
+        ));
+        assert!(!mgr.is_backed_off(connection_id(1), topic, end_with_slack));
 
-        connect(&mut mgr, &mut cap, 2, 2, now);
+        connect(&mut mgr, &mut cap, connection_id(2), 2, now);
         mgr.handle_event(
             PeerEvent::P2pGossipTopicPrune {
-                p2p_peer: 2,
+                p2p_peer: connection_id(2),
                 topic,
                 digest: [0; 4],
                 backoff_seconds: Some(u64::MAX),
@@ -2243,7 +2398,7 @@ mod tests {
             now,
             &mut |event| cap.0.push(event),
         );
-        assert!(!mgr.peers[&2].backoffs.contains_key(&topic));
+        assert!(!mgr.peers[&connection_id(2)].backoffs.contains_key(&topic));
     }
 
     #[test]
@@ -2251,7 +2406,7 @@ mod tests {
         let now = Instant::now();
         let topic = GossipTopic::BeaconBlock;
         let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         let (mut fits, mut overflows) = (0u64, u64::MAX);
         while overflows - fits > 1 {
@@ -2263,7 +2418,7 @@ mod tests {
         }
         mgr.handle_event(
             PeerEvent::P2pGossipTopicPrune {
-                p2p_peer: 1,
+                p2p_peer: connection_id(1),
                 topic,
                 digest: [0; 4],
                 backoff_seconds: Some(fits),
@@ -2271,13 +2426,20 @@ mod tests {
             now,
             &mut |event| cap.0.push(event),
         );
-        assert!(mgr.peers[&1].backoffs.contains_key(&topic));
+        assert!(mgr.peers[&connection_id(1)].backoffs.contains_key(&topic));
 
         let later = now + Duration::from_nanos(1);
         let backoff = mgr.params.prune_backoff;
-        mgr.do_prune(1, peer_id(1), topic, [0; 4], later, backoff, "test", &mut |event| {
-            cap.0.push(event)
-        });
+        mgr.do_prune(
+            connection_id(1),
+            peer_id(1),
+            topic,
+            [0; 4],
+            later,
+            backoff,
+            "test",
+            &mut |event| cap.0.push(event),
+        );
     }
 
     #[test]
@@ -2285,25 +2447,34 @@ mod tests {
         let now = Instant::now();
         let topic = GossipTopic::BeaconBlock;
         let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         mgr.handle_event(
-            PeerEvent::P2pGossipTopicSubscribe { p2p_peer: 1, topic, digest: [0; 4] },
+            PeerEvent::P2pGossipTopicSubscribe {
+                p2p_peer: connection_id(1),
+                topic,
+                digest: [0; 4],
+            },
             now,
             &mut |event| cap.0.push(event),
         );
-        let topic_score = mgr.peers.get_mut(&1).unwrap().topic_stats.get_mut(&topic).unwrap();
+        let topic_score =
+            mgr.peers.get_mut(&connection_id(1)).unwrap().topic_stats.get_mut(&topic).unwrap();
         topic_score.first_deliveries = 2.0;
         topic_score.mesh_deliveries = 0.2;
         topic_score.mesh_active = true;
         topic_score.invalid_deliveries = 3.0;
 
         mgr.handle_event(
-            PeerEvent::P2pGossipTopicUnsubscribe { p2p_peer: 1, topic, digest: [0; 4] },
+            PeerEvent::P2pGossipTopicUnsubscribe {
+                p2p_peer: connection_id(1),
+                topic,
+                digest: [0; 4],
+            },
             now,
             &mut |event| cap.0.push(event),
         );
 
-        let topic_score = &mgr.peers[&1].topic_stats[&topic];
+        let topic_score = &mgr.peers[&connection_id(1)].topic_stats[&topic];
         let deficit = scoring::topic_params(&topic).p3_threshold - 0.2;
         assert_eq!(mgr.mesh_size(topic), 0);
         assert_eq!(topic_score.first_deliveries, 2.0);
@@ -2318,19 +2489,24 @@ mod tests {
         let now = Instant::now();
         let topic = GossipTopic::BeaconBlock;
         let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         mgr.handle_event(
-            PeerEvent::P2pGossipTopicSubscribe { p2p_peer: 1, topic, digest: [0; 4] },
+            PeerEvent::P2pGossipTopicSubscribe {
+                p2p_peer: connection_id(1),
+                topic,
+                digest: [0; 4],
+            },
             now,
             &mut |event| cap.0.push(event),
         );
-        let topic_score = mgr.peers.get_mut(&1).unwrap().topic_stats.get_mut(&topic).unwrap();
+        let topic_score =
+            mgr.peers.get_mut(&connection_id(1)).unwrap().topic_stats.get_mut(&topic).unwrap();
         topic_score.mesh_deliveries = 0.1;
         topic_score.mesh_active = true;
 
         mgr.handle_event(
             PeerEvent::P2pGossipTopicPrune {
-                p2p_peer: 1,
+                p2p_peer: connection_id(1),
                 topic,
                 digest: [0; 4],
                 backoff_seconds: Some(60),
@@ -2339,7 +2515,7 @@ mod tests {
             &mut |event| cap.0.push(event),
         );
 
-        let topic_score = &mgr.peers[&1].topic_stats[&topic];
+        let topic_score = &mgr.peers[&connection_id(1)].topic_stats[&topic];
         let deficit = scoring::topic_params(&topic).p3_threshold - 0.1;
         assert_eq!(topic_score.mesh_failure_penalty, deficit * deficit);
         assert!(topic_score.meshed_since.is_none());
@@ -2352,18 +2528,23 @@ mod tests {
         let topic = GossipTopic::BeaconBlock;
         let id = peer_id(1);
         let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         mgr.handle_event(
-            PeerEvent::P2pGossipTopicSubscribe { p2p_peer: 1, topic, digest: [0; 4] },
+            PeerEvent::P2pGossipTopicSubscribe {
+                p2p_peer: connection_id(1),
+                topic,
+                digest: [0; 4],
+            },
             now,
             &mut |event| cap.0.push(event),
         );
-        let topic_score = mgr.peers.get_mut(&1).unwrap().topic_stats.get_mut(&topic).unwrap();
+        let topic_score =
+            mgr.peers.get_mut(&connection_id(1)).unwrap().topic_stats.get_mut(&topic).unwrap();
         topic_score.mesh_deliveries = 0.3;
         topic_score.mesh_active = true;
 
         mgr.handle_event(
-            PeerEvent::P2pDisconnect { p2p_peer: 1, peer_id: id },
+            PeerEvent::P2pDisconnect { p2p_peer: connection_id(1), peer_id: id },
             now,
             &mut |event| cap.0.push(event),
         );
@@ -2380,20 +2561,23 @@ mod tests {
     fn out_of_range_deliveries_cost_a_fraction_of_an_invalid_frame() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         let topic = GossipTopic::BeaconAttestation(0);
 
         let mut deliver = |mgr: &mut PeerManager, count: usize, tick: Duration| {
             for _ in 0..count {
-                let event = PeerEvent::P2pGossipOutOfRange { p2p_peer: 1, topic };
+                let event = PeerEvent::P2pGossipOutOfRange { p2p_peer: connection_id(1), topic };
                 mgr.handle_event(event, now, &mut |c| cap.0.push(c));
             }
             mgr.run_tick(now + tick, &mut |c| cap.0.push(c));
         };
         deliver(&mut mgr, 1000, Duration::from_millis(100));
-        assert!(mgr.score(1).is_some_and(|score| score >= 0.0), "below the threshold");
+        assert!(
+            mgr.score(connection_id(1)).is_some_and(|score| score >= 0.0),
+            "below the threshold"
+        );
         deliver(&mut mgr, 9000, Duration::from_millis(200));
-        assert!(mgr.score(1).is_none(), "graylisted and gone");
+        assert!(mgr.score(connection_id(1)).is_none(), "graylisted and gone");
     }
 
     #[test]
@@ -2405,14 +2589,16 @@ mod tests {
         params.graylist_threshold = -80.0; // behaviour_penalty=3 → score=-90
         params.ip_ban_threshold = 1; // single eviction → BanIp for this test
         let (mut mgr, mut cap) = fixture(vec![], params);
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         for _ in 0..5 {
-            mgr.handle_event(PeerEvent::P2pGossipInvalidFrame { p2p_peer: 1 }, now, &mut |c| {
-                cap.0.push(c)
-            });
+            mgr.handle_event(
+                PeerEvent::P2pGossipInvalidFrame { p2p_peer: connection_id(1) },
+                now,
+                &mut |c| cap.0.push(c),
+            );
         }
-        assert!(mgr.score(1).is_some());
+        assert!(mgr.score(connection_id(1)).is_some());
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
 
         assert!(
@@ -2425,7 +2611,7 @@ mod tests {
             "expected BanIp, got {:?}",
             cap.0
         );
-        assert!(mgr.score(1).is_none(), "banned peer should be gone");
+        assert!(mgr.score(connection_id(1)).is_none(), "banned peer should be gone");
     }
 
     fn connect_dialler(
@@ -2438,7 +2624,7 @@ mod tests {
     ) {
         mgr.handle_event(
             PeerEvent::P2pNewConnection {
-                p2p_peer_id: conn,
+                p2p_peer_id: connection_id(conn),
                 peer_id_full: peer_id(seed),
                 ip: IpBytes::V4([10, 0, 0, seed]),
                 port: 4000 + seed as u16,
@@ -2461,10 +2647,10 @@ mod tests {
         let loser = if local_lower { 2 } else { 1 };
 
         assert_eq!(mgr.peers.len(), 1);
-        assert!(mgr.peers.contains_key(&survivor));
+        assert!(mgr.peers.contains_key(&connection_id(survivor)));
         assert!(cap.0.iter().any(|c| matches!(
             c,
-            PeerControl::P2pDisconnect { p2p_connection, .. } if *p2p_connection == loser
+            PeerControl::P2pDisconnect { p2p_connection, .. } if *p2p_connection == connection_id(loser)
         )));
     }
 
@@ -2476,10 +2662,10 @@ mod tests {
         connect_dialler(&mut mgr, &mut cap, 2, 1, false, now);
 
         assert_eq!(mgr.peers.len(), 1);
-        assert!(mgr.peers.contains_key(&2));
+        assert!(mgr.peers.contains_key(&connection_id(2)));
         assert!(cap.0.iter().any(|c| matches!(
             c,
-            PeerControl::P2pDisconnect { p2p_connection, .. } if *p2p_connection == 1
+            PeerControl::P2pDisconnect { p2p_connection, .. } if *p2p_connection == connection_id(1)
         )));
     }
 
@@ -2494,7 +2680,7 @@ mod tests {
         for i in 1..=5u8 {
             mgr.handle_event(
                 PeerEvent::P2pNewConnection {
-                    p2p_peer_id: i as usize,
+                    p2p_peer_id: connection_id(i as usize),
                     peer_id_full: peer_id(i),
                     ip: IpBytes::V4([10, 0, 0, i]),
                     port: 4000 + i as u16,
@@ -2506,7 +2692,7 @@ mod tests {
         }
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
 
-        let s = mgr.score(1).unwrap();
+        let s = mgr.score(connection_id(1)).unwrap();
         assert!((s - -45.0).abs() < 1e-9, "expected -45, got {s}");
     }
 
@@ -2517,24 +2703,28 @@ mod tests {
         // Zero free budget so the archived penalty shows in the score.
         params.behaviour_penalty_threshold = 0.0;
         let (mut mgr, mut cap) = fixture(vec![], params);
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
-        mgr.handle_event(PeerEvent::P2pGossipInvalidFrame { p2p_peer: 1 }, now, &mut |c| {
-            cap.0.push(c)
-        });
-        mgr.handle_event(PeerEvent::P2pGossipInvalidFrame { p2p_peer: 1 }, now, &mut |c| {
-            cap.0.push(c)
-        });
         mgr.handle_event(
-            PeerEvent::P2pDisconnect { p2p_peer: 1, peer_id: peer_id(1) },
+            PeerEvent::P2pGossipInvalidFrame { p2p_peer: connection_id(1) },
+            now,
+            &mut |c| cap.0.push(c),
+        );
+        mgr.handle_event(
+            PeerEvent::P2pGossipInvalidFrame { p2p_peer: connection_id(1) },
+            now,
+            &mut |c| cap.0.push(c),
+        );
+        mgr.handle_event(
+            PeerEvent::P2pDisconnect { p2p_peer: connection_id(1), peer_id: peer_id(1) },
             now,
             &mut |c| cap.0.push(c),
         );
         assert_eq!(mgr.archived_count(), 1);
 
-        connect(&mut mgr, &mut cap, 99, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(99), 1, now);
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
-        let s = mgr.score(99).unwrap();
+        let s = mgr.score(connection_id(99)).unwrap();
         assert!(s < 0.0, "expected restored penalty score, got {s}");
         assert_eq!(mgr.archived_count(), 0);
     }
@@ -2545,9 +2735,9 @@ mod tests {
         let mut params = ScoreParams::default();
         params.archived_ttl = Duration::from_secs(10);
         let (mut mgr, mut cap) = fixture(vec![], params);
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         mgr.handle_event(
-            PeerEvent::P2pDisconnect { p2p_peer: 1, peer_id: peer_id(1) },
+            PeerEvent::P2pDisconnect { p2p_peer: connection_id(1), peer_id: peer_id(1) },
             now,
             &mut |c| cap.0.push(c),
         );
@@ -2565,17 +2755,19 @@ mod tests {
         params.behaviour_penalty_decay = 0.5;
         params.decay_to_zero = 0.01;
         let (mut mgr, mut cap) = fixture(vec![], params);
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
-        mgr.handle_event(PeerEvent::P2pGossipInvalidFrame { p2p_peer: 1 }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::P2pGossipInvalidFrame { p2p_peer: connection_id(1) },
+            now,
+            &mut |c| cap.0.push(c),
+        );
 
         for _ in 0..30 {
             now += Duration::from_secs(12);
             mgr.run_tick(now, &mut |c| cap.0.push(c));
         }
-        let s = mgr.score(1).unwrap();
+        let s = mgr.score(connection_id(1)).unwrap();
         assert!(s.abs() < 1e-6, "expected score ≈ 0 after decay, got {s}");
     }
 }

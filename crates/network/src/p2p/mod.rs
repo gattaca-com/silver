@@ -23,8 +23,8 @@ pub use quic::{SendResult, create_endpoint, create_server_config};
 use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
 use silver_common::{
     CacheFrameRef, ClusterLinkStats, ClusterMsgOut, GossipMsgOut, GossipTraffic, Identify, Keypair,
-    P2pConnectionStats, P2pSend, P2pStreamId, PeerId, ProtoIdentify, ProtoIdentifyView,
-    RpcOutbound, RpcRequestOutbound, TCacheRead,
+    P2pConnectionStats, P2pSend, P2pStreamId, PeerConnectionId, PeerId, ProtoIdentify,
+    ProtoIdentifyView, RpcOutbound, RpcRequestOutbound, TCacheRead,
 };
 
 use crate::{
@@ -71,7 +71,7 @@ pub enum NetEvent {
     },
     /// Peer Identify response
     PeerIdentify {
-        peer: usize,
+        peer: PeerConnectionId,
         identify: Identify,
     },
     /// A peer connection has been lost or the underlying QUIC connection
@@ -100,13 +100,13 @@ pub enum NetEvent {
     /// Network tile translates this into `PeerEvent::RpcMisbehaviour`
     /// onto `peer_events`. The peer manager applies the P5 score delta.
     RpcMisbehaviour {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         severity: silver_common::RpcSeverity,
     },
     /// A per-connection inbound quota was exceeded; the offending stream
     /// was reset.
     InboundRateLimited {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         severity: silver_common::RpcSeverity,
         offence: silver_common::RpcOffence,
     },
@@ -132,6 +132,7 @@ pub struct P2p {
     timeout: Option<Duration>,
     recv_count: usize,
     stats_cursor: usize,
+    peer_count: u32,
     admission: InboundAdmission,
     inbound_limits: InboundLimits,
     /// The ingress eviction the peers were told of, for one pass.
@@ -165,6 +166,13 @@ impl PeerPass {
     }
 }
 
+fn peer_by_connection_mut(
+    peers: &mut FxHashMap<ConnectionHandle, Peer>,
+    connection: PeerConnectionId,
+) -> Option<&mut Peer> {
+    peers.get_mut(&ConnectionHandle(connection.index())).filter(|p| p.id().connection == connection)
+}
+
 impl P2p {
     pub fn new(
         keypair: Keypair,
@@ -185,6 +193,7 @@ impl P2p {
             timeout: Some(Duration::ZERO),
             recv_count: 0,
             stats_cursor: 0,
+            peer_count: 0,
             admission: InboundAdmission::new(max_connections, trusted_peer_ips),
             inbound_limits,
             announced_eviction: None,
@@ -227,7 +236,7 @@ impl P2p {
         for node_id in nodes.raft_ids() {
             let peer = nodes
                 .connection_id(node_id)
-                .and_then(|connection| self.peers.get(&ConnectionHandle(connection)));
+                .and_then(|connection| self.peers.get(&ConnectionHandle(connection.index())));
             emit(peer.map_or(
                 ClusterLinkStats {
                     node_id,
@@ -252,18 +261,19 @@ impl P2p {
         let (handle, connection) =
             self.endpoint.connect(now, client_config, addr, "x").map_err(Error::other)?;
 
-        let peer = Peer::new(handle, connection, peer_id, self.inbound_limits);
+        let peer = Peer::new(handle, connection, self.peer_count, peer_id, self.inbound_limits);
+        self.peer_count = self.peer_count.wrapping_add(1);
         self.peers.insert(handle, peer);
         self.peer_pass.touched = true;
         Ok(())
     }
 
     // TODO supply disconnect reason
-    pub fn disconnect(&mut self, peer: usize, now: Instant) {
+    pub fn disconnect(&mut self, peer: PeerConnectionId, now: Instant) {
         // Close but keep the peer: the poll loop must keep driving the
         // connection through its drain (CONNECTION_CLOSE retransmits,
         // endpoint events) until the drained reap removes it.
-        if let Some(p) = self.peers.get_mut(&ConnectionHandle(peer)) {
+        if let Some(p) = peer_by_connection_mut(&mut self.peers, peer) {
             p.shutdown(now, &mut self.rpc_codec_pool);
             self.peer_pass.touched = true;
         }
@@ -383,8 +393,14 @@ impl P2p {
                 Ok((handle, conn)) => {
                     NetworkCounters::InboundAccepted.inc();
                     self.admission.accepted(conn.remote_address().ip());
-                    let peer = Peer::new(handle, conn, PeerId::default(), self.inbound_limits);
-
+                    let peer = Peer::new(
+                        handle,
+                        conn,
+                        self.peer_count,
+                        PeerId::default(),
+                        self.inbound_limits,
+                    );
+                    self.peer_count = self.peer_count.wrapping_add(1);
                     self.peers.insert(handle, peer);
                     self.peer_pass.touched = true;
                 }
@@ -512,7 +528,7 @@ impl P2p {
         }
 
         for dead_peer in dead_peers {
-            self.peers.remove(&ConnectionHandle(dead_peer.connection));
+            self.peers.remove(&ConnectionHandle(dead_peer.connection.index()));
         }
         self.peer_pass.dirty = any_dirty;
         self.peer_pass.next_wake = min_wake;
@@ -526,13 +542,13 @@ impl P2p {
         now: Instant,
     ) -> SendResult {
         self.peer_pass.touched = true;
+        let Some(peer) = peer_by_connection_mut(&mut self.peers, msg.peer_id) else {
+            return SendResult::UnknownPeer;
+        };
         let result = match context.reader.acquire_strict(msg.into()) {
-            Some(acquired) => match self.peers.get_mut(&ConnectionHandle(msg.peer_id)) {
-                Some(peer) => {
-                    peer.send_gossip(acquired, msg.traffic, &mut self.rpc_codec_pool, now)
-                }
-                None => SendResult::UnknownPeer,
-            },
+            Some(acquired) => {
+                peer.send_gossip(acquired, msg.traffic, &mut self.rpc_codec_pool, now)
+            }
             None => SendResult::Dropped(None),
         };
         result.map_dropped(|dropped| {
@@ -542,7 +558,7 @@ impl P2p {
 
     pub fn enqueue_segmented_gossip(
         &mut self,
-        peer_id: usize,
+        peer_id: PeerConnectionId,
         frame: CacheFrameRef,
         traffic: GossipTraffic,
         partial_cells: Option<u8>,
@@ -550,7 +566,7 @@ impl P2p {
         now: Instant,
     ) -> SendResult {
         self.peer_pass.touched = true;
-        let result = match self.peers.get_mut(&ConnectionHandle(peer_id)) {
+        let result = match peer_by_connection_mut(&mut self.peers, peer_id) {
             Some(peer) => peer.send_segmented_gossip(
                 frame,
                 traffic,
@@ -572,9 +588,9 @@ impl P2p {
 
     pub fn enqueue_rpc_out(&mut self, msg: RpcOutbound, context: &mut Context) -> SendResult {
         self.peer_pass.touched = true;
-        let result = match self.peers.get_mut(&ConnectionHandle(msg.peer_id())) {
+        let result = match peer_by_connection_mut(&mut self.peers, msg.peer_id()) {
             Some(peer) => {
-                silver_log::debug!(protocol=?msg.protocol(), peer=msg.peer_id(), "enqueue outbound rpc request");
+                silver_log::debug!(protocol=?msg.protocol(), peer=?msg.peer_id(), "enqueue outbound rpc request");
                 let acquired_msg = AcquiredRpcOutbound::from((msg, &mut context.reader));
                 peer.send_rpc(acquired_msg)
             }
@@ -589,7 +605,7 @@ impl P2p {
         self.peer_pass.touched = true;
         match context
             .cluster_peer(msg.to)
-            .and_then(|conn| self.peers.get_mut(&ConnectionHandle(conn)))
+            .and_then(|conn| peer_by_connection_mut(&mut self.peers, conn))
         {
             Some(peer) => match context.reader.acquire_strict(msg.data) {
                 Some(acquired) => peer.send_cluster(acquired, &mut self.rpc_codec_pool),
@@ -599,9 +615,9 @@ impl P2p {
         }
     }
 
-    pub fn enqueue_identify(&mut self, peer: usize) -> SendResult {
+    pub fn enqueue_identify(&mut self, peer: PeerConnectionId) -> SendResult {
         self.peer_pass.touched = true;
-        match self.peers.get_mut(&ConnectionHandle(peer)) {
+        match peer_by_connection_mut(&mut self.peers, peer) {
             Some(peer) => peer.send_identify(),
             None => SendResult::UnknownPeer,
         }

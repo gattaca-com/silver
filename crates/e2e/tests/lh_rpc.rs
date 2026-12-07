@@ -14,7 +14,7 @@ use lh_common::{
     libp2p_to_silver_peer_id, wait_for_silver_connect,
 };
 use silver_common::{
-    RpcRequest,
+    PeerConnectionId, RpcRequest,
     ssz_view::{METADATA_SIZE, STATUS_V2_SIZE},
     test_util::ShmemDir,
 };
@@ -126,7 +126,9 @@ fn silver_responds_to_metadata() {
 // silver's stream completes — silver's reception of that response is
 // covered separately by controller unit tests.
 
-fn drive_silver_dialer(seed: u8) -> (silver_e2e::PublisherStack, LhClient, usize, ShmemDir) {
+fn drive_silver_dialer(
+    seed: u8,
+) -> (silver_e2e::PublisherStack, LhClient, PeerConnectionId, ShmemDir) {
     let (mut silver, td) = build_silver_listener(seed);
     let mut client = LhClient::new_listener();
     client.set_auto_response(PING_PROTOCOL, vec![0u8; 8]);

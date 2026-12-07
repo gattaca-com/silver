@@ -14,9 +14,9 @@ use silver_common::{
     BeaconApiResponse, BidPolicy, BlockStage, EngineFcuResp, EngineGetPayloadResp,
     EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipTopic, HeadChange,
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult, MessageId, NodeId, P2pStreamId,
-    PayloadResolution, PayloadValidationStatus, PeerEvent, PoolChange, ProduceBlockFailure,
-    ProposerPreparation, StreamProtocol, SyncNeed, TCache, TCacheId, TCacheProducer, TCacheRead,
-    TCacheReader, TCacheTable, TProducer, block_root_fulu,
+    PayloadResolution, PayloadValidationStatus, PeerConnectionId, PeerEvent, PoolChange,
+    ProduceBlockFailure, ProposerPreparation, StreamProtocol, SyncNeed, TCache, TCacheId,
+    TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, block_root_fulu,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
         ATTESTATION_DATA_SIZE, AttestationView, BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_COMMITMENT,
@@ -64,6 +64,8 @@ mod gloas_production;
 #[cfg(feature = "ef_tests")]
 mod payload_preparation;
 
+const TEST_STREAM_ID: P2pStreamId =
+    P2pStreamId::new(PeerConnectionId::new(0, 0), 0, StreamProtocol::Unset, false);
 const TEST_RING_BYTES: usize = 1 << 20;
 const ANCHOR_ROOT: B256 = [0x01u8; 32];
 /// Non-zero so the anchor has complete head metadata.
@@ -220,7 +222,7 @@ fn gossip_pending(
     let pin = tile.reader.acquire(read);
     BlockSourceMsg::Gossip(
         NewGossipMsg {
-            stream_id: P2pStreamId::new(0, 0, StreamProtocol::Unset, false),
+            stream_id: TEST_STREAM_ID,
             topic: GossipTopic::BeaconBlock,
             domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
             ssz_cache: silver_common::SszCache::Gossip,
@@ -2224,7 +2226,7 @@ fn rpc_block(producer: &mut TProducer, slot: u64, parent_root: B256) -> TCacheRe
 fn live_block_response(ssz: TCacheRead) -> RpcInbound {
     RpcInbound::Response(RpcResponseInbound {
         application_id: RequestId { kind: DataKind::Block, origin: Origin::Live, seq: 0 }.into(),
-        stream_id: P2pStreamId::new(0, 0, StreamProtocol::Unset, false),
+        stream_id: TEST_STREAM_ID,
         response: RpcResponse::BeaconBlock { fork_digest: [0u8; 4], ssz },
     })
 }
@@ -2336,7 +2338,7 @@ fn backfill_block_response_is_not_parked() {
     let response = |kind, origin, ssz| {
         RpcInbound::Response(RpcResponseInbound {
             application_id: RequestId { kind, origin, seq: 0 }.into(),
-            stream_id: P2pStreamId::new(0, 0, StreamProtocol::Unset, false),
+            stream_id: TEST_STREAM_ID,
             response: RpcResponse::BeaconBlock { fork_digest: [0u8; 4], ssz },
         })
     };
@@ -2367,7 +2369,7 @@ fn backfill_envelope_response_is_not_parked() {
     let response = |kind, origin, ssz| {
         RpcInbound::Response(RpcResponseInbound {
             application_id: RequestId { kind, origin, seq: 0 }.into(),
-            stream_id: P2pStreamId::new(0, 0, StreamProtocol::Unset, false),
+            stream_id: TEST_STREAM_ID,
             response: envelope(ssz),
         })
     };
@@ -3399,7 +3401,7 @@ fn gossip_msg(producer: &mut TProducer, bytes: &[u8], topic: GossipTopic) -> New
     let ssz = tcache_write(producer, bytes);
     let protobuf = tcache_write(producer, b"encoded frame");
     NewGossipMsg {
-        stream_id: P2pStreamId::new(0, 0, StreamProtocol::Unset, false),
+        stream_id: TEST_STREAM_ID,
         topic,
         domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
         ssz_cache: silver_common::SszCache::Gossip,
@@ -3431,7 +3433,7 @@ fn gossip_att_msg(
     let read = r.read();
     producer.loop_start();
     NewGossipMsg {
-        stream_id: P2pStreamId::new(0, 0, StreamProtocol::Unset, false),
+        stream_id: TEST_STREAM_ID,
         topic: GossipTopic::BeaconAttestation(subnet),
         domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
         ssz_cache: silver_common::SszCache::Gossip,

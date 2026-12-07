@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use rand::RngCore;
-use silver_common::GossipTopic;
+use silver_common::{GossipTopic, IpBytes, P2pSend, PeerConnectionId, PeerEvent};
 use silver_e2e::TwoStackHarness;
 use tracing_subscriber::filter::LevelFilter;
 
@@ -45,4 +45,41 @@ fn publisher_echo_one_way() {
         stats.gossip_received, stats.invalid_msgs
     );
     assert_eq!(stats.invalid_msgs, 0, "unexpected invalid msgs on echo side");
+}
+
+#[test]
+fn republish_after_slot_reuse_targets_the_current_connection() {
+    let mut harness = TwoStackHarness::new(FORK_DIGEST_HEX).expect("harness");
+    harness.spin_once();
+    let peer_id = harness.echo.peer_id;
+    let first = PeerConnectionId::new(1, 1);
+    let next = PeerConnectionId::new(1, 2);
+    let port = harness.echo.addr.port();
+    let connected = |conn| PeerEvent::P2pNewConnection {
+        p2p_peer_id: conn,
+        peer_id_full: peer_id,
+        ip: IpBytes::V4([127, 0, 0, 1]),
+        port,
+        local_dial: true,
+    };
+    let closed = PeerEvent::P2pDisconnect { p2p_peer: first, peer_id };
+    harness.publisher.injector_adapter.produce(connected(first));
+    harness.spin_once();
+    harness.publish_synthetic(GossipTopic::BeaconBlock, &[1; 512]).unwrap();
+    harness.publisher.injector_adapter.produce(closed);
+    harness.spin_once();
+    assert!(!harness.republish_last());
+
+    harness.publisher.injector_adapter.produce(connected(next));
+    harness.publisher.injector_adapter.produce(closed);
+    harness.spin_once();
+    harness.publisher.injector_adapter.consume(|_: P2pSend, _| {});
+    assert!(harness.republish_last());
+    let mut recipients = Vec::new();
+    harness.publisher.injector_adapter.consume(|send: P2pSend, _| {
+        if let P2pSend::Gossip(msg) = send {
+            recipients.push(msg.peer_id);
+        }
+    });
+    assert_eq!(recipients, [next]);
 }

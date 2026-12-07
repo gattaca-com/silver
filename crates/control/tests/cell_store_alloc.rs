@@ -10,7 +10,7 @@ use std::{
 use silver_chain_spec::{ForkName, SpecConfig};
 use silver_columns::cell_store::CellStore;
 use silver_common::{
-    GossipDomain, TCache, TCacheId, TCacheProducer, TCacheReader, TReadMode,
+    GossipDomain, PeerConnectionId, TCache, TCacheId, TCacheProducer, TCacheReader, TReadMode,
     cell_store::{CellKey, CellStoreConfig, CommitmentContext, ContextData},
     ssz_view::{BYTES_PER_CELL, BYTES_PER_KZG_PROOF},
     test_util::follow_producer_floor,
@@ -88,7 +88,8 @@ fn cell_admission_expiry_and_block_churn_allocate_nothing() {
             commitments: &[0x33; 2 * 48],
         };
         let domain = GossipDomain::new([0; 4], context.format);
-        let candidate = allocator.optimistic(context, domain, None, 1).unwrap();
+        let candidate =
+            allocator.optimistic(context, domain, None, PeerConnectionId::new(1, 1)).unwrap();
         let staged = allocator
             .stage(CellKey { block_root, column: 0, row: 0 }, &cell, &proof)
             .unwrap()

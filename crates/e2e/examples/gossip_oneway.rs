@@ -43,8 +43,8 @@ use rand::{Rng, RngCore};
 #[cfg(feature = "alloc-profile")]
 use silver_common::metrics::CountingAllocator;
 use silver_common::{
-    GossipMsgOut, GossipTopic, GossipTraffic, NewGossipMsg, P2pSend, PeerEvent, TCacheReader,
-    test_util::ShmemDir,
+    GossipMsgOut, GossipTopic, GossipTraffic, NewGossipMsg, P2pSend, PeerConnectionId, PeerEvent,
+    TCacheReader, test_util::ShmemDir,
 };
 use silver_e2e::{
     EchoCompressionHalf, EchoNetworkHalf, EchoStack, PublisherStack, Stats,
@@ -118,7 +118,7 @@ fn main() {
     publisher.controller.set_auto_ping(false);
     publisher.network.p2p_mut().connect(echo_peer_id, echo_addr, Instant::now()).expect("connect");
 
-    let mut handle: Option<usize> = None;
+    let mut handle: Option<PeerConnectionId> = None;
     let connect_deadline = Instant::now() + Duration::from_secs(10);
     while handle.is_none() && Instant::now() < connect_deadline {
         spin_publisher(&mut publisher);

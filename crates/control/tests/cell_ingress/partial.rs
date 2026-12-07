@@ -7,6 +7,10 @@ use silver_gossip::{ColumnIngress, PartialInbound};
 
 use super::*;
 
+const PEER_1: PeerConnectionId = PeerConnectionId::new(1, 1);
+const PEER_2: PeerConnectionId = PeerConnectionId::new(2, 1);
+const PEER_3: PeerConnectionId = PeerConnectionId::new(3, 1);
+
 fn payload(format: ForkName, count: usize, rows: u128, header: Option<&[u8]>) -> Vec<u8> {
     let fixed = if format == ForkName::Fulu { 16 } else { 12 };
     let cells = fixed + bitlist_bytes(count);
@@ -35,7 +39,7 @@ impl Rig {
         count: usize,
         rows: u128,
         header: Option<&[u8]>,
-        peer: usize,
+        peer: PeerConnectionId,
     ) -> (Vec<CellValidationRequest>, Vec<HeaderValidationRequest>) {
         let bytes = payload(self.context.format, count, rows, header);
         self.control.receive_partial(
@@ -47,7 +51,7 @@ impl Rig {
                     column: 0,
                 },
                 slot: (self.context.format == ForkName::Gloas).then_some(self.context.slot),
-                received: Nanos(peer as u64),
+                received: Nanos(peer.index() as u64),
                 payload: &bytes,
             },
             &self.adapters[0].producers,
@@ -69,11 +73,11 @@ impl Rig {
 fn optimistic_cells_reuse_final_positions_after_context_in_both_forks() {
     for format in [ForkName::Fulu, ForkName::Gloas] {
         let mut rig = Rig::new(format);
-        let first = rig.partial(2, 1, None, 1).0[0];
+        let first = rig.partial(2, 1, None, PEER_1).0[0];
         let head = rig.control.producer_mut().next_seq();
-        assert!(rig.partial(2, 1, None, 2).0.is_empty());
+        assert!(rig.partial(2, 1, None, PEER_2).0.is_empty());
         assert_eq!(rig.control.producer_mut().next_seq(), head);
-        let second = rig.partial(2, 2, None, 2).0[0];
+        let second = rig.partial(2, 2, None, PEER_2).0[0];
         let seq = first.pending.data.reservation().read().seq();
         assert_eq!(second.pending.data.reservation().read().seq(), seq);
         assert!(rig.store.context(&ROOT).is_none());
@@ -103,10 +107,10 @@ fn optimistic_cells_reuse_final_positions_after_context_in_both_forks() {
 fn conflicting_first_contact_suppresses_cells_until_trusted_replacement() {
     for format in [ForkName::Fulu, ForkName::Gloas] {
         let mut rig = Rig::new(format);
-        let old = rig.partial(1, 1, None, 1).0[0];
+        let old = rig.partial(1, 1, None, PEER_1).0[0];
         let head = rig.control.producer_mut().next_seq();
-        assert!(rig.partial(2, 2, None, 2).0.is_empty());
-        assert!(rig.partial(1, 1, None, 3).0.is_empty());
+        assert!(rig.partial(2, 2, None, PEER_2).0.is_empty());
+        assert!(rig.partial(1, 1, None, PEER_3).0.is_empty());
         assert_eq!(rig.control.producer_mut().next_seq(), head);
         rig.admit();
         let columns = rig.reservations();
@@ -118,7 +122,7 @@ fn conflicting_first_contact_suppresses_cells_until_trusted_replacement() {
             old.pending.data.acquire(&mut rig.columns),
             Err(SubReservationError::Closed)
         ));
-        let next = rig.partial(2, 1, None, 2).0[0];
+        let next = rig.partial(2, 1, None, PEER_2).0[0];
         assert!(!rig.control.cancel(old.pending, rig.now));
         let validation = next.pending.data.acquire(&mut rig.columns).unwrap();
         validation.accept().unwrap();
@@ -129,9 +133,9 @@ fn conflicting_first_contact_suppresses_cells_until_trusted_replacement() {
 fn trusted_agreement_unlatches_conflict_without_rewriting_candidate_cells() {
     for format in [ForkName::Fulu, ForkName::Gloas] {
         let mut rig = Rig::new(format);
-        let first = rig.partial(2, 1, None, 1).0[0];
-        assert!(rig.partial(1, 1, None, 2).0.is_empty());
-        assert!(rig.partial(2, 2, None, 3).0.is_empty());
+        let first = rig.partial(2, 1, None, PEER_1).0[0];
+        assert!(rig.partial(1, 1, None, PEER_2).0.is_empty());
+        assert!(rig.partial(2, 2, None, PEER_3).0.is_empty());
         rig.admit();
         let columns = rig.reservations();
         assert_eq!(
@@ -139,7 +143,7 @@ fn trusted_agreement_unlatches_conflict_without_rewriting_candidate_cells() {
             first.pending.data.reservation().read().seq()
         );
         first.pending.data.acquire(&mut rig.columns).unwrap().accept().unwrap();
-        assert_eq!(rig.partial(2, 2, None, 3).0.len(), 1);
+        assert_eq!(rig.partial(2, 2, None, PEER_3).0.len(), 1);
     }
 }
 
@@ -158,21 +162,21 @@ fn trusted_context_replaces_the_first_contacts_header_without_losing_cells() {
         data.write(&mut bytes);
         bytes
     };
-    let first = rig.partial(2, 1, Some(&header(0x99)), 1).0[0].pending;
+    let first = rig.partial(2, 1, Some(&header(0x99)), PEER_1).0[0].pending;
     rig.admit();
     let columns = rig.reservations();
     assert_eq!(columns[0].reservation.read().seq(), first.data.reservation().read().seq());
     first.data.acquire(&mut rig.columns).unwrap().accept().unwrap();
     let trusted_header = rig.store.availability(&ROOT, 0).unwrap().header.unwrap();
     assert_eq!(rig.control.producer_mut().read_buffer(trusted_header).unwrap(), header(0x33));
-    assert_eq!(rig.partial(2, 2, Some(&header(0x33)), 2).0.len(), 1);
+    assert_eq!(rig.partial(2, 2, Some(&header(0x33)), PEER_2).0.len(), 1);
 }
 
 #[test]
 fn headers_still_reach_validation_after_a_conflicting_first_contact() {
     let mut rig = Rig::new(ForkName::Fulu);
-    rig.partial(1, 1, None, 1);
-    rig.partial(2, 2, None, 2);
+    rig.partial(1, 1, None, PEER_1);
+    rig.partial(2, 2, None, PEER_2);
     let mut signed = [0x33; 208];
     signed[..8].copy_from_slice(&0u64.to_le_bytes());
     let data = ContextData::Fulu {
@@ -183,18 +187,18 @@ fn headers_still_reach_validation_after_a_conflicting_first_contact() {
     let mut bytes = vec![0; data.encoded_len()];
     data.write(&mut bytes);
     // A header-only message need not use a bitmap matching its commitments.
-    let (cells, headers) = rig.partial(0, 0, Some(&bytes), 3);
+    let (cells, headers) = rig.partial(0, 0, Some(&bytes), PEER_3);
     assert!(cells.is_empty());
     assert_eq!(headers.len(), 1);
     rig.admit();
     rig.reservations();
-    assert_eq!(rig.partial(2, 1, None, 3).0.len(), 1);
+    assert_eq!(rig.partial(2, 1, None, PEER_3).0.len(), 1);
 }
 
 #[test]
 fn expiry_closes_unconfirmed_cells_without_leaking_the_retained_tail() {
     let mut rig = Rig::new(ForkName::Fulu);
-    let pending = rig.partial(2, 1, None, 1).0[0].pending;
+    let pending = rig.partial(2, 1, None, PEER_1).0[0].pending;
     rig.now = rig.start + SLOT;
     let event = rig.expire();
     rig.network_boundaries();
@@ -209,19 +213,25 @@ fn speculative_budget_is_cumulative_and_preserves_trusted_replacement_capacity()
     let domain = GossipDomain::new([0; 4], ForkName::Gloas);
     let context = rig.context;
     let allocator = rig.control.allocator_mut();
-    allocator.optimistic(context, domain, None, 1).unwrap();
+    allocator.optimistic(context, domain, None, PEER_1).unwrap();
     let head = allocator.producer().next_seq();
     let other = CommitmentContext { block_root: [2; 32], ..context };
-    assert!(matches!(allocator.optimistic(other, domain, None, 1), Err(StoreError::Full)));
+    assert!(matches!(allocator.optimistic(other, domain, None, PEER_1), Err(StoreError::Full)));
     assert_eq!(allocator.producer().next_seq(), head);
     allocator.reject(&ROOT);
-    assert!(matches!(allocator.optimistic(context, domain, None, 1), Err(StoreError::Full)));
-    allocator.optimistic(other, domain, None, 2).unwrap();
+    assert!(matches!(allocator.optimistic(context, domain, None, PEER_1), Err(StoreError::Full)));
+    let replacement = PeerConnectionId::new(PEER_1.index(), PEER_1.generation() + 1);
+    allocator.optimistic(other, domain, None, replacement).unwrap();
     allocator
-        .optimistic(CommitmentContext { block_root: [3; 32], ..context }, domain, None, 3)
+        .optimistic(CommitmentContext { block_root: [3; 32], ..context }, domain, None, PEER_3)
         .unwrap();
     assert!(matches!(
-        allocator.optimistic(CommitmentContext { block_root: [4; 32], ..context }, domain, None, 4),
+        allocator.optimistic(
+            CommitmentContext { block_root: [4; 32], ..context },
+            domain,
+            None,
+            PeerConnectionId::new(4, 1)
+        ),
         Err(StoreError::Full)
     ));
     let trusted =
@@ -232,14 +242,14 @@ fn speculative_budget_is_cumulative_and_preserves_trusted_replacement_capacity()
     rig.network_boundaries();
     rig.control
         .allocator_mut()
-        .optimistic(CommitmentContext { slot: 1, ..context }, domain, None, 1)
+        .optimistic(CommitmentContext { slot: 1, ..context }, domain, None, PEER_1)
         .unwrap();
 }
 
 #[test]
 fn closed_optimistic_column_is_replaced_before_promotion() {
     let mut rig = Rig::new(ForkName::Fulu);
-    let pending = rig.partial(2, 1, None, 1).0[0].pending;
+    let pending = rig.partial(2, 1, None, PEER_1).0[0].pending;
     let allocator = rig.control.allocator_mut();
     let column = allocator.column(CellKey { column: 1, ..pending.key }).unwrap();
     allocator.producer().view_sub_reservation(column.reservation).unwrap().close();
@@ -268,7 +278,7 @@ fn trusted_context_convicts_only_a_contradicted_first_contact() {
             let mut rig = Rig::new(format);
             rig.adapters[2].consume(|_: PeerEvent, _| {});
             let count = if lied { 1 } else { 2 };
-            assert_eq!(rig.partial(count, 1, None, 1).0.len(), 1);
+            assert_eq!(rig.partial(count, 1, None, PEER_1).0.len(), 1);
             rig.admit();
             let mut verdicts = Vec::new();
             rig.adapters[2].consume(|event: PeerEvent, _| {
@@ -276,7 +286,7 @@ fn trusted_context_convicts_only_a_contradicted_first_contact() {
                     verdicts.push((p2p_peer, accepted));
                 }
             });
-            let expected: &[(usize, bool)] = if lied { &[(1, false)] } else { &[] };
+            let expected: &[(PeerConnectionId, bool)] = if lied { &[(PEER_1, false)] } else { &[] };
             assert_eq!(verdicts, expected, "{format:?}, lied: {lied}");
         }
     }

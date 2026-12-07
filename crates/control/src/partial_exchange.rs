@@ -5,7 +5,8 @@ use std::{
 
 use fxhash::FxHashMap;
 use silver_common::{
-    DataColumnsEvent, ForkName, GossipTopic, P2pSend, PeerEvent, SyncNeed, TProducer,
+    DataColumnsEvent, ForkName, GossipTopic, P2pSend, PeerConnectionId, PeerEvent, SyncNeed,
+    TProducer,
     cell_store::{AssemblyRequest, CellStoreConfig, ColumnAvailability, PartialColumnsMode},
 };
 use silver_gossip::{ColumnGroupKey, PartialMetadataReceived, PartsMetadata};
@@ -35,7 +36,7 @@ const RETRY: Duration = Duration::from_millis(100);
 
 pub(crate) struct PartialExchange {
     exchanges: FxHashMap<ExchangeKey, PeerColumnExchange>,
-    peer_exchanges: FxHashMap<usize, PeerExchange>,
+    peer_exchanges: FxHashMap<PeerConnectionId, PeerExchange>,
     headers: HeaderTracker,
     ready: VecDeque<ExchangeKey>,
     capacity: usize,
@@ -125,7 +126,7 @@ impl PartialExchange {
         }
     }
 
-    pub fn take_penalties(&mut self) -> impl Iterator<Item = usize> + '_ {
+    pub fn take_penalties(&mut self) -> impl Iterator<Item = PeerConnectionId> + '_ {
         self.acquisition.iter_mut().flat_map(Acquisition::take_penalties)
     }
 
@@ -330,7 +331,7 @@ impl PartialExchange {
         }
     }
 
-    fn retry_peer(&mut self, peer: usize, now: Instant) {
+    fn retry_peer(&mut self, peer: PeerConnectionId, now: Instant) {
         self.headers.retry_peer(peer);
         if let Some(exchange) = self.peer_exchanges.get_mut(&peer) {
             exchange.reset_sends();
@@ -371,7 +372,7 @@ impl PartialExchange {
         self.ready.retain(|key| self.exchanges.contains_key(key));
     }
 
-    fn remove_peer(&mut self, peer: usize) {
+    fn remove_peer(&mut self, peer: PeerConnectionId) {
         self.remove_where(|key| key.peer == peer);
         self.headers.remove_peer(peer);
         self.peer_exchanges.remove(&peer);
@@ -385,7 +386,7 @@ impl PartialExchange {
         self.headers.remove_root(root);
     }
 
-    pub fn validated_sender(&mut self, peer: usize, column: ColumnAvailability) {
+    pub fn validated_sender(&mut self, peer: PeerConnectionId, column: ColumnAvailability) {
         if column.domain.format() == ForkName::Fulu {
             self.headers.known(peer, column.into());
         }

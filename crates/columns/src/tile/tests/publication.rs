@@ -185,7 +185,7 @@ impl Rig {
         self.tile.gossip_sidecar(
             column,
             NewGossipMsg {
-                stream_id: P2pStreamId::new(1, 0, StreamProtocol::GossipSub, true),
+                stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSub, true),
                 topic: GossipTopic::DataColumnSidecar(column),
                 domain,
                 ssz_cache: SszCache::DataColumns,

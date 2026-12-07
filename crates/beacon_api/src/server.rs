@@ -1758,8 +1758,9 @@ mod tests {
     use silver_common::{
         BlockLookup, BlockSource, ColumnOrigin, EngineNewPayloadResp, ForkName, GossipDomain,
         HeadRoots, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MessageId, Nanos, P2pStreamId,
-        PayloadFrame, PayloadResolution, ProduceBlockFailure, ProducedBlock, ServedBlock, SszCache,
-        StreamProtocol, TCache, TCacheId, TCacheProducer, TProducer, body_root,
+        PayloadFrame, PayloadResolution, PeerConnectionId, ProduceBlockFailure, ProducedBlock,
+        ServedBlock, SszCache, StreamProtocol, TCache, TCacheId, TCacheProducer, TProducer,
+        body_root,
         ssz_view::{
             ATTESTATION_FIXED, BEACON_BLOCK_BODY_FIXED, BYTES_PER_BLOB, BYTES_PER_KZG_COMMITMENT,
             DATA_COLUMN_SIDECAR_GLOAS_MIN, DATA_COLUMN_SIDECAR_MIN, SIGNED_BEACON_BLOCK_MIN,
@@ -2873,7 +2874,12 @@ mod tests {
 
     fn relayed(topic: GossipTopic, ssz: TCacheRead) -> PeerEvent {
         PeerEvent::SendGossip {
-            originator_stream_id: P2pStreamId::new(0, 0, StreamProtocol::GossipSub, false),
+            originator_stream_id: P2pStreamId::new(
+                PeerConnectionId::new(0, 0),
+                0,
+                StreamProtocol::GossipSub,
+                false,
+            ),
             topic,
             domain: GossipDomain::new([0; 4], ForkName::Fulu),
             ssz_cache: SszCache::Gossip,

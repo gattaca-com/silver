@@ -331,7 +331,8 @@ mod tests {
 
     use quinn_proto::StreamId;
     use silver_common::{
-        StreamProtocol, TCache, TCacheId, encode_varint, ssz_view::DATA_COLUMN_SIDECAR_GLOAS_MIN,
+        PeerConnectionId, StreamProtocol, TCache, TCacheId, encode_varint,
+        ssz_view::DATA_COLUMN_SIDECAR_GLOAS_MIN,
     };
 
     use super::*;
@@ -410,7 +411,12 @@ mod tests {
         wire.extend_from_slice(&body);
 
         let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
-        let p2p_id = P2pStreamId::new(0, 16, StreamProtocol::DataColumnSidecarsByRange, false);
+        let p2p_id = P2pStreamId::new(
+            PeerConnectionId::new(0, 0),
+            16,
+            StreamProtocol::DataColumnSidecarsByRange,
+            false,
+        );
 
         // Full-buffer reads (the live failure shape), byte-by-byte, and odd.
         let mut dec = SnappyDecoder::new_direct();
@@ -442,7 +448,7 @@ mod tests {
     #[test]
     fn unterminated_length_prefix_is_rejected() {
         let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
-        let p2p_id = P2pStreamId::new(0, 16, StreamProtocol::Ping, false);
+        let p2p_id = P2pStreamId::new(PeerConnectionId::new(0, 0), 16, StreamProtocol::Ping, false);
         let mut dec = SnappyDecoder::default();
         let mut wire = vec![0x80; 15];
         wire[0] = 0;
@@ -458,7 +464,12 @@ mod tests {
     #[test]
     fn zero_length_error_message_completes() {
         let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
-        let p2p_id = P2pStreamId::new(0, 16, StreamProtocol::DataColumnSidecarsByRange, false);
+        let p2p_id = P2pStreamId::new(
+            PeerConnectionId::new(0, 0),
+            16,
+            StreamProtocol::DataColumnSidecarsByRange,
+            false,
+        );
         let mut dec = SnappyDecoder::default();
         let mut io = WireIo { data: vec![3, 0], pos: 0, cap: usize::MAX };
         let state = RpcReadResponse::new(7, 0, Instant::now(), &mut dec);
@@ -485,7 +496,12 @@ mod tests {
         wire.extend_from_slice(&body);
 
         let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
-        let p2p_id = P2pStreamId::new(0, 16, StreamProtocol::DataColumnSidecarsByRange, false);
+        let p2p_id = P2pStreamId::new(
+            PeerConnectionId::new(0, 0),
+            16,
+            StreamProtocol::DataColumnSidecarsByRange,
+            false,
+        );
         let mut dec = SnappyDecoder::new_direct();
         let mut io = WireIo { data: wire, pos: 0, cap: usize::MAX };
         let state = RpcReadResponse::new(7, 0, Instant::now(), &mut dec);
@@ -526,7 +542,12 @@ mod tests {
         wire.extend(std::iter::repeat_n(0xCD, data_len));
 
         let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
-        let p2p_id = P2pStreamId::new(0, 16, StreamProtocol::DataColumnSidecarsByRange, false);
+        let p2p_id = P2pStreamId::new(
+            PeerConnectionId::new(0, 0),
+            16,
+            StreamProtocol::DataColumnSidecarsByRange,
+            false,
+        );
 
         // Whole-buffer, byte-by-byte, and odd reads — the boundary the bug hid at.
         let mut dec = SnappyDecoder::new_direct();

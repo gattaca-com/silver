@@ -13,8 +13,8 @@ use pprof::criterion::{Output, PProfProfiler};
 use quinn_proto::{Endpoint, EndpointConfig};
 use rand::{Rng, SeedableRng};
 use silver_common::{
-    GossipMsgOut, GossipTraffic, Keypair, P2pStreamId, TCache, TCacheId, TCacheProducer,
-    TCacheReader, TCacheTable,
+    GossipMsgOut, GossipTraffic, Keypair, P2pStreamId, PeerConnectionId, TCache, TCacheId,
+    TCacheProducer, TCacheReader, TCacheTable,
 };
 use silver_discovery::Discovery;
 use silver_network::{
@@ -258,7 +258,7 @@ pub fn broadcast(c: &mut Criterion) {
                                 }
                             };
                             let msg = GossipMsgOut {
-                                peer_id: 0,
+                                peer_id: PeerConnectionId::new(0, 0),
                                 tcache: reservation.read(),
                                 traffic: GossipTraffic::CONTROL,
                             };

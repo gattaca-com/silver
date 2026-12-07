@@ -765,6 +765,9 @@ impl Tile<SilverSpine> for Controller {
         });
 
         adapter.consume(|event: PeerEvent, producers| {
+            if let PeerEvent::P2pDisconnect { p2p_peer, .. } = event {
+                self.gossip_handler.on_disconnect(p2p_peer);
+            }
             self.sync_engine.on_peer_event(event, self.peer_manager.our_fork_digest());
 
             if let PeerEvent::SendGossip { topic, domain, msg_hash, protobuf, .. } = &event {
@@ -1046,7 +1049,7 @@ fn handle_peer_control(
             }
         }
         PeerControl::P2pDataColumnsRequest { app_id, peer, block_root, columns } => {
-            silver_log::debug!(peer, columns, "emit data columns P2pSend");
+            silver_log::debug!(?peer, columns, "emit data columns P2pSend");
             match RpcRequest::data_columns_by_root(rpc_producer, &block_root, columns) {
                 Ok(tcache) => {
                     producers.p2p_send.produce(

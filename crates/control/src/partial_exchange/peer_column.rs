@@ -1,10 +1,11 @@
 use std::time::Instant;
 
+use silver_common::PeerConnectionId;
 use silver_gossip::{ColumnGroupKey, PartsMetadata};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ExchangeKey {
-    pub peer: usize,
+    pub peer: PeerConnectionId,
     pub group: ColumnGroupKey,
 }
 

@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use silver_common::{DataKind, Origin, PREFILL_SLOTS, Prefill};
+use silver_common::{DataKind, Origin, PREFILL_SLOTS, PeerConnectionId, Prefill};
 
 use super::{
     BACKFILL_BATCH, BACKFILL_SETTLE_TIMEOUT, SyncAction,
@@ -102,7 +102,7 @@ impl Backfill {
         peers: &PeerView,
         root_requests: &mut ByRootRequests,
         request_id: u64,
-        peer: usize,
+        peer: PeerConnectionId,
         delivered: bool,
         now: Instant,
     ) {

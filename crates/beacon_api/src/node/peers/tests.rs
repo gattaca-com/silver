@@ -15,10 +15,10 @@ fn query_get(ctx: &ApiCtx, path: &str, query: &str) -> Vec<u8> {
     answer(ctx, &ParsedRequest { query, ..request("GET", path) })
 }
 
-fn peer(connection: usize, secret: u8, inbound: bool) -> Peer {
+fn peer(connection: PeerConnectionId, secret: u8, inbound: bool) -> Peer {
     Peer {
         id: Keypair::from_secret(&[secret; 32]).unwrap().peer_id(),
-        ip: IpBytes::V4([10, 0, 0, connection as u8]),
+        ip: IpBytes::V4([10, 0, 0, connection.index() as u8]),
         port: 9000,
         inbound,
     }
@@ -26,8 +26,10 @@ fn peer(connection: usize, secret: u8, inbound: bool) -> Peer {
 
 fn two_peer_ctx() -> ApiCtx {
     let mut ctx = anchor_ctx();
-    for (connection, inbound) in [(1, true), (2, false)] {
-        ctx.peers.insert(connection, peer(connection, connection as u8, inbound));
+    for (connection, inbound) in
+        [(PeerConnectionId::new(1, 0), true), (PeerConnectionId::new(2, 0), false)]
+    {
+        ctx.peers.insert(connection, peer(connection, connection.index() as u8, inbound));
     }
     ctx
 }
@@ -95,9 +97,11 @@ fn peer_count_reports_connected_peers_only() {
 /// A reused handle can be smaller than an older connection's handle.
 #[test]
 fn duplicate_connections_count_one_peer() {
+    let older_id = PeerConnectionId::new(20, 1);
+    let newer_id = PeerConnectionId::new(3, 1);
     let mut ctx = anchor_ctx();
-    ctx.peers.insert(20, peer(20, 7, true));
-    ctx.peers.insert(3, peer(3, 7, false));
+    ctx.peers.insert(older_id, peer(older_id, 7, true));
+    ctx.peers.insert(newer_id, peer(newer_id, 7, false));
     assert_eq!(peer_count_json(&ctx)["data"]["connected"], "1");
 
     let listed = peers_json(&ctx, "");
@@ -108,31 +112,33 @@ fn duplicate_connections_count_one_peer() {
 
 #[test]
 fn closing_one_duplicate_connection_keeps_the_peer() {
-    for closed in [20, 3] {
+    let older_id = PeerConnectionId::new(20, 1);
+    let newer_id = PeerConnectionId::new(3, 1);
+    for (closed, remaining) in [(older_id, newer_id), (newer_id, older_id)] {
         let mut ctx = anchor_ctx();
-        let older = peer(20, 7, true);
-        let newer = peer(3, 7, false);
-        let survivor = if closed == 20 { &newer } else { &older };
+        let older = peer(older_id, 7, true);
+        let newer = peer(newer_id, 7, false);
+        let survivor = if closed == older_id { &newer } else { &older };
         let expected_address = survivor.multiaddr();
         let expected_direction = survivor.direction();
         let peer_id = survivor.id;
-        ctx.peers.insert(20, older);
-        ctx.peers.insert(3, newer);
+        ctx.peers.insert(older_id, older);
+        ctx.peers.insert(newer_id, newer);
 
         ctx.peers.remove(peer_id, closed);
         let listed = peers_json(&ctx, "");
-        assert_eq!(listed["meta"]["count"], 1, "closed {closed}");
-        assert_eq!(address(&listed), expected_address, "closed {closed}");
-        assert_eq!(listed["data"][0]["direction"], expected_direction, "closed {closed}");
+        assert_eq!(listed["meta"]["count"], 1, "closed {closed:?}");
+        assert_eq!(address(&listed), expected_address, "closed {closed:?}");
+        assert_eq!(listed["data"][0]["direction"], expected_direction, "closed {closed:?}");
         assert_eq!(peer_count_json(&ctx)["data"]["connected"], "1");
         for direction in ["inbound", "outbound"] {
             let count = peers_json(&ctx, &format!("direction={direction}"))["meta"]["count"]
                 .as_u64()
                 .unwrap();
-            assert_eq!(count, u64::from(direction == expected_direction), "closed {closed}");
+            assert_eq!(count, u64::from(direction == expected_direction), "closed {closed:?}");
         }
 
-        ctx.peers.remove(peer_id, 23 - closed);
+        ctx.peers.remove(peer_id, remaining);
         assert_eq!(peers_json(&ctx, "")["meta"]["count"], 0, "closed both");
         assert_eq!(peer_count_json(&ctx)["data"]["connected"], "0");
     }
@@ -140,23 +146,26 @@ fn closing_one_duplicate_connection_keeps_the_peer() {
 
 #[test]
 fn removing_older_connections_preserves_arrival_order() {
+    let oldest_id = PeerConnectionId::new(20, 1);
+    let middle_id = PeerConnectionId::new(3, 1);
+    let newest_id = PeerConnectionId::new(11, 1);
     let mut ctx = anchor_ctx();
-    let middle = peer(3, 7, false);
-    let newest = peer(11, 7, true);
+    let middle = peer(middle_id, 7, false);
+    let newest = peer(newest_id, 7, true);
     let peer_id = newest.id;
     let middle_address = middle.multiaddr();
     let newest_address = newest.multiaddr();
-    ctx.peers.insert(20, peer(20, 7, true));
-    ctx.peers.insert(3, middle);
-    ctx.peers.insert(11, newest);
+    ctx.peers.insert(oldest_id, peer(oldest_id, 7, true));
+    ctx.peers.insert(middle_id, middle);
+    ctx.peers.insert(newest_id, newest);
 
-    ctx.peers.remove(peer_id, 20);
+    ctx.peers.remove(peer_id, oldest_id);
     let listed = peers_json(&ctx, "");
     assert_eq!(listed["meta"]["count"], 1);
     assert_eq!(address(&listed), newest_address);
     assert_eq!(listed["data"][0]["direction"], "inbound");
 
-    ctx.peers.remove(peer_id, 11);
+    ctx.peers.remove(peer_id, newest_id);
     let listed = peers_json(&ctx, "");
     assert_eq!(listed["meta"]["count"], 1);
     assert_eq!(address(&listed), middle_address);
@@ -165,40 +174,44 @@ fn removing_older_connections_preserves_arrival_order() {
 
 #[test]
 fn unknown_or_repeated_disconnect_keeps_surviving_connections() {
+    let active = PeerConnectionId::new(3, 2);
+    let stale = PeerConnectionId::new(3, 1);
+    let other = PeerConnectionId::new(20, 1);
     let mut ctx = anchor_ctx();
-    let survivor = peer(3, 7, false);
+    let survivor = peer(active, 7, false);
     let peer_id = survivor.id;
     let expected_address = survivor.multiaddr();
-    ctx.peers.insert(3, survivor);
+    ctx.peers.insert(active, survivor);
 
-    ctx.peers.remove(peer_id, 20);
+    ctx.peers.remove(peer_id, stale);
     assert_eq!(peer_count_json(&ctx)["data"]["connected"], "1");
     assert_eq!(address(&peers_json(&ctx, "")), expected_address);
 
-    ctx.peers.insert(20, peer(20, 7, true));
-    ctx.peers.remove(peer_id, 20);
-    ctx.peers.remove(peer_id, 20);
+    ctx.peers.insert(other, peer(other, 7, true));
+    ctx.peers.remove(peer_id, other);
+    ctx.peers.remove(peer_id, other);
     assert_eq!(peer_count_json(&ctx)["data"]["connected"], "1");
     assert_eq!(address(&peers_json(&ctx, "")), expected_address);
 
-    ctx.peers.remove(peer_id, 3);
+    ctx.peers.remove(peer_id, active);
     assert_eq!(peer_count_json(&ctx)["data"]["connected"], "0");
 }
 
 #[test]
 fn repeated_connection_replaces_its_details() {
+    let conn = PeerConnectionId::new(3, 1);
     let mut ctx = anchor_ctx();
-    let replacement = Peer { port: 9001, ..peer(3, 7, false) };
+    let replacement = Peer { port: 9001, ..peer(conn, 7, false) };
     let peer_id = replacement.id;
     let expected_address = replacement.multiaddr();
-    ctx.peers.insert(3, peer(3, 7, true));
-    ctx.peers.insert(3, replacement);
+    ctx.peers.insert(conn, peer(conn, 7, true));
+    ctx.peers.insert(conn, replacement);
     let listed = peers_json(&ctx, "");
     assert_eq!(listed["meta"]["count"], 1);
     assert_eq!(address(&listed), expected_address);
     assert_eq!(listed["data"][0]["direction"], "outbound");
 
-    ctx.peers.remove(peer_id, 3);
+    ctx.peers.remove(peer_id, conn);
     assert_eq!(peer_count_json(&ctx)["data"]["connected"], "0");
     assert_eq!(peers_json(&ctx, "")["meta"]["count"], 0);
 }

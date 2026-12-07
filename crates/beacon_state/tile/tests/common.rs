@@ -18,9 +18,9 @@ use silver_beacon_state_data::{
 use silver_common::{
     BeaconStateEvent, BlockStage, DataColumnsEvent, DataKind, EngineFcuReq, EngineNewPayloadResp,
     EngineReq, EngineResp, GossipTopic, MessageId, NewGossipMsg, NodeId, Origin, P2pStreamId,
-    PayloadValidationStatus, PeerEvent, RequestId, RpcInbound, RpcResponseInbound, SilverSpine,
-    StreamProtocol, SyncNeed, SyncUpdate, TCache, TCacheId, TCacheProducer, TCacheTable, TProducer,
-    block_root_gloas, hex32,
+    PayloadValidationStatus, PeerConnectionId, PeerEvent, RequestId, RpcInbound,
+    RpcResponseInbound, SilverSpine, StreamProtocol, SyncNeed, SyncUpdate, TCache, TCacheId,
+    TCacheProducer, TCacheTable, TProducer, block_root_gloas, hex32,
     ssz_view::{
         BeaconBlockBodyGloasView, ExecutionPayloadBidView, STATUS_V2_SIZE, SignedBeaconBlockView,
         SignedExecutionPayloadBidView,
@@ -31,7 +31,7 @@ use silver_common::{
 use silver_config::{EngineConfig, SyncingConfig};
 
 fn null_stream_id() -> P2pStreamId {
-    P2pStreamId::new(0, 0, StreamProtocol::Unset, false)
+    P2pStreamId::new(PeerConnectionId::new(0, 0), 0, StreamProtocol::Unset, false)
 }
 
 const RPC_RING_BYTES: usize = 1 << 24;

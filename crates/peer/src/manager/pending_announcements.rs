@@ -1,5 +1,5 @@
 use fxhash::FxHashMap;
-use silver_common::PeerEvent;
+use silver_common::{PeerConnectionId, PeerEvent};
 
 /// A peer's first gossip frame can reach the manager before its connection
 /// does: the subscription list is announced once, so dropping it loses those
@@ -8,10 +8,10 @@ use silver_common::PeerEvent;
 const MAX_PER_CONNECTION: usize = 1024;
 
 #[derive(Default)]
-pub(super) struct PendingAnnouncements(FxHashMap<usize, Vec<PeerEvent>>);
+pub(super) struct PendingAnnouncements(FxHashMap<PeerConnectionId, Vec<PeerEvent>>);
 
 impl PendingAnnouncements {
-    pub(super) fn connection_of(event: &PeerEvent) -> Option<usize> {
+    pub(super) fn connection_of(event: &PeerEvent) -> Option<PeerConnectionId> {
         match *event {
             PeerEvent::P2pGossipTopicSubscribe { p2p_peer, .. } |
             PeerEvent::P2pGossipTopicUnsubscribe { p2p_peer, .. } |
@@ -21,18 +21,18 @@ impl PendingAnnouncements {
         }
     }
 
-    pub(super) fn hold(&mut self, conn: usize, event: PeerEvent) {
+    pub(super) fn hold(&mut self, conn: PeerConnectionId, event: PeerEvent) {
         let held = self.0.entry(conn).or_default();
         if held.len() < MAX_PER_CONNECTION {
             held.push(event);
         }
     }
 
-    pub(super) fn take(&mut self, conn: usize) -> Vec<PeerEvent> {
+    pub(super) fn take(&mut self, conn: PeerConnectionId) -> Vec<PeerEvent> {
         self.0.remove(&conn).unwrap_or_default()
     }
 
-    pub(super) fn forget(&mut self, conn: usize) {
+    pub(super) fn forget(&mut self, conn: PeerConnectionId) {
         self.0.remove(&conn);
     }
 }

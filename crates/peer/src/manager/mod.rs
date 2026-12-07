@@ -11,8 +11,8 @@ use flux_profiler::timed;
 use fxhash::FxHashMap;
 use pending_announcements::PendingAnnouncements;
 use silver_common::{
-    AgentString, ForkName, GossipDomain, GossipTopic, P2pSend, PeerControl, PeerEvent, PeerId,
-    RpcOutbound, RpcSeverity, StreamProtocol, SyncUpdate,
+    AgentString, ForkName, GossipDomain, GossipTopic, P2pSend, PeerConnectionId, PeerControl,
+    PeerEvent, PeerId, RpcOutbound, RpcSeverity, StreamProtocol, SyncUpdate,
     ssz_view::{METADATA_SIZE, MetadataView, STATUS_V2_SIZE},
 };
 use silver_config::{ScoreParams, SyncingConfig, TrustedPeer};
@@ -82,7 +82,7 @@ pub struct PeerManager {
     /// Live-connection index: `PeerId` → connection handle. Mirrors `peers`
     /// exactly (unlike the database's `by_peer_id`, which maps to persistent
     /// records that outlive the connection).
-    peers_by_id: FxHashMap<PeerId, usize>,
+    peers_by_id: FxHashMap<PeerId, PeerConnectionId>,
 
     /// In-progress dials, mapping PeerId to when the dial was initiated.
     dialing: FxHashMap<PeerId, Instant>,
@@ -91,7 +91,7 @@ pub struct PeerManager {
     archived: FxHashMap<PeerId, ArchivedState>,
 
     /// IP colocation index for P6. Prefix → list of live connection handles.
-    ip_colocations: FxHashMap<IpPrefix, Vec<usize>>,
+    ip_colocations: FxHashMap<IpPrefix, Vec<PeerConnectionId>>,
 
     /// Topics we subscribe to ourselves. Drives SUBSCRIBE emission on new
     /// peers and mesh-management decisions.
@@ -109,7 +109,7 @@ pub struct PeerManager {
     /// peer's delivery via `PeerEvent::NewGossip` clears the entry for all
     /// of them — broken-promise penalty only applies if the message never
     /// arrives from anyone by `iwant_followup`.
-    promises: MsgIdMap<Vec<(usize, Instant)>>,
+    promises: MsgIdMap<Vec<(PeerConnectionId, Instant)>>,
 
     recent_deliveries: MsgIdMap<promises::RecentDelivery>,
     column_deliveries: partial::ColumnDeliveries,
@@ -224,7 +224,7 @@ pub struct PeerManager {
     pub(crate) outbound_attempts: Vec<attempts::OutboundAttempt>,
     /// `(request_id, peer, delivered)` per *logical* request that has ended —
     /// drained by the control tile into the sync engine.
-    pub(crate) finished_requests: Vec<(u64, usize, bool)>,
+    pub(crate) finished_requests: Vec<(u64, PeerConnectionId, bool)>,
     /// Reused across column fan-outs.
     column_candidates: Vec<rpc::ColumnCandidate>,
     sweep_work: sweep::SweepWork,
@@ -314,7 +314,7 @@ impl PeerManager {
         }
     }
 
-    pub fn peer_metadata_seq(&self, p2p_peer: usize) -> Option<u64> {
+    pub fn peer_metadata_seq(&self, p2p_peer: PeerConnectionId) -> Option<u64> {
         self.database.p2p_metadata_seq(p2p_peer)
     }
 
@@ -377,7 +377,7 @@ impl PeerManager {
                 if rpc_request {
                     self.release_outbound_in_flight(p2p_peer, protocol);
                 }
-                silver_log::debug!(p2p_peer, ?protocol, rpc_request, "outbound message dropped");
+                silver_log::debug!(?p2p_peer, ?protocol, rpc_request, "outbound message dropped");
                 self.disconnect_after_failed_goodbye(p2p_peer, protocol, emit);
             }
             PeerEvent::P2pStreamClosed { stream_id } => {
@@ -535,7 +535,7 @@ impl PeerManager {
                 let user_agent =
                     self.peers.get(&p2p_peer).map(|p| p.user_agent).unwrap_or_default();
                 silver_log::info!(
-                    p2p_peer,
+                    ?p2p_peer,
                     ?protocol,
                     units_total,
                     units_sent,
@@ -550,18 +550,18 @@ impl PeerManager {
                 self.on_rpc_misbehaviour(p2p_peer, severity, offence.as_str());
             }
             PeerEvent::P2pPeerStatus { p2p_peer, status_ssz } => {
-                silver_log::trace!(p2p_peer, "Got peer status");
+                silver_log::trace!(?p2p_peer, "Got peer status");
                 self.on_p2p_peer_status(p2p_peer, status_ssz);
             }
             PeerEvent::P2pPeerMetadata { p2p_peer, metadata_ssz } => {
-                silver_log::trace!(p2p_peer, "Got peer metadata");
+                silver_log::trace!(?p2p_peer, "Got peer metadata");
                 self.database.p2p_metadata(p2p_peer, metadata_ssz)
             }
             PeerEvent::P2pPeerGoodbye { p2p_peer, status } => {
                 self.on_p2p_peer_goodbye(p2p_peer, now, status, emit);
             }
             PeerEvent::P2pPeerIdentity { p2p_peer, identify } => {
-                silver_log::trace!(p2p_peer, ?identify, "Got peer identify");
+                silver_log::trace!(?p2p_peer, ?identify, "Got peer identify");
                 if let Some(peer) = self.peers.get_mut(&p2p_peer) {
                     peer.user_agent = AgentString::new(identify.user_agent());
                 }
@@ -695,10 +695,14 @@ pub(crate) mod fixture {
         Keypair::from_secret(&bytes).unwrap().peer_id()
     }
 
+    pub(crate) fn connection_id(index: usize) -> PeerConnectionId {
+        PeerConnectionId::new(index, 0)
+    }
+
     pub(crate) fn connect(
         mgr: &mut PeerManager,
         cap: &mut Captured,
-        conn: usize,
+        conn: PeerConnectionId,
         seed: u8,
         now: Instant,
     ) {
@@ -750,7 +754,7 @@ pub(crate) mod fixture {
     pub(crate) fn send_status(
         mgr: &mut PeerManager,
         cap: &mut Captured,
-        peer: usize,
+        peer: PeerConnectionId,
         status: PeerStatus,
     ) {
         let now = Instant::now();

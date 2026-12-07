@@ -1,10 +1,10 @@
 use fxhash::FxHashMap;
-use silver_common::GossipDomain;
+use silver_common::{GossipDomain, PeerConnectionId};
 use silver_gossip::ColumnGroupKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct HeaderKey {
-    peer: usize,
+    peer: PeerConnectionId,
     domain: GossipDomain,
     root: [u8; 32],
 }
@@ -32,40 +32,40 @@ impl HeaderTracker {
         self.capacity = capacity;
     }
 
-    fn key(peer: usize, group: ColumnGroupKey) -> HeaderKey {
+    fn key(peer: PeerConnectionId, group: ColumnGroupKey) -> HeaderKey {
         HeaderKey { peer, domain: group.domain, root: group.block_root }
     }
 
-    pub fn needed(&self, peer: usize, group: ColumnGroupKey) -> bool {
+    pub fn needed(&self, peer: PeerConnectionId, group: ColumnGroupKey) -> bool {
         !self.entries.contains_key(&Self::key(peer, group))
     }
 
-    pub fn sent(&mut self, peer: usize, group: ColumnGroupKey) {
+    pub fn sent(&mut self, peer: PeerConnectionId, group: ColumnGroupKey) {
         let key = Self::key(peer, group);
         if self.entries.len() < self.capacity || self.entries.contains_key(&key) {
             self.entries.entry(key).or_insert(HeaderState::Sent);
         }
     }
 
-    pub fn known(&mut self, peer: usize, group: ColumnGroupKey) {
+    pub fn known(&mut self, peer: PeerConnectionId, group: ColumnGroupKey) {
         let key = Self::key(peer, group);
         if self.entries.len() < self.capacity || self.entries.contains_key(&key) {
             self.entries.insert(key, HeaderState::Known);
         }
     }
 
-    pub fn forget_sent(&mut self, peer: usize, group: ColumnGroupKey) {
+    pub fn forget_sent(&mut self, peer: PeerConnectionId, group: ColumnGroupKey) {
         let key = Self::key(peer, group);
         if matches!(self.entries.get(&key), Some(HeaderState::Sent)) {
             self.entries.remove(&key);
         }
     }
 
-    pub fn retry_peer(&mut self, peer: usize) {
+    pub fn retry_peer(&mut self, peer: PeerConnectionId) {
         self.entries.retain(|key, state| key.peer != peer || matches!(state, HeaderState::Known));
     }
 
-    pub fn remove_peer(&mut self, peer: usize) {
+    pub fn remove_peer(&mut self, peer: PeerConnectionId) {
         self.entries.retain(|key, _| key.peer != peer);
     }
 

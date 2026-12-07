@@ -6,7 +6,7 @@ use std::{
 use fxhash::FxHashMap;
 use silver_beacon_state_data::{SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
-    MAX_BLOBS_PER_BLOCK, PREFILL_SLOTS, TRead,
+    MAX_BLOBS_PER_BLOCK, PREFILL_SLOTS, PeerConnectionId, TRead,
     column_util::{self, KzgBatchEntry, KzgScratch},
     merkle::B256,
     ssz_view::{
@@ -32,13 +32,13 @@ pub(in crate::store) struct VerifiedColumns {
 pub(in crate::store) struct ParkedSidecar {
     pub(in crate::store) column_index: u64,
     pub(in crate::store) ssz: TRead,
-    pub(in crate::store) peer: usize,
+    pub(in crate::store) peer: PeerConnectionId,
 }
 
 /// Failed the per-sidecar fallback: the peer that served it is culpable.
 pub(in crate::store) struct RejectedSidecar {
     pub(in crate::store) column_index: u64,
-    pub(in crate::store) peer: usize,
+    pub(in crate::store) peer: PeerConnectionId,
 }
 
 /// What a sidecar says about itself before any check against a block.
@@ -255,7 +255,7 @@ impl Pending {
         sidecar: TRead,
         head: SidecarHead,
         slot: u64,
-        peer: usize,
+        peer: PeerConnectionId,
         now: Instant,
         spec: &SpecConfig,
     ) -> (Option<VerifiedColumns>, Vec<RejectedSidecar>) {
@@ -279,7 +279,7 @@ impl Pending {
         buffer: &[u8],
         head: &SidecarHead,
         slot: u64,
-        peer: usize,
+        peer: PeerConnectionId,
         now: Instant,
         spec: &SpecConfig,
     ) -> bool {
@@ -292,7 +292,7 @@ impl Pending {
             silver_log::warn!(
                 slot,
                 column_index = head.index,
-                peer,
+                ?peer,
                 layout = ?head.layout,
                 "backfill sidecar does not verify against its block"
             );
@@ -338,7 +338,7 @@ impl Pending {
             silver_log::warn!(
                 slot,
                 column_index = bad.column_index,
-                peer = bad.peer,
+                peer = ?bad.peer,
                 "backfill sidecar kzg proof invalid"
             );
             rejected.push(RejectedSidecar { column_index: bad.column_index, peer: bad.peer });
@@ -445,7 +445,7 @@ mod tests {
         tc: &mut Tc,
         sidecar: &[u8],
         slot: u64,
-        peer: usize,
+        peer: PeerConnectionId,
         now: Instant,
     ) -> (Option<VerifiedColumns>, Vec<RejectedSidecar>) {
         let head = sidecar_head(sidecar).expect("well formed");
@@ -462,12 +462,14 @@ mod tests {
         pending.seed_block(20, &block, false, requested, false);
 
         for &col in &[0usize, 1] {
-            let (verified, rejected) = add(&mut pending, &mut tc, &sidecars[col], 20, 7, now);
+            let (verified, rejected) =
+                add(&mut pending, &mut tc, &sidecars[col], 20, PeerConnectionId::new(7, 0), now);
             assert!(verified.is_none() && rejected.is_empty(), "col {col} parked, not verified");
         }
         assert!(pending.blocks.contains_key(&20), "still held until the set completes");
 
-        let (verified, rejected) = add(&mut pending, &mut tc, &sidecars[3], 20, 7, now);
+        let (verified, rejected) =
+            add(&mut pending, &mut tc, &sidecars[3], 20, PeerConnectionId::new(7, 0), now);
         assert!(rejected.is_empty());
         let verified = verified.expect("last column completes the set");
         assert_eq!(verified.slot, 20);
@@ -491,18 +493,20 @@ mod tests {
         let proofs_off = column_util::data_column_sidecar_len(2) - 2 * 48;
         forged[proofs_off] ^= 0x01;
 
-        add(&mut pending, &mut tc, &sidecars[0], 20, 7, now);
-        let (verified, rejected) = add(&mut pending, &mut tc, &forged, 20, 9, now);
+        add(&mut pending, &mut tc, &sidecars[0], 20, PeerConnectionId::new(7, 0), now);
+        let (verified, rejected) =
+            add(&mut pending, &mut tc, &forged, 20, PeerConnectionId::new(9, 0), now);
         assert!(verified.is_none(), "a bad column holds the set back");
         assert_eq!(rejected.len(), 1);
-        assert_eq!((rejected[0].column_index, rejected[0].peer), (1, 9));
+        assert_eq!((rejected[0].column_index, rejected[0].peer), (1, PeerConnectionId::new(9, 0)));
 
         let held = &pending.blocks[&20];
         assert_eq!(held.received, 0b01, "only the forged column is missing again");
         assert_eq!(held.parked.len(), 1, "the honest column stays parked");
 
         // The re-ask lands a good copy: the set completes.
-        let (verified, rejected) = add(&mut pending, &mut tc, &sidecars[1], 20, 11, now);
+        let (verified, rejected) =
+            add(&mut pending, &mut tc, &sidecars[1], 20, PeerConnectionId::new(11, 0), now);
         assert!(rejected.is_empty());
         assert_eq!(verified.expect("completes").sidecars.len(), 2);
     }
@@ -516,7 +520,7 @@ mod tests {
         let mut tc = Tc::new("backfill_kzg_expire", 1 << 22);
         let mut pending = Pending::new();
         pending.seed_block(20, &block, false, 0b11, false);
-        add(&mut pending, &mut tc, &sidecars[0], 20, 7, now);
+        add(&mut pending, &mut tc, &sidecars[0], 20, PeerConnectionId::new(7, 0), now);
 
         pending.expire_incomplete(now + INCOMPLETE_BLOCK_TIMEOUT - Duration::from_millis(1));
         assert_eq!(pending.blocks[&20].parked.len(), 1, "inside the window it is kept");

@@ -2178,7 +2178,7 @@ impl BeaconStateTile {
             return Self::local_verdict(m, Feedback::reject(reason), producers);
         }
         silver_log::warn!(
-            p2p_peer = m.stream_id.peer(),
+            p2p_peer = ?m.stream_id.peer(),
             topic = ?m.topic,
             reason,
             message = %GossipFields { topic: m.topic, data },

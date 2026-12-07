@@ -6,7 +6,8 @@ use std::collections::VecDeque;
 
 use fxhash::FxHashSet;
 use silver_common::{
-    BlockSource, GossipTopic, PeerStatus, RpcSeverity, StreamProtocol, SyncUpdate,
+    BlockSource, GossipTopic, PeerConnectionId, PeerStatus, RpcSeverity, StreamProtocol,
+    SyncUpdate,
     ssz_view::{METADATA_SIZE, STATUS_V2_SIZE, StatusView},
 };
 
@@ -73,7 +74,9 @@ impl PeerManager {
         self.current_target
     }
 
-    pub fn drain_finished_requests(&mut self) -> std::vec::Drain<'_, (u64, usize, bool)> {
+    pub fn drain_finished_requests(
+        &mut self,
+    ) -> std::vec::Drain<'_, (u64, PeerConnectionId, bool)> {
         self.finished_requests.drain(..)
     }
 
@@ -114,8 +117,8 @@ impl PeerManager {
     pub fn best_peer_for(
         &self,
         protocol: StreamProtocol,
-        eligible: impl Fn(usize) -> bool,
-    ) -> Option<usize> {
+        eligible: impl Fn(PeerConnectionId) -> bool,
+    ) -> Option<PeerConnectionId> {
         self.database.live_peers_supporting(protocol).filter(|p| eligible(*p)).max_by(|a, b| {
             let sa = self.score(*a).unwrap_or(f64::NEG_INFINITY);
             let sb = self.score(*b).unwrap_or(f64::NEG_INFINITY);
@@ -131,7 +134,11 @@ impl PeerManager {
     ///    has finalized a competing branch.
     /// 3. `finalized_root` is in our session blacklist — peer is backing a
     ///    chain we already rejected.
-    pub(super) fn on_p2p_peer_status(&mut self, p2p_peer: usize, status_ssz: PeerStatus) {
+    pub(super) fn on_p2p_peer_status(
+        &mut self,
+        p2p_peer: PeerConnectionId,
+        status_ssz: PeerStatus,
+    ) {
         let buf: &[u8] = match &status_ssz {
             PeerStatus::V1(b) => b.as_slice(),
             PeerStatus::V2(b) => b.as_slice(),
@@ -188,7 +195,11 @@ impl PeerManager {
     /// (subscribed, advertised) overlap with our custody columns:
     /// `subscribed` counts our data-column topics in the peer's SUBSCRIBEs,
     /// `advertised` counts custody groups from its ENR/MetaData.
-    pub(super) fn data_column_overlap(&self, conn: usize, state: &PeerState) -> (u32, u32) {
+    pub(super) fn data_column_overlap(
+        &self,
+        conn: PeerConnectionId,
+        state: &PeerState,
+    ) -> (u32, u32) {
         let subscribed =
             state.subscriptions.keys().fold(0u128, |mask, (digest, topic)| match topic {
                 GossipTopic::DataColumnSidecar(id)
@@ -203,7 +214,7 @@ impl PeerManager {
         (subscribed.count_ones(), advertised.count_ones())
     }
 
-    pub(super) fn data_column_peer_count(&self, exclude: usize) -> usize {
+    pub(super) fn data_column_peer_count(&self, exclude: PeerConnectionId) -> usize {
         self.peers
             .iter()
             .filter(|&(conn, state)| {
@@ -275,11 +286,16 @@ mod tests {
     fn p2p_status_fork_digest_mismatch_evicts() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         mgr.set_fork_digest(fork_a());
         cap.0.clear();
 
-        send_status(&mut mgr, &mut cap, 1, make_status_v2(fork_b(), [0u8; 32], 0, [0u8; 32], 0));
+        send_status(
+            &mut mgr,
+            &mut cap,
+            connection_id(1),
+            make_status_v2(fork_b(), [0u8; 32], 0, [0u8; 32], 0),
+        );
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
 
         assert!(
@@ -287,21 +303,26 @@ mod tests {
             "fork_digest mismatch must trigger Fatal eviction, got {:?}",
             cap.0
         );
-        assert!(mgr.score(1).is_none());
+        assert!(mgr.score(connection_id(1)).is_none());
     }
 
     #[test]
     fn p2p_status_matching_fork_digest_keeps_peer_and_parses_db() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         mgr.set_fork_digest(fork_a());
 
-        send_status(&mut mgr, &mut cap, 1, make_status_v2(fork_a(), [0u8; 32], 10, [0u8; 32], 320));
+        send_status(
+            &mut mgr,
+            &mut cap,
+            connection_id(1),
+            make_status_v2(fork_a(), [0u8; 32], 10, [0u8; 32], 320),
+        );
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
 
-        assert!(mgr.score(1).is_some(), "valid Status must not evict");
-        let ssz = mgr.database.peer_status_bytes(1).expect("status present");
+        assert!(mgr.score(connection_id(1)).is_some(), "valid Status must not evict");
+        let ssz = mgr.database.peer_status_bytes(connection_id(1)).expect("status present");
         assert_eq!(StatusView::fork_digest(ssz), &fork_a());
         assert_eq!(StatusView::finalized_epoch(ssz), 10);
         assert_eq!(StatusView::head_slot(ssz), 320);
@@ -311,7 +332,7 @@ mod tests {
     fn p2p_status_divergent_finalized_root_evicts() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         set_local(&mut mgr, status_v2_ssz(fork_a(), [0xAA; 32], 42, [0xCC; 32], 42 * 32 + 5));
         cap.0.clear();
 
@@ -319,7 +340,7 @@ mod tests {
         send_status(
             &mut mgr,
             &mut cap,
-            1,
+            connection_id(1),
             make_status_v2(fork_a(), [0xBB; 32], 42, [0xDD; 32], 42 * 32 + 5),
         );
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
@@ -329,31 +350,31 @@ mod tests {
             "divergent finalized root must trigger Fatal eviction, got {:?}",
             cap.0
         );
-        assert!(mgr.score(1).is_none());
+        assert!(mgr.score(connection_id(1)).is_none());
     }
 
     #[test]
     fn p2p_status_same_finalized_root_accepted() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         set_local(&mut mgr, status_v2_ssz(fork_a(), [0xAA; 32], 42, [0xCC; 32], 42 * 32 + 5));
 
         send_status(
             &mut mgr,
             &mut cap,
-            1,
+            connection_id(1),
             make_status_v2(fork_a(), [0xAA; 32], 42, [0xEE; 32], 42 * 32 + 9),
         );
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
-        assert!(mgr.score(1).is_some());
+        assert!(mgr.score(connection_id(1)).is_some());
     }
 
     #[test]
     fn p2p_status_rejected_finalized_root_evicts() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         set_local(&mut mgr, status_v2_ssz(fork_a(), [0xAA; 32], 42, [0xCC; 32], 42 * 32 + 5));
         // Mark a competing finalized root as rejected. Any peer reporting
         // it must be evicted on next inbound Status.
@@ -365,7 +386,7 @@ mod tests {
         send_status(
             &mut mgr,
             &mut cap,
-            1,
+            connection_id(1),
             make_status_v2(fork_a(), [0xBB; 32], 50, [0xDD; 32], 50 * 32 + 1),
         );
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
@@ -375,7 +396,7 @@ mod tests {
             "blacklisted finalized_root must trigger Fatal eviction, got {:?}",
             cap.0
         );
-        assert!(mgr.score(1).is_none());
+        assert!(mgr.score(connection_id(1)).is_none());
     }
 
     #[test]
@@ -385,12 +406,17 @@ mod tests {
         // diverge.
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         set_local(&mut mgr, status_v2_ssz(fork_b(), [0; 32], 0, [0; 32], 0));
-        send_status(&mut mgr, &mut cap, 1, make_status_v2(fork_b(), [0u8; 32], 0, [0u8; 32], 0));
+        send_status(
+            &mut mgr,
+            &mut cap,
+            connection_id(1),
+            make_status_v2(fork_b(), [0u8; 32], 0, [0u8; 32], 0),
+        );
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
-        assert!(mgr.score(1).is_some());
+        assert!(mgr.score(connection_id(1)).is_some());
     }
 
     #[test]

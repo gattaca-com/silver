@@ -8,7 +8,7 @@ pub use p2p::{
     ClusterNodes, Context, InboundLimits, NetEvent, P2p, SendResult, create_endpoint,
     create_server_config,
 };
-use silver_common::PeerId;
+use silver_common::{PeerConnectionId, PeerId};
 pub use tile::{Event as NetworkTileEvent, NetworkTile, NetworkTileInner};
 
 silver_common::declare_counters! {
@@ -85,6 +85,6 @@ silver_common::declare_counters! {
 #[repr(C)]
 pub struct RemotePeer {
     pub peer_id: PeerId,
-    pub connection: usize,
+    pub connection: PeerConnectionId,
     pub addr: SocketAddr,
 }

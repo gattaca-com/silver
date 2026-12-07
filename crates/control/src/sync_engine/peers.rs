@@ -1,7 +1,7 @@
 use std::ops::RangeInclusive;
 
 use fxhash::FxHashMap;
-use silver_common::ssz_view::StatusView;
+use silver_common::{PeerConnectionId, ssz_view::StatusView};
 use silver_peer::{RejectedRoots, SyncingConfig};
 
 use super::{SLOTS_PER_EPOCH, sync_window::Slot};
@@ -46,7 +46,7 @@ impl PeerClaim {
 }
 
 pub(super) struct PeerView {
-    claims: FxHashMap<usize, PeerClaim>,
+    claims: FxHashMap<PeerConnectionId, PeerClaim>,
     finalized_counts: FxHashMap<(u64, [u8; 32]), u16>,
     head_counts: FxHashMap<[u8; 32], HeadAgg>,
     rejected: RejectedRoots,
@@ -83,7 +83,7 @@ impl PeerView {
             .any(|c| c.head_slot.saturating_add(cfg.head_lag_threshold_slots) >= our_head_slot)
     }
 
-    pub(super) fn claims_span(&self, peer: usize, span: RangeInclusive<Slot>) -> bool {
+    pub(super) fn claims_span(&self, peer: PeerConnectionId, span: RangeInclusive<Slot>) -> bool {
         self.claims.get(&peer).is_some_and(|c| {
             c.head_slot >= *span.end() && c.earliest_available_slot <= *span.start()
         })
@@ -110,7 +110,7 @@ impl PeerView {
     /// `wall_slot` is `None` until a clock or a local Status gives one.
     pub(super) fn upsert(
         &mut self,
-        peer: usize,
+        peer: PeerConnectionId,
         status: &[u8],
         wall_slot: Option<u64>,
         cfg: &SyncingConfig,
@@ -118,7 +118,7 @@ impl PeerView {
         let claim = PeerClaim::new(status);
         if wall_slot.is_some_and(|wall_slot| !claim.is_plausible(wall_slot, cfg)) {
             silver_log::debug!(
-                peer,
+                ?peer,
                 head_slot = claim.head_slot,
                 finalized_epoch = claim.finalized_epoch,
                 ?wall_slot,
@@ -132,7 +132,7 @@ impl PeerView {
         first_time
     }
 
-    pub(super) fn remove(&mut self, peer: usize) -> bool {
+    pub(super) fn remove(&mut self, peer: PeerConnectionId) -> bool {
         let removed = self.claims.remove(&peer).is_some();
         if removed {
             self.rebuild_counts();
@@ -140,7 +140,7 @@ impl PeerView {
         removed
     }
 
-    pub(super) fn retry_chains_backed_by(&mut self, peer: usize) {
+    pub(super) fn retry_chains_backed_by(&mut self, peer: PeerConnectionId) {
         let Some(claim) = self.claims.get(&peer).copied() else { return };
         self.unavailable.unmark(&claim.head_root);
         self.unavailable.unmark(&claim.finalized_root);

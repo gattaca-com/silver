@@ -15,8 +15,9 @@ use reservation::{Rpc, RpcReservation, alloc_incoming_rpc};
 pub use response_in::RpcReadResponse;
 pub use response_out::RpcWriteResponse;
 use silver_common::{
-    P2pStreamId, RpcOutbound, RpcRequest, RpcRequestOutbound, RpcResponse, RpcResponseOutbound,
-    StreamProtocol, TCacheReader, TRead, data_columns_by_range_tokens, data_columns_by_root_tokens,
+    P2pStreamId, PeerConnectionId, RpcOutbound, RpcRequest, RpcRequestOutbound, RpcResponse,
+    RpcResponseOutbound, StreamProtocol, TCacheReader, TRead, data_columns_by_range_tokens,
+    data_columns_by_root_tokens,
     rpc_rate_limit::{RPC_ERR_RATE_LIMITED, RPC_RATE_LIMITED_MSG},
     ssz_view::{
         BLOCKS_BY_RANGE_REQ_SIZE, BeaconBlocksByRangeRequestView, DC_BY_RANGE_REQ_MAX,
@@ -65,7 +66,7 @@ pub(crate) enum AcquiredRpcOutbound {
 }
 
 impl AcquiredRpcOutbound {
-    pub(crate) fn into_message(self, peer: usize) -> RpcOutbound {
+    pub(crate) fn into_message(self, peer: PeerConnectionId) -> RpcOutbound {
         match self {
             Self::Request(req) => RpcOutbound::Request(RpcRequestOutbound {
                 application_id: req.application_id,

@@ -4,9 +4,9 @@ use silver_chain_spec::SpecConfig;
 use silver_common::{
     BeaconApiResponse, BroadcastValidation, ColumnOrigin, ForkName, GossipMsgIn, GossipMsgOut,
     GossipTraffic, GossipTrafficBytes, HeadChange, IpBytes, Keypair, LOCAL_GOSSIP_STREAM_ID,
-    MessageId, Nanos, NewGossipMsg, P2pStreamId, PayloadResolution, PeerId, RpcOffence,
-    RpcSeverity, SlashingKind, SszCache, StreamProtocol, TCache, TCacheId, TCacheProducer,
-    TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode,
+    MessageId, Nanos, NewGossipMsg, P2pStreamId, PayloadResolution, PeerConnectionId, PeerId,
+    RpcOffence, RpcSeverity, SlashingKind, SszCache, StreamProtocol, TCache, TCacheId,
+    TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode,
     ssz_view::{
         PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_SLASHING_SIZE, SIGNED_PROPOSER_PREFERENCES_SIZE,
     },
@@ -35,6 +35,9 @@ struct GossipPublications {
     _dir: ShmemDir,
 }
 
+const PEER_1: PeerConnectionId = PeerConnectionId::new(1, 1);
+const PEER_2: PeerConnectionId = PeerConnectionId::new(2, 1);
+
 struct Observer;
 impl Tile<SilverSpine> for Observer {
     fn loop_body(&mut self, _: &mut SpineAdapter<SilverSpine>) {}
@@ -46,14 +49,14 @@ impl GossipPublications {
         capture.crank();
         for peer in 1..=2u8 {
             capture.observer.produce(PeerEvent::P2pNewConnection {
-                p2p_peer_id: peer as usize,
+                p2p_peer_id: PeerConnectionId::new(peer as usize, 1),
                 peer_id_full: Keypair::from_secret(&[peer; 32]).unwrap().peer_id(),
                 ip: IpBytes::V4([10, 0, 0, peer]),
                 port: 4000 + peer as u16,
                 local_dial: false,
             });
             capture.observer.produce(PeerEvent::P2pGossipTopicSubscribe {
-                p2p_peer: peer as usize,
+                p2p_peer: PeerConnectionId::new(peer as usize, 1),
                 topic,
                 digest: [0; 4],
             });
@@ -172,7 +175,7 @@ impl GossipPublications {
         });
     }
 
-    fn sent(&mut self) -> Vec<(usize, Vec<u8>)> {
+    fn sent(&mut self) -> Vec<(PeerConnectionId, Vec<u8>)> {
         let mut frames = Vec::new();
         self.observer.consume(|event: P2pSend, _| {
             if let P2pSend::Gossip(GossipMsgOut { peer_id, tcache, .. }) = event {
@@ -183,7 +186,7 @@ impl GossipPublications {
         frames
     }
 
-    fn iwant(&mut self, peer: usize, hash: MessageId) {
+    fn iwant(&mut self, peer: PeerConnectionId, hash: MessageId) {
         let stream = P2pStreamId::new(peer, 0, StreamProtocol::GossipSub, true);
         let mut bytes = stream.as_ref().to_vec();
         // RPC.control → ControlMessage.iwant → ControlIWant.message_ids, each
@@ -292,7 +295,7 @@ fn received_gossip_bytes_split_by_topic_control_kinds_and_control() {
         GossipTraffic::CONTROL,
     ];
     let before = slots.map(read);
-    let stream = P2pStreamId::new(1, 0, StreamProtocol::GossipSub, true);
+    let stream = P2pStreamId::new(PEER_1, 0, StreamProtocol::GossipSub, true);
     let mut frame = stream.as_ref().to_vec();
     frame.extend_from_slice(&rpc);
     let tcache = write_bytes(&mut capture.incoming, &frame);
@@ -394,7 +397,7 @@ fn gossip_cutover_uses_clock_despite_delayed_status_and_keeps_old_routing_until_
             2
         );
     }
-    for peer in [1, 2] {
+    for peer in [PEER_1, PEER_2] {
         for domain in [old, new] {
             capture.observer.produce(PeerEvent::P2pGossipTopicSubscribe {
                 p2p_peer: peer,
@@ -448,7 +451,7 @@ fn gossip_cutover_uses_clock_despite_delayed_status_and_keeps_old_routing_until_
     let ssz = write_bytes(&mut capture.rpc, b"validated sidecar");
     for (index, domain) in [old, new].into_iter().enumerate() {
         capture.observer.produce(PeerEvent::SendGossip {
-            originator_stream_id: P2pStreamId::new(1, 0, StreamProtocol::GossipSub, true),
+            originator_stream_id: P2pStreamId::new(PEER_1, 0, StreamProtocol::GossipSub, true),
             topic,
             domain,
             ssz_cache: SszCache::Gossip,
@@ -458,7 +461,7 @@ fn gossip_cutover_uses_clock_despite_delayed_status_and_keeps_old_routing_until_
             ssz,
         });
         capture.crank();
-        assert_eq!(capture.sent(), [(2, bytes.to_vec())]);
+        assert_eq!(capture.sent(), [(PEER_2, bytes.to_vec())]);
     }
 
     capture
@@ -489,7 +492,7 @@ fn relay_requests_preserve_routing_and_iwant_service() {
         let mut capture = GossipPublications::new(topic, bytes);
         let ssz = write_bytes(&mut capture.rpc, b"decompressed object");
         capture.observer.produce(PeerEvent::SendGossip {
-            originator_stream_id: P2pStreamId::new(1, 0, StreamProtocol::GossipSub, true),
+            originator_stream_id: P2pStreamId::new(PEER_1, 0, StreamProtocol::GossipSub, true),
             topic,
             domain: test_domain(),
             ssz_cache: silver_common::SszCache::Gossip,
@@ -499,12 +502,12 @@ fn relay_requests_preserve_routing_and_iwant_service() {
             ssz,
         });
         capture.crank();
-        assert_eq!(capture.sent(), [(2, bytes.to_vec())], "the sender is excluded");
+        assert_eq!(capture.sent(), [(PEER_2, bytes.to_vec())], "the sender is excluded");
 
-        capture.iwant(1, hash);
+        capture.iwant(PEER_1, hash);
         assert_eq!(
             capture.sent(),
-            [(1, bytes.to_vec())],
+            [(PEER_1, bytes.to_vec())],
             "the relay request populated the message cache"
         );
     }
@@ -535,14 +538,14 @@ fn assert_column_publication(origin: ColumnOrigin) {
     capture.persist_column(origin, &bytes);
     capture.crank();
     let sent = capture.sent();
-    let frames_to = |peer: usize| {
+    let frames_to = |peer: PeerConnectionId| {
         let mut frames: Vec<_> =
             sent.iter().filter(|(to, _)| *to == peer).map(|(_, frame)| frame.clone()).collect();
         frames.sort();
         frames
     };
-    assert_eq!(frames_to(1), frames_to(2), "a local origin excludes no mesh peer");
-    assert_eq!(frames_to(2).len(), 1, "the message alone: {sent:?}");
+    assert_eq!(frames_to(PEER_1), frames_to(PEER_2), "a local origin excludes no mesh peer");
+    assert_eq!(frames_to(PEER_2).len(), 1, "the message alone: {sent:?}");
 
     // Decode what peer 2 received as peer 2 would.
     let decoded = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
@@ -561,10 +564,10 @@ fn assert_column_publication(origin: ColumnOrigin) {
     receiver.open_tcaches().unwrap();
     let mut receiver_adapter = SpineAdapter::connect_tile(&Observer, &mut capture._spine);
     receiver.spin(&mut receiver_adapter, None, &mut |_, _, _| {});
-    let stream = P2pStreamId::new(2, 0, StreamProtocol::GossipSub, true);
+    let stream = P2pStreamId::new(PEER_2, 0, StreamProtocol::GossipSub, true);
     let mut message = None;
     let mut encoded = Vec::new();
-    for frame in frames_to(2) {
+    for frame in frames_to(PEER_2) {
         let (len, offset) = silver_common::decode_varint(&frame, 0).unwrap();
         assert_eq!(frame[offset..].len(), len as usize);
         let mut packet = stream.as_ref().to_vec();
@@ -591,8 +594,8 @@ fn assert_column_publication(origin: ColumnOrigin) {
     assert_eq!(message.topic, topic);
     assert_eq!(decoded_reader.acquire(message.ssz).buffer().unwrap().0, bytes);
 
-    capture.iwant(1, message.msg_hash);
-    assert_eq!(capture.sent(), [(1, encoded)], "the publication populated the message cache");
+    capture.iwant(PEER_1, message.msg_hash);
+    assert_eq!(capture.sent(), [(PEER_1, encoded)], "the publication populated the message cache");
     capture.observer.consume(|event: PeerEvent, _| {
         if let PeerEvent::SendGossip { .. } = event {
             panic!("column conversion must stay local");
@@ -722,7 +725,7 @@ fn publish_spam_is_dropped_and_reported_once() {
 
     // Empty publish entries: one field each, so a frame stays in the field
     // budget. Four frames fit a slot's 64 Ki entries; the fifth does not.
-    let stream = P2pStreamId::new(2, 0, StreamProtocol::GossipSub, true);
+    let stream = P2pStreamId::new(PEER_2, 0, StreamProtocol::GossipSub, true);
     let mut packet = stream.as_ref().to_vec();
     packet.extend_from_slice(&[0x12, 0x00].repeat(16_000));
     let mut spam = Vec::new();
@@ -738,7 +741,7 @@ fn publish_spam_is_dropped_and_reported_once() {
                 offence: RpcOffence::GossipPublishSpam,
             }) = event
             {
-                assert_eq!(p2p_peer, 2);
+                assert_eq!(p2p_peer, PEER_2);
                 reported += 1;
             }
         }

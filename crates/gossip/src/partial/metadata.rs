@@ -103,7 +103,12 @@ mod tests {
                 parts_metadata: Some(&metadata),
                 ..Default::default()
             };
-            let stream = P2pStreamId::new(1, 3, StreamProtocol::GossipSubV13, true);
+            let stream = P2pStreamId::new(
+                silver_common::PeerConnectionId::new(1, 1),
+                3,
+                StreamProtocol::GossipSubV13,
+                true,
+            );
             let decoded = PartialMetadataReceived::decode(&partial, stream, &domains).unwrap();
             assert_eq!(decoded.group.domain, domain);
             assert_eq!(decoded.group.column, 7);

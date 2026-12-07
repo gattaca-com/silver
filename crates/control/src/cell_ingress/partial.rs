@@ -3,8 +3,8 @@ use std::{io::Write, time::Instant};
 use flux::spine::SpineProducers;
 use fxhash::FxHashMap;
 use silver_common::{
-    ForkName, GossipTopic, Nanos, PeerEvent, SilverSpineProducers, TCacheProducer, TCacheRead,
-    TProducer,
+    ForkName, GossipTopic, Nanos, PeerConnectionId, PeerEvent, SilverSpineProducers,
+    TCacheProducer, TCacheRead, TProducer,
     cell_store::{
         CellKey, CellOrigin, CellStoreConfig, CellStoreEvent, CellValidationRequest,
         CommitmentContext, DataColumnCounters, HeaderValidationRequest, MAX_CONTEXT_BYTES,
@@ -28,7 +28,7 @@ struct PeerBudget {
 }
 
 pub(super) struct PartialBudget {
-    peers: FxHashMap<usize, PeerBudget>,
+    peers: FxHashMap<PeerConnectionId, PeerBudget>,
     cells: usize,
     headers: usize,
     max_cells: usize,
@@ -59,7 +59,7 @@ impl PartialBudget {
         self.headers = 0;
     }
 
-    fn admit_peer(&mut self, peer: usize) -> bool {
+    fn admit_peer(&mut self, peer: PeerConnectionId) -> bool {
         if self.peers.len() >= 256 && !self.peers.contains_key(&peer) {
             return false;
         }
@@ -67,7 +67,7 @@ impl PartialBudget {
         true
     }
 
-    fn header(&mut self, peer: usize) -> bool {
+    fn header(&mut self, peer: PeerConnectionId) -> bool {
         let Some(budget) = self.peers.get_mut(&peer) else { return false };
         if self.headers >= 128 || budget.headers >= 8 {
             return false;
@@ -77,7 +77,7 @@ impl PartialBudget {
         true
     }
 
-    fn cell(&mut self, peer: usize) -> bool {
+    fn cell(&mut self, peer: PeerConnectionId) -> bool {
         let Some(budget) = self.peers.get_mut(&peer) else { return false };
         if self.cells >= self.max_cells || budget.cells >= self.per_peer {
             return false;
@@ -91,7 +91,7 @@ impl PartialBudget {
 #[derive(Clone, Copy)]
 struct Claim {
     context: CommitmentContext,
-    peer: usize,
+    peer: PeerConnectionId,
     column: u64,
     received: Nanos,
 }
@@ -203,7 +203,7 @@ impl ColumnIngress for CellIngress {
 }
 
 impl CellIngress {
-    fn admits(&mut self, peer: usize, group: ColumnGroupKey) -> bool {
+    fn admits(&mut self, peer: PeerConnectionId, group: ColumnGroupKey) -> bool {
         matches!(group.domain.format(), ForkName::Fulu | ForkName::Gloas) &&
             group.column < 128 &&
             self.allocator.handles_column(group.column as usize) &&
@@ -220,7 +220,7 @@ impl CellIngress {
 
     fn queue_header(
         &mut self,
-        peer: usize,
+        peer: PeerConnectionId,
         bytes: &[u8],
         group: ColumnGroupKey,
         origin: CellOrigin,
@@ -250,7 +250,7 @@ impl CellIngress {
         parsed: &PartialColumnView<'_>,
         group: ColumnGroupKey,
         slot: u64,
-        peer: usize,
+        peer: PeerConnectionId,
         origin: CellOrigin,
         deadline: Instant,
         now: Instant,

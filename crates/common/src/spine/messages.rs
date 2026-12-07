@@ -12,8 +12,8 @@ use silver_beacon_state_data::{
 
 use crate::{
     CacheFrameRef, DataKind, Enr, GossipDomain, GossipTopic, GossipTraffic, Identify,
-    LOCAL_GOSSIP_STREAM_ID, MessageId, Origin, P2pStreamId, PayloadFrame, PeerId, StreamProtocol,
-    TCacheProducer, TCacheRead, TProducer,
+    LOCAL_GOSSIP_STREAM_ID, MessageId, Origin, P2pStreamId, PayloadFrame, PeerConnectionId, PeerId,
+    StreamProtocol, TCacheProducer, TCacheRead, TProducer,
     block_contents::BLOCK_CONTENTS_FIXED,
     column_util::columns_of,
     ssz_hash::HashedBody,
@@ -31,7 +31,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub struct GossipMsgOut {
-    pub peer_id: usize,
+    pub peer_id: PeerConnectionId,
     pub tcache: TCacheRead,
     pub traffic: GossipTraffic,
 }
@@ -562,7 +562,7 @@ pub struct RpcRequestInbound {
 #[repr(C)]
 pub struct RpcRequestOutbound {
     pub application_id: u64,
-    pub peer: usize,
+    pub peer: PeerConnectionId,
     pub request: RpcRequest,
 }
 
@@ -628,7 +628,7 @@ pub enum RpcOutbound {
 }
 
 impl RpcOutbound {
-    pub fn peer_id(&self) -> usize {
+    pub fn peer_id(&self) -> PeerConnectionId {
         match self {
             RpcOutbound::Request(req) => req.peer,
             RpcOutbound::Response(rsp) => rsp.stream_id.peer(),
@@ -667,33 +667,33 @@ pub enum PeerEvent {
     /// Peer_id_full contains the secp256k1 pubkey and can be used to derive
     /// discovery id
     P2pNewConnection {
-        p2p_peer_id: usize,
+        p2p_peer_id: PeerConnectionId,
         peer_id_full: PeerId,
         ip: IpBytes,
         port: u16,
         local_dial: bool,
     },
     P2pDisconnect {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         peer_id: PeerId,
     },
     /// Gossipsub 1.3 extensions announcement received from the peer.
     P2pGossipExtensions {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         partial_messages: bool,
     },
     /// Partial-column capability flags from a data-column subscription.
     /// `supports_sending` already applies the registry implication
     /// (requestsPartial implies sending support).
     P2pGossipPartialCaps {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         digest: [u8; 4],
         subnet: u64,
         requests: bool,
         supports_sending: bool,
     },
     P2pCannotCreateStream {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         protocol: StreamProtocol,
         /// Response targeted a stream already closed/reset, as opposed to
         /// stream-credit exhaustion opening a new request stream.
@@ -705,7 +705,7 @@ pub enum PeerEvent {
     /// Storage tile finished (or aborted) serving an inbound RPC request;
     /// the PM logs it with peer identity.
     RpcServeOutcome {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         protocol: StreamProtocol,
         units_total: u32,
         units_sent: u32,
@@ -718,69 +718,69 @@ pub enum PeerEvent {
     /// A send was rejected or an older queued message was evicted.
     /// This event owns send-failure accounting; stream errors are diagnostics.
     P2pOutboundMessageDropped {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         protocol: StreamProtocol,
         msg: P2pSend,
     },
     P2pGossipTopicSubscribe {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         topic: GossipTopic,
         digest: [u8; 4],
     },
     P2pGossipTopicUnsubscribe {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         topic: GossipTopic,
         digest: [u8; 4],
     },
     P2pGossipTopicGraft {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         topic: GossipTopic,
         digest: [u8; 4],
     },
     P2pGossipTopicPrune {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         topic: GossipTopic,
         digest: [u8; 4],
         backoff_seconds: Option<u64>,
     },
     P2pGossipWant {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         hash: MessageId,
         tcache: TCacheRead,
         traffic: GossipTraffic,
     },
     P2pGossipDontWant {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         hash: MessageId,
     },
     GossipDuplicate {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         topic: GossipTopic,
         hash: MessageId,
         recv_ts: Nanos,
     },
     P2pGossipInvalidMsg {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         topic: GossipTopic,
         hash: MessageId,
     },
     /// Ignored for a slot outside the topic's propagation window.
     P2pGossipOutOfRange {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         topic: GossipTopic,
     },
     ColumnVerdict {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         block_root: [u8; 32],
         column: u64,
         recv_ts: Nanos,
         accepted: bool,
     },
     P2pGossipInvalidControl {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
     },
     P2pGossipInvalidFrame {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
     },
     DiscNodeFound {
         enr: Enr,
@@ -800,7 +800,7 @@ pub enum PeerEvent {
     /// frame the peer manager can fan out to mesh peers without re-encoding
     /// per target.
     NewGossip {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         topic: GossipTopic,
         msg_hash: MessageId,
         recv_ts: Nanos,
@@ -815,7 +815,7 @@ pub enum PeerEvent {
         protobuf: TCacheRead,
     },
     OutboundIWant {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         iwant: TCacheRead,
     },
     /// Emitted in order to trigger sending of a gossip message.
@@ -837,28 +837,28 @@ pub enum PeerEvent {
     /// `Fatal` is calibrated to push the peer below `graylist_threshold`
     /// outright so the next `tick` evicts them.
     RpcMisbehaviour {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         severity: RpcSeverity,
         offence: RpcOffence,
     },
     /// Peer status received over RPC
     P2pPeerStatus {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         status_ssz: PeerStatus,
     },
     /// Peer metadata recevied over RPC
     P2pPeerMetadata {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         metadata_ssz: [u8; METADATA_SIZE],
     },
     /// Goodbye received from peer
     P2pPeerGoodbye {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         status: u64,
     },
     /// Peer identity information.
     P2pPeerIdentity {
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         /// Identify information.
         identify: Identify,
     },
@@ -1120,19 +1120,19 @@ pub enum RpcSeverity {
 pub enum P2pSend {
     Gossip(GossipMsgOut),
     SegmentedGossip {
-        peer_id: usize,
+        peer_id: PeerConnectionId,
         frame: CacheFrameRef,
         traffic: GossipTraffic,
         /// Count cells when Network finishes writing a partial response.
         /// None for generic frames and best-effort availability withdrawals.
         partial_cells: Option<u8>,
     },
-    Identify(usize),
+    Identify(PeerConnectionId),
     Rpc(RpcOutbound),
 }
 
 impl P2pSend {
-    pub fn peer_id(&self) -> usize {
+    pub fn peer_id(&self) -> PeerConnectionId {
         match self {
             P2pSend::Gossip(gossip_msg_out) => gossip_msg_out.peer_id,
             P2pSend::SegmentedGossip { peer_id, .. } => *peer_id,
@@ -1178,30 +1178,30 @@ pub enum PeerControl {
     },
     P2pGossipSubscribe {
         p2p: PeerId,
-        p2p_connection: usize,
+        p2p_connection: PeerConnectionId,
         topic: GossipTopic,
         /// Fork domain digest this subscription targets.
         digest: [u8; 4],
     },
     /// Every subscription of ours, in one frame, to a new connection.
     P2pGossipAnnounceSubscriptions {
-        p2p_connection: usize,
+        p2p_connection: PeerConnectionId,
     },
     P2pGossipUnsubscribe {
         p2p: PeerId,
-        p2p_connection: usize,
+        p2p_connection: PeerConnectionId,
         topic: GossipTopic,
         digest: [u8; 4],
     },
     P2pGossipGraft {
         p2p: PeerId,
-        p2p_connection: usize,
+        p2p_connection: PeerConnectionId,
         topic: GossipTopic,
         digest: [u8; 4],
     },
     P2pGossipPrune {
         p2p: PeerId,
-        p2p_connection: usize,
+        p2p_connection: PeerConnectionId,
         topic: GossipTopic,
         digest: [u8; 4],
         /// How long we will refuse a re-GRAFT on this topic, advertised so
@@ -1236,23 +1236,23 @@ pub enum PeerControl {
     P2pSend(P2pSend),
     P2pDataColumnsRequest {
         app_id: u64,
-        peer: usize,
+        peer: PeerConnectionId,
         block_root: [u8; 32],
         columns: u128,
     },
     P2pBlockByRootRequest {
         app_id: u64,
-        peer: usize,
+        peer: PeerConnectionId,
         block_root: [u8; 32],
     },
     P2pEnvelopeByRootRequest {
         app_id: u64,
-        peer: usize,
+        peer: PeerConnectionId,
         block_root: [u8; 32],
     },
     P2pDisconnect {
         p2p: PeerId,
-        p2p_connection: usize,
+        p2p_connection: PeerConnectionId,
     },
     /// Peer-level ban has timed out — counterpart to `Ban`. Network tile
     /// removes the peer from any deny-list / discv5 routing-table eviction

@@ -4,7 +4,7 @@ use bytes::Bytes;
 use fxhash::FxHashMap;
 use silver_common::{
     AcquiredCacheFrame, AcquiredCacheSegment, AcquiredRange, CacheFrameView, GossipMsgOut,
-    GossipTraffic, P2pSend, TRead,
+    GossipTraffic, P2pSend, PeerConnectionId, TRead,
 };
 
 use super::{Leased, leased::OutboundLeaseWheel};
@@ -23,7 +23,7 @@ pub(crate) enum OutboundGossip {
 }
 
 impl OutboundGossip {
-    pub(crate) fn into_message(self, peer_id: usize) -> P2pSend {
+    pub(crate) fn into_message(self, peer_id: PeerConnectionId) -> P2pSend {
         match self {
             Self::Contiguous(read, traffic) => {
                 P2pSend::Gossip(GossipMsgOut { peer_id, tcache: read.to_read(), traffic })
@@ -42,7 +42,7 @@ pub(crate) struct SegmentedGossipLimits {
     frames: Cell<usize>,
     owners: Cell<usize>,
     retained_bytes: Cell<usize>,
-    frames_by_peer: FxHashMap<usize, usize>,
+    frames_by_peer: FxHashMap<PeerConnectionId, usize>,
     max_frames: usize,
     max_frames_per_peer: usize,
     max_bytes: usize,
@@ -76,7 +76,7 @@ impl SegmentedGossipLimits {
         view: CacheFrameView,
         context: &mut Context,
         wheel: &OutboundLeaseWheel,
-        peer: usize,
+        peer: PeerConnectionId,
         now: Instant,
     ) -> Option<SegmentedFrame> {
         let bytes = view.descriptor_len().checked_add(view.wire_len())?;
@@ -184,7 +184,7 @@ impl SegmentedWriter {
 #[derive(Debug)]
 struct FrameBudget {
     limits: NonNull<SegmentedGossipLimits>,
-    peer: usize,
+    peer: PeerConnectionId,
     owners: usize,
     bytes: usize,
 }

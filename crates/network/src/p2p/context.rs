@@ -1,7 +1,7 @@
 use fxhash::FxHashMap;
 use silver_common::{
-    PeerId, ProtoIdentify, TCacheError, TCacheId, TCacheProducer, TCacheReader, TProducer,
-    TReadMode, TileId, ssz_view::MAX_PAYLOAD_SIZE,
+    PeerConnectionId, PeerId, ProtoIdentify, TCacheError, TCacheId, TCacheProducer, TCacheReader,
+    TProducer, TReadMode, TileId, ssz_view::MAX_PAYLOAD_SIZE,
 };
 
 use crate::{RemotePeer, p2p::streams::gossip_in::MAX_GOSSIP_RESERVATION_LEN};
@@ -57,11 +57,11 @@ impl Context {
         self.cluster_inbound_producer.loop_start();
     }
 
-    pub fn cluster_peer(&self, raft_id: u64) -> Option<usize> {
+    pub fn cluster_peer(&self, raft_id: u64) -> Option<PeerConnectionId> {
         self.cluster_nodes.as_ref().and_then(|n| n.connection_id(raft_id))
     }
 
-    pub fn raft_id(&self, conn: usize) -> Option<u64> {
+    pub fn raft_id(&self, conn: PeerConnectionId) -> Option<u64> {
         self.cluster_nodes.as_ref().and_then(|n| n.raft_id(&conn))
     }
 }
@@ -70,16 +70,16 @@ impl Context {
 pub struct ClusterNodes {
     /// Membership keyed by authenticated peer identity.
     by_peer_id: FxHashMap<PeerId, u64>,
-    /// Mapping of raft id to conneciton id, used in the dispatch
+    /// Mapping of raft id to connection id, used in the dispatch
     /// of outbound cluster messages.
-    by_raft_id: FxHashMap<u64, usize>,
+    by_raft_id: FxHashMap<u64, PeerConnectionId>,
     /// Mapping of connection id to raft id, used in the dispatch of incoming
     /// cluster messages.
-    by_conn_id: FxHashMap<usize, u64>,
+    by_conn_id: FxHashMap<PeerConnectionId, u64>,
 }
 
 impl ClusterNodes {
-    pub fn raft_id(&self, conn_id: &usize) -> Option<u64> {
+    pub fn raft_id(&self, conn_id: &PeerConnectionId) -> Option<u64> {
         self.by_conn_id.get(conn_id).copied()
     }
 
@@ -87,7 +87,7 @@ impl ClusterNodes {
         self.by_peer_id.values().copied()
     }
 
-    pub fn connection_id(&self, raft_id: u64) -> Option<usize> {
+    pub fn connection_id(&self, raft_id: u64) -> Option<PeerConnectionId> {
         self.by_raft_id.get(&raft_id).copied()
     }
 
@@ -112,7 +112,7 @@ impl ClusterNodes {
         }
     }
 
-    pub fn disconnected(&mut self, connection: usize) {
+    pub fn disconnected(&mut self, connection: PeerConnectionId) {
         let Some(raft_id) = self.by_conn_id.remove(&connection) else {
             return;
         };
@@ -143,7 +143,7 @@ mod tests {
         nodes.set_member(7, keypair.peer_id());
         let peer = RemotePeer {
             peer_id: keypair.peer_id(),
-            connection: 10,
+            connection: PeerConnectionId::new(10, 0),
             addr: "127.0.0.1:9000".parse().unwrap(),
         };
         (nodes, peer)
@@ -154,14 +154,25 @@ mod tests {
         let (mut nodes, peer) = cluster();
         let joiner = Keypair::from_secret(&[2; 32]).unwrap().peer_id();
         nodes.set_member(8, joiner);
-        let joined = RemotePeer { peer_id: joiner, connection: 20, addr: peer.addr };
+        let joined = RemotePeer {
+            peer_id: joiner,
+            connection: PeerConnectionId::new(20, 0),
+            addr: peer.addr,
+        };
         nodes.connected(&joined);
-        assert_eq!(nodes.connection_id(8), Some(20));
+        assert_eq!(nodes.connection_id(8), Some(PeerConnectionId::new(20, 0)));
 
         nodes.remove(8);
-        assert_eq!((nodes.connection_id(8), nodes.raft_id(&20)), (None, None));
+        assert_eq!(
+            (nodes.connection_id(8), nodes.raft_id(&PeerConnectionId::new(20, 0))),
+            (None, None)
+        );
         nodes.connected(&joined);
-        assert_eq!(nodes.raft_id(&20), None, "a removed member is an ordinary peer");
+        assert_eq!(
+            nodes.raft_id(&PeerConnectionId::new(20, 0)),
+            None,
+            "a removed member is an ordinary peer"
+        );
 
         nodes.set_member(7, joiner);
         nodes.connected(&peer);
@@ -172,40 +183,40 @@ mod tests {
     fn closing_duplicate_or_unregistered_connection_preserves_selected_route() {
         let (mut nodes, mut peer) = cluster();
         nodes.connected(&peer);
-        nodes.disconnected(11);
-        assert_eq!(nodes.connection_id(7), Some(10));
+        nodes.disconnected(PeerConnectionId::new(11, 0));
+        assert_eq!(nodes.connection_id(7), Some(PeerConnectionId::new(10, 0)));
 
-        peer.connection = 11;
+        peer.connection = PeerConnectionId::new(11, 0);
         nodes.connected(&peer);
-        assert_eq!(nodes.connection_id(7), Some(10));
-        assert_eq!(nodes.raft_id(&10), Some(7));
-        assert_eq!(nodes.raft_id(&11), Some(7));
+        assert_eq!(nodes.connection_id(7), Some(PeerConnectionId::new(10, 0)));
+        assert_eq!(nodes.raft_id(&PeerConnectionId::new(10, 0)), Some(7));
+        assert_eq!(nodes.raft_id(&PeerConnectionId::new(11, 0)), Some(7));
 
-        nodes.disconnected(11);
-        nodes.disconnected(11);
-        assert_eq!(nodes.connection_id(7), Some(10));
-        assert_eq!(nodes.raft_id(&10), Some(7));
-        assert_eq!(nodes.raft_id(&11), None);
+        nodes.disconnected(PeerConnectionId::new(11, 0));
+        nodes.disconnected(PeerConnectionId::new(11, 0));
+        assert_eq!(nodes.connection_id(7), Some(PeerConnectionId::new(10, 0)));
+        assert_eq!(nodes.raft_id(&PeerConnectionId::new(10, 0)), Some(7));
+        assert_eq!(nodes.raft_id(&PeerConnectionId::new(11, 0)), None);
     }
 
     #[test]
     fn closing_selected_connection_uses_surviving_duplicate() {
         let (mut nodes, mut peer) = cluster();
         nodes.connected(&peer);
-        peer.connection = 11;
+        peer.connection = PeerConnectionId::new(11, 0);
         nodes.connected(&peer);
 
-        nodes.disconnected(10);
-        assert_eq!(nodes.connection_id(7), Some(11));
-        assert_eq!(nodes.raft_id(&10), None);
-        assert_eq!(nodes.raft_id(&11), Some(7));
+        nodes.disconnected(PeerConnectionId::new(10, 0));
+        assert_eq!(nodes.connection_id(7), Some(PeerConnectionId::new(11, 0)));
+        assert_eq!(nodes.raft_id(&PeerConnectionId::new(10, 0)), None);
+        assert_eq!(nodes.raft_id(&PeerConnectionId::new(11, 0)), Some(7));
 
-        nodes.disconnected(10);
-        assert_eq!(nodes.connection_id(7), Some(11));
+        nodes.disconnected(PeerConnectionId::new(10, 0));
+        assert_eq!(nodes.connection_id(7), Some(PeerConnectionId::new(11, 0)));
 
-        nodes.disconnected(11);
+        nodes.disconnected(PeerConnectionId::new(11, 0));
         assert_eq!(nodes.connection_id(7), None);
-        assert_eq!(nodes.raft_id(&11), None);
+        assert_eq!(nodes.raft_id(&PeerConnectionId::new(11, 0)), None);
     }
 
     #[test]
@@ -231,19 +242,19 @@ mod tests {
         let other_keypair = Keypair::from_secret(&[2; 32]).unwrap();
         nodes.by_peer_id.insert(other_keypair.peer_id(), 8);
         nodes.connected(&peer);
-        peer.connection = 11;
+        peer.connection = PeerConnectionId::new(11, 0);
         nodes.connected(&peer);
 
-        peer.connection = 10;
+        peer.connection = PeerConnectionId::new(10, 0);
         peer.peer_id = other_keypair.peer_id();
         nodes.connected(&peer);
-        assert_eq!(nodes.connection_id(7), Some(11));
-        assert_eq!(nodes.connection_id(8), Some(10));
-        assert_eq!(nodes.raft_id(&10), Some(8));
-        assert_eq!(nodes.raft_id(&11), Some(7));
+        assert_eq!(nodes.connection_id(7), Some(PeerConnectionId::new(11, 0)));
+        assert_eq!(nodes.connection_id(8), Some(PeerConnectionId::new(10, 0)));
+        assert_eq!(nodes.raft_id(&PeerConnectionId::new(10, 0)), Some(8));
+        assert_eq!(nodes.raft_id(&PeerConnectionId::new(11, 0)), Some(7));
 
-        nodes.disconnected(10);
-        assert_eq!(nodes.connection_id(7), Some(11));
+        nodes.disconnected(PeerConnectionId::new(10, 0));
+        assert_eq!(nodes.connection_id(7), Some(PeerConnectionId::new(11, 0)));
         assert_eq!(nodes.connection_id(8), None);
     }
 }

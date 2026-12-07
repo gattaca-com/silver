@@ -13,8 +13,8 @@ use std::{
 
 use fxhash::FxHashMap;
 use silver_common::{
-    AgentString, CountingWitherFilter, GossipTopic, MessageId, MessageIdHashState, PeerId,
-    PeerScores, PeerTopicScores, StreamProtocol,
+    AgentString, CountingWitherFilter, GossipTopic, MessageId, MessageIdHashState,
+    PeerConnectionId, PeerId, PeerScores, PeerTopicScores, StreamProtocol,
     rpc_rate_limit::{N_STREAM_PROTOCOLS, RpcRateLimit, RpcRateLimitSet},
 };
 
@@ -33,6 +33,7 @@ pub(crate) struct PartialCapabilities {
 pub(crate) struct PeerState {
     // Identity — `PeerId` + connection handle are both needed to emit any
     // `PeerControl` targeting this peer.
+    pub peer_generation: u32,
     pub peer_id: PeerId,
     pub addr: SocketAddr,
     pub ip_prefix: IpPrefix,
@@ -109,6 +110,7 @@ impl Default for PeerState {
         let now = Instant::now();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         Self {
+            peer_generation: 0,
             peer_id: PeerId::default(),
             addr,
             ip_prefix: IpPrefix::from(addr.ip()),
@@ -157,8 +159,8 @@ impl PeerState {
         self.score_valid_at = now;
     }
 
-    /// Defaults every field, keeping map capacity. `msg_cache` is kept as is:
-    /// a previous connection's ids age out like any other.
+    /// Resets connection state without clearing the slot's generation or
+    /// message cache.
     fn clear(&mut self) {
         self.peer_id = PeerId::default();
         self.addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
@@ -211,7 +213,7 @@ impl PeerState {
 
     pub(crate) fn outbound_has_capacity(
         &self,
-        conn: usize,
+        conn: PeerConnectionId,
         protocol: StreamProtocol,
         tokens: u64,
         now: Instant,
@@ -224,7 +226,7 @@ impl PeerState {
             RpcRateLimit::Allowed => true,
             denied => {
                 silver_log::debug!(
-                    peer = conn,
+                    peer = ?conn,
                     ?protocol,
                     tokens,
                     ?denied,
@@ -237,7 +239,7 @@ impl PeerState {
 
     pub(crate) fn try_admit_outbound(
         &mut self,
-        conn: usize,
+        conn: PeerConnectionId,
         protocol: StreamProtocol,
         tokens: u64,
         now: Instant,
@@ -252,7 +254,7 @@ impl PeerState {
             }
             denied => {
                 silver_log::debug!(
-                    peer = conn,
+                    peer = ?conn,
                     ?protocol,
                     tokens,
                     ?denied,

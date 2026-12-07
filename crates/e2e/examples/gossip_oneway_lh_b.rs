@@ -40,7 +40,8 @@ use std::{
 use flux::{tile::Tile, timing::Nanos};
 use rand::RngCore;
 use silver_common::{
-    GossipTopic, NewGossipMsg, PeerControl, PeerEvent, PeerId, TCacheReader, test_util::ShmemDir,
+    GossipTopic, NewGossipMsg, PeerConnectionId, PeerControl, PeerEvent, PeerId, TCacheReader,
+    test_util::ShmemDir,
 };
 use silver_e2e::{
     EchoCompressionHalf, EchoNetworkHalf, EchoStack, LhGossipClient, Stats, keypair_from_seed,
@@ -180,7 +181,7 @@ fn network_thread(mut net: EchoNetworkHalf, compression_done: Arc<AtomicBool>) {
         net.controller.loop_body(&mut net.controller_adapter);
 
         if !subscribed {
-            let mut new_handle: Option<(PeerId, usize)> = None;
+            let mut new_handle: Option<(PeerId, PeerConnectionId)> = None;
             let nh = &mut new_handle;
             net.injector_adapter.consume::<PeerEvent, _>(|event, _p| {
                 if let PeerEvent::P2pNewConnection { p2p_peer_id, peer_id_full, .. } = event {

@@ -40,7 +40,7 @@ fn serving_and_drop_recovery_allocate_nothing_after_construction() {
     ControlCounters::init().unwrap();
     for format in [ForkName::Fulu, ForkName::Gloas] {
         let mut rig = Rig::new(format);
-        rig.connect(1, true, true);
+        rig.connect(PEER_1, true, true);
         let before = ALLOCATIONS.with(Cell::get);
         rig.publish(0);
         for attempt in 0..MAX_FRAMES_PER_GROUP {
@@ -66,8 +66,8 @@ fn serving_and_drop_recovery_allocate_nothing_after_construction() {
                 },
                 &mut |_| panic!("send-only mode cannot request recovery"),
             );
-            rig.dropped(1, frame.unwrap());
-            rig.request(1, 0, 1 << (attempt % ROWS as u8));
+            rig.dropped(PEER_1, frame.unwrap());
+            rig.request(PEER_1, 0, 1 << (attempt % ROWS as u8));
             rig.now += RETRY;
         }
         assert_eq!(ALLOCATIONS.with(Cell::get) - before, 0);
@@ -80,8 +80,8 @@ fn acquisition_completion_and_full_recovery_allocate_nothing_after_construction(
     for format in [ForkName::Fulu, ForkName::Gloas] {
         let mut rig = Rig::new(format);
         rig.enable_requests();
-        rig.connect(1, false, true);
-        rig.connect(2, false, true);
+        rig.connect(PEER_1, false, true);
+        rig.connect(PEER_2, false, true);
         let before = ALLOCATIONS.with(Cell::get);
         rig.demand(3);
         rig.availability(0, 0);

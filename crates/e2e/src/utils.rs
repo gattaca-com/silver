@@ -12,9 +12,9 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconStateEvent, DataColumnsEvent, IpBytes, Keypair, NodeId, P2pSend, P2pStreamId,
-    PeerControl, PeerEvent, PeerId, RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound,
-    RpcResponse, RpcResponseInbound, SilverSpine, StreamProtocol, TCache, TCacheId, TCacheProducer,
-    TCacheRead, TCacheTable, TProducer,
+    PeerConnectionId, PeerControl, PeerEvent, PeerId, RpcInbound, RpcOutbound, RpcRequest,
+    RpcRequestOutbound, RpcResponse, RpcResponseInbound, SilverSpine, StreamProtocol, TCache,
+    TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer,
     ssz_view::{
         BeaconBlocksByRangeRequestView, METADATA_SIZE, STATUS_V2_SIZE, SignedBeaconBlockView,
         StatusView,
@@ -32,7 +32,7 @@ use crate::perf::BlockFixtures;
 type StatusBytes = [u8; STATUS_V2_SIZE];
 type SpineConn = SpineAdapter<SilverSpine>;
 
-pub const SYNTH_PEER_CONN_ID: usize = 1;
+pub const SYNTH_PEER_CONN_ID: PeerConnectionId = PeerConnectionId::new(1, 1);
 
 pub fn block_slot(ssz: &[u8]) -> u64 {
     SignedBeaconBlockView::slot(ssz)
@@ -276,7 +276,7 @@ impl PmBsHarness {
     /// peer, request_id)`. Control holds the next range until beacon state
     /// reports the previous range's blocks, so both tiles are pumped until it
     /// appears.
-    pub fn next_range_request(&mut self) -> (u64, u64, usize, u64) {
+    pub fn next_range_request(&mut self) -> (u64, u64, PeerConnectionId, u64) {
         const MAX_PASSES: usize = 1024;
         for _ in 0..MAX_PASSES {
             if let Some(request) = self.take_range_request() {
@@ -288,7 +288,7 @@ impl PmBsHarness {
         panic!("expected a BlocksByRange request on p2p_send");
     }
 
-    fn take_range_request(&mut self) -> Option<(u64, u64, usize, u64)> {
+    fn take_range_request(&mut self) -> Option<(u64, u64, PeerConnectionId, u64)> {
         let mut hit = None;
         self.inj_a.consume::<P2pSend, _>(|ev, _| {
             if hit.is_none() &&

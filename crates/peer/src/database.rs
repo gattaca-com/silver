@@ -6,8 +6,8 @@ use std::{
 use flux_dns::Resolver;
 use fxhash::{FxHashMap, FxHashSet};
 use silver_common::{
-    ALL_PROTOCOLS, Enr, Identify, NUMBER_OF_CUSTODY_GROUPS, NodeId, PeerId, PeerStatus,
-    StreamProtocol,
+    ALL_PROTOCOLS, Enr, Identify, NUMBER_OF_CUSTODY_GROUPS, NodeId, PeerConnectionId, PeerId,
+    PeerStatus, StreamProtocol,
     ssz_view::{METADATA_SIZE, MetadataView},
 };
 use silver_config::{DialAddress, TrustedPeer};
@@ -17,7 +17,7 @@ pub struct PeerDatabase {
     peers: Slab<PeerRecord>,
     by_peer_id: FxHashMap<PeerId, usize>,
     by_node_id: FxHashMap<NodeId, usize>,
-    by_p2p_id: FxHashMap<usize, usize>,
+    by_p2p_id: FxHashMap<PeerConnectionId, usize>,
     by_protocol: FxHashMap<StreamProtocol, FxHashSet<usize>>,
     trusted: Vec<usize>,
     /// Opened by the first configured dial address.
@@ -151,7 +151,7 @@ impl PeerDatabase {
         }
     }
 
-    pub fn add_peer_id(&mut self, peer_id: PeerId, p2p_id: usize) -> bool {
+    pub fn add_peer_id(&mut self, peer_id: PeerId, p2p_id: PeerConnectionId) -> bool {
         let node_id = (&peer_id).try_into().unwrap();
         let (index, new_record) =
             match self.by_peer_id.get(&peer_id).or(self.by_node_id.get(&node_id)) {
@@ -180,7 +180,7 @@ impl PeerDatabase {
         new_record
     }
 
-    pub fn add_p2p_identify(&mut self, p2p_id: usize, identify: Identify) {
+    pub fn add_p2p_identify(&mut self, p2p_id: PeerConnectionId, identify: Identify) {
         if let Some(idx) = self.by_p2p_id.get(&p2p_id) {
             // index by supported protocol
             for i in 0..32 {
@@ -195,13 +195,13 @@ impl PeerDatabase {
                 }
             }
             if let Some(record) = self.peers.get_mut(*idx) {
-                silver_log::debug!(p2p_id, ?identify, "setting peer identify");
+                silver_log::debug!(?p2p_id, ?identify, "setting peer identify");
                 record.identify.replace(identify);
             }
         }
     }
 
-    pub fn peer_disconnected(&mut self, p2p_id: usize) -> Option<&PeerRecord> {
+    pub fn peer_disconnected(&mut self, p2p_id: PeerConnectionId) -> Option<&PeerRecord> {
         let index = self.by_p2p_id.remove(&p2p_id)?;
         self.release_connection(index);
         self.peers.get(index)
@@ -253,7 +253,12 @@ impl PeerDatabase {
             .filter(move |record| record.is_redialable(now))
     }
 
-    pub fn p2p_status(&mut self, p2p_id: usize, status: PeerStatus, earliest_slot: Option<u64>) {
+    pub fn p2p_status(
+        &mut self,
+        p2p_id: PeerConnectionId,
+        status: PeerStatus,
+        earliest_slot: Option<u64>,
+    ) {
         if let Some(record) = self.by_p2p_id.get(&p2p_id).and_then(|idx| self.peers.get_mut(*idx)) {
             record.status.replace(status);
             record.earliest_slot = earliest_slot;
@@ -261,7 +266,7 @@ impl PeerDatabase {
     }
 
     #[allow(dead_code)]
-    pub fn peer_status_bytes(&self, p2p_id: usize) -> Option<&[u8]> {
+    pub fn peer_status_bytes(&self, p2p_id: PeerConnectionId) -> Option<&[u8]> {
         self.by_p2p_id
             .get(&p2p_id)
             .and_then(|idx| self.peers.get(*idx))
@@ -269,21 +274,21 @@ impl PeerDatabase {
             .map(status_bytes)
     }
 
-    pub fn iter_live_status_bytes(&self) -> impl Iterator<Item = (usize, &[u8])> + '_ {
+    pub fn iter_live_status_bytes(&self) -> impl Iterator<Item = (PeerConnectionId, &[u8])> + '_ {
         self.by_p2p_id.iter().filter_map(|(p2p_id, idx)| {
             let record = self.peers.get(*idx)?;
             Some((*p2p_id, status_bytes(record.status.as_ref()?)))
         })
     }
 
-    pub fn p2p_metadata(&mut self, p2p_id: usize, metadata: [u8; METADATA_SIZE]) {
+    pub fn p2p_metadata(&mut self, p2p_id: PeerConnectionId, metadata: [u8; METADATA_SIZE]) {
         if let Some(record) = self.by_p2p_id.get(&p2p_id).and_then(|idx| self.peers.get_mut(*idx)) {
             record.metadata.replace(metadata);
             record.refresh_custody();
         }
     }
 
-    pub fn p2p_metadata_seq(&self, p2p_id: usize) -> Option<u64> {
+    pub fn p2p_metadata_seq(&self, p2p_id: PeerConnectionId) -> Option<u64> {
         self.by_p2p_id
             .get(&p2p_id)
             .and_then(|idx| self.peers.get(*idx))
@@ -291,14 +296,18 @@ impl PeerDatabase {
             .map(MetadataView::seq_number)
     }
 
-    pub fn earliest_available_slot(&self, p2p_id: usize) -> Option<u64> {
+    pub fn earliest_available_slot(&self, p2p_id: PeerConnectionId) -> Option<u64> {
         self.by_p2p_id
             .get(&p2p_id)
             .and_then(|idx| self.peers.get(*idx))
             .and_then(|r| r.earliest_slot)
     }
 
-    pub fn data_column_custody_groups_intersection(&self, peer: usize, columns: u128) -> u128 {
+    pub fn data_column_custody_groups_intersection(
+        &self,
+        peer: PeerConnectionId,
+        columns: u128,
+    ) -> u128 {
         self.by_p2p_id
             .get(&peer)
             .and_then(|idx| self.peers.get(*idx))
@@ -312,14 +321,14 @@ impl PeerDatabase {
     pub fn live_peers_supporting(
         &self,
         protocol: StreamProtocol,
-    ) -> impl Iterator<Item = usize> + '_ {
+    ) -> impl Iterator<Item = PeerConnectionId> + '_ {
         let proto = self.by_protocol.get(&protocol);
         self.by_p2p_id
             .iter()
             .filter_map(move |(p2p_id, idx)| proto?.contains(idx).then_some(*p2p_id))
     }
 
-    pub fn by_p2p_id(&self, p2p: usize) -> Option<&PeerRecord> {
+    pub fn by_p2p_id(&self, p2p: PeerConnectionId) -> Option<&PeerRecord> {
         self.by_p2p_id.get(&p2p).and_then(|idx| self.peers.get(*idx))
     }
 
@@ -415,22 +424,23 @@ mod tests {
         let enr = Enr::builder().cgc(4).build(keypair.secret_key()).unwrap();
         let node_id = enr.node_id();
         database.add_enr(enr);
-        database.add_peer_id(keypair.peer_id(), 1);
+        let conn = PeerConnectionId::new(1, 1);
+        database.add_peer_id(keypair.peer_id(), conn);
         let custody = |database: &PeerDatabase| {
-            database.data_column_custody_groups_intersection(1, u128::MAX)
+            database.data_column_custody_groups_intersection(conn, u128::MAX)
         };
         assert_eq!(custody(&database), node_id.custody_groups(4));
 
         let mut metadata = [0u8; METADATA_SIZE];
         metadata[17..25].copy_from_slice(&64u64.to_le_bytes());
-        database.p2p_metadata(1, metadata);
+        database.p2p_metadata(conn, metadata);
         assert_eq!(custody(&database), node_id.custody_groups(64));
 
         metadata[17..25].copy_from_slice(&2u64.to_le_bytes());
-        database.p2p_metadata(1, metadata);
+        database.p2p_metadata(conn, metadata);
         assert_eq!(custody(&database), node_id.custody_groups(4), "the ENR count is larger");
         assert_eq!(
-            database.data_column_custody_groups_intersection(1, 0b1111),
+            database.data_column_custody_groups_intersection(conn, 0b1111),
             custody(&database) & 0b1111
         );
     }

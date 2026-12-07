@@ -100,7 +100,7 @@ mod tests {
     use std::net::SocketAddr;
 
     use quinn_proto::StreamId;
-    use silver_common::{StreamProtocol, TRead};
+    use silver_common::{PeerConnectionId, StreamProtocol, TRead};
 
     use super::*;
     use crate::p2p::{
@@ -151,7 +151,8 @@ mod tests {
     }
 
     fn spin(data: Vec<u8>) -> Result<ReadIdentifyResponse, StreamError> {
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::Identity, false);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::Identity, false);
         ReadIdentifyResponse::default().spin(&mut MockIo { data, pos: 0 }, &p2p_id)
     }
 

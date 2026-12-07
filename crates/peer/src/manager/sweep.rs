@@ -2,8 +2,9 @@ use std::{collections::HashMap, mem, time::Instant};
 
 use flux_profiler::timed;
 use silver_common::{
-    GOSSIP_TOPIC_COUNTER_SLOTS, GossipTopic, P2pSend, PeerControl, PeerScores, PeerTopicScores,
-    RpcOutbound, RpcRequest, RpcRequestOutbound, StreamProtocol, ssz_view::MetadataView,
+    GOSSIP_TOPIC_COUNTER_SLOTS, GossipTopic, P2pSend, PeerConnectionId, PeerControl, PeerScores,
+    PeerTopicScores, RpcOutbound, RpcRequest, RpcRequestOutbound, StreamProtocol,
+    ssz_view::MetadataView,
 };
 
 use super::{
@@ -65,28 +66,34 @@ pub enum SweepOutput {
 /// What the rescore leaves for the population management after the pass.
 struct Census {
     subscribers: [u16; GOSSIP_TOPIC_COUNTER_SLOTS],
-    negative: [(usize, f64); 256],
+    negative: [(PeerConnectionId, f64); 256],
     negative_len: usize,
-    idle: [usize; MAX_IDLE_GOODBYES],
+    idle: [PeerConnectionId; MAX_IDLE_GOODBYES],
     idle_len: usize,
     pending_goodbyes: usize,
-    graylisted: Vec<usize>,
+    graylisted: Vec<PeerConnectionId>,
 }
 
 impl Census {
     fn new() -> Self {
         Self {
             subscribers: [0; GOSSIP_TOPIC_COUNTER_SLOTS],
-            negative: [(0, 0.0); 256],
+            negative: [(PeerConnectionId::default(), 0.0); 256],
             negative_len: 0,
-            idle: [0; MAX_IDLE_GOODBYES],
+            idle: [PeerConnectionId::default(); MAX_IDLE_GOODBYES],
             idle_len: 0,
             pending_goodbyes: 0,
             graylisted: Vec::new(),
         }
     }
 
-    fn count(&mut self, conn: usize, peer: &PeerState, graylist_threshold: f64, now: Instant) {
+    fn count(
+        &mut self,
+        conn: PeerConnectionId,
+        peer: &PeerState,
+        graylist_threshold: f64,
+        now: Instant,
+    ) {
         if !peer.is_trusted && peer.cached_score < graylist_threshold {
             self.graylisted.push(conn);
         }
@@ -269,7 +276,7 @@ impl PeerManager {
     }
 }
 
-fn rpc_request(peer: usize, request: RpcRequest) -> PeerControl {
+fn rpc_request(peer: PeerConnectionId, request: RpcRequest) -> PeerControl {
     PeerControl::P2pSend(P2pSend::Rpc(RpcOutbound::Request(RpcRequestOutbound {
         application_id: 0,
         peer,
@@ -298,13 +305,13 @@ mod tests {
         for (conn, peer) in mgr.peers.iter() {
             for (topic, stats) in &peer.topic_stats {
                 let meshed = mgr.mesh.get(topic).is_some_and(|meshes| meshes.contains(conn));
-                assert_eq!(stats.meshed_since.is_some(), meshed, "{conn} {topic:?}");
+                assert_eq!(stats.meshed_since.is_some(), meshed, "{conn:?} {topic:?}");
             }
         }
         for (topic, meshes) in &mgr.mesh {
             for &conn in meshes.iter().flat_map(|mesh| &mesh.peers) {
                 let stats = mgr.peers.get(&conn).and_then(|peer| peer.topic_stats.get(topic));
-                assert!(stats.is_some_and(|s| s.meshed_since.is_some()), "{conn} {topic:?}");
+                assert!(stats.is_some_and(|s| s.meshed_since.is_some()), "{conn:?} {topic:?}");
             }
         }
     }
@@ -332,17 +339,17 @@ mod tests {
         mgr.set_active_domains(OLD, Some(NEW), &mut |_| {});
         mgr.run_sweep(now, &mut |_| {});
         for conn in 1..=3 {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
-            mgr.on_subscribe(conn, BLOCKS, OLD, now, &mut |_| {});
-            mgr.on_subscribe(conn, BLOCKS, NEW, now, &mut |_| {});
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
+            mgr.on_subscribe(connection_id(conn), BLOCKS, OLD, now, &mut |_| {});
+            mgr.on_subscribe(connection_id(conn), BLOCKS, NEW, now, &mut |_| {});
         }
-        mgr.on_subscribe(1, EXITS, OLD, now, &mut |_| {});
+        mgr.on_subscribe(connection_id(1), EXITS, OLD, now, &mut |_| {});
         assert_meshed_since_tracks_meshes(&mgr);
 
         // Pruned on one digest, still meshed on the other.
         mgr.handle_event(
             PeerEvent::P2pGossipTopicPrune {
-                p2p_peer: 2,
+                p2p_peer: connection_id(2),
                 topic: BLOCKS,
                 digest: OLD,
                 backoff_seconds: None,
@@ -356,7 +363,7 @@ mod tests {
         assert_eq!(topics, [(1, BLOCKS), (1, EXITS), (2, BLOCKS), (3, BLOCKS)]);
         assert_eq!(scores, [(1, 2), (2, 1), (3, 1)]);
 
-        mgr.on_disconnected(3, now, "test", &mut |_| {});
+        mgr.on_disconnected(connection_id(3), now, "test", &mut |_| {});
         mgr.deactivate_topics([EXITS], now, &mut |_| {});
         assert_meshed_since_tracks_meshes(&mgr);
         mgr.set_active_domains(NEW, None, &mut |_| {});

@@ -6,9 +6,9 @@ use std::{
 
 use flux::tile::Tile;
 use silver_common::{
-    CacheFrameRef, CacheSegment, GossipMsgOut, GossipTraffic, P2pSend, P2pStreamId, PeerEvent,
-    RpcOutbound, RpcRequest, RpcRequestOutbound, RpcResponse, RpcResponseOutbound, StreamProtocol,
-    TCacheProducer, test_util::ShmemDir,
+    CacheFrameRef, CacheSegment, GossipMsgOut, GossipTraffic, P2pSend, P2pStreamId,
+    PeerConnectionId, PeerEvent, RpcOutbound, RpcRequest, RpcRequestOutbound, RpcResponse,
+    RpcResponseOutbound, StreamProtocol, TCacheProducer, test_util::ShmemDir,
 };
 use silver_e2e::{PublisherStack, keypair_from_seed};
 
@@ -32,7 +32,7 @@ fn unknown_peer_reports_every_send_variant_as_dropped() {
         [CacheSegment::Framing { offset: 0, length: 1 }].into_iter(),
     )
     .expect("write segmented gossip frame");
-    let peer = 123;
+    let peer = PeerConnectionId::new(123, 1);
     for attempted in [
         P2pSend::Gossip(GossipMsgOut {
             peer_id: peer,

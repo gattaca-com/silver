@@ -171,6 +171,23 @@ pub fn encode_secp256k1_protobuf(compressed: &[u8; 33]) -> Vec<u8> {
     buf
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, TypeHash)]
+pub struct PeerConnectionId(usize);
+
+impl PeerConnectionId {
+    pub const fn new(index: usize, generation: u32) -> Self {
+        Self(index | (generation as usize) << 32)
+    }
+
+    pub fn index(&self) -> usize {
+        self.0 & 0xFFFFFFFF
+    }
+
+    pub fn generation(&self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
