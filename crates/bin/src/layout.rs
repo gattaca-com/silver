@@ -159,6 +159,8 @@ fn take<T>(tile: &mut Option<T>) -> T {
     tile.take().expect("a layout places a tile twice")
 }
 
+const TILE_COUNT: usize = 6;
+
 #[derive(Debug)]
 pub struct CpuSet(Vec<usize>);
 
@@ -181,7 +183,22 @@ impl CpuSet {
     pub fn of_process() -> Result<Self, String> {
         let cores =
             flux::core_affinity::get_core_ids().ok_or("cannot read the process's CPU set")?;
-        Ok(Self(cores.into_iter().map(|core| core.id).collect()))
+        let mut cores: Vec<_> = cores.into_iter().map(|core| core.id).collect();
+        cores.sort_unstable();
+        if cores.is_empty() {
+            return Err("the process's CPU set is empty".into());
+        }
+        Ok(Self(cores))
+    }
+
+    /// `configured`, else up to one core per tile from this set. With cores to
+    /// spare, the set's first is left out: the kernel and IRQs tend to land
+    /// there.
+    pub fn tile_cores<'a>(&'a self, configured: Option<&'a [usize]>) -> &'a [usize] {
+        configured.unwrap_or_else(|| {
+            let skip = usize::from(self.0.len() > TILE_COUNT);
+            &self.0[skip..(skip + TILE_COUNT).min(self.0.len())]
+        })
     }
 
     pub fn check(&self, cores: impl IntoIterator<Item = usize>) -> Result<(), String> {
