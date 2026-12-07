@@ -5,7 +5,6 @@ use std::{
 };
 
 use backtrace::Backtrace;
-use flux::utils::thread_boot;
 use silver_log::error;
 use tracing::level_filters::LevelFilter;
 use tracing_appender::{non_blocking::WorkerGuard, rolling::Rotation};
@@ -31,17 +30,17 @@ const ANSI_RESET: &str = "\x1b[0m";
 
 struct PinnedAppenderWriter<W> {
     inner: W,
-    log_core: Option<usize>,
+    in_background: bool,
     booted: bool,
     rotation_header: Option<String>,
     header_day: Option<u64>,
 }
 
 impl<W> PinnedAppenderWriter<W> {
-    fn new(inner: W, log_core: Option<usize>, rotation_header: Option<&str>) -> Self {
+    fn new(inner: W, in_background: bool, rotation_header: Option<&str>) -> Self {
         Self {
             inner,
-            log_core,
+            in_background,
             booted: false,
             rotation_header: rotation_header.map(str::to_owned),
             header_day: None,
@@ -53,7 +52,9 @@ impl<W> PinnedAppenderWriter<W> {
             return;
         }
         self.booted = true;
-        thread_boot(self.log_core.as_slice(), None);
+        if self.in_background {
+            silver_log::boot_in_background();
+        }
     }
 }
 
@@ -104,22 +105,24 @@ pub fn initialise_tracing_log(
     use_stdout: bool,
     rotation_header: Option<&str>,
 ) -> Option<WorkerGuard> {
-    initialise_tracing_log_on_core(
+    initialise_tracing_log_in_background(
         filename_prefix,
         max_log_files,
         env_filters,
         use_stdout,
-        None,
+        false,
         rotation_header,
     )
 }
 
-pub fn initialise_tracing_log_on_core(
+/// As [`initialise_tracing_log`]; `in_background` boots the log writer with
+/// [`silver_log::boot_in_background`].
+pub fn initialise_tracing_log_in_background(
     filename_prefix: &str,
     max_log_files: usize,
     env_filters: Option<Vec<&str>>,
     use_stdout: bool,
-    log_core: Option<usize>,
+    in_background: bool,
     rotation_header: Option<&str>,
 ) -> Option<WorkerGuard> {
     log_panics();
@@ -144,7 +147,8 @@ pub fn initialise_tracing_log_on_core(
             .build(&log_path)
             .unwrap_or_else(|_| panic!("failed to create log appender! path: {log_path}"));
 
-        let file_appender = PinnedAppenderWriter::new(file_appender, log_core, rotation_header);
+        let file_appender =
+            PinnedAppenderWriter::new(file_appender, in_background, rotation_header);
         let (non_blocking, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
             .thread_name(TRACING_APPENDER_THREAD)
             .finish(file_appender);

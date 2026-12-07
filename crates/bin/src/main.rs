@@ -24,7 +24,7 @@ use silver_common::{
     column_util::data_column_sidecar_len,
     profiler::enable_profiler,
     ssz_view::NUMBER_OF_COLUMNS,
-    tracing::initialise_tracing_log_on_core,
+    tracing::initialise_tracing_log_in_background,
 };
 use silver_config::Genesis;
 use silver_control::{Controller, sync_engine::SyncEngine};
@@ -39,7 +39,7 @@ use crate::{
     args::Args,
     checkpoint::BootCheckpoint,
     cluster::ClusterStartup,
-    layout::{CpuSet, Tiles},
+    layout::{BackgroundCore, CpuSet, Tiles},
 };
 
 mod args;
@@ -98,24 +98,24 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let config = args.config()?;
     let cpu_set = CpuSet::of_process()?;
-    cpu_set.check(config.tile_cores())?;
-    let background_core = cpu_set.background_core(config.tile_cores());
-    silver_log::set_background_core(background_core);
+    cpu_set.check(config.tile_cores().iter().copied().chain(config.background_core()))?;
+    let background = BackgroundCore::new(config.tile_cores(), config.background_core());
+    silver_log::set_background_core(background.core, background.shares_tiles);
 
     let build_info_log = format!("silver build info: {BUILD_INFO}");
-    let _tracing = initialise_tracing_log_on_core(
+    let _tracing = initialise_tracing_log_in_background(
         "silver",
         10,
         None,
         false,
-        Some(background_core),
+        true,
         Some(&build_info_log),
     );
     if let Err(e) = silver_log::counts::enable(APP_NAME) {
         silver_log::error!(%e, "log counts disabled");
     }
     silver_log::debug!("start");
-    silver_log::info!(background_core, ?cpu_set, "threads that are not tiles run here");
+    silver_log::info!(?background, ?cpu_set, "threads that are not tiles run here");
     config.log_warnings();
 
     // `#[timed]` is inert until a process opts in.
@@ -127,7 +127,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let chain_config = config.chain()?;
     chain_config.claim_data_dir_preset()?;
-    let io_worker_cores: &'static [usize] = Box::leak(Box::new([background_core]));
+    let io_worker_cores: &'static [usize] = Box::leak(Box::new([background.core]));
 
     let boot_checkpoint = BootCheckpoint::load(&chain_config)
         .inspect_err(|e| silver_log::error!(%e, "no boot checkpoint"))?;
@@ -423,7 +423,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         storage: storage_tile,
         api: application_boundary_tile,
     };
-    SilverSpine::new(None).start(None, None, |spine| tiles.attach(config.tile_cores(), spine));
+    SilverSpine::new(None).start(None, None, |spine| {
+        tiles.attach(config.tile_cores(), spine);
+        // `start` pinned this thread to the CPU set's last core. Moved only
+        // now: tile threads inherit its scheduling policy.
+        silver_log::boot_in_background();
+    });
 
     Ok(())
 }

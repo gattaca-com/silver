@@ -247,6 +247,8 @@ pub struct Config {
     pbs: Option<PbsConfig>,
     #[serde(default = "default_tile_cores")]
     tile_cores: Vec<usize>,
+    #[serde(default)]
+    background_core: Option<usize>,
 }
 
 impl Config {
@@ -518,6 +520,10 @@ impl Config {
 
     pub fn tile_cores(&self) -> &[usize] {
         &self.tile_cores
+    }
+
+    pub fn background_core(&self) -> Option<usize> {
+        self.background_core
     }
 
     pub fn beacon_api_bind(&self) -> &[String] {

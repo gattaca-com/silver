@@ -162,6 +162,21 @@ fn take<T>(tile: &mut Option<T>) -> T {
 #[derive(Debug)]
 pub struct CpuSet(Vec<usize>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackgroundCore {
+    pub core: usize,
+    pub shares_tiles: bool,
+}
+
+impl BackgroundCore {
+    /// `configured`, else Storage's core.
+    pub fn new(tile_cores: &[usize], configured: Option<usize>) -> Self {
+        let core = configured.unwrap_or_else(|| storage_core(tile_cores));
+        let used = &tile_cores[..threads(tile_cores.len()).len()];
+        Self { core, shares_tiles: used.contains(&core) }
+    }
+}
+
 impl CpuSet {
     pub fn of_process() -> Result<Self, String> {
         let cores =
@@ -169,24 +184,11 @@ impl CpuSet {
         Ok(Self(cores.into_iter().map(|core| core.id).collect()))
     }
 
-    pub fn check(&self, tile_cores: &[usize]) -> Result<(), String> {
-        match tile_cores.iter().find(|core| !self.0.contains(core)) {
-            Some(core) => {
-                Err(format!("tile_cores lists core {core}, outside the CPU set {:?}", self.0))
-            }
+    pub fn check(&self, cores: impl IntoIterator<Item = usize>) -> Result<(), String> {
+        match cores.into_iter().find(|core| !self.0.contains(core)) {
+            Some(core) => Err(format!("core {core} is outside the CPU set {:?}", self.0)),
             None => Ok(()),
         }
-    }
-
-    pub fn background_core(&self, tile_cores: &[usize]) -> usize {
-        if let Some(&core) = tile_cores.get(6) {
-            return core;
-        }
-        self.0
-            .iter()
-            .copied()
-            .find(|core| !tile_cores.contains(core))
-            .unwrap_or_else(|| storage_core(tile_cores))
     }
 }
 

@@ -4,7 +4,7 @@
 
 use std::{
     ptr,
-    sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
 use flux::utils::{ThreadNiceness, thread_boot};
@@ -33,11 +33,14 @@ pub static LOG_SITES: [LogSite];
 static COUNTERS: AtomicPtr<AtomicU64> = AtomicPtr::new(ptr::null_mut());
 
 static BACKGROUND_CORE: AtomicUsize = AtomicUsize::new(usize::MAX);
+static BACKGROUND_SHARES_TILES: AtomicBool = AtomicBool::new(false);
 
-/// The core for threads that are not tiles (logging, DNS, disk io workers),
-/// off the tiles' cores. `main` sets it before any of them start.
-pub fn set_background_core(core: usize) {
+/// The core for threads that are not tiles (logging, DNS). `main` sets it
+/// before any of them start. On a core that also runs tiles, they run only
+/// while those tiles sleep, so they never preempt a tile's turn.
+pub fn set_background_core(core: usize, shares_tiles: bool) {
     BACKGROUND_CORE.store(core, Ordering::Relaxed);
+    BACKGROUND_SHARES_TILES.store(shares_tiles, Ordering::Relaxed);
 }
 
 /// Unpinned until [`set_background_core`].
@@ -45,6 +48,17 @@ pub fn boot_in_background() {
     let core = BACKGROUND_CORE.load(Ordering::Relaxed);
     let cores: &[usize] = if core == usize::MAX { &[] } else { &[core] };
     thread_boot(cores, Some(ThreadNiceness::Medium));
+    #[cfg(target_os = "linux")]
+    if BACKGROUND_SHARES_TILES.load(Ordering::Relaxed) {
+        let param = libc::sched_param { sched_priority: 0 };
+        // SAFETY: `param` outlives the call.
+        if unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &param) } != 0 {
+            crate::warn!(
+                error = %std::io::Error::last_os_error(),
+                "background thread can preempt tiles: SCHED_IDLE refused"
+            );
+        }
+    }
 }
 
 /// Counter `i` counts `LOG_SITES[i]`. Events before this are not counted.
@@ -160,14 +174,19 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn background_threads_move_onto_the_background_core() {
-        set_background_core(0);
-        let allowed = std::thread::spawn(|| {
+    fn background_threads_idle_on_a_core_they_share_with_tiles() {
+        set_background_core(0, true);
+        let (allowed, policy) = std::thread::spawn(|| {
             boot_in_background();
             let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
             let line = status.lines().find(|line| line.starts_with("Cpus_allowed_list:"));
-            line.unwrap().split_whitespace().nth(1).unwrap().to_owned()
-        });
-        assert_eq!(allowed.join().unwrap(), "0");
+            let allowed = line.unwrap().split_whitespace().nth(1).unwrap().to_owned();
+            // SAFETY: no pointer arguments.
+            (allowed, unsafe { libc::sched_getscheduler(0) })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(allowed, "0");
+        assert_eq!(policy, libc::SCHED_IDLE);
     }
 }

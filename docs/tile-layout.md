@@ -26,20 +26,21 @@ The single source is `threads` in [`crates/bin/src/layout.rs`](../crates/bin/src
 | 3 | `StateStorage` · DataColumns · `NetCtlApi`: Network, Controller, ApplicationBoundary | DataColumns alone: its KZG batches no longer wait behind the API's `get_blobs` parse. |
 | 4 | BeaconState · Network · DataColumns · `CtlStApi`: Controller, Storage, ApplicationBoundary | The long turns (BeaconState, DataColumns) and the busiest tile (Network) alone. Controller with DataColumns would stall both under supernode load. |
 | 5 | BeaconState · Network · DataColumns · Controller · `StApi`: Storage, ApplicationBoundary | Controller alone: gossip no longer waits behind Storage serving or API encoding. |
-| 6+ | Controller · Network · BeaconState · Storage · ApplicationBoundary · DataColumns | One tile per core. A seventh core hosts the threads that are not tiles; later cores stay unused. |
+| 6+ | Controller · Network · BeaconState · Storage · ApplicationBoundary · DataColumns | One tile per core. Later cores stay unused. |
 
 The default, `[1, 2, 3, 4, 5, 6]`, is the six-core layout.
 The splits come from replaying recorded mainnet turn times: a split is good when no latency-critical span waits behind another member's long turn.
 
 ## Threads that are not tiles
 
-The log writer, DNS lookups (`http-resolve`) and io_uring workers share one background core:
-
-1. the seventh core in `tile_cores`, if listed;
-2. else the first core of the process's CPU set that `tile_cores` leaves out;
-3. else Storage's core, the tile furthest from block import, attesting and proposing.
+The log writer, DNS lookups (`http-resolve`), io_uring workers and the main thread share one background core:
+`background_core` in the config, else Storage's core, the tile furthest from block import, attesting and proposing.
+Unset, silver uses no core that `tile_cores` leaves out.
 
 `main` picks it after loading the config and before any thread starts. On mainnet these threads use ~0.05% of a core in steady state. Their cost is bursts: io workers during backfill, log flushes.
+
+On a core that runs tiles the log writer, DNS and main threads run under `SCHED_IDLE`, so they never preempt a tile's turn and run only while the stack sleeps.
+io_uring workers are the exception. The kernel creates them on demand with the policy of the thread that submits, here the stack itself, so they still compete with tiles on equal terms.
 
 ## Waiting and waking
 
