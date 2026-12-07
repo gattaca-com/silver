@@ -5213,6 +5213,7 @@ name = "silver_log"
 version = "0.1.0-alpha.26"
 dependencies = [
  "flux",
+ "libc",
  "linkme",
  "silver_metrics",
  "tracing",
