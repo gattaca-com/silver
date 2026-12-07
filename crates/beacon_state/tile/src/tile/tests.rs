@@ -430,15 +430,26 @@ fn keyed_tile_at(start_slot: Slot) -> BeaconStateTile {
 /// An empty last slot leaves the boundary to the state-advance tick: it warms
 /// the next epoch's start state and, on it, the epoch after's shuffling, so
 /// the slot start publishes next-epoch duties without computing either.
+/// Transition, shuffle and aggregates run as separate pieces.
 #[test]
 fn state_advance_on_an_epoch_s_last_slot_precomputes_the_boundary() {
     let mut tile = keyed_tile_at(31);
     tile.on_state_advance(31);
-    assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 1);
+    assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 0);
 
+    assert!(tile.boundary_precompute_step());
+    assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 1);
     let start = tile.epoch_start_state(tile.last_applied, 32);
     let next = ShufflingId::from_state(&tile.state.read_view(start), 2).unwrap();
-    assert!(tile.shuffling_cache.find(next).is_some(), "epoch 2 shuffling not warmed");
+    assert!(tile.shuffling_cache.find(next).is_none(), "shuffled with the transition");
+
+    assert!(tile.boundary_precompute_step());
+    let shuffling = tile.shuffling_cache.find(next).expect("epoch 2 shuffling not warmed");
+    assert!(shuffling.committee_aggs.is_none(), "aggregated with the shuffle");
+
+    tile.run_boundary_precompute();
+    let shuffling = tile.shuffling_cache.find(next).unwrap();
+    assert!(shuffling.committee_aggs.is_some(), "epoch 2 aggregates not warmed");
 
     tile.on_slot_start(32, |_| {});
     let mut inline = keyed_tile_at(31);
@@ -460,11 +471,27 @@ fn last_block_of_an_epoch_leaves_the_boundary_to_the_state_advance_tick() {
         tile.last_applied = fork.commit();
 
         tile.precompute_for_next_block();
+        tile.run_boundary_precompute();
         assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), precomputed, "{into_slot_ms}");
 
         tile.on_state_advance(31);
+        tile.run_boundary_precompute();
         assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 1);
     }
+}
+
+/// A sync batch imports in one turn, so the boundary cannot wait for later
+/// ones.
+#[test]
+fn syncing_precomputes_the_boundary_at_once() {
+    let mut tile = keyed_tile_at(31);
+    tile.sync_target = SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] };
+    tile.on_state_advance(31);
+
+    let start = tile.epoch_start_state(tile.last_applied, 32);
+    let next = ShufflingId::from_state(&tile.state.read_view(start), 2).unwrap();
+    assert!(tile.shuffling_cache.find(next).is_some_and(|s| s.committee_aggs.is_some()));
+    assert!(!tile.boundary_precompute_step());
 }
 
 #[test]
@@ -501,6 +528,7 @@ fn deposit_signature_verdicts_outlive_an_unfinalized_gloas_head() {
 fn state_advance_within_an_epoch_precomputes_nothing() {
     let mut tile = keyed_tile_at(10);
     tile.on_state_advance(10);
+    tile.run_boundary_precompute();
     assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 0);
 }
 

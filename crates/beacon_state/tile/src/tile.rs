@@ -41,6 +41,7 @@ use crate::{
         block_production::{BlockProduction, Proposal},
         bls_change_pool::BlsChangePool,
         envelope_arrivals::EnvelopeArrivals,
+        epoch_boundary_precompute::EpochBoundaryPrecompute,
         exit_pool::ExitPool,
         fork_data_roots::ForkDataRoots,
         gossip::BatchedVote,
@@ -69,6 +70,7 @@ mod block;
 mod block_production;
 mod bls_change_pool;
 mod envelope_arrivals;
+mod epoch_boundary_precompute;
 mod exit_pool;
 mod finalize;
 mod fork_choice;
@@ -251,6 +253,7 @@ pub struct BeaconStateTile {
     last_applied: StateId,
 
     precomputed_epochs: PrecomputedEpochs,
+    boundary_precompute: EpochBoundaryPrecompute,
 
     bootstrap_root: B256,
     last_seen_head_root: B256,
@@ -367,6 +370,7 @@ impl BeaconStateTile {
             fork_data_roots: ForkDataRoots::default(),
             last_applied: anchor,
             precomputed_epochs: PrecomputedEpochs::default(),
+            boundary_precompute: EpochBoundaryPrecompute::Idle,
             bootstrap_root: [0; 32],
             last_seen_head_root: [0u8; 32],
             emitted_head: None,
@@ -872,12 +876,9 @@ impl BeaconStateTile {
     /// and next-epoch duties asked for at the boundary meet the old state.
     fn precompute_epoch_start(&mut self, slot: Slot) {
         let epoch = slot / SLOTS_PER_EPOCH;
-        if epoch <= self.slot_state_at(self.last_applied).slot / SLOTS_PER_EPOCH {
-            return;
+        if epoch > self.slot_state_at(self.last_applied).slot / SLOTS_PER_EPOCH {
+            self.precompute_next_epoch_shuffling(epoch);
         }
-        let start = self.epoch_start_state(self.last_applied, slot);
-        let view = self.state.read_view(start);
-        self.shuffling_cache.precompute(&view, epoch + 1);
     }
 
     fn raise_validator_custody(&mut self, from_slot: Slot, producers: &mut Producers) {
@@ -1485,6 +1486,10 @@ impl Tile<SilverSpine> for BeaconStateTile {
 
         if self.fork_choice.take_head_moved() {
             self.announce_head_change(&mut adapter.producers);
+        }
+
+        if self.boundary_precompute_step() {
+            adapter.mark_work();
         }
     }
 }

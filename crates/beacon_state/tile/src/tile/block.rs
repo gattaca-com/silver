@@ -310,14 +310,18 @@ impl BeaconStateTile {
         self.precompute_justified_balances();
     }
 
-    /// Warm epoch `block_epoch + 1`'s attester shuffling and committee
-    /// aggregates on the head post-state: its inputs (the `E-1` randao mix,
-    /// the active set) are fixed once `block_epoch` begins, so the boundary
-    /// block's shuffling lookup becomes a cache hit and every block's
-    /// `collect_sigs` gets the aggregate-subtract path.
-    pub(super) fn precompute_next_epoch_shuffling(&mut self, block_epoch: Epoch) {
-        let view = self.state.read_view(self.last_applied);
-        self.shuffling_cache.precompute(&view, block_epoch + 1);
+    /// Queue epoch `epoch + 1`'s attester shuffling and committee aggregates,
+    /// on the head state advanced to `epoch` if it is behind: their inputs
+    /// (the `epoch - 1` randao mix, the active set) are fixed once `epoch`
+    /// begins, so the boundary block's shuffling lookup becomes a cache hit
+    /// and every block's `collect_sigs` gets the aggregate-subtract path.
+    /// Syncing runs it at once: a batch imports in one turn, so the next block
+    /// would arrive before any later turn.
+    pub(super) fn precompute_next_epoch_shuffling(&mut self, epoch: Epoch) {
+        self.boundary_precompute.request(epoch);
+        if self.sync_target.is_syncing() {
+            self.run_boundary_precompute();
+        }
     }
 
     pub(super) fn da_required(&self) -> bool {

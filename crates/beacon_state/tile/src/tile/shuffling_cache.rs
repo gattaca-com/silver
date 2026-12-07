@@ -179,11 +179,25 @@ impl ShufflingCache {
 
     /// Warm an epoch and its predecessor, including their committee aggregates.
     pub fn precompute(&mut self, view: &StateReadView, epoch: Epoch) {
-        let Some(indices) = self.ensure_pair(view, epoch) else {
-            return;
-        };
-        for index in indices {
-            self.entries[index].fill_committee_aggs(view, &mut self.aggregator);
+        for id in self.precompute_shufflings(view, epoch).into_iter().flatten() {
+            self.precompute_committee_aggs(view, id);
+        }
+    }
+
+    /// `[epoch, epoch - 1]`'s ids.
+    pub fn precompute_shufflings(
+        &mut self,
+        view: &StateReadView,
+        epoch: Epoch,
+    ) -> Option<[ShufflingId; 2]> {
+        let indices = self.ensure_pair(view, epoch)?;
+        Some(indices.map(|index| self.entries[index].id.expect("ensure fills the entry")))
+    }
+
+    /// No-op once evicted.
+    pub fn precompute_committee_aggs(&mut self, view: &StateReadView, id: ShufflingId) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == Some(id)) {
+            entry.fill_committee_aggs(view, &mut self.aggregator);
         }
     }
 
