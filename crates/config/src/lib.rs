@@ -65,10 +65,6 @@ impl SyncCommitteeSubnets {
     }
 }
 
-fn default_tile_cores() -> Vec<usize> {
-    (1..=6).collect()
-}
-
 fn default_beacon_api_bind() -> Vec<String> {
     vec!["127.0.0.1:5051".into()]
 }
@@ -245,8 +241,8 @@ pub struct Config {
     suggested_fee_recipient: Option<[u8; 20]>,
     #[serde(default)]
     pbs: Option<PbsConfig>,
-    #[serde(default = "default_tile_cores")]
-    tile_cores: Vec<usize>,
+    #[serde(default)]
+    tile_cores: Option<Vec<usize>>,
     #[serde(default)]
     background_core: Option<usize>,
 }
@@ -307,16 +303,17 @@ impl Config {
                 "max_inbound_streams_per_second must be positive".into(),
             ));
         }
-        if config.tile_cores.is_empty() {
-            return Err(Error::ConfigError("tile_cores must list at least one core".into()));
-        }
-        if let Some(core) = config
-            .tile_cores
-            .iter()
-            .enumerate()
-            .find_map(|(i, core)| config.tile_cores[..i].contains(core).then_some(core))
-        {
-            return Err(Error::ConfigError(format!("tile_cores lists core {core} twice")));
+        if let Some(cores) = &config.tile_cores {
+            if cores.is_empty() {
+                return Err(Error::ConfigError("tile_cores must list at least one core".into()));
+            }
+            if let Some(core) = cores
+                .iter()
+                .enumerate()
+                .find_map(|(i, core)| cores[..i].contains(core).then_some(core))
+            {
+                return Err(Error::ConfigError(format!("tile_cores lists core {core} twice")));
+            }
         }
         let params = &config.peer_score_params;
         if params.d_out > params.d_low || params.d_out > params.d / 2 {
@@ -518,8 +515,8 @@ impl Config {
         }
     }
 
-    pub fn tile_cores(&self) -> &[usize] {
-        &self.tile_cores
+    pub fn tile_cores(&self) -> Option<&[usize]> {
+        self.tile_cores.as_deref()
     }
 
     pub fn background_core(&self) -> Option<usize> {

@@ -98,8 +98,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let config = args.config()?;
     let cpu_set = CpuSet::of_process()?;
-    cpu_set.check(config.tile_cores().iter().copied().chain(config.background_core()))?;
-    let background = BackgroundCore::new(config.tile_cores(), config.background_core());
+    let tile_cores = cpu_set.tile_cores(config.tile_cores());
+    cpu_set.check(tile_cores.iter().copied().chain(config.background_core()))?;
+    let background = BackgroundCore::new(tile_cores, config.background_core());
     silver_log::set_background_core(background.core, background.shares_tiles);
 
     let build_info_log = format!("silver build info: {BUILD_INFO}");
@@ -115,7 +116,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         silver_log::error!(%e, "log counts disabled");
     }
     silver_log::debug!("start");
-    silver_log::info!(?background, ?cpu_set, "threads that are not tiles run here");
+    silver_log::info!(?tile_cores, ?background, ?cpu_set, "cores");
     config.log_warnings();
 
     // `#[timed]` is inert until a process opts in.
@@ -424,7 +425,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         api: application_boundary_tile,
     };
     SilverSpine::new(None).start(None, None, |spine| {
-        tiles.attach(config.tile_cores(), spine);
+        tiles.attach(tile_cores, spine);
         // `start` pinned this thread to the CPU set's last core. Moved only
         // now: tile threads inherit its scheduling policy.
         silver_log::boot_in_background();

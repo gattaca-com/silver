@@ -155,9 +155,13 @@ Each reset increments `network.InboundStreamRateLimited` and reports a `LowToler
 Silver's six tiles run on the cores in `tile_cores`. The number of cores picks how they share threads:
 
 ```toml
-tile_cores = [1, 2, 3, 4, 5, 6]  # default; each core listed once, within the process's CPU set
+tile_cores = [1, 2, 3, 4, 5, 6]  # optional; each core listed once, within the process's CPU set
 background_core = 7              # optional; default is the core that runs Storage
 ```
+
+Unset, `tile_cores` takes up to six cores from the process's CPU set, as `taskset` or a container's cpuset gives it.
+With more than six, it skips the set's first core.
+On a 16-core host this is `[1, 2, 3, 4, 5, 6]`. In a pod pinned to CPUs 1, 2, 5 and 6 it is those four.
 
 | Cores | Threads, one per core |
 |---|---|
