@@ -75,7 +75,9 @@ pub fn process_epoch(
     process_rewards_and_penalties(cfg, view, &epoch.reader(), current_epoch);
     process_registry_updates(cfg, view, &epoch.reader(), current_epoch);
     process_slashings(cfg, view, current_epoch);
-    process_eth1_data_reset(&mut view.eth1, current_epoch);
+    if !epoch.reader().since_heze(view.imm) {
+        process_eth1_data_reset(&mut view.eth1, current_epoch);
+    }
     process_pending_deposits(cfg, view, epoch, &mut scratch.postponed);
     process_pending_consolidations(view);
     if is_gloas {
