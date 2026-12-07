@@ -12,7 +12,7 @@ mod execution_requests;
 mod payload_attestation;
 mod proposer_preferences;
 
-pub(crate) use block_body::gloas_body_field_roots;
+pub(crate) use block_body::gloas_body_root;
 pub use execution_requests::{
     EMPTY_EXECUTION_REQUESTS, EMPTY_EXECUTION_REQUESTS_ROOT, ExecutionRequestsView,
     RequestCountOutOfBounds,

@@ -959,10 +959,7 @@ impl BeaconStateTile {
             .signed_bid()
             .filter(|bid| ssz_view::SignedExecutionPayloadBidView::check_size(bid))
             .map(ssz_view::SignedExecutionPayloadBidView::message)
-            .ok_or(PrecheckError::NonCanonicalBody {
-                block_slot: 0,
-                body_len: body.serialized().map_or(0, <[u8]>::len),
-            })?;
+            .ok_or(PrecheckError::NonCanonicalBody { block_slot: 0, body_len: body.ssz_len() })?;
 
         let max = self.spec.blob_params_at(block_epoch).max_blobs_per_block as usize;
         let got = ssz_view::ExecutionPayloadBidView::blob_kzg_commitments(bid).len() /

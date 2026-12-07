@@ -81,74 +81,73 @@ impl BodyFork {
         }
     }
 
-    /// Fixed-part position of each variable field's offset, in serialization
-    /// order.
-    fn offset_positions(self) -> &'static [usize] {
+    /// Every variable field, in serialization order.
+    fn variable_fields(self) -> &'static [VariableField] {
         match self {
-            Self::Heze => &BeaconBlockBodyHezeView::VARIABLE_OFFSETS,
-            Self::Fulu | Self::FuluBlinded | Self::Gloas => {
-                &BeaconBlockBodyFuluView::VARIABLE_OFFSETS
-            }
-        }
-    }
-
-    /// The [`BodyOffsets`] slot each variable field fills, in serialization
-    /// order. Heze has no `deposits`, so slot 3 stays empty.
-    fn field_slots(self) -> &'static [usize] {
-        match self {
-            Self::Heze => &[0, 1, 2, 4, 5, 6, 7, 8],
-            Self::Fulu | Self::FuluBlinded | Self::Gloas => &[0, 1, 2, 3, 4, 5, 6, 7, 8],
-        }
-    }
-
-    fn field_names(self) -> &'static [&'static str] {
-        match self {
-            Self::Fulu => &[
-                "proposer_slashings",
-                "attester_slashings",
-                "attestations",
-                "deposits",
-                "voluntary_exits",
-                "execution_payload",
-                "bls_to_execution_changes",
-                "blob_kzg_commitments",
-                "execution_requests",
-            ],
-            Self::FuluBlinded => &[
-                "proposer_slashings",
-                "attester_slashings",
-                "attestations",
-                "deposits",
-                "voluntary_exits",
-                "execution_payload_header",
-                "bls_to_execution_changes",
-                "blob_kzg_commitments",
-                "execution_requests",
-            ],
-            Self::Gloas => &[
-                "proposer_slashings",
-                "attester_slashings",
-                "attestations",
-                "deposits",
-                "voluntary_exits",
-                "bls_to_execution_changes",
-                "signed_execution_payload_bid",
-                "payload_attestations",
-                "parent_execution_requests",
-            ],
-            Self::Heze => &[
-                "proposer_slashings",
-                "attester_slashings",
-                "attestations",
-                "voluntary_exits",
-                "bls_to_execution_changes",
-                "signed_execution_payload_bid",
-                "payload_attestations",
-                "parent_execution_requests",
-            ],
+            Self::Fulu => &FULU_FIELDS,
+            Self::FuluBlinded => &FULU_BLINDED_FIELDS,
+            Self::Gloas => &GLOAS_FIELDS,
+            Self::Heze => &HEZE_FIELDS,
         }
     }
 }
+
+/// `slot` indexes [`BodyOffsets`]' fields; `offset_at` is where the fixed part
+/// holds the field's offset.
+struct VariableField {
+    name: &'static str,
+    slot: usize,
+    offset_at: usize,
+}
+
+const fn field(name: &'static str, slot: usize, offset_at: usize) -> VariableField {
+    VariableField { name, slot, offset_at }
+}
+
+const FULU_AT: [usize; 9] = BeaconBlockBodyFuluView::VARIABLE_OFFSETS;
+const HEZE_AT: [usize; 8] = BeaconBlockBodyHezeView::VARIABLE_OFFSETS;
+
+const FULU_FIELDS: [VariableField; 9] = [
+    field("proposer_slashings", 0, FULU_AT[0]),
+    field("attester_slashings", 1, FULU_AT[1]),
+    field("attestations", 2, FULU_AT[2]),
+    field("deposits", 3, FULU_AT[3]),
+    field("voluntary_exits", 4, FULU_AT[4]),
+    field("execution_payload", 5, FULU_AT[5]),
+    field("bls_to_execution_changes", 6, FULU_AT[6]),
+    field("blob_kzg_commitments", 7, FULU_AT[7]),
+    field("execution_requests", 8, FULU_AT[8]),
+];
+
+const FULU_BLINDED_FIELDS: [VariableField; 9] = {
+    let mut fields = FULU_FIELDS;
+    fields[5].name = "execution_payload_header";
+    fields
+};
+
+const GLOAS_FIELDS: [VariableField; 9] = [
+    field("proposer_slashings", 0, FULU_AT[0]),
+    field("attester_slashings", 1, FULU_AT[1]),
+    field("attestations", 2, FULU_AT[2]),
+    field("deposits", 3, FULU_AT[3]),
+    field("voluntary_exits", 4, FULU_AT[4]),
+    field("bls_to_execution_changes", 5, FULU_AT[5]),
+    field("signed_execution_payload_bid", 6, FULU_AT[6]),
+    field("payload_attestations", 7, FULU_AT[7]),
+    field("parent_execution_requests", 8, FULU_AT[8]),
+];
+
+/// EIP-8015 drops `deposits`, so slot 3 stays empty.
+const HEZE_FIELDS: [VariableField; 8] = [
+    field("proposer_slashings", 0, HEZE_AT[0]),
+    field("attester_slashings", 1, HEZE_AT[1]),
+    field("attestations", 2, HEZE_AT[2]),
+    field("voluntary_exits", 4, HEZE_AT[3]),
+    field("bls_to_execution_changes", 5, HEZE_AT[4]),
+    field("signed_execution_payload_bid", 6, HEZE_AT[5]),
+    field("payload_attestations", 7, HEZE_AT[6]),
+    field("parent_execution_requests", 8, HEZE_AT[7]),
+];
 
 impl From<RequestCountOutOfBounds> for BlockBodyError {
     fn from(e: RequestCountOutOfBounds) -> Self {
@@ -197,13 +196,13 @@ impl<'a> BodyOffsets<'a> {
             return Err(BlockBodyError::BodyTooShort { len: body.len(), min: fixed_len });
         }
         let fixed = &body[..fixed_len];
-        let positions = fork.offset_positions();
-        let offset = |i: usize| read_offset(fixed, positions[i]);
+        let variable = fork.variable_fields();
         let mut fields = [None; 9];
-        for (i, &slot) in fork.field_slots().iter().enumerate() {
-            let end = if i + 1 < positions.len() { offset(i + 1) } else { body.len() };
-            let start = offset(i);
-            fields[slot] = (start <= end && end <= body.len()).then(|| &body[start..end]);
+        for (i, field) in variable.iter().enumerate() {
+            let start = read_offset(fixed, field.offset_at);
+            let end =
+                variable.get(i + 1).map_or(body.len(), |next| read_offset(fixed, next.offset_at));
+            fields[field.slot] = (start <= end && end <= body.len()).then(|| &body[start..end]);
         }
         let offsets = Self { fork, fixed, fields, len: body.len(), serialized: Some(body) };
         offsets.check_execution_field()?;
@@ -284,6 +283,11 @@ impl<'a> BodyOffsets<'a> {
     }
 
     #[inline]
+    pub fn ssz_len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
     pub fn proposer_slashings(&self) -> Option<&'a [u8]> {
         self.fields[0]
     }
@@ -358,18 +362,33 @@ impl<'a> BodyOffsets<'a> {
         self.fields[8].unwrap_or(&[])
     }
 
+    /// The first offset ends the fixed part; none decreases or passes the end.
+    pub(crate) fn offsets_canonical(&self) -> bool {
+        let mut prev = self.fixed.len();
+        self.fork.variable_fields().iter().enumerate().all(|(i, field)| {
+            let off = read_offset(self.fixed, field.offset_at);
+            let canonical = (i > 0 || off == prev) && prev <= off && off <= self.len;
+            prev = off;
+            canonical
+        })
+    }
+
     /// Offset-table (in-bounds + monotone) and operation-count validation. The
     /// structural and shared-cap checks run for both forks; Gloas additionally
     /// caps payload attestations.
     pub fn validate(&self) -> Result<(), BlockBodyError> {
         let body_len = self.len;
-        let positions = self.fork.offset_positions();
-        let offset = |i: usize| read_offset(self.fixed, positions[i]);
-        for (i, &field) in self.fork.field_names().iter().enumerate() {
-            let off = offset(i);
-            let next_off = (i + 1 < positions.len()).then(|| offset(i + 1));
+        let variable = self.fork.variable_fields();
+        for (i, field) in variable.iter().enumerate() {
+            let off = read_offset(self.fixed, field.offset_at);
+            let next_off = variable.get(i + 1).map(|next| read_offset(self.fixed, next.offset_at));
             if off > body_len || next_off.is_some_and(|n| n < off) {
-                return Err(BlockBodyError::BodyOffsetOutOfRange { field, off, next_off, body_len });
+                return Err(BlockBodyError::BodyOffsetOutOfRange {
+                    field: field.name,
+                    off,
+                    next_off,
+                    body_len,
+                });
             }
         }
 

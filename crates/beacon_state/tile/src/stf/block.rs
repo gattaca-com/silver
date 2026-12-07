@@ -324,8 +324,7 @@ pub fn process_slots(
         process_epoch(cfg, view, &mut epoch_w, longtail, longtail_idx, scratch);
         view.slot.advance_slot();
 
-        maybe_upgrade_to_gloas(cfg, view, &mut epoch_w);
-        maybe_upgrade_to_heze(cfg, view, &mut epoch_w);
+        maybe_upgrade_fork(cfg, view, &mut epoch_w);
         while view.slot.state().slot < target_slot {
             process_slot(view, &epoch_w.reader(), longtail, *longtail_idx);
             if (view.slot.state().slot + 1).is_multiple_of(SLOTS_PER_EPOCH) {
@@ -340,20 +339,12 @@ pub fn process_slots(
     }
 }
 
-fn maybe_upgrade_to_gloas(
-    cfg: &SpecConfig,
-    view: &mut StateWriterView,
-    epoch: &mut EpochWriteView,
-) {
+fn maybe_upgrade_fork(cfg: &SpecConfig, view: &mut StateWriterView, epoch: &mut EpochWriteView) {
     let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
     if cfg.is_gloas_activation_epoch(current_epoch) && !epoch.reader().since_gloas(view.imm) {
         silver_log::info!(epoch = current_epoch, "state upgraded to gloas");
         upgrade_to_gloas(view, epoch);
     }
-}
-
-fn maybe_upgrade_to_heze(cfg: &SpecConfig, view: &mut StateWriterView, epoch: &mut EpochWriteView) {
-    let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
     if cfg.is_heze_activation_epoch(current_epoch) && !epoch.reader().since_heze(view.imm) {
         silver_log::info!(epoch = current_epoch, "state upgraded to heze");
         upgrade_to_heze(view, epoch);

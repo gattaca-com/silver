@@ -10,14 +10,13 @@ use crate::{
     ssz_hash::{hash_eth1_data_bytes, hash_sync_aggregate},
     ssz_hash_gloas::ExecutionRequestsView,
     ssz_view::{
-        AttestationView, AttesterSlashingView, BEACON_BLOCK_BODY_FIXED,
-        BEACON_BLOCK_BODY_HEZE_FIXED, BYTES_PER_KZG_COMMITMENT, BeaconBlockBodyFuluView,
-        BeaconBlockBodyGloasView, BeaconBlockBodyHezeView, DEPOSIT_SIZE, DepositView,
-        ExecutionPayloadBidView, MAX_BLOB_COMMITMENTS_PER_BLOCK, PAYLOAD_ATTESTATION_SIZE,
-        PROPOSER_SLASHING_SIZE, PayloadAttestationView, ProposerSlashingView,
-        SIGNED_BLS_CHANGE_SIZE, SIGNED_EXECUTION_PAYLOAD_BID_MIN, SIGNED_VOLUNTARY_EXIT_SIZE,
+        AttestationView, AttesterSlashingView, BYTES_PER_KZG_COMMITMENT, BeaconBlockBodyGloasView,
+        BeaconBlockBodyHezeView, DEPOSIT_SIZE, DepositView, ExecutionPayloadBidView,
+        MAX_BLOB_COMMITMENTS_PER_BLOCK, PAYLOAD_ATTESTATION_SIZE, PROPOSER_SLASHING_SIZE,
+        PayloadAttestationView, ProposerSlashingView, SIGNED_BLS_CHANGE_SIZE,
+        SIGNED_EXECUTION_PAYLOAD_BID_MIN, SIGNED_VOLUNTARY_EXIT_SIZE,
         SignedBlsToExecutionChangeView, SignedExecutionPayloadBidView, SignedVoluntaryExitView,
-        fixed_list_ok, offsets_ok, variable_field, variable_list_ok,
+        fixed_list_ok, variable_list_ok,
     },
 };
 
@@ -27,16 +26,13 @@ impl ProgressiveContainer for BeaconBlockBodyGloasView {
 
 impl BeaconBlockBodyGloasView {
     pub fn check_canonical(body: &[u8]) -> bool {
-        const OFFSETS: [usize; 9] = BeaconBlockBodyFuluView::VARIABLE_OFFSETS;
-        body.len() >= BEACON_BLOCK_BODY_FIXED &&
-            offsets_ok(body, &OFFSETS, BEACON_BLOCK_BODY_FIXED) &&
-            gloas_fields_canonical(|slot| Some(variable_field(body, &OFFSETS, slot)))
+        gloas_body_canonical(body, BodyFork::Gloas)
     }
 
     #[timed]
     pub fn hash_tree_root(body: &[u8]) -> B256 {
         BodyOffsets::new(body, BodyFork::Gloas)
-            .map_or(ZERO_HASH, |offsets| Self::progressive_root(&gloas_body_field_roots(&offsets)))
+            .map_or(ZERO_HASH, |offsets| gloas_body_root(&offsets))
     }
 }
 
@@ -46,36 +42,39 @@ impl ProgressiveContainer for BeaconBlockBodyHezeView {
 
 impl BeaconBlockBodyHezeView {
     pub fn check_canonical(body: &[u8]) -> bool {
-        const OFFSETS: [usize; 8] = BeaconBlockBodyHezeView::VARIABLE_OFFSETS;
-        const DEPOSITS: usize = 3;
-        body.len() >= BEACON_BLOCK_BODY_HEZE_FIXED &&
-            offsets_ok(body, &OFFSETS, BEACON_BLOCK_BODY_HEZE_FIXED) &&
-            gloas_fields_canonical(|slot| match slot {
-                DEPOSITS => None,
-                _ if slot < DEPOSITS => Some(variable_field(body, &OFFSETS, slot)),
-                _ => Some(variable_field(body, &OFFSETS, slot - 1)),
-            })
+        gloas_body_canonical(body, BodyFork::Heze)
     }
 
     #[timed]
     pub fn hash_tree_root(body: &[u8]) -> B256 {
         BodyOffsets::new(body, BodyFork::Heze)
-            .map_or(ZERO_HASH, |offsets| Self::progressive_root(&gloas_body_field_roots(&offsets)))
+            .map_or(ZERO_HASH, |offsets| gloas_body_root(&offsets))
     }
 }
 
-/// `field(i)` is the Gloas body's variable field `i`, `None` for `deposits` in
-/// Heze.
-fn gloas_fields_canonical<'a>(field: impl Fn(usize) -> Option<&'a [u8]>) -> bool {
+/// A Gloas or Heze body; Heze has no `deposits`.
+fn gloas_body_canonical(body: &[u8], fork: BodyFork) -> bool {
     const UNCAPPED: usize = usize::MAX;
-    let field = |i| field(i).unwrap_or(&[]);
-    let bid = field(6);
-    fixed_list_ok(field(0), PROPOSER_SLASHING_SIZE, UNCAPPED) &&
-        variable_list_ok(field(1), UNCAPPED, AttesterSlashingView::check_size) &&
-        variable_list_ok(field(2), UNCAPPED, AttestationView::check_canonical) &&
-        fixed_list_ok(field(3), DEPOSIT_SIZE, UNCAPPED) &&
-        fixed_list_ok(field(4), SIGNED_VOLUNTARY_EXIT_SIZE, UNCAPPED) &&
-        fixed_list_ok(field(5), SIGNED_BLS_CHANGE_SIZE, UNCAPPED) &&
+    let Ok(offsets) = BodyOffsets::new(body, fork) else {
+        return false;
+    };
+    let bid = or_empty(offsets.signed_bid());
+    let payload_attestations = or_empty(offsets.payload_attestations());
+    offsets.offsets_canonical() &&
+        fixed_list_ok(or_empty(offsets.proposer_slashings()), PROPOSER_SLASHING_SIZE, UNCAPPED) &&
+        variable_list_ok(
+            or_empty(offsets.attester_slashings()),
+            UNCAPPED,
+            AttesterSlashingView::check_size,
+        ) &&
+        variable_list_ok(
+            or_empty(offsets.attestations()),
+            UNCAPPED,
+            AttestationView::check_canonical,
+        ) &&
+        fixed_list_ok(or_empty(offsets.deposits()), DEPOSIT_SIZE, UNCAPPED) &&
+        fixed_list_ok(or_empty(offsets.voluntary_exits()), SIGNED_VOLUNTARY_EXIT_SIZE, UNCAPPED) &&
+        fixed_list_ok(or_empty(offsets.bls_changes()), SIGNED_BLS_CHANGE_SIZE, UNCAPPED) &&
         SignedExecutionPayloadBidView::check_size(bid) &&
         ExecutionPayloadBidView::check_size(SignedExecutionPayloadBidView::message(bid)) &&
         fixed_list_ok(
@@ -83,18 +82,26 @@ fn gloas_fields_canonical<'a>(field: impl Fn(usize) -> Option<&'a [u8]>) -> bool
             BYTES_PER_KZG_COMMITMENT,
             MAX_BLOB_COMMITMENTS_PER_BLOCK,
         ) &&
-        fixed_list_ok(field(7), PAYLOAD_ATTESTATION_SIZE, UNCAPPED) &&
-        field(7)
+        fixed_list_ok(payload_attestations, PAYLOAD_ATTESTATION_SIZE, UNCAPPED) &&
+        payload_attestations
             .as_chunks::<PAYLOAD_ATTESTATION_SIZE>()
             .0
             .iter()
             .all(PayloadAttestationView::check_canonical) &&
-        ExecutionRequestsView::check_canonical(field(8))
+        ExecutionRequestsView::check_canonical(offsets.parent_execution_requests())
+}
+
+pub(crate) fn gloas_body_root(offsets: &BodyOffsets<'_>) -> B256 {
+    let roots = gloas_body_field_roots(offsets);
+    match offsets.fork() {
+        BodyFork::Heze => BeaconBlockBodyHezeView::progressive_root(&roots),
+        _ => BeaconBlockBodyGloasView::progressive_root(&roots),
+    }
 }
 
 /// Field roots of a Gloas or Heze body. Heze's removed `eth1_data` and
 /// `deposits` are inactive zero fields.
-pub(crate) fn gloas_body_field_roots(offsets: &BodyOffsets<'_>) -> [B256; 13] {
+fn gloas_body_field_roots(offsets: &BodyOffsets<'_>) -> [B256; 13] {
     debug_assert!(offsets.fork().since_gloas());
     let heze = offsets.fork() == BodyFork::Heze;
 
