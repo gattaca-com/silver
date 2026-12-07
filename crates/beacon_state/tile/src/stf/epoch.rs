@@ -550,6 +550,7 @@ pub fn process_pending_deposits(
     let available =
         dep_balance_to_consume + get_deposit_churn_limit(cfg, &view.slot, current_epoch);
     let finalized_slot = epoch.state_mut().finalized_checkpoint.epoch * SLOTS_PER_EPOCH;
+    let heze = epoch.reader().since_heze(view.imm);
 
     postponed.clear();
     let mut processed_amount: u64 = 0;
@@ -573,7 +574,7 @@ pub fn process_pending_deposits(
             vi.is_some_and(|v| view.validators.withdrawable_epoch(v as usize) < next_epoch);
 
         if is_withdrawn {
-            apply_pending_deposit(view, &deposit);
+            apply_pending_deposit(view, &deposit, heze);
         } else if is_exited {
             postponed.push(deposit);
         } else {
@@ -582,7 +583,7 @@ pub fn process_pending_deposits(
                 break;
             }
             processed_amount += deposit.amount;
-            apply_pending_deposit(view, &deposit);
+            apply_pending_deposit(view, &deposit, heze);
         }
         next_deposit_index += 1;
     }
@@ -595,10 +596,13 @@ pub fn process_pending_deposits(
 }
 
 #[timed]
-fn apply_pending_deposit(view: &mut StateWriterView, deposit: &common::PendingDeposit) {
+fn apply_pending_deposit(view: &mut StateWriterView, deposit: &common::PendingDeposit, heze: bool) {
     if let Some(v) = view.validators.find_by_pubkey(&deposit.pubkey) {
         let balance = view.balances.get(v as usize);
         view.balances.set(v, balance.saturating_add(deposit.amount));
+        return;
+    }
+    if heze && deposit.withdrawal_credentials.has_bls_credential() {
         return;
     }
     if !is_valid_deposit_signature(
@@ -866,7 +870,7 @@ mod tests {
         blst_p1_affine_in_g1, blst_p1_affine_on_curve, blst_p1_from_affine, blst_p1_to_affine,
         min_pk::{PublicKey, SecretKey},
     };
-    use silver_beacon_state_data::{B256, PendingDeposit, ValSeed, Withdrawals};
+    use silver_beacon_state_data::{B256, HEZE_FORK_VERSION, PendingDeposit, ValSeed, Withdrawals};
 
     use super::*;
 
@@ -1099,6 +1103,59 @@ mod tests {
         assert_eq!(*view.validators.pubkey(0), pk);
         assert_eq!(view.balances.get(0), amount);
         assert_eq!(view.pending.deposits.reader().len(), 0);
+    }
+
+    fn signed_deposit(withdrawal_credentials: Withdrawals) -> PendingDeposit {
+        let (sk, pubkey) = test_keypair();
+        let amount = 32_000_000_000u64;
+        let signing_root = deposit_signing_root([0; 4], &pubkey, &withdrawal_credentials, amount);
+        let dst = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+        let signature = sk.sign(&signing_root, dst, &[]).to_bytes();
+        PendingDeposit { pubkey, withdrawal_credentials, amount, signature, slot: 0 }
+    }
+
+    fn fresh_heze(current_epoch: u64) -> EpochStateFinalized {
+        let mut state = *fresh(current_epoch).state();
+        state.fork.current_version = HEZE_FORK_VERSION;
+        EpochStateFinalized::from_state(state)
+    }
+
+    #[test]
+    fn heze_drops_a_new_bls_validator_without_refund() {
+        let mut st = TestState::new(fresh_heze(10), &[]);
+        let sid = st.state_id;
+        let (mut view, epoch, _) = st.view();
+        view.pending.deposits.push(signed_deposit(Withdrawals::ZERO));
+
+        at_boundary(&mut view, epoch, sid.epoch_idx, |v, e| {
+            process_pending_deposits(&SpecConfig::mainnet(), v, e, &mut Vec::new());
+        });
+
+        assert_eq!(view.validators.count(), 0);
+        assert_eq!(view.pending.deposits.reader().len(), 0);
+    }
+
+    #[test]
+    fn heze_tops_up_an_existing_bls_validator() {
+        let (_, pubkey) = test_keypair();
+        let seed = ValSeed {
+            pubkey,
+            withdrawal_credentials: Withdrawals::ZERO,
+            balance: 32_000_000_000,
+            effective_balance: 32_000_000_000,
+            ..Default::default()
+        };
+        let mut st = TestState::new(fresh_heze(10), &[seed]);
+        let sid = st.state_id;
+        let (mut view, epoch, _) = st.view();
+        view.pending.deposits.push(signed_deposit(Withdrawals::ZERO));
+
+        at_boundary(&mut view, epoch, sid.epoch_idx, |v, e| {
+            process_pending_deposits(&SpecConfig::mainnet(), v, e, &mut Vec::new());
+        });
+
+        assert_eq!(view.validators.count(), 1);
+        assert_eq!(view.balances.get(0), 64_000_000_000);
     }
 
     /// Devnets have a non-zero `GENESIS_FORK_VERSION`, and the deposit domain
