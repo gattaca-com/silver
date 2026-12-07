@@ -277,11 +277,15 @@ fn read_message_length(msg: &[u8], gossip_topic: &GossipTopic) -> Result<usize, 
 #[cfg(test)]
 mod tests {
     use silver_common::{
-        ForkName, StreamProtocol, TCache, TCacheId, TCacheReader, TReadMode, encode_varint,
+        ForkName, PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheReader, TReadMode,
+        encode_varint,
     };
 
     use super::*;
     use crate::handler::ActiveDomains;
+
+    const PEER_A: PeerConnectionId = PeerConnectionId::new(1, 1);
+    const PEER_B: PeerConnectionId = PeerConnectionId::new(2, 1);
 
     fn snappy_length_prefix(len: usize) -> Vec<u8> {
         let mut buf = [0; 10];
@@ -329,7 +333,7 @@ mod tests {
         corrupt.extend_from_slice(&[0xFF; 16]);
         let mut ssz = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
         let mut protobuf = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let stream = P2pStreamId::new(1, 3, StreamProtocol::GossipSubV13, true);
+        let stream = P2pStreamId::new(PEER_A, 3, StreamProtocol::GossipSubV13, true);
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
         let wire = topic.to_wire("00000000");
         let mut dedup = DedupCache::default();
@@ -353,11 +357,11 @@ mod tests {
 
         let first = deliver();
         assert!(matches!(first.as_slice(), [GossipHandlerEvent::PeerEvent(
-            PeerEvent::P2pGossipInvalidMsg { p2p_peer: 1, .. }
+            PeerEvent::P2pGossipInvalidMsg { p2p_peer: PEER_A, .. }
         )]));
         let replay = deliver();
         assert!(matches!(replay.as_slice(), [GossipHandlerEvent::PeerEvent(
-            PeerEvent::GossipDuplicate { p2p_peer: 1, .. }
+            PeerEvent::GossipDuplicate { p2p_peer: PEER_A, .. }
         )]));
     }
 
@@ -375,7 +379,7 @@ mod tests {
         let topic = GossipTopic::DataColumnSidecar(0);
         let bytes = vec![0x33; topic.min_uncompressed_size() + 2048 + 96];
         let compressed = snap::raw::Encoder::new().compress_vec(&bytes).unwrap();
-        let stream = P2pStreamId::new(1, 3, StreamProtocol::GossipSubV13, true);
+        let stream = P2pStreamId::new(PEER_A, 3, StreamProtocol::GossipSubV13, true);
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
         let mut message = None;
         let wire = topic.to_wire("00000000");
@@ -411,7 +415,7 @@ mod tests {
         let topic = GossipTopic::DataColumnSidecar(0);
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
         let wire = topic.to_wire("00000000");
-        let stream = P2pStreamId::new(1, 3, StreamProtocol::GossipSubV13, true);
+        let stream = P2pStreamId::new(PEER_A, 3, StreamProtocol::GossipSubV13, true);
         let mut dedup = DedupCache::default();
         let mut deliver = |ssz: &mut TProducer, data: &[u8]| {
             let mut events = Vec::new();
@@ -440,7 +444,7 @@ mod tests {
             let (result, events) = deliver(&mut ssz, &bogus);
             assert!(matches!(result, Err(Error::SnappyError(_))));
             assert!(matches!(events.as_slice(), [GossipHandlerEvent::PeerEvent(
-                PeerEvent::P2pGossipInvalidMsg { p2p_peer: 1, .. }
+                PeerEvent::P2pGossipInvalidMsg { p2p_peer: PEER_A, .. }
             )]));
             assert_eq!(ssz.next_seq(), head);
         }
@@ -505,11 +509,11 @@ mod tests {
             events
         };
 
-        let first = deliver(1);
+        let first = deliver(PEER_A);
         let [
             GossipHandlerEvent::NewGossip(message),
             GossipHandlerEvent::PeerEvent(PeerEvent::NewGossip {
-                p2p_peer: 1,
+                p2p_peer: PEER_A,
                 idontwant: None,
                 ..
             }),
@@ -519,9 +523,9 @@ mod tests {
         };
         assert_eq!(message.protobuf, None, "nothing to relay from");
 
-        let second = deliver(2);
+        let second = deliver(PEER_B);
         assert!(matches!(second.as_slice(), [GossipHandlerEvent::PeerEvent(
-            PeerEvent::GossipDuplicate { p2p_peer: 2, .. }
+            PeerEvent::GossipDuplicate { p2p_peer: PEER_B, .. }
         )]));
         assert_eq!(ssz.read_buffer(message.ssz).unwrap(), bytes);
     }

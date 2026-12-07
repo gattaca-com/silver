@@ -2,25 +2,19 @@
 
 use std::{
     io,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
     time::{Duration, Instant},
 };
 
 use flux::{tile::Tile, timing::Nanos};
 use silver_common::{
-    GossipMsgOut, GossipTopic, GossipTraffic, NewGossipMsg, P2pSend, PeerEvent, test_util::ShmemDir,
+    GossipMsgOut, GossipTopic, GossipTraffic, NewGossipMsg, P2pSend, PeerConnectionId, PeerEvent,
+    test_util::ShmemDir,
 };
 
 use crate::{
     inject::{InjectError, build_publish_frame, snappy_compress},
     stack::{EchoStack, PublisherStack, keypair_from_seed, on_free_loopback_ports},
 };
-
-/// Sentinel in the publisher's peer-handle slot indicating "not yet known".
-const NO_HANDLE: usize = usize::MAX;
 
 pub struct TwoStackHarness {
     pub publisher: PublisherStack,
@@ -29,7 +23,7 @@ pub struct TwoStackHarness {
 
     /// Publisher's connection-handle for echo, discovered via
     /// `PeerEvent::P2pNewConnection` after QUIC handshake completes.
-    publisher_echo_handle: Arc<AtomicUsize>,
+    publisher_echo_handle: Option<PeerConnectionId>,
 
     /// Last `GossipMsgOut` produced by `publish_synthetic`, retained so the
     /// caller can re-emit it via `republish_last` (e.g. simulating mesh
@@ -68,7 +62,7 @@ impl TwoStackHarness {
             publisher,
             echo,
             fork_digest_hex,
-            publisher_echo_handle: Arc::new(AtomicUsize::new(NO_HANDLE)),
+            publisher_echo_handle: None,
             last_msg: None,
             _tempdir: tempdir,
         })
@@ -85,7 +79,7 @@ impl TwoStackHarness {
     /// True when publisher has observed a `PeerConnected` with the echo's
     /// peer_id.
     pub fn is_connected(&self) -> bool {
-        self.publisher_echo_handle.load(Ordering::Acquire) != NO_HANDLE
+        self.publisher_echo_handle.is_some()
     }
 
     /// Single pass: tick both stacks' `loop_body`, then drain peer events
@@ -100,14 +94,18 @@ impl TwoStackHarness {
         self.echo.controller.loop_body(&mut self.echo.controller_adapter);
 
         // Drain publisher-side peer events to discover echo's connection handle.
-        let handle_slot = self.publisher_echo_handle.clone();
+        let handle = &mut self.publisher_echo_handle;
         let echo_peer_id = self.echo.peer_id;
-        self.publisher.injector_adapter.consume::<PeerEvent, _>(|event, _p| {
-            if let PeerEvent::P2pNewConnection { p2p_peer_id, peer_id_full, .. } = event &&
-                peer_id_full == echo_peer_id
+        self.publisher.injector_adapter.consume::<PeerEvent, _>(|event, _p| match event {
+            PeerEvent::P2pNewConnection { p2p_peer_id, peer_id_full, .. }
+                if peer_id_full == echo_peer_id =>
             {
-                handle_slot.store(p2p_peer_id, Ordering::Release);
+                *handle = Some(p2p_peer_id);
             }
+            PeerEvent::P2pDisconnect { p2p_peer, .. } if *handle == Some(p2p_peer) => {
+                *handle = None;
+            }
+            _ => {}
         });
 
         // Drain echo-side events into stats. For each NewInbound we read the
@@ -174,10 +172,7 @@ impl TwoStackHarness {
         topic: GossipTopic,
         ssz_payload: &[u8],
     ) -> Result<(), InjectError> {
-        let handle = self.publisher_echo_handle.load(Ordering::Acquire);
-        if handle == NO_HANDLE {
-            return Err(InjectError::ReserveFailed); // not connected yet
-        }
+        let handle = self.publisher_echo_handle.ok_or(InjectError::ReserveFailed)?;
 
         let wire_topic = topic.to_wire(&self.fork_digest_hex);
         let snappy = snappy_compress(ssz_payload);
@@ -192,13 +187,14 @@ impl TwoStackHarness {
     /// Re-emit the most recently published `GossipMsgOut` — same underlying
     /// `TCacheRead`, no new encoding, no new mcache reservation. Drives the
     /// echo side's dedup path. Returns `false` if nothing has been published
-    /// yet.
+    /// yet or the echo is disconnected.
     pub fn republish_last(&mut self) -> bool {
-        let Some(msg) = self.last_msg else {
+        let (Some(mut msg), Some(handle)) = (self.last_msg, self.publisher_echo_handle) else {
             return false;
         };
         // Refresh peer handle in case the connection handle changed (e.g.
         // reconnect); `msg.peer_id` is captured at original publish time.
+        msg.peer_id = handle;
         self.publisher.injector_adapter.produce(P2pSend::Gossip(msg));
         true
     }

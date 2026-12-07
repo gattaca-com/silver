@@ -30,8 +30,8 @@ use silver_columns::tile::DataColumnsTile;
 use silver_common::metrics::CountingAllocator;
 use silver_common::{
     BeaconStateEvent, DataColumnsEvent, DataKind, EngineReq, GossipTopic, HeadChange, MessageId,
-    Nanos, NewGossipMsg, P2pStreamId, PayloadResolution, PeerEvent, SilverSpine, StreamProtocol,
-    SyncNeed, SyncUpdate, TCache, TCacheId, TCacheProducer, TCacheTable, TProducer,
+    Nanos, NewGossipMsg, P2pStreamId, PayloadResolution, PeerConnectionId, PeerEvent, SilverSpine,
+    StreamProtocol, SyncNeed, SyncUpdate, TCache, TCacheId, TCacheProducer, TCacheTable, TProducer,
     profiler::InProcessReader,
     ssz_view::{DataColumnSidecarFuluView, NUMBER_OF_COLUMNS, STATUS_V2_SIZE},
     test_util::ShmemDir,
@@ -169,7 +169,12 @@ impl Node {
         let mut id = [0u8; 20];
         id.copy_from_slice(&ssz_bytes[..20]);
         self.inj.produce(NewGossipMsg {
-            stream_id: P2pStreamId::new(1, 0, StreamProtocol::GossipSub, true),
+            stream_id: P2pStreamId::new(
+                PeerConnectionId::new(1, 1),
+                0,
+                StreamProtocol::GossipSub,
+                true,
+            ),
             topic: GossipTopic::DataColumnSidecar(index),
             domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
             ssz_cache: silver_common::SszCache::Gossip,

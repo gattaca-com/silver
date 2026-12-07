@@ -154,8 +154,8 @@ mod tests {
 
     use quinn_proto::StreamId;
     use silver_common::{
-        StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheReader, TReadMode,
-        ssz_view::PING_SIZE,
+        PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheReader,
+        TReadMode, ssz_view::PING_SIZE,
     };
 
     use super::*;
@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn unterminated_length_prefix_is_rejected() {
         let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
-        let p2p_id = P2pStreamId::new(0, 16, StreamProtocol::Ping, true);
+        let p2p_id = P2pStreamId::new(PeerConnectionId::new(0, 0), 16, StreamProtocol::Ping, true);
         let mut dec = SnappyDecoder::default();
         let mut io = WireIo { data: vec![0x80; 10], pos: 0, cap: usize::MAX };
         let err =
@@ -244,7 +244,12 @@ mod tests {
             TReadMode::SlidingManualFree,
         )
         .unwrap();
-        let p2p_id = P2pStreamId::new(0, 16, StreamProtocol::BeaconBlocksByRoot, true);
+        let p2p_id = P2pStreamId::new(
+            PeerConnectionId::new(0, 0),
+            16,
+            StreamProtocol::BeaconBlocksByRoot,
+            true,
+        );
 
         // Full-buffer reads, byte-by-byte, and odd-sized.
         for cap in [usize::MAX, 1, 7] {
@@ -280,7 +285,7 @@ mod tests {
         }
 
         let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
-        let p2p_id = P2pStreamId::new(0, 16, StreamProtocol::Ping, true);
+        let p2p_id = P2pStreamId::new(PeerConnectionId::new(0, 0), 16, StreamProtocol::Ping, true);
         let mut dec = SnappyDecoder::default();
         let mut io = WireIo { data: wire, pos: 0, cap: 64 };
         let mut state = RpcReadRequest::default();

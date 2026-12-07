@@ -3,8 +3,8 @@ use std::{sync::Arc, time::Instant};
 use fxhash::FxHashMap;
 use silver_beacon_state_data::{SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
-    DataKind, PREFILL_SLOTS, PeerEvent, Prefill, RpcOffence, RpcSeverity, SyncNeed, TRead,
-    merkle::B256, ssz_view::MAX_PAYLOAD_SIZE,
+    DataKind, PREFILL_SLOTS, PeerConnectionId, PeerEvent, Prefill, RpcOffence, RpcSeverity,
+    SyncNeed, TRead, merkle::B256, ssz_view::MAX_PAYLOAD_SIZE,
 };
 
 use super::{
@@ -302,7 +302,7 @@ impl History {
     pub(super) fn backfill_data_column(
         &mut self,
         sidecar: TRead,
-        peer: usize,
+        peer: PeerConnectionId,
         now: Instant,
         finalized: &Finalized,
         emit: &mut impl FnMut(IoEvent),
@@ -328,7 +328,7 @@ impl History {
             self.pending.add_sidecar(sidecar, head, slot, peer, now, &self.spec);
         for bad in rejected {
             silver_log::warn!(
-                peer = bad.peer,
+                peer = ?bad.peer,
                 column_index = bad.column_index,
                 "backfill sidecar rejected"
             );

@@ -5,8 +5,8 @@ use std::{
 
 use silver_chain_spec::SpecConfig;
 use silver_common::{
-    BeaconStateEvent, BlockSource, BlockStage, DataKind, Origin, Prefill, RequestId, Scope,
-    SyncNeed, SyncUpdate, SyncingStrategy,
+    BeaconStateEvent, BlockSource, BlockStage, DataKind, Origin, PeerConnectionId, Prefill,
+    RequestId, Scope, SyncNeed, SyncUpdate, SyncingStrategy,
 };
 use silver_peer::SyncingConfig;
 
@@ -31,10 +31,10 @@ fn head_lag() -> u64 {
     SyncingConfig::default().head_lag_threshold_slots
 }
 
-const PEER: usize = 1;
+const PEER: PeerConnectionId = PeerConnectionId::new(1, 1);
 
 /// A second peer holding the span, to confirm `PEER`'s silence.
-const WITNESS: usize = 9;
+const WITNESS: PeerConnectionId = PeerConnectionId::new(9, 1);
 
 fn tail(e: &SyncEngine) -> u64 {
     e.window.tail()
@@ -74,11 +74,11 @@ fn status_ssz(head_root: [u8; 32], head_slot: u64, finalized: (u64, [u8; 32])) -
     ssz
 }
 
-fn peer_status(e: &mut SyncEngine, peer: usize, head_root: [u8; 32], head_slot: u64) {
+fn peer_status(e: &mut SyncEngine, peer: PeerConnectionId, head_root: [u8; 32], head_slot: u64) {
     e.on_peer_status(peer, &status_ssz(head_root, head_slot, (0, [0; 32])));
 }
 
-fn peer_finalized(e: &mut SyncEngine, peer: usize, head: ([u8; 32], u64), epoch: u64) {
+fn peer_finalized(e: &mut SyncEngine, peer: PeerConnectionId, head: ([u8; 32], u64), epoch: u64) {
     e.on_peer_status(peer, &status_ssz(head.0, head.1, (epoch, [5; 32])));
 }
 
@@ -275,6 +275,7 @@ fn stalled_engine() -> SyncEngine {
 fn block_gap_with_no_level_peer_withdraws_following() {
     let mut e = engine();
     peer_status(&mut e, PEER, HEAD_ROOT, 100);
+    e.on_peer_disconnected(PeerConnectionId::new(PEER.index(), PEER.generation() - 1));
     local_status(&mut e, 100, 100);
     assert_eq!(e.advance(), Some(SyncUpdate::Following));
 
@@ -697,7 +698,7 @@ fn chain_abandoned_for_a_head_target_does_not_carry_its_coverage() {
 
     // A peer on some other chain is all that is left to chase.
     e.set_clock_slot(220);
-    peer_status(&mut e, PEER + 1, [9; 32], 220);
+    peer_status(&mut e, PeerConnectionId::new(2, 1), [9; 32], 220);
     advance(&mut e);
     assert!(
         matches!(e.current_target(), Some(SyncUpdate::SyncingHead { head_root, .. }) if head_root == [9; 32]),
@@ -717,7 +718,7 @@ fn chain_abandoned_for_a_head_target_does_not_carry_its_coverage() {
 #[test]
 fn peer_that_does_not_claim_the_range_proves_nothing_by_silence() {
     let now = Instant::now();
-    const SHORT_PEER: usize = 2;
+    const SHORT_PEER: PeerConnectionId = PeerConnectionId::new(2, 1);
     let mut e = engine();
     let (rid, _, count) = issue_one(&mut e, 200, 0, now);
 
@@ -740,7 +741,7 @@ fn peer_that_does_not_claim_the_range_proves_nothing_by_silence() {
 #[test]
 fn peer_that_pruned_the_range_proves_nothing_by_silence() {
     let now = Instant::now();
-    const PRUNED_PEER: usize = 2;
+    const PRUNED_PEER: PeerConnectionId = PeerConnectionId::new(2, 1);
     let mut e = engine();
     let (rid, _, count) = issue_one(&mut e, 200, 0, now);
 
@@ -784,7 +785,7 @@ fn silence_is_confirmed_by_a_second_peer() {
 #[test]
 fn failed_confirmation_keeps_the_first_silence() {
     let now = Instant::now();
-    const FAILING: usize = 5;
+    const FAILING: PeerConnectionId = PeerConnectionId::new(5, 1);
     let mut e = engine();
     let (rid, _, count) = issue_one(&mut e, 200, 0, now);
     let excluded = |e: &mut SyncEngine| {
@@ -834,7 +835,7 @@ fn silence_over_blocks_is_disproved_by_the_second_peer() {
 #[test]
 fn block_this_peer_did_not_serve_is_not_its_delivery() {
     let now = Instant::now();
-    const SHORT_PEER: usize = 2;
+    const SHORT_PEER: PeerConnectionId = PeerConnectionId::new(2, 1);
     let mut e = engine();
     let (rid, _, count) = issue_one(&mut e, 200, 0, now);
 
@@ -1228,7 +1229,7 @@ fn chain_stalled_on_one_slot_is_abandoned_for_selection() {
     // would mean nothing stays abandoned, since peer churn never stops. Its
     // head sits below the lag threshold so it is not a target in its own
     // right, which is what makes this an assertion about the exclusion.
-    peer_status(&mut e, PEER + 2, [3; 32], 5);
+    peer_status(&mut e, PeerConnectionId::new(3, 1), [3; 32], 5);
     advance(&mut e);
     assert!(
         !matches!(e.current_target(), Some(SyncUpdate::SyncingHead { .. })),
@@ -1237,7 +1238,7 @@ fn chain_stalled_on_one_slot_is_abandoned_for_selection() {
 
     // A peer we have not asked, on the chain itself, does — the data may be
     // theirs.
-    peer_status(&mut e, PEER + 1, HEAD_ROOT, 200);
+    peer_status(&mut e, PeerConnectionId::new(2, 1), HEAD_ROOT, 200);
     advance(&mut e);
     assert!(
         matches!(e.current_target(), Some(SyncUpdate::SyncingHead { .. })),
@@ -1668,7 +1669,7 @@ fn new_chain_does_not_inherit_the_old_chains_coverage() {
     // Selection moves to an unrelated chain.
     e.on_peer_disconnected(PEER);
     e.set_clock_slot(300);
-    peer_status(&mut e, 2, [9; 32], 300);
+    peer_status(&mut e, PeerConnectionId::new(2, 1), [9; 32], 300);
     local_status(&mut e, 0, 300);
     advance(&mut e);
 
@@ -1885,7 +1886,7 @@ fn implausible_status_does_not_move_a_synced_node() {
     assert_eq!(e.advance(), Some(SyncUpdate::Following));
 
     // Finalized at the next epoch, with a head to match.
-    let hostile = PEER + 1;
+    let hostile = PeerConnectionId::new(2, 1);
     e.on_peer_status(hostile, &status_ssz([9; 32], 11 * SLOTS_PER_EPOCH, (11, [6; 32])));
     assert_eq!(e.advance(), None);
     // A head inside the old 32-slot tolerance, past the lag threshold.
@@ -1927,11 +1928,12 @@ fn target_needs_a_share_of_the_peers_behind_it() {
     let mut e = engine();
     e.set_clock_slot(200);
     local_status(&mut e, 100, 200);
-    for peer in 0..2 * divisor - 1 {
+    for index in 0..2 * divisor - 1 {
+        let peer = PeerConnectionId::new(index, 1);
         peer_status(&mut e, peer, HEAD_ROOT, 100);
     }
     let ahead = [9; 32];
-    peer_status(&mut e, 1_000, ahead, 200);
+    peer_status(&mut e, PeerConnectionId::new(1_000, 1), ahead, 200);
     e.advance();
     assert!(
         !matches!(e.current_target(), Some(SyncUpdate::SyncingHead { .. })),
@@ -1940,7 +1942,7 @@ fn target_needs_a_share_of_the_peers_behind_it() {
         e.current_target()
     );
 
-    peer_status(&mut e, 1_001, ahead, 200);
+    peer_status(&mut e, PeerConnectionId::new(1_001, 1), ahead, 200);
     e.advance();
     assert!(
         matches!(e.current_target(), Some(SyncUpdate::SyncingHead { head_root, .. }) if head_root == ahead),

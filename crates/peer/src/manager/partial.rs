@@ -1,6 +1,6 @@
 use std::{collections::HashMap, time::Instant};
 
-use silver_common::{GossipTopic, Nanos, PeerId};
+use silver_common::{GossipTopic, Nanos, PeerConnectionId, PeerId};
 
 use super::PeerManager;
 use crate::PeerCounters;
@@ -28,7 +28,7 @@ impl ColumnDeliveries {
 
 #[derive(Clone, Copy, Debug)]
 pub struct PartialPeer {
-    pub connection: usize,
+    pub connection: PeerConnectionId,
     pub requests: bool,
     pub meshed: bool,
 }
@@ -36,7 +36,7 @@ pub struct PartialPeer {
 impl PeerManager {
     pub(super) fn on_column_verdict(
         &mut self,
-        conn: usize,
+        conn: PeerConnectionId,
         root: [u8; 32],
         column: u64,
         received: Nanos,
@@ -87,7 +87,7 @@ impl PeerManager {
 
     pub fn partial_peer(
         &self,
-        connection: usize,
+        connection: PeerConnectionId,
         topic: GossipTopic,
         digest: [u8; 4],
     ) -> Option<PartialPeer> {
@@ -127,7 +127,7 @@ impl PeerManager {
 
     /// The peer offered cells for a partial request and did not send them in
     /// time. As a broken IHAVE promise, P7 absorbs the occasional honest miss.
-    pub fn on_broken_partial_offer(&mut self, conn: usize) {
+    pub fn on_broken_partial_offer(&mut self, conn: PeerConnectionId) {
         self.add_behaviour_penalty(conn, 1.0, "partial offer not delivered");
     }
 
@@ -141,7 +141,7 @@ mod tests {
     use silver_common::{MessageId, TCache, TCacheId, TCacheProducer};
 
     use super::*;
-    use crate::manager::fixture::{connect, fixture};
+    use crate::manager::fixture::{connect, connection_id, fixture};
 
     #[test]
     fn full_and_partial_deliveries_share_credit_and_reordered_invalid_cells_cannot_multiply_penalties()
@@ -149,27 +149,27 @@ mod tests {
         let topic = GossipTopic::DataColumnSidecar(3);
         let now = Instant::now();
         let (mut manager, mut captured) = fixture(vec![topic], Default::default());
-        connect(&mut manager, &mut captured, 1, 1, now);
+        connect(&mut manager, &mut captured, connection_id(1), 1, now);
         let root = [7; 32];
-        manager.on_column_verdict(1, root, 3, Nanos(1), true, now);
-        manager.on_column_verdict(1, root, 3, Nanos(2), true, now);
+        manager.on_column_verdict(connection_id(1), root, 3, Nanos(1), true, now);
+        manager.on_column_verdict(connection_id(1), root, 3, Nanos(2), true, now);
         let mut cache = TCache::producer(TCacheId::NetworkIngress, 1 << 14);
         let idontwant = cache.reserve(1, false).unwrap().descriptor();
         manager.on_new_gossip(
-            1,
+            connection_id(1),
             topic,
             MessageId { id: [0; 20] },
             Nanos(3),
             Some(idontwant),
             &mut |_| {},
         );
-        assert_eq!(manager.peers[&1].topic_stats[&topic].first_deliveries, 1.0);
+        assert_eq!(manager.peers[&connection_id(1)].topic_stats[&topic].first_deliveries, 1.0);
         for received in [4, 4, 5, 4, 5] {
-            manager.on_column_verdict(1, root, 3, Nanos(received), false, now);
+            manager.on_column_verdict(connection_id(1), root, 3, Nanos(received), false, now);
         }
-        assert_eq!(manager.peers[&1].topic_stats[&topic].invalid_deliveries, 2.0);
-        manager.on_column_verdict(1, [8; 32], 3, Nanos(6), true, now);
-        assert_eq!(manager.peers[&1].topic_stats[&topic].first_deliveries, 2.0);
+        assert_eq!(manager.peers[&connection_id(1)].topic_stats[&topic].invalid_deliveries, 2.0);
+        manager.on_column_verdict(connection_id(1), [8; 32], 3, Nanos(6), true, now);
+        assert_eq!(manager.peers[&connection_id(1)].topic_stats[&topic].first_deliveries, 2.0);
         manager.column_deliveries.expire(now + manager.params.score_decay_interval * 2);
         assert!(manager.column_deliveries.entries.is_empty());
     }
@@ -181,8 +181,8 @@ mod tests {
         let mut params = silver_config::ScoreParams::default();
         params.graylist_threshold = f64::MIN;
         let (mut manager, mut captured) = fixture(vec![topic], params);
-        connect(&mut manager, &mut captured, 1, 1, now);
-        connect(&mut manager, &mut captured, 2, 2, now);
+        connect(&mut manager, &mut captured, connection_id(1), 1, now);
+        connect(&mut manager, &mut captured, connection_id(2), 2, now);
 
         let root = |i: usize| {
             let mut root = [0; 32];
@@ -191,15 +191,16 @@ mod tests {
         };
         let flood = MAX_COLUMN_DELIVERIES;
         for i in 0..flood {
-            manager.on_column_verdict(1, root(i), 3, Nanos(1), false, now);
+            manager.on_column_verdict(connection_id(1), root(i), 3, Nanos(1), false, now);
         }
         assert_eq!(manager.column_deliveries.entries.len(), MAX_COLUMN_DELIVERIES / 2);
         assert_eq!(
-            manager.peers[&1].topic_stats[&topic].invalid_deliveries, flood as f64,
+            manager.peers[&connection_id(1)].topic_stats[&topic].invalid_deliveries,
+            flood as f64,
             "rejections past the table still penalise"
         );
 
-        manager.on_column_verdict(2, root(flood), 3, Nanos(1), true, now);
-        assert_eq!(manager.peers[&2].topic_stats[&topic].first_deliveries, 1.0);
+        manager.on_column_verdict(connection_id(2), root(flood), 3, Nanos(1), true, now);
+        assert_eq!(manager.peers[&connection_id(2)].topic_stats[&topic].first_deliveries, 1.0);
     }
 }

@@ -2,8 +2,8 @@ use std::{mem, ops::Deref, time::Instant};
 
 use flux_profiler::timed;
 use silver_common::{
-    DataKind, Origin, P2pSend, PeerControl, PeerEvent, PeerStatus, RpcInbound, RpcOffence,
-    RpcOutbound, RpcRequest, RpcRequestInbound, RpcRequestOutbound, RpcResponse,
+    DataKind, Origin, P2pSend, PeerConnectionId, PeerControl, PeerEvent, PeerStatus, RpcInbound,
+    RpcOffence, RpcOutbound, RpcRequest, RpcRequestInbound, RpcRequestOutbound, RpcResponse,
     RpcResponseInbound, RpcResponseOutbound, RpcSeverity, Scope, StreamProtocol, SyncRequest,
     rpc_rate_limit::RPC_ERR_RATE_LIMITED,
     ssz_view::{MetadataView, StatusView},
@@ -17,7 +17,7 @@ pub(super) const MAX_RPC_PROTOCOL_IN_FLIGHT: u32 = 2;
 
 #[derive(Clone, Copy)]
 pub(super) struct ColumnCandidate {
-    peer: usize,
+    peer: PeerConnectionId,
     /// The requested columns it custodies.
     custody: u128,
     score: f64,
@@ -97,7 +97,7 @@ fn is_terminal_response(protocol: StreamProtocol, response: &RpcResponse) -> boo
 impl PeerManager {
     fn outbound_has_capacity(
         &self,
-        peer: usize,
+        peer: PeerConnectionId,
         protocol: StreamProtocol,
         tokens: u64,
         now: Instant,
@@ -110,7 +110,7 @@ impl PeerManager {
 
     fn try_admit(
         &mut self,
-        peer: usize,
+        peer: PeerConnectionId,
         protocol: StreamProtocol,
         tokens: u64,
         now: Instant,
@@ -121,17 +121,17 @@ impl PeerManager {
         })
     }
 
-    fn holds_slots_from(&self, peer: usize, asking_for: u64) -> bool {
+    fn holds_slots_from(&self, peer: PeerConnectionId, asking_for: u64) -> bool {
         match self.database.earliest_available_slot(peer) {
             Some(earliest) if asking_for < earliest => {
-                silver_log::trace!(peer, asking_for, earliest, "peer pruned the slots asked");
+                silver_log::trace!(?peer, asking_for, earliest, "peer pruned the slots asked");
                 false
             }
             _ => true,
         }
     }
 
-    fn serves(&self, peer: usize, request: &SyncRequest) -> bool {
+    fn serves(&self, peer: PeerConnectionId, request: &SyncRequest) -> bool {
         if request.origin == Origin::Live &&
             request.kind != DataKind::Columns &&
             matches!(request.scope, Scope::Root(_))
@@ -143,7 +143,7 @@ impl PeerManager {
 
     /// Whether `peer` was obliged to hold what request `request_id` asked it
     /// for.
-    fn owed_the_request(&self, peer: usize, request_id: u64) -> bool {
+    fn owed_the_request(&self, peer: PeerConnectionId, request_id: u64) -> bool {
         let Some(attempt) =
             self.outbound_attempts.iter().find(|a| a.request_id == request_id && a.peer_id == peer)
         else {
@@ -213,14 +213,14 @@ impl PeerManager {
             .filter_map(|(index, candidate)| {
                 let p = candidate.peer;
                 let overlap = candidate.custody & remaining;
-                silver_log::trace!(peer = p, overlap, remaining, "peer data columns overlap");
+                silver_log::trace!(peer = ?p, overlap, remaining, "peer data columns overlap");
                 if overlap == 0 {
                     return None;
                 }
                 let tokens = SyncRequest { columns: overlap, ..*request }.tokens();
                 if !self.outbound_has_capacity(p, protocol, tokens, now, max_in_flight) {
                     silver_log::trace!(
-                        peer = p,
+                        peer = ?p,
                         tokens,
                         max_in_flight,
                         origin = ?request.origin,
@@ -484,7 +484,7 @@ impl PeerManager {
         }
     }
 
-    fn control_event(request: SyncRequest, request_id: u64, peer: usize) -> PeerControl {
+    fn control_event(request: SyncRequest, request_id: u64, peer: PeerConnectionId) -> PeerControl {
         let rpc = |req| {
             PeerControl::P2pSend(P2pSend::Rpc(RpcOutbound::Request(RpcRequestOutbound {
                 application_id: request_id,
@@ -519,7 +519,7 @@ impl PeerManager {
 
     fn send(
         &mut self,
-        peer: usize,
+        peer: PeerConnectionId,
         request: SyncRequest,
         request_id: u64,
         now: Instant,
@@ -545,7 +545,7 @@ impl PeerManager {
         &mut self,
         request: SyncRequest,
         request_id: u64,
-        exclude: Option<usize>,
+        exclude: Option<PeerConnectionId>,
         now: Instant,
         emit: &mut impl FnMut(PeerControl),
     ) -> bool {
@@ -594,7 +594,7 @@ impl PeerManager {
         &mut self,
         request: SyncRequest,
         request_id: u64,
-        exclude: Option<usize>,
+        exclude: Option<PeerConnectionId>,
         now: Instant,
         emit: &mut impl FnMut(PeerControl),
     ) -> bool {
@@ -664,22 +664,22 @@ impl PeerManager {
         &self,
         start: u64,
         count: u64,
-        exclude: Option<usize>,
+        exclude: Option<PeerConnectionId>,
         now: Instant,
-    ) -> Option<usize> {
+    ) -> Option<PeerConnectionId> {
         let target = self.current_sync_target();
         if !target.is_syncing() {
             return None;
         }
 
-        let mut best: Option<(usize, f64)> = None;
+        let mut best: Option<(PeerConnectionId, f64)> = None;
         for (peer, ssz) in self.database.iter_live_status_bytes() {
             if Some(peer) == exclude || !self.holds_slots_from(peer, start) {
                 continue;
             }
             if !target.is_served_by(ssz) {
                 silver_log::debug!(
-                    peer,
+                    ?peer,
                     ?target,
                     peer_finalized_epoch = StatusView::finalized_epoch(ssz),
                     peer_head_slot = StatusView::head_slot(ssz),
@@ -697,7 +697,7 @@ impl PeerManager {
                 now,
                 MAX_RPC_PROTOCOL_IN_FLIGHT,
             ) {
-                silver_log::debug!(peer, "sync peer lacks BlocksByRange outbound capacity");
+                silver_log::debug!(?peer, "sync peer lacks BlocksByRange outbound capacity");
                 continue;
             }
             let s = peer_state.cached_score;
@@ -723,40 +723,40 @@ mod tests {
     fn dropped_message_releases_only_rpc_request_capacity() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         let protocol = StreamProtocol::Ping;
         let index = protocol.ordinal() as usize;
-        mgr.peers.get_mut(&1).unwrap().outbound_in_flight[index] = 2;
+        mgr.peers.get_mut(&connection_id(1)).unwrap().outbound_in_flight[index] = 2;
         let response = RpcOutbound::Response(RpcResponseOutbound {
-            stream_id: P2pStreamId::new(1, 3, protocol, true),
+            stream_id: P2pStreamId::new(connection_id(1), 3, protocol, true),
             response: RpcResponse::Ping([0; 8]),
         });
         let request = RpcOutbound::Request(RpcRequestOutbound {
             application_id: 7,
-            peer: 1,
+            peer: connection_id(1),
             request: RpcRequest::Ping([0; 8]),
         });
         for (msg, remaining) in [(response, 2), (request, 1)] {
             mgr.handle_event(
                 PeerEvent::P2pCannotCreateStream {
-                    p2p_peer: 1,
+                    p2p_peer: connection_id(1),
                     protocol,
                     stream_gone: matches!(msg, RpcOutbound::Response(_)),
                 },
                 now,
                 &mut |control| cap.0.push(control),
             );
-            assert_eq!(mgr.peers[&1].outbound_in_flight[index], 2);
+            assert_eq!(mgr.peers[&connection_id(1)].outbound_in_flight[index], 2);
             mgr.handle_event(
                 PeerEvent::P2pOutboundMessageDropped {
-                    p2p_peer: 1,
+                    p2p_peer: connection_id(1),
                     protocol,
                     msg: P2pSend::Rpc(msg),
                 },
                 now,
                 &mut |control| cap.0.push(control),
             );
-            assert_eq!(mgr.peers[&1].outbound_in_flight[index], remaining);
+            assert_eq!(mgr.peers[&connection_id(1)].outbound_in_flight[index], remaining);
         }
     }
 
@@ -925,7 +925,7 @@ mod tests {
         mgr.database.add_enr(enr1);
         mgr.handle_event(
             PeerEvent::P2pNewConnection {
-                p2p_peer_id: 1,
+                p2p_peer_id: connection_id(1),
                 peer_id_full: kp1.peer_id(),
                 ip: IpBytes::V4([10, 0, 0, 1]),
                 port: 4001,
@@ -937,7 +937,7 @@ mod tests {
         let mut identify1 = Identify::default();
         identify1.protocols |= 1 << StreamProtocol::DataColumnSidecarsByRoot.ordinal();
         mgr.handle_event(
-            PeerEvent::P2pPeerIdentity { p2p_peer: 1, identify: identify1 },
+            PeerEvent::P2pPeerIdentity { p2p_peer: connection_id(1), identify: identify1 },
             now,
             &mut |c| cap.0.push(c),
         );
@@ -948,7 +948,7 @@ mod tests {
         mgr.database.add_enr(enr2);
         mgr.handle_event(
             PeerEvent::P2pNewConnection {
-                p2p_peer_id: 2,
+                p2p_peer_id: connection_id(2),
                 peer_id_full: kp2.peer_id(),
                 ip: IpBytes::V4([10, 0, 0, 2]),
                 port: 4002,
@@ -960,13 +960,15 @@ mod tests {
         let mut identify2 = Identify::default();
         identify2.protocols |= 1 << StreamProtocol::DataColumnSidecarsByRoot.ordinal();
         mgr.handle_event(
-            PeerEvent::P2pPeerIdentity { p2p_peer: 2, identify: identify2 },
+            PeerEvent::P2pPeerIdentity { p2p_peer: connection_id(2), identify: identify2 },
             now,
             &mut |c| cap.0.push(c),
         );
 
-        let custody_mask1 = mgr.database.data_column_custody_groups_intersection(1, u128::MAX);
-        let custody_mask2 = mgr.database.data_column_custody_groups_intersection(2, u128::MAX);
+        let custody_mask1 =
+            mgr.database.data_column_custody_groups_intersection(connection_id(1), u128::MAX);
+        let custody_mask2 =
+            mgr.database.data_column_custody_groups_intersection(connection_id(2), u128::MAX);
         assert!(custody_mask1 != 0);
         assert!(custody_mask2 != 0);
 
@@ -1002,22 +1004,22 @@ mod tests {
 
         // 1) Backfill `m1` → peer 1 (sole custodian), filling its one backfill slot.
         ask(&mut mgr, &mut cap, Origin::Backfill, m1);
-        assert_eq!((in_flight(&mgr, 1), in_flight(&mgr, 2)), (1, 0));
+        assert_eq!((in_flight(&mgr, connection_id(1)), in_flight(&mgr, connection_id(2))), (1, 0));
 
         // 2) Backfill `both`: peer 1 is at its backfill cap, so only peer 2's `m2` is
         //    placed; peer 1's `m1` can't be sent and — being backfill — is dropped, not
         //    queued (storage's column backfill re-reports it).
         ask(&mut mgr, &mut cap, Origin::Backfill, both);
-        assert_eq!((in_flight(&mgr, 1), in_flight(&mgr, 2)), (1, 1));
+        assert_eq!((in_flight(&mgr, connection_id(1)), in_flight(&mgr, connection_id(2))), (1, 1));
 
         // 3) Live `m1` → peer 1: backfill used 1 of its 2 live slots, so this fits.
         ask(&mut mgr, &mut cap, Origin::Live, m1);
-        assert_eq!(in_flight(&mgr, 1), 2);
+        assert_eq!(in_flight(&mgr, connection_id(1)), 2);
 
         // 4) Live `both`: peer 1 is at its live cap (2), so peer 2 takes `m2` and `m1`
         //    is left for the engine to re-offer.
         ask(&mut mgr, &mut cap, Origin::Live, both);
-        assert_eq!((in_flight(&mgr, 1), in_flight(&mgr, 2)), (2, 2));
+        assert_eq!((in_flight(&mgr, connection_id(1)), in_flight(&mgr, connection_id(2))), (2, 2));
     }
 
     /// A by-root column request for `root`.
@@ -1037,13 +1039,13 @@ mod tests {
     fn concurrent_by_root_column_requests_are_capped() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         for seq in 0..crate::manager::rpc::MAX_COLUMN_ROOT_REQUESTS as u64 {
             let id = u64::from(RequestId { kind: DataKind::Columns, origin: Origin::Live, seq });
             mgr.track_outbound_attempt(OutboundAttempt {
                 request_id: id,
-                peer_id: 1,
+                peer_id: connection_id(1),
                 request: column_root([seq as u8; 32]),
                 last_progress_at: now,
                 siblings_clean: true,
@@ -1064,13 +1066,13 @@ mod tests {
     fn the_same_root_is_not_asked_for_twice_at_once() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         const ROOT: [u8; 32] = [0xAB; 32];
         let first = u64::from(RequestId { kind: DataKind::Columns, origin: Origin::Live, seq: 1 });
         mgr.track_outbound_attempt(OutboundAttempt {
             request_id: first,
-            peer_id: 1,
+            peer_id: connection_id(1),
             request: column_root(ROOT),
             last_progress_at: now,
             siblings_clean: true,
@@ -1101,7 +1103,7 @@ mod tests {
         mgr.database.add_enr(Enr::builder().cgc(128).build(kp.secret_key()).unwrap());
         mgr.handle_event(
             PeerEvent::P2pNewConnection {
-                p2p_peer_id: 1,
+                p2p_peer_id: connection_id(1),
                 peer_id_full: kp.peer_id(),
                 ip: IpBytes::V4([10, 0, 0, 9]),
                 port: 4009,
@@ -1112,14 +1114,16 @@ mod tests {
         );
         let mut identify = Identify::default();
         identify.protocols |= 1 << StreamProtocol::DataColumnSidecarsByRange.ordinal();
-        mgr.handle_event(PeerEvent::P2pPeerIdentity { p2p_peer: 1, identify }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::P2pPeerIdentity { p2p_peer: connection_id(1), identify },
+            now,
+            &mut |c| cap.0.push(c),
+        );
 
         let mut ssz = status_v2_ssz([0u8; 4], [0u8; 32], 0, [7u8; 32], 10_000);
         ssz[84..92].copy_from_slice(&earliest.to_le_bytes());
-        send_status(mgr, cap, 1, PeerStatus::V2(ssz));
-        assert_eq!(mgr.database.earliest_available_slot(1), Some(earliest));
+        send_status(mgr, cap, connection_id(1), PeerStatus::V2(ssz));
+        assert_eq!(mgr.database.earliest_available_slot(connection_id(1)), Some(earliest));
     }
 
     fn backfill_column_range(start: u64) -> SyncRequest {
@@ -1179,9 +1183,11 @@ mod tests {
         connect_column_peer_pruned_below(&mut mgr, &mut cap, 32, now);
         let mut identify = Identify::default();
         identify.protocols |= 1 << StreamProtocol::DataColumnSidecarsByRoot.ordinal();
-        mgr.handle_event(PeerEvent::P2pPeerIdentity { p2p_peer: 1, identify }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::P2pPeerIdentity { p2p_peer: connection_id(1), identify },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         mgr.set_local_head_imported(0);
         cap.0.clear();
 
@@ -1201,15 +1207,17 @@ mod tests {
     fn live_block_chase_is_placed_below_a_peers_earliest_slot() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         let mut identify = Identify::default();
         identify.protocols |= 1 << StreamProtocol::BeaconBlocksByRoot.ordinal();
-        mgr.handle_event(PeerEvent::P2pPeerIdentity { p2p_peer: 1, identify }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::P2pPeerIdentity { p2p_peer: connection_id(1), identify },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         let mut ssz = status_v2_ssz([0u8; 4], [0u8; 32], 0, [7u8; 32], 40);
         ssz[84..92].copy_from_slice(&32u64.to_le_bytes());
-        send_status(&mut mgr, &mut cap, 1, PeerStatus::V2(ssz));
+        send_status(&mut mgr, &mut cap, connection_id(1), PeerStatus::V2(ssz));
         cap.0.clear();
 
         let request = SyncRequest {
@@ -1233,12 +1241,14 @@ mod tests {
 
     /// One identified peer and one placed by-root block chase.
     fn issue_by_root(mgr: &mut PeerManager, cap: &mut Captured, request_id: u64, now: Instant) {
-        connect(mgr, cap, 1, 1, now);
+        connect(mgr, cap, connection_id(1), 1, now);
         let mut identify = Identify::default();
         identify.protocols |= 1 << StreamProtocol::BeaconBlocksByRoot.ordinal();
-        mgr.handle_event(PeerEvent::P2pPeerIdentity { p2p_peer: 1, identify }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::P2pPeerIdentity { p2p_peer: connection_id(1), identify },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         let request = SyncRequest {
             kind: DataKind::Block,
             origin: Origin::Live,
@@ -1262,7 +1272,12 @@ mod tests {
 
         mgr.handle_event(
             PeerEvent::P2pStreamClosed {
-                stream_id: P2pStreamId::new(1, 13, StreamProtocol::BeaconBlocksByRoot, false),
+                stream_id: P2pStreamId::new(
+                    connection_id(1),
+                    13,
+                    StreamProtocol::BeaconBlocksByRoot,
+                    false,
+                ),
             },
             now,
             &mut |c| cap.0.push(c),
@@ -1271,7 +1286,7 @@ mod tests {
         assert!(mgr.outbound_attempts.is_empty());
         assert_eq!(
             mgr.drain_finished_requests().next(),
-            Some((id, 1, false)),
+            Some((id, connection_id(1), false)),
             "reported to the engine, and not as a delivery"
         );
     }
@@ -1290,7 +1305,7 @@ mod tests {
         mgr.run_tick(later, &mut |c| cap.0.push(c));
 
         assert!(mgr.outbound_attempts.is_empty());
-        assert_eq!(mgr.drain_finished_requests().next(), Some((id, 1, false)));
+        assert_eq!(mgr.drain_finished_requests().next(), Some((id, connection_id(1), false)));
     }
 
     /// Setup shared by the backfill-range tests: one identified peer and one
@@ -1303,12 +1318,14 @@ mod tests {
         count: u64,
         now: Instant,
     ) {
-        connect(mgr, cap, 1, 1, now);
+        connect(mgr, cap, connection_id(1), 1, now);
         let mut identify = Identify::default();
         identify.protocols |= 1 << StreamProtocol::BeaconBlocksByRange.ordinal();
-        mgr.handle_event(PeerEvent::P2pPeerIdentity { p2p_peer: 1, identify }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::P2pPeerIdentity { p2p_peer: connection_id(1), identify },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         let request = SyncRequest {
             kind: DataKind::Block,
             origin: Origin::Backfill,
@@ -1324,19 +1341,24 @@ mod tests {
     fn excluded_peer_is_not_given_the_range() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         let mut identify = Identify::default();
         identify.protocols |= 1 << StreamProtocol::BeaconBlocksByRange.ordinal();
-        mgr.handle_event(PeerEvent::P2pPeerIdentity { p2p_peer: 1, identify }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::P2pPeerIdentity { p2p_peer: connection_id(1), identify },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         let request = SyncRequest {
             kind: DataKind::Block,
             origin: Origin::Backfill,
             scope: Scope::Range { start: 20, count: 3 },
             columns: 0,
         };
-        assert!(!mgr.place(request, 1, Some(1), now, &mut |c| cap.0.push(c)), "only peer excluded");
+        assert!(
+            !mgr.place(request, 1, Some(connection_id(1)), now, &mut |c| cap.0.push(c)),
+            "only peer excluded"
+        );
         assert!(mgr.outbound_attempts.is_empty());
         assert!(mgr.place(request, 1, None, now, &mut |c| cap.0.push(c)), "placed without it");
     }
@@ -1351,7 +1373,12 @@ mod tests {
         mgr.on_rpc_inbound(
             RpcInbound::Response(RpcResponseInbound {
                 application_id: id,
-                stream_id: P2pStreamId::new(1, 11, StreamProtocol::BeaconBlocksByRange, false),
+                stream_id: P2pStreamId::new(
+                    connection_id(1),
+                    11,
+                    StreamProtocol::BeaconBlocksByRange,
+                    false,
+                ),
                 response: RpcResponse::Complete,
             }),
             now,
@@ -1361,7 +1388,7 @@ mod tests {
         assert!(mgr.outbound_attempts.is_empty());
         assert_eq!(
             mgr.drain_finished_requests().next(),
-            Some((id, 1, true)),
+            Some((id, connection_id(1), true)),
             "reported as delivered — the engine reads that as emptiness evidence"
         );
     }
@@ -1378,7 +1405,12 @@ mod tests {
         mgr.on_rpc_inbound(
             RpcInbound::Response(RpcResponseInbound {
                 application_id: id,
-                stream_id: P2pStreamId::new(1, 12, StreamProtocol::BeaconBlocksByRange, false),
+                stream_id: P2pStreamId::new(
+                    connection_id(1),
+                    12,
+                    StreamProtocol::BeaconBlocksByRange,
+                    false,
+                ),
                 response: RpcResponse::Error { error: 2, msg: [0; 256], len: 0 },
             }),
             now,
@@ -1386,7 +1418,7 @@ mod tests {
         );
 
         assert!(mgr.outbound_attempts.is_empty());
-        assert_eq!(mgr.drain_finished_requests().next(), Some((id, 1, false)));
+        assert_eq!(mgr.drain_finished_requests().next(), Some((id, connection_id(1), false)));
     }
 
     /// A stall has no terminator, so this is the one PM has to report itself.
@@ -1405,12 +1437,16 @@ mod tests {
 
         assert!(mgr.outbound_attempts.is_empty());
         assert_eq!(
-            mgr.peers.get(&1).unwrap().outbound_in_flight
+            mgr.peers.get(&connection_id(1)).unwrap().outbound_in_flight
                 [StreamProtocol::BeaconBlocksByRange.ordinal() as usize],
             0,
             "slot released"
         );
-        assert_eq!(mgr.drain_finished_requests().collect::<Vec<_>>(), vec![(id, 1, false)]);
+        assert_eq!(mgr.drain_finished_requests().collect::<Vec<_>>(), vec![(
+            id,
+            connection_id(1),
+            false
+        )]);
     }
 
     /// PM is the engine's only liveness signal, so a request fanned across
@@ -1425,10 +1461,10 @@ mod tests {
         let protocol = request.protocol();
 
         for peer in 1..=3usize {
-            connect(&mut mgr, &mut cap, peer, peer as u8, now);
+            connect(&mut mgr, &mut cap, connection_id(peer), peer as u8, now);
             mgr.track_outbound_attempt(OutboundAttempt {
                 request_id: id,
-                peer_id: peer,
+                peer_id: connection_id(peer),
                 request,
                 last_progress_at: now,
                 siblings_clean: true,
@@ -1436,16 +1472,16 @@ mod tests {
         }
 
         for peer in 1..=2usize {
-            mgr.finish_attempt(id, peer, protocol, true);
+            mgr.finish_attempt(id, connection_id(peer), protocol, true);
             assert!(
                 mgr.drain_finished_requests().next().is_none(),
                 "attempt on peer {peer} ended, the rest still stream"
             );
         }
-        mgr.finish_attempt(id, 3, protocol, true);
+        mgr.finish_attempt(id, connection_id(3), protocol, true);
         assert_eq!(
             mgr.drain_finished_requests().collect::<Vec<_>>(),
-            vec![(id, 3, true)],
+            vec![(id, connection_id(3), true)],
             "the last attempt reports the whole request"
         );
     }
@@ -1462,21 +1498,21 @@ mod tests {
         let protocol = request.protocol();
 
         for peer in 1..=2usize {
-            connect(&mut mgr, &mut cap, peer, peer as u8, now);
+            connect(&mut mgr, &mut cap, connection_id(peer), peer as u8, now);
             mgr.track_outbound_attempt(OutboundAttempt {
                 request_id: id,
-                peer_id: peer,
+                peer_id: connection_id(peer),
                 request,
                 last_progress_at: now,
                 siblings_clean: true,
             });
         }
 
-        mgr.finish_attempt(id, 1, protocol, false);
-        mgr.finish_attempt(id, 2, protocol, true);
+        mgr.finish_attempt(id, connection_id(1), protocol, false);
+        mgr.finish_attempt(id, connection_id(2), protocol, true);
         assert_eq!(
             mgr.drain_finished_requests().collect::<Vec<_>>(),
-            vec![(id, 2, false)],
+            vec![(id, connection_id(2), false)],
             "the failure carried through to the last attempt's report"
         );
     }
@@ -1495,13 +1531,13 @@ mod tests {
         ];
         let theirs = u64::from(RequestId { kind: DataKind::Block, origin: Origin::Live, seq: 23 });
 
-        connect(&mut mgr, &mut cap, 1, 1, now);
-        connect(&mut mgr, &mut cap, 2, 2, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
+        connect(&mut mgr, &mut cap, connection_id(2), 2, now);
         // Interleaved so a wrong index lands on the other peer's attempt.
         for (request_id, peer_id) in [(mine[0], 1), (theirs, 2), (mine[1], 1)] {
             mgr.track_outbound_attempt(OutboundAttempt {
                 request_id,
-                peer_id,
+                peer_id: connection_id(peer_id),
                 request: SyncRequest {
                     kind: DataKind::Block,
                     origin: Origin::Live,
@@ -1513,7 +1549,7 @@ mod tests {
             });
         }
 
-        mgr.fail_attempts_on_disconnect(1);
+        mgr.fail_attempts_on_disconnect(connection_id(1));
 
         let mut reported: Vec<u64> = mgr.drain_finished_requests().map(|(id, ..)| id).collect();
         reported.sort_unstable();

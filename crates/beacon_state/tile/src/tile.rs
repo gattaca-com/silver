@@ -995,7 +995,7 @@ impl BeaconStateTile {
         adapter.consume(|m: NewGossipMsg, producers| {
             silver_log::trace!(
                 topic = ?m.topic,
-                p2p_peer = m.stream_id.peer(),
+                p2p_peer = ?m.stream_id.peer(),
                 staged_len = self.held.staged_len(),
                 head_slot = self.head_state_slot(),
                 "gossip dropped: BeaconState in Syncing mode"

@@ -4,7 +4,7 @@ use std::{
 };
 
 use rustc_hash::FxHashMap;
-use silver_common::{Eth2Addr, IpBytes, PeerId};
+use silver_common::{Eth2Addr, IpBytes, PeerConnectionId, PeerId};
 use silver_httpcore::Query;
 use smallvec::SmallVec;
 
@@ -39,7 +39,7 @@ impl Peer {
 }
 
 struct Connection {
-    handle: usize,
+    handle: PeerConnectionId,
     peer: Peer,
 }
 
@@ -54,13 +54,13 @@ impl PeerTable {
         Self { peers: FxHashMap::with_capacity_and_hasher(600, Default::default()) }
     }
 
-    pub(crate) fn insert(&mut self, connection: usize, peer: Peer) {
+    pub(crate) fn insert(&mut self, connection: PeerConnectionId, peer: Peer) {
         let connections = self.peers.entry(peer.id).or_default();
         connections.retain(|c| c.handle != connection);
         connections.push(Connection { handle: connection, peer });
     }
 
-    pub(crate) fn remove(&mut self, peer_id: PeerId, connection: usize) {
+    pub(crate) fn remove(&mut self, peer_id: PeerId, connection: PeerConnectionId) {
         let Entry::Occupied(mut entry) = self.peers.entry(peer_id) else { return };
         entry.get_mut().retain(|c| c.handle != connection);
         if entry.get().is_empty() {

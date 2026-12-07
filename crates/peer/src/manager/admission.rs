@@ -9,7 +9,8 @@ use std::{
 
 use flux_profiler::timed;
 use silver_common::{
-    Enr, P2pSend, PeerControl, PeerId, RpcOutbound, RpcRequestOutbound, RpcSeverity, StreamProtocol,
+    Enr, P2pSend, PeerConnectionId, PeerControl, PeerId, RpcOutbound, RpcRequestOutbound,
+    RpcSeverity, StreamProtocol,
 };
 
 use super::{GOODBYE_TOO_MANY_PEERS, IDLE_PEER_MAX_SCORE, IDLE_PEER_MIN_AGE, PeerManager};
@@ -253,9 +254,9 @@ impl PeerManager {
     pub(super) fn manage_peers(
         &mut self,
         now: Instant,
-        mut negative: [(usize, f64); 256],
+        mut negative: [(PeerConnectionId, f64); 256],
         negative_len: usize,
-        idle: [usize; 32],
+        idle: [PeerConnectionId; 32],
         idle_len: usize,
         pending_goodbyes: usize,
         emit: &mut impl FnMut(PeerControl),
@@ -333,7 +334,7 @@ impl PeerManager {
 
     pub(super) fn disconnect_after_failed_goodbye(
         &self,
-        conn: usize,
+        conn: PeerConnectionId,
         protocol: StreamProtocol,
         emit: &mut impl FnMut(PeerControl),
     ) {
@@ -376,7 +377,7 @@ impl PeerManager {
 
     pub(crate) fn on_p2p_peer_goodbye(
         &mut self,
-        p2p_peer: usize,
+        p2p_peer: PeerConnectionId,
         now: Instant,
         code: u64,
         emit: &mut impl FnMut(PeerControl),
@@ -388,7 +389,7 @@ impl PeerManager {
             let user_agent = peer_record.identify.as_ref().map(|i| i.user_agent());
             let backoff = Self::goodbye_dial_backoff(code);
             silver_log::info!(
-                p2p_peer,
+                ?p2p_peer,
                 code = Self::goodbye_reason(code),
                 ?user_agent,
                 ?backoff,
@@ -410,7 +411,7 @@ impl PeerManager {
     /// up — same recovery dynamics as gossipsub-domain behaviour penalty.
     pub(crate) fn on_rpc_misbehaviour(
         &mut self,
-        conn: usize,
+        conn: PeerConnectionId,
         severity: RpcSeverity,
         offence: &'static str,
     ) {
@@ -424,7 +425,7 @@ impl PeerManager {
         if let Some(peer) = self.peers.get_mut(&conn) {
             peer.application_score += delta;
             silver_log::info!(
-                peer_id = conn,
+                peer_id = ?conn,
                 offence,
                 ?severity,
                 delta,
@@ -439,15 +440,15 @@ impl PeerManager {
     /// `graylisted` are the live peers scored below the graylist threshold.
     pub(super) fn evict_graylisted(
         &mut self,
-        graylisted: &[usize],
+        graylisted: &[PeerConnectionId],
         now: Instant,
         emit: &mut impl FnMut(PeerControl),
     ) {
         let threshold = self.params.graylist_threshold;
         // Two-phase: identify + remove (can't mutate self.peers while
         // iterating it); emit is inline in phase 2.
-        let mut evict: Vec<(usize, PeerId, IpAddr)> = Vec::new();
-        let mut spared: Vec<usize> = Vec::new();
+        let mut evict: Vec<(PeerConnectionId, PeerId, IpAddr)> = Vec::new();
+        let mut spared: Vec<PeerConnectionId> = Vec::new();
         for &conn in graylisted {
             let Some(peer) = self.peers.get(&conn) else { continue };
             let (dc_subscribed, dc_advertised) = self.data_column_overlap(conn, peer);
@@ -474,7 +475,7 @@ impl PeerManager {
                 p5_application = b.p5_application,
                 p6_ip_colocation = b.p6_ip_colocation,
                 p7_behaviour = b.p7_behaviour,
-                "evicting greylisted peer: {conn}"
+                "evicting greylisted peer: {conn:?}"
             );
             evict.push((conn, peer.peer_id, peer.addr.ip()));
         }
@@ -484,7 +485,7 @@ impl PeerManager {
             {
                 peer.evict_spared = true;
                 silver_log::warn!(
-                    p2p_peer = conn,
+                    p2p_peer = ?conn,
                     peer_id = ?peer.peer_id,
                     score = peer.cached_score,
                     threshold,
@@ -677,7 +678,7 @@ mod tests {
         mgr.database.add_enr(enr);
 
         // Connected peers are not redial candidates.
-        connect(&mut mgr, &mut cap, 1, 5, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 5, now);
         cap.0.clear();
         mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
         assert_eq!(dials(&cap), 0, "live peer must not be redialed");
@@ -685,7 +686,7 @@ mod tests {
         // Disconnect past the short-lived window: an ordinary drop.
         let t_drop = now + SHORT_LIVED_CONNECTION + Duration::from_secs(1);
         mgr.handle_event(
-            PeerEvent::P2pDisconnect { p2p_peer: 1, peer_id: peer_id(5) },
+            PeerEvent::P2pDisconnect { p2p_peer: connection_id(1), peer_id: peer_id(5) },
             t_drop,
             &mut |c| cap.0.push(c),
         );
@@ -724,12 +725,12 @@ mod tests {
         let candidates = |mgr: &PeerManager| mgr.database.redial_candidates(now).count();
         assert_eq!(candidates(&mgr), 1);
 
-        mgr.database.add_peer_id(peer_id(5), 1);
-        mgr.database.add_peer_id(peer_id(5), 1);
-        mgr.database.add_peer_id(peer_id(5), 2);
-        mgr.database.peer_disconnected(1);
+        mgr.database.add_peer_id(peer_id(5), connection_id(1));
+        mgr.database.add_peer_id(peer_id(5), connection_id(1));
+        mgr.database.add_peer_id(peer_id(5), connection_id(2));
+        mgr.database.peer_disconnected(connection_id(1));
         assert_eq!(candidates(&mgr), 0, "connection 2 is still open");
-        mgr.database.peer_disconnected(2);
+        mgr.database.peer_disconnected(connection_id(2));
         assert_eq!(candidates(&mgr), 1);
     }
 
@@ -748,7 +749,7 @@ mod tests {
         // P2pNewConnection. Must arm the dial-failure backoff even though
         // the `dialing` entry is gone before the stale-dial sweep.
         mgr.handle_event(
-            PeerEvent::P2pDisconnect { p2p_peer: 999, peer_id: peer_id(5) },
+            PeerEvent::P2pDisconnect { p2p_peer: connection_id(999), peer_id: peer_id(5) },
             now + Duration::from_secs(1),
             &mut |c| cap.0.push(c),
         );
@@ -772,10 +773,10 @@ mod tests {
 
         // Connect then die within the short-lived window (remote gater
         // denial pattern: handshake ok, closed moments later).
-        connect(&mut mgr, &mut cap, 1, 5, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 5, now);
         let t_drop = now + Duration::from_secs(1);
         mgr.handle_event(
-            PeerEvent::P2pDisconnect { p2p_peer: 1, peer_id: peer_id(5) },
+            PeerEvent::P2pDisconnect { p2p_peer: connection_id(1), peer_id: peer_id(5) },
             t_drop,
             &mut |c| cap.0.push(c),
         );
@@ -1016,12 +1017,12 @@ mod tests {
         params.target_peers = 4;
         let (mut mgr, mut cap) = fixture(vec![], params);
 
-        connect(&mut mgr, &mut cap, 1, 7, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 7, now);
         // Age the connection past the short-lived window first: an instant
         // drop would (correctly) arm the short-lived dial backoff instead.
         let t_drop = now + SHORT_LIVED_CONNECTION + Duration::from_secs(1);
         mgr.handle_event(
-            PeerEvent::P2pDisconnect { p2p_peer: 1, peer_id: peer_id(7) },
+            PeerEvent::P2pDisconnect { p2p_peer: connection_id(1), peer_id: peer_id(7) },
             t_drop,
             &mut |c| cap.0.push(c),
         );
@@ -1049,8 +1050,8 @@ mod tests {
         params.target_peers = 2;
         let (mut mgr, mut cap) = fixture(vec![], params);
 
-        connect(&mut mgr, &mut cap, 1, 1, now);
-        connect(&mut mgr, &mut cap, 2, 2, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
+        connect(&mut mgr, &mut cap, connection_id(2), 2, now);
         cap.0.clear();
 
         let enr = test_enr(99, std::net::Ipv4Addr::new(10, 0, 0, 99));
@@ -1079,11 +1080,13 @@ mod tests {
 
         // Connect a peer on 10.0.0.42, drive their score below graylist, tick
         // to evict — that should record 10.0.0.42 in `banned_ips`.
-        connect(&mut mgr, &mut cap, 42, 42, now);
+        connect(&mut mgr, &mut cap, connection_id(42), 42, now);
         for _ in 0..5 {
-            mgr.handle_event(PeerEvent::P2pGossipInvalidFrame { p2p_peer: 42 }, now, &mut |c| {
-                cap.0.push(c)
-            });
+            mgr.handle_event(
+                PeerEvent::P2pGossipInvalidFrame { p2p_peer: connection_id(42) },
+                now,
+                &mut |c| cap.0.push(c),
+            );
         }
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
         assert!(cap.0.iter().any(|e| matches!(e, PeerControl::BanIp { .. })));
@@ -1122,11 +1125,13 @@ mod tests {
         params.behaviour_penalty_decay = 0.999;
         let (mut mgr, mut cap) = fixture(vec![], params);
 
-        connect(&mut mgr, &mut cap, 42, 42, now);
+        connect(&mut mgr, &mut cap, connection_id(42), 42, now);
         for _ in 0..5 {
-            mgr.handle_event(PeerEvent::P2pGossipInvalidFrame { p2p_peer: 42 }, now, &mut |c| {
-                cap.0.push(c)
-            });
+            mgr.handle_event(
+                PeerEvent::P2pGossipInvalidFrame { p2p_peer: connection_id(42) },
+                now,
+                &mut |c| cap.0.push(c),
+            );
         }
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
         assert!(cap.0.iter().any(|e| matches!(e, PeerControl::BanIp { .. })));
@@ -1179,7 +1184,7 @@ mod tests {
         for seed in 1..=3u8 {
             mgr.handle_event(
                 PeerEvent::P2pNewConnection {
-                    p2p_peer_id: seed as usize,
+                    p2p_peer_id: connection_id(seed as usize),
                     peer_id_full: peer_id(seed),
                     ip: IpBytes::V4(ip.octets()),
                     port: 4000 + seed as u16,
@@ -1190,7 +1195,7 @@ mod tests {
             );
             for _ in 0..5 {
                 mgr.handle_event(
-                    PeerEvent::P2pGossipInvalidFrame { p2p_peer: seed as usize },
+                    PeerEvent::P2pGossipInvalidFrame { p2p_peer: connection_id(seed as usize) },
                     now,
                     &mut |c| cap.0.push(c),
                 );
@@ -1226,7 +1231,7 @@ mod tests {
         // First eviction: bumps count to 1. No BanIp yet (threshold=2).
         mgr.handle_event(
             PeerEvent::P2pNewConnection {
-                p2p_peer_id: 1,
+                p2p_peer_id: connection_id(1),
                 peer_id_full: peer_id(1),
                 ip: IpBytes::V4(ip.octets()),
                 port: 4001,
@@ -1236,9 +1241,11 @@ mod tests {
             &mut |c| cap.0.push(c),
         );
         for _ in 0..5 {
-            mgr.handle_event(PeerEvent::P2pGossipInvalidFrame { p2p_peer: 1 }, now, &mut |c| {
-                cap.0.push(c)
-            });
+            mgr.handle_event(
+                PeerEvent::P2pGossipInvalidFrame { p2p_peer: connection_id(1) },
+                now,
+                &mut |c| cap.0.push(c),
+            );
         }
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
         assert!(!cap.0.iter().any(|e| matches!(e, PeerControl::BanIp { .. })));
@@ -1252,7 +1259,7 @@ mod tests {
         // bumps to 1 (still under threshold=2) → no BanIp.
         mgr.handle_event(
             PeerEvent::P2pNewConnection {
-                p2p_peer_id: 2,
+                p2p_peer_id: connection_id(2),
                 peer_id_full: peer_id(2),
                 ip: IpBytes::V4(ip.octets()),
                 port: 4002,
@@ -1262,9 +1269,11 @@ mod tests {
             &mut |c| cap.0.push(c),
         );
         for _ in 0..5 {
-            mgr.handle_event(PeerEvent::P2pGossipInvalidFrame { p2p_peer: 2 }, now, &mut |c| {
-                cap.0.push(c)
-            });
+            mgr.handle_event(
+                PeerEvent::P2pGossipInvalidFrame { p2p_peer: connection_id(2) },
+                now,
+                &mut |c| cap.0.push(c),
+            );
         }
         cap.0.clear();
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
@@ -1288,11 +1297,13 @@ mod tests {
         params.behaviour_penalty_decay = 0.999;
         let (mut mgr, mut cap) = fixture(vec![], params);
 
-        connect(&mut mgr, &mut cap, 42, 42, now);
+        connect(&mut mgr, &mut cap, connection_id(42), 42, now);
         for _ in 0..5 {
-            mgr.handle_event(PeerEvent::P2pGossipInvalidFrame { p2p_peer: 42 }, now, &mut |c| {
-                cap.0.push(c)
-            });
+            mgr.handle_event(
+                PeerEvent::P2pGossipInvalidFrame { p2p_peer: connection_id(42) },
+                now,
+                &mut |c| cap.0.push(c),
+            );
         }
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
         assert!(cap.0.iter().any(|e| matches!(e, PeerControl::BanIp { .. })));
@@ -1333,11 +1344,13 @@ mod tests {
         params.behaviour_penalty_decay = 0.999;
         let (mut mgr, mut cap) = fixture(vec![], params);
 
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         for _ in 0..5 {
-            mgr.handle_event(PeerEvent::P2pGossipInvalidFrame { p2p_peer: 1 }, now, &mut |c| {
-                cap.0.push(c)
-            });
+            mgr.handle_event(
+                PeerEvent::P2pGossipInvalidFrame { p2p_peer: connection_id(1) },
+                now,
+                &mut |c| cap.0.push(c),
+            );
         }
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
         assert!(cap.0.iter().any(|e| matches!(e, PeerControl::Ban { .. })));
@@ -1369,11 +1382,13 @@ mod tests {
         let (mut mgr, mut cap) = fixture(vec![], params);
 
         // Connect peer with seed=7 on 10.0.0.7 → drive below graylist → tick.
-        connect(&mut mgr, &mut cap, 1, 7, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 7, now);
         for _ in 0..5 {
-            mgr.handle_event(PeerEvent::P2pGossipInvalidFrame { p2p_peer: 1 }, now, &mut |c| {
-                cap.0.push(c)
-            });
+            mgr.handle_event(
+                PeerEvent::P2pGossipInvalidFrame { p2p_peer: connection_id(1) },
+                now,
+                &mut |c| cap.0.push(c),
+            );
         }
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
         cap.0.clear();
@@ -1427,7 +1442,7 @@ mod tests {
         params.target_peers = 1;
         params.target_dialled_peers = 0;
         let (mut mgr, mut cap) = fixture(vec![], params);
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         cap.0.clear();
 
         now += mgr.params.discovery_query_interval + Duration::from_secs(1);
@@ -1526,8 +1541,8 @@ mod tests {
         params.max_priority_peers = 4;
         // Subscribe to attnet 5 — our required mask flips bit 5.
         let (mut mgr, mut cap) = fixture(vec![GossipTopic::BeaconAttestation(5)], params);
-        connect(&mut mgr, &mut cap, 1, 1, now);
-        connect(&mut mgr, &mut cap, 2, 2, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
+        connect(&mut mgr, &mut cap, connection_id(2), 2, now);
         cap.0.clear();
 
         // ENR advertises attnet 5 (byte 0, bit 5 = 0x20). Also include an
@@ -1561,8 +1576,8 @@ mod tests {
         params.target_peers = 2;
         params.max_priority_peers = 2; // already at the priority cap
         let (mut mgr, mut cap) = fixture(vec![GossipTopic::BeaconAttestation(5)], params);
-        connect(&mut mgr, &mut cap, 1, 1, now);
-        connect(&mut mgr, &mut cap, 2, 2, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
+        connect(&mut mgr, &mut cap, connection_id(2), 2, now);
         cap.0.clear();
 
         let mut attnets = [0u8; 8];
@@ -1597,17 +1612,22 @@ mod tests {
         params.max_priority_peers = 2;
         let (mut mgr, mut cap) = fixture(vec![topic], params);
         for conn in 1..=3usize {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
         }
         let aged = now + IDLE_PEER_MIN_AGE + Duration::from_secs(1);
         // Peer 3 is meshed as of the tick, so it scores 0 like the others
         // but must be spared.
-        mgr.peers.get_mut(&3).unwrap().topic_stats.entry(topic).or_default().meshed_since =
-            Some(aged);
+        mgr.peers
+            .get_mut(&connection_id(3))
+            .unwrap()
+            .topic_stats
+            .entry(topic)
+            .or_default()
+            .meshed_since = Some(aged);
         cap.0.clear();
 
         mgr.run_tick(aged, &mut |c| cap.0.push(c));
-        let goodbyes = |cap: &Captured| -> Vec<usize> {
+        let goodbyes = |cap: &Captured| -> Vec<PeerConnectionId> {
             cap.0
                 .iter()
                 .filter_map(|e| match e {
@@ -1625,7 +1645,10 @@ mod tests {
         let mut shed = goodbyes(&cap);
         shed.sort_unstable();
         assert_eq!(shed.len(), 1, "shed only the one peer above the cap");
-        assert!(shed[0] == 1 || shed[0] == 2, "meshed peer must be spared");
+        assert!(
+            shed[0] == connection_id(1) || shed[0] == connection_id(2),
+            "meshed peer must be spared"
+        );
 
         // The pending departure counts against the excess, so another peer
         // is not selected while the first Goodbye drains.
@@ -1636,7 +1659,7 @@ mod tests {
         // Under the cap the same peers are left alone.
         let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
         for conn in 1..=3usize {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
         }
         cap.0.clear();
         mgr.run_tick(aged, &mut |c| cap.0.push(c));
@@ -1650,7 +1673,7 @@ mod tests {
         params.max_priority_peers = 10;
         let (mut mgr, mut cap) = fixture(vec![], params);
         for conn in 1..=11usize {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
         }
         cap.0.clear();
 
@@ -1682,13 +1705,13 @@ mod tests {
         params.max_priority_peers = 2;
         let (mut mgr, mut cap) = fixture(vec![topic], params);
         for conn in 1..=3usize {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
             mgr.peers
-                .get_mut(&conn)
+                .get_mut(&connection_id(conn))
                 .unwrap()
                 .subscriptions
                 .insert(([0; 4], topic), Default::default());
-            mgr.subscribers.add(([0; 4], topic), conn);
+            mgr.subscribers.add(([0; 4], topic), connection_id(conn));
         }
         cap.0.clear();
 
@@ -1715,15 +1738,15 @@ mod tests {
     fn failed_outbound_goodbye_disconnects_peer() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
-        mgr.peers.get_mut(&1).unwrap().goodbye_sent = true;
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
+        mgr.peers.get_mut(&connection_id(1)).unwrap().goodbye_sent = true;
 
         for stream_creation_error in [false, true] {
             cap.0.clear();
             if stream_creation_error {
                 mgr.handle_event(
                     PeerEvent::P2pCannotCreateStream {
-                        p2p_peer: 1,
+                        p2p_peer: connection_id(1),
                         protocol: StreamProtocol::Goodbye,
                         stream_gone: false,
                     },
@@ -1734,11 +1757,11 @@ mod tests {
             }
             mgr.handle_event(
                 PeerEvent::P2pOutboundMessageDropped {
-                    p2p_peer: 1,
+                    p2p_peer: connection_id(1),
                     protocol: StreamProtocol::Goodbye,
                     msg: P2pSend::Rpc(RpcOutbound::Request(RpcRequestOutbound {
                         application_id: 0,
-                        peer: 1,
+                        peer: connection_id(1),
                         request: RpcRequest::Goodbye(GOODBYE_TOO_MANY_PEERS.to_le_bytes()),
                     })),
                 },
@@ -1749,9 +1772,9 @@ mod tests {
                 cap.0
                     .iter()
                     .filter(|control| matches!(control, PeerControl::P2pDisconnect {
-                        p2p_connection: 1,
+                        p2p_connection,
                         ..
-                    }))
+                    } if *p2p_connection == connection_id(1)))
                     .count(),
                 1
             );
@@ -1765,19 +1788,21 @@ mod tests {
         params.max_priority_peers = 2;
         let (mut mgr, mut cap) = fixture(vec![], params);
         for conn in 1..=3usize {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
         }
 
         let aged = now + IDLE_PEER_MIN_AGE + Duration::from_secs(1);
         mgr.last_decay = aged;
-        mgr.peers.get_mut(&1).unwrap().application_score = IDLE_PEER_MAX_SCORE;
-        mgr.peers.get_mut(&2).unwrap().application_score = IDLE_PEER_MAX_SCORE + 0.001;
-        mgr.peers.get_mut(&3).unwrap().application_score = IDLE_PEER_MAX_SCORE + 0.001;
+        mgr.peers.get_mut(&connection_id(1)).unwrap().application_score = IDLE_PEER_MAX_SCORE;
+        mgr.peers.get_mut(&connection_id(2)).unwrap().application_score =
+            IDLE_PEER_MAX_SCORE + 0.001;
+        mgr.peers.get_mut(&connection_id(3)).unwrap().application_score =
+            IDLE_PEER_MAX_SCORE + 0.001;
         cap.0.clear();
 
         mgr.run_tick(aged, &mut |c| cap.0.push(c));
 
-        let goodbyes: Vec<usize> = cap
+        let goodbyes: Vec<PeerConnectionId> = cap
             .0
             .iter()
             .filter_map(|event| match event {
@@ -1789,7 +1814,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(goodbyes, vec![1]);
+        assert_eq!(goodbyes, [connection_id(1)]);
     }
 
     fn subnet_mask(subnet: usize) -> [u8; 8] {
@@ -1816,9 +1841,9 @@ mod tests {
         // Sit exactly at the ordinary priority cap, so only the deficit tier
         // can admit another dial.
         for conn in 1..=10usize {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
         }
-        mgr.test_mesh_extend(covered, [1, 2]);
+        mgr.test_mesh_extend(covered, [1, 2].map(connection_id));
 
         mgr.manage_mesh(now, &mut |c| cap.0.push(c));
         assert_eq!(mgr.deficit_attnets[0], 1 << 5, "only the unfilled subnet is a deficit");
@@ -1865,7 +1890,7 @@ mod tests {
         params.target_dialled_peers = 0;
         let (mut mgr, mut cap) = fixture(vec![], params);
         for conn in 1..=3usize {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
         }
         let enr =
             test_enr_with(77, std::net::Ipv4Addr::new(10, 0, 0, 77), Some([0u8; 16]), None, None);
@@ -1890,18 +1915,19 @@ mod tests {
         params.target_dialled_peers = 2;
         let (mut mgr, mut cap) = fixture(vec![], params);
         for conn in 1..=5usize {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
-            mgr.peers.get_mut(&conn).unwrap().application_score = IDLE_PEER_MAX_SCORE;
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
+            mgr.peers.get_mut(&connection_id(conn)).unwrap().application_score =
+                IDLE_PEER_MAX_SCORE;
         }
-        mgr.peers.get_mut(&1).unwrap().local_dialler = true;
-        mgr.peers.get_mut(&2).unwrap().local_dialler = true;
+        mgr.peers.get_mut(&connection_id(1)).unwrap().local_dialler = true;
+        mgr.peers.get_mut(&connection_id(2)).unwrap().local_dialler = true;
         let aged = now + IDLE_PEER_MIN_AGE + Duration::from_secs(1);
         mgr.last_decay = aged;
         cap.0.clear();
 
         mgr.run_tick(aged, &mut |c| cap.0.push(c));
 
-        let goodbyes: Vec<usize> = cap
+        let goodbyes: Vec<PeerConnectionId> = cap
             .0
             .iter()
             .filter_map(|event| match event {
@@ -1914,7 +1940,10 @@ mod tests {
             })
             .collect();
         assert_eq!(goodbyes.len(), 2);
-        assert!(goodbyes.iter().all(|conn| *conn > 2), "dialled peers spared: {goodbyes:?}");
+        assert!(
+            goodbyes.iter().all(|conn| *conn > connection_id(2)),
+            "dialled peers spared: {goodbyes:?}"
+        );
     }
 
     #[test]
@@ -1922,12 +1951,12 @@ mod tests {
         let now = Instant::now();
         // Defaults: graylist_threshold = -80, Fatal delta = -200.
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         cap.0.clear();
 
         mgr.handle_event(
             PeerEvent::RpcMisbehaviour {
-                p2p_peer: 1,
+                p2p_peer: connection_id(1),
                 severity: silver_common::RpcSeverity::Fatal,
                 offence: silver_common::RpcOffence::InvalidBlock,
             },
@@ -1942,19 +1971,19 @@ mod tests {
             "Fatal severity must trigger eviction, got {:?}",
             cap.0
         );
-        assert!(mgr.score(1).is_none(), "evicted peer should be gone");
+        assert!(mgr.score(connection_id(1)).is_none(), "evicted peer should be gone");
     }
 
     #[test]
     fn gossip_spam_bans_the_peer() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
         cap.0.clear();
 
         mgr.handle_event(
             PeerEvent::RpcMisbehaviour {
-                p2p_peer: 1,
+                p2p_peer: connection_id(1),
                 severity: silver_common::RpcSeverity::Fatal,
                 offence: silver_common::RpcOffence::GossipPublishSpam,
             },
@@ -1964,7 +1993,7 @@ mod tests {
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
 
         assert!(cap.0.iter().any(|e| matches!(e, PeerControl::Ban { .. })), "got {:?}", cap.0);
-        assert!(mgr.score(1).is_none(), "banned peer should be gone");
+        assert!(mgr.score(connection_id(1)).is_none(), "banned peer should be gone");
     }
 
     #[test]
@@ -1972,11 +2001,11 @@ mod tests {
         let now = Instant::now();
         // Defaults: graylist_threshold = -80, Low delta = -10.
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         mgr.handle_event(
             PeerEvent::RpcMisbehaviour {
-                p2p_peer: 1,
+                p2p_peer: connection_id(1),
                 severity: silver_common::RpcSeverity::LowTolerance,
                 offence: silver_common::RpcOffence::ChunkFraming,
             },
@@ -1985,7 +2014,7 @@ mod tests {
         );
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
 
-        let s = mgr.score(1).expect("peer still alive after a single Low report");
+        let s = mgr.score(connection_id(1)).expect("peer still alive after a single Low report");
         assert!(s < 0.0 && s > -80.0, "expected mild negative score in (-80, 0), got {s}");
         assert!(
             !cap.0.iter().any(|e| matches!(e, PeerControl::Ban { .. })),
@@ -2000,12 +2029,12 @@ mod tests {
         // Eight Low reports at -10 each = -80, exactly at graylist (strict <
         // check, so push to nine to trip).
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         for _ in 0..9 {
             mgr.handle_event(
                 PeerEvent::RpcMisbehaviour {
-                    p2p_peer: 1,
+                    p2p_peer: connection_id(1),
                     severity: silver_common::RpcSeverity::LowTolerance,
                     offence: silver_common::RpcOffence::ChunkFraming,
                 },

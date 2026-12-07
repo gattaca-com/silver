@@ -30,6 +30,7 @@ yasna.workspace = true
 
 [features]
 thread_park = ["flux/park"]
+test_util = ["silver_common/test-util"]
 
 [dev-dependencies]
 criterion.workspace = true

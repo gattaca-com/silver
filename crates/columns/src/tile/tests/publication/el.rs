@@ -114,7 +114,7 @@ fn partial_header_starts_el_without_the_block() {
         domain,
         deadline: allocator.slot_window().1,
         origin: CellOrigin::Gossip {
-            stream_id: P2pStreamId::new(1, 0, StreamProtocol::GossipSubV13, true),
+            stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSubV13, true),
             topic: GossipTopic::DataColumnSidecar(3),
             received: Nanos::now(),
         },
@@ -222,7 +222,7 @@ fn incomplete_el_rows_wait_for_allocation_and_merge_with_gossip_on_both_forks() 
                 domain,
                 deadline: allocator.slot_window().1,
                 origin: CellOrigin::Gossip {
-                    stream_id: P2pStreamId::new(1, 0, StreamProtocol::GossipSubV13, true),
+                    stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSubV13, true),
                     topic: GossipTopic::DataColumnSidecar(column),
                     received: Nanos::now(),
                 },
@@ -395,7 +395,7 @@ fn el_cannot_overwrite_claimed_gossip_cells() {
         domain,
         deadline: allocator.slot_window().1,
         origin: CellOrigin::Gossip {
-            stream_id: P2pStreamId::new(1, 0, StreamProtocol::GossipSubV13, true),
+            stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSubV13, true),
             topic: GossipTopic::DataColumnSidecar(3),
             received: Nanos::now(),
         },

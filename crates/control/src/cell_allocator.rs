@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use fxhash::{FxHashMap, FxHashSet};
 use silver_common::{
-    Custody, ForkName, GossipDomain, SLOTS_PER_EPOCH, SubLayout, SubReservationError,
-    SubReservationList, TCacheProducer, TCacheRead, TProducer,
+    Custody, ForkName, GossipDomain, PeerConnectionId, SLOTS_PER_EPOCH, SubLayout,
+    SubReservationError, SubReservationList, TCacheProducer, TCacheRead, TProducer,
     cell_store::{
         AssemblyRequest, AssemblySet, CellKey, CellStoreConfig, ColumnRef, CommitmentContext,
         PendingCell, RetentionEvent, StoreError,
@@ -21,7 +21,7 @@ pub struct CellAllocator {
     config: CellStoreConfig,
     custody: Custody,
     allocations: FxHashMap<[u8; 32], Allocation>,
-    provisional_peers: FxHashSet<usize>,
+    provisional_peers: FxHashSet<PeerConnectionId>,
     provisional_count: usize,
     slot: u64,
     slot_end: Instant,
@@ -144,7 +144,7 @@ impl CellAllocator {
         context: CommitmentContext,
         domain: GossipDomain,
         header: Option<TCacheRead>,
-        peer: usize,
+        peer: PeerConnectionId,
     ) -> Result<AssemblySet, StoreError> {
         if context.slot != self.slot {
             return Err(StoreError::OutsideServingSlot);

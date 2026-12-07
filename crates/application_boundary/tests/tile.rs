@@ -21,8 +21,8 @@ use silver_common::{
     ClientVersion, ColumnOrigin, DataColumnsEvent, ELSyncStatus, EngineFcuReq, EngineGetPayloadReq,
     EnginePreparePayloadReq, EngineReq, EngineResp, Enr, GossipTopic, HeadChange, HeadRoots,
     Identify, IpBytes, Keypair, MessageId, P2pStreamId, PayloadResolution, PayloadValidationStatus,
-    PeerEvent, ServedBlock, SilverSpine, SszCache, StreamProtocol, SyncUpdate, TCache, TCacheId,
-    TCacheProducer, TCacheRead, TCacheTable, TProducer, block_root_fulu,
+    PeerConnectionId, PeerEvent, ServedBlock, SilverSpine, SszCache, StreamProtocol, SyncUpdate,
+    TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer, block_root_fulu,
     column_util::block_root_from_sidecar,
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_COMMITMENT, DATA_COLUMN_SIDECAR_GLOAS_MIN,
@@ -157,7 +157,7 @@ fn peers_include_connections_published_before_boundary_starts() {
             scoped.stop_flag.clone(),
         );
         inj.produce(PeerEvent::P2pNewConnection {
-            p2p_peer_id: 1,
+            p2p_peer_id: PeerConnectionId::new(1, 1),
             peer_id_full: peer_id,
             ip: IpBytes::V4([127, 0, 0, 1]),
             port: 9000,
@@ -294,7 +294,12 @@ fn gloas_sidecar_bytes(slot: u64, byte: u8, index: u64) -> Vec<u8> {
 
 fn send_gossip(topic: GossipTopic, byte: u8, ssz: TCacheRead) -> PeerEvent {
     PeerEvent::SendGossip {
-        originator_stream_id: P2pStreamId::new(0, 0, StreamProtocol::GossipSub, false),
+        originator_stream_id: P2pStreamId::new(
+            PeerConnectionId::new(0, 1),
+            0,
+            StreamProtocol::GossipSub,
+            false,
+        ),
         topic,
         domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
         ssz_cache: silver_common::SszCache::Gossip,
@@ -1021,11 +1026,14 @@ fn peer_table_follows_connections_and_disconnects() {
     tile.loop_body(&mut adapter);
 
     let peer_id = |secret: u8| Keypair::from_secret(&[secret; 32]).unwrap().peer_id();
-    for (p2p_peer_id, local_dial) in [(3, false), (4, true)] {
+    let outbound_conn = PeerConnectionId::new(4, 2);
+    for (p2p_peer_id, seed, local_dial) in
+        [(PeerConnectionId::new(3, 1), 3, false), (outbound_conn, 4, true)]
+    {
         inj.produce(PeerEvent::P2pNewConnection {
             p2p_peer_id,
-            peer_id_full: peer_id(p2p_peer_id as u8),
-            ip: IpBytes::V4([10, 0, 0, p2p_peer_id as u8]),
+            peer_id_full: peer_id(seed),
+            ip: IpBytes::V4([10, 0, 0, seed]),
             port: 9000,
             local_dial,
         });
@@ -1064,7 +1072,14 @@ fn peer_table_follows_connections_and_disconnects() {
             .starts_with("/ip4/10.0.0.4/udp/9000/quic-v1/p2p/")
     );
 
-    inj.produce(PeerEvent::P2pDisconnect { p2p_peer: 4, peer_id: peer_id(4) });
+    inj.produce(PeerEvent::P2pDisconnect {
+        p2p_peer: PeerConnectionId::new(4, 1),
+        peer_id: peer_id(4),
+    });
+    tile.loop_body(&mut adapter);
+    assert_eq!(peers(&mut tile, &mut adapter, "?direction=outbound")["meta"]["count"], 1);
+
+    inj.produce(PeerEvent::P2pDisconnect { p2p_peer: outbound_conn, peer_id: peer_id(4) });
     tile.loop_body(&mut adapter);
     assert_eq!(peers(&mut tile, &mut adapter, "")["meta"]["count"], 1);
 }

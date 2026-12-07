@@ -30,13 +30,18 @@ fn recovered_request_preserves_application_id_and_inline_payload() {
     let producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
     let mut consumer = TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap();
     let request = RpcRequest::data_columns_by_range(10, 20, u128::MAX);
-    let msg = RpcOutbound::Request(RpcRequestOutbound { application_id: 37, peer: 12, request });
-    let recovered = AcquiredRpcOutbound::from((msg, &mut consumer)).into_message(12);
+    let msg = RpcOutbound::Request(RpcRequestOutbound {
+        application_id: 37,
+        peer: PeerConnectionId::new(12, 0),
+        request,
+    });
+    let recovered =
+        AcquiredRpcOutbound::from((msg, &mut consumer)).into_message(PeerConnectionId::new(12, 0));
     let RpcOutbound::Request(recovered) = recovered else {
         panic!("expected an RPC request");
     };
     assert_eq!(recovered.application_id, 37);
-    assert_eq!(recovered.peer, 12);
+    assert_eq!(recovered.peer, PeerConnectionId::new(12, 0));
     let RpcRequest::DataColumnsByRange { ssz: expected, len: expected_len } = request else {
         unreachable!();
     };
@@ -59,9 +64,13 @@ fn recovered_cached_requests_keep_the_original_descriptor() {
         RpcRequest::DataColumnsByRoot(read),
         RpcRequest::ExecutionPayloadEnvelopesByRoot(read),
     ] {
-        let original =
-            RpcOutbound::Request(RpcRequestOutbound { application_id: 37, peer: 12, request });
-        let recovered = AcquiredRpcOutbound::from((original, &mut consumer)).into_message(12);
+        let original = RpcOutbound::Request(RpcRequestOutbound {
+            application_id: 37,
+            peer: PeerConnectionId::new(12, 0),
+            request,
+        });
+        let recovered = AcquiredRpcOutbound::from((original, &mut consumer))
+            .into_message(PeerConnectionId::new(12, 0));
         assert_eq!(recovered.protocol(), original.protocol());
         assert_eq!(recovered.tcache_read().unwrap().seq(), read.seq());
         let acquired = consumer.acquire_strict(*recovered.tcache_read().unwrap()).unwrap();
@@ -85,7 +94,12 @@ fn data_columns_by_root_request_bound_fits_the_largest_valid_request() {
     assert_eq!(request.len(), DC_BY_ROOT_REQ_MAX);
 
     let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 20);
-    let id = P2pStreamId::new(0, 0, StreamProtocol::DataColumnSidecarsByRoot, true);
+    let id = P2pStreamId::new(
+        PeerConnectionId::new(0, 0),
+        0,
+        StreamProtocol::DataColumnSidecarsByRoot,
+        true,
+    );
     assert!(alloc_incoming_rpc(&mut producer, &id, DC_BY_ROOT_REQ_MAX).is_ok());
     assert!(alloc_incoming_rpc(&mut producer, &id, DC_BY_ROOT_REQ_MAX + 1).is_err());
 }
@@ -94,7 +108,7 @@ fn data_columns_by_root_request_bound_fits_the_largest_valid_request() {
 fn block_response_chunks_are_capped_at_max_payload_size() {
     let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
     for protocol in [StreamProtocol::BeaconBlocksByRange, StreamProtocol::BeaconBlocksByRoot] {
-        let id = P2pStreamId::new(0, 0, protocol, false);
+        let id = P2pStreamId::new(PeerConnectionId::new(0, 0), 0, protocol, false);
         let in_bounds = alloc_incoming_rpc(&mut producer, &id, MAX_PAYLOAD_SIZE).err();
         assert_eq!(in_bounds.map(|e| e.kind()), Some(ErrorKind::FileTooLarge));
         let oversize = alloc_incoming_rpc(&mut producer, &id, MAX_PAYLOAD_SIZE + 1).err();
@@ -105,8 +119,11 @@ fn block_response_chunks_are_capped_at_max_payload_size() {
 #[test]
 fn max_response_chunks_follow_the_request() {
     let blocks = RpcRequest::blocks_by_range(5, 3);
-    let msg =
-        RpcOutbound::Request(RpcRequestOutbound { application_id: 1, peer: 0, request: blocks });
+    let msg = RpcOutbound::Request(RpcRequestOutbound {
+        application_id: 1,
+        peer: PeerConnectionId::new(0, 0),
+        request: blocks,
+    });
     let producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
     let mut consumer = TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap();
     let AcquiredRpcOutbound::Request(blocks) = AcquiredRpcOutbound::from((msg, &mut consumer))
@@ -116,8 +133,11 @@ fn max_response_chunks_follow_the_request() {
     assert_eq!(blocks.request.max_response_chunks().unwrap(), 3);
 
     let columns = RpcRequest::data_columns_by_range(10, 4, 0b111);
-    let msg =
-        RpcOutbound::Request(RpcRequestOutbound { application_id: 1, peer: 0, request: columns });
+    let msg = RpcOutbound::Request(RpcRequestOutbound {
+        application_id: 1,
+        peer: PeerConnectionId::new(0, 0),
+        request: columns,
+    });
     let AcquiredRpcOutbound::Request(columns) = AcquiredRpcOutbound::from((msg, &mut consumer))
     else {
         unreachable!();
@@ -190,7 +210,12 @@ fn multipart_response_past_the_requested_count_is_rejected() {
     let now = Instant::now();
     let mut codec = RpcCodec::allocate();
     let mut limits = InboundRateLimits::new(InboundLimits::default(), now);
-    let mut id = P2pStreamId::new(0, 0, StreamProtocol::BeaconBlocksByRange, false);
+    let mut id = P2pStreamId::new(
+        PeerConnectionId::new(0, 0),
+        0,
+        StreamProtocol::BeaconBlocksByRange,
+        false,
+    );
     let mut io = WireIo { data: wire, pos: 0 };
     let state = StreamState::OutgoingRpc {
         rpc: RpcOut::ReadResponse(RpcReadResponse::new(7, 0, now, &mut codec.dec)),

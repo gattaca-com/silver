@@ -67,7 +67,7 @@ fn mode_off_allocates_assemblies_without_enabling_partial_exchange() {
 
     capture.controller.gossip_handler.handle_peer_control(PeerControl::P2pGossipSubscribe {
         p2p: PeerId::default(),
-        p2p_connection: 1,
+        p2p_connection: PEER_1,
         topic,
         digest: [0; 4],
     });
@@ -162,7 +162,7 @@ fn metadata_crosses_ingress_control_and_segmented_send_spine_queues() {
         }),
         ..Default::default()
     };
-    let stream = P2pStreamId::new(1, 3, StreamProtocol::GossipSubV13, true);
+    let stream = P2pStreamId::new(PEER_1, 3, StreamProtocol::GossipSubV13, true);
     let mut incoming = stream.as_ref().to_vec();
     incoming.extend_from_slice(&rpc.encode_to_vec());
     let read = write_bytes(&mut capture.incoming, &incoming);
@@ -171,7 +171,7 @@ fn metadata_crosses_ingress_control_and_segmented_send_spine_queues() {
     let mut sent = None;
     capture.observer.consume(|event: P2pSend, _| {
         if let P2pSend::SegmentedGossip { peer_id, frame, partial_cells, .. } = event {
-            assert_eq!(peer_id, 1);
+            assert_eq!(peer_id, PEER_1);
             assert_eq!(partial_cells, Some(1));
             assert!(sent.replace(frame).is_none());
         }
@@ -261,7 +261,7 @@ fn partial_payload_only_frames_stage_directly_and_require_the_receive_gate_and_v
             (PartialColumnsMode::Enabled, StreamProtocol::GossipSubV13, 0),
         ] {
             capture.controller.gossip_handler.set_partial_columns_mode(mode);
-            let stream = P2pStreamId::new(1, 3, protocol, true);
+            let stream = P2pStreamId::new(PEER_1, 3, protocol, true);
             let mut incoming = stream.as_ref().to_vec();
             incoming.extend_from_slice(&rpc.encode_to_vec());
             let read = write_bytes(&mut capture.incoming, &incoming);
@@ -344,7 +344,7 @@ fn enabled_subscriptions_keep_request_flags_across_the_live_fork_cutover() {
     }
     capture.controller.gossip_handler.handle_peer_control(PeerControl::P2pGossipSubscribe {
         p2p: PeerId::default(),
-        p2p_connection: 1,
+        p2p_connection: PEER_1,
         topic: GossipTopic::BeaconBlock,
         digest: [0; 4],
     });

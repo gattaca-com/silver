@@ -142,7 +142,13 @@ impl Harness {
 
     fn acquire_for(&mut self, frame: CacheFrameRef, peer: usize) -> Option<SegmentedFrame> {
         let view = frame.acquire(&mut self.context.reader, self.now).ok()?;
-        self.limits.acquire(view, &mut self.context, &self.wheel, peer, self.now)
+        self.limits.acquire(
+            view,
+            &mut self.context,
+            &self.wheel,
+            PeerConnectionId::new(peer, 0),
+            self.now,
+        )
     }
 }
 
@@ -218,7 +224,7 @@ impl StreamIo for MockIo {
 }
 
 fn stream() -> P2pStreamId {
-    P2pStreamId::new(0, 4, StreamProtocol::GossipSub, false)
+    P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, false)
 }
 
 #[test]
@@ -353,8 +359,11 @@ fn fanout_has_independent_delivery_leases() {
     let wheel = Box::new(OutboundLeaseWheel::new(h.now));
     let mut first = h.acquire(reference).unwrap().into_writer();
     let view = reference.acquire(&mut h.context.reader, h.now).unwrap();
-    let mut second =
-        h.limits.acquire(view, &mut h.context, &wheel, usize::MAX, h.now).unwrap().into_writer();
+    let mut second = h
+        .limits
+        .acquire(view, &mut h.context, &wheel, PeerConnectionId::new(usize::MAX, u32::MAX), h.now)
+        .unwrap()
+        .into_writer();
     drop(first.take_chunk());
     drop(second.take_chunk());
     let first_cell = first.take_chunk();

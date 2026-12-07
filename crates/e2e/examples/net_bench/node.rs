@@ -10,8 +10,8 @@ use std::{
 use flux::{spine::SpineAdapter, tile::Tile};
 use silver_common::{
     Enr, GossipMsgIn, GossipMsgOut, GossipTopic, GossipTraffic, Identify, Keypair, P2pSend,
-    PeerEvent, PeerId, ProtoIdentify, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheRead,
-    TCacheReader, TCacheTable, TProducer, TReadMode,
+    PeerConnectionId, PeerEvent, PeerId, ProtoIdentify, SilverSpine, TCache, TCacheId,
+    TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode,
 };
 use silver_config::DiscoveryConfig;
 use silver_discovery::DiscV5;
@@ -40,7 +40,7 @@ pub struct Node {
     ingress: TCacheReader,
     pub peer_id: PeerId,
     /// Live connections to `peer_id`, in connect order.
-    pub connections: Vec<usize>,
+    pub connections: Vec<PeerConnectionId>,
     pub disconnects: u64,
     // The network tile reads these; nothing writes them.
     _unused_outbound: [TProducer; 3],
@@ -170,7 +170,7 @@ impl Node {
         &mut self.outbound
     }
 
-    pub fn send(&mut self, connection: usize, tcache: TCacheRead) {
+    pub fn send(&mut self, connection: PeerConnectionId, tcache: TCacheRead) {
         self.bench_adapter.produce(P2pSend::Gossip(GossipMsgOut {
             peer_id: connection,
             tcache,
@@ -180,7 +180,7 @@ impl Node {
 }
 
 pub struct Inbound<'a> {
-    pub connection: usize,
+    pub connection: PeerConnectionId,
     /// When the network tile committed the frame to NetworkIngress.
     pub committed_ns: u64,
     pub frame: InboundFrame<'a>,

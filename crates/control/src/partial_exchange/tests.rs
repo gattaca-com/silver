@@ -4,8 +4,8 @@ use buffa::MessageView;
 use silver_chain_spec::SpecConfig;
 use silver_columns::cell_store::CellStore;
 use silver_common::{
-    CacheFrameRef, GossipDomain, GossipTraffic, Keypair, P2pStreamId, PeerId, StreamProtocol,
-    TCache, TCacheId, TCacheProducer, TCacheReader, TCacheTable, TReadMode,
+    CacheFrameRef, GossipDomain, GossipTraffic, Keypair, P2pStreamId, PeerConnectionId, PeerId,
+    StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheReader, TCacheTable, TReadMode,
     cell_store::{AssemblyRequest, CommitmentContext, ContextData},
     column_util::{columns_of, data_column_sidecar_prefix_fulu},
     ssz_view::{
@@ -28,6 +28,10 @@ mod protobuf;
 
 mod acquisition;
 mod allocations;
+
+const PEER_1: PeerConnectionId = PeerConnectionId::new(1, 1);
+const PEER_2: PeerConnectionId = PeerConnectionId::new(2, 1);
+const PEER_3: PeerConnectionId = PeerConnectionId::new(3, 1);
 
 const ROOT: [u8; 32] = [7; 32];
 const ROWS: usize = 4;
@@ -150,8 +154,8 @@ impl Rig {
         }
     }
 
-    fn connect(&mut self, peer: usize, requests: bool, mesh: bool) {
-        let peer_id = Keypair::from_secret(&[peer as u8; 32]).unwrap().peer_id();
+    fn connect(&mut self, peer: PeerConnectionId, requests: bool, mesh: bool) {
+        let peer_id = Keypair::from_secret(&[peer.index() as u8; 32]).unwrap().peer_id();
         let events = [
             PeerEvent::P2pNewConnection {
                 p2p_peer_id: peer,
@@ -207,12 +211,17 @@ impl Rig {
         self.exchange.available(column, &self.peers, self.now, false);
     }
 
-    fn request(&mut self, peer: usize, available: u128, requests: u128) {
+    fn request(&mut self, peer: PeerConnectionId, available: u128, requests: u128) {
         let message = self.message(peer, available, requests);
         self.exchange.metadata(message, &self.ingress, &self.peers, self.now);
     }
 
-    fn message(&self, peer: usize, available: u128, requests: u128) -> PartialMetadataReceived {
+    fn message(
+        &self,
+        peer: PeerConnectionId,
+        available: u128,
+        requests: u128,
+    ) -> PartialMetadataReceived {
         PartialMetadataReceived {
             stream_id: P2pStreamId::new(peer, 3, StreamProtocol::GossipSubV13, true),
             group: ColumnGroupKey { domain: self.domain, block_root: ROOT, column: 0 },
@@ -221,7 +230,7 @@ impl Rig {
         }
     }
 
-    fn spin(&mut self) -> Vec<(usize, CacheFrameRef)> {
+    fn spin(&mut self) -> Vec<(PeerConnectionId, CacheFrameRef)> {
         let mut frames = Vec::new();
         let mut emit = |event| {
             let P2pSend::SegmentedGossip { peer_id, frame, .. } = event else {
@@ -266,7 +275,7 @@ impl Rig {
         wire[offset..].to_vec()
     }
 
-    fn dropped(&mut self, peer: usize, frame: CacheFrameRef) {
+    fn dropped(&mut self, peer: PeerConnectionId, frame: CacheFrameRef) {
         self.exchange.peer_event(
             &PeerEvent::P2pOutboundMessageDropped {
                 p2p_peer: peer,
@@ -287,7 +296,7 @@ impl Rig {
 fn missing_scheduled_exchange_is_discarded_without_sending() {
     let mut rig = Rig::new(ForkName::Gloas);
     assert!(rig.spin().is_empty());
-    let key = ExchangeKey { peer: 1, group: rig.message(1, 0, 1).group };
+    let key = ExchangeKey { peer: PEER_1, group: rig.message(PEER_1, 0, 1).group };
     rig.exchange.ready.push_back(key);
     let seq = rig.output.next_seq();
 
@@ -299,16 +308,16 @@ fn missing_scheduled_exchange_is_discarded_without_sending() {
 #[test]
 fn missing_peer_budget_prevents_sends_and_withdrawals() {
     let mut rig = Rig::new(ForkName::Gloas);
-    rig.connect(1, true, false);
+    rig.connect(PEER_1, true, false);
     rig.publish(0);
-    rig.request(1, 0, 1);
+    rig.request(PEER_1, 0, 1);
     assert_eq!(rig.spin().len(), 1);
-    rig.request(1, 0, 2);
-    rig.exchange.peer_exchanges.remove(&1);
+    rig.request(PEER_1, 0, 2);
+    rig.exchange.peer_exchanges.remove(&PEER_1);
     let seq = rig.output.next_seq();
 
     assert!(rig.spin().is_empty());
-    let key = ExchangeKey { peer: 1, group: rig.message(1, 0, 2).group };
+    let key = ExchangeKey { peer: PEER_1, group: rig.message(PEER_1, 0, 2).group };
     assert_eq!(rig.exchange.exchanges[&key].sent, 0);
     rig.exchange.expire(1, &rig.peers, &mut rig.output, rig.now, &mut |_| {
         panic!("missing budget must not permit a withdrawal")
@@ -321,13 +330,13 @@ fn missing_peer_budget_prevents_sends_and_withdrawals() {
 #[test]
 fn removing_exchange_without_peer_budget_clears_queued_work() {
     let mut rig = Rig::new(ForkName::Gloas);
-    rig.connect(1, true, false);
+    rig.connect(PEER_1, true, false);
     rig.publish(0);
-    rig.request(1, 0, 1);
+    rig.request(PEER_1, 0, 1);
     assert!(!rig.exchange.exchanges.is_empty());
-    rig.exchange.peer_exchanges.remove(&1);
+    rig.exchange.peer_exchanges.remove(&PEER_1);
 
-    rig.exchange.remove_peer(1);
+    rig.exchange.remove_peer(PEER_1);
     assert!(rig.exchange.exchanges.is_empty());
     assert!(rig.exchange.ready.is_empty());
 }
@@ -336,8 +345,8 @@ fn removing_exchange_without_peer_budget_clears_queued_work() {
 fn retained_full_columns_serve_requested_rows_for_both_forks_and_non_mesh_peers() {
     for format in [ForkName::Fulu, ForkName::Gloas] {
         let mut rig = Rig::new(format);
-        rig.connect(1, true, false);
-        rig.request(1, 0b0101, 0b1111);
+        rig.connect(PEER_1, true, false);
+        rig.request(PEER_1, 0b0101, 0b1111);
         assert!(rig.spin().is_empty());
         rig.publish(0);
         let frames = rig.spin();
@@ -365,7 +374,7 @@ fn retained_full_columns_serve_requested_rows_for_both_forks_and_non_mesh_peers(
         assert_eq!(&cells[BYTES_PER_CELL..], &[3; BYTES_PER_CELL]);
         assert_eq!(&proofs[..BYTES_PER_KZG_PROOF], &[0x11; BYTES_PER_KZG_PROOF]);
         assert_eq!(&proofs[BYTES_PER_KZG_PROOF..], &[0x13; BYTES_PER_KZG_PROOF]);
-        rig.request(1, 0b0101, 0b1111);
+        rig.request(PEER_1, 0b0101, 0b1111);
         assert!(rig.spin().is_empty(), "repeated request must not resend submitted rows");
     }
 }
@@ -373,10 +382,10 @@ fn retained_full_columns_serve_requested_rows_for_both_forks_and_non_mesh_peers(
 #[test]
 fn snapshots_replace_and_available_request_bits_do_not_request_data() {
     let mut rig = Rig::new(ForkName::Gloas);
-    rig.connect(1, true, false);
+    rig.connect(PEER_1, true, false);
     rig.publish(0);
-    rig.request(1, 0, 0b1100);
-    rig.request(1, 0, 0b0010);
+    rig.request(PEER_1, 0, 0b1100);
+    rig.request(PEER_1, 0, 0b0010);
     let frames = rig.spin();
     let wire = rig.wire(frames[0].1);
     let rpc = protobuf::RPCView::decode_view(&wire).unwrap();
@@ -387,16 +396,16 @@ fn snapshots_replace_and_available_request_bits_do_not_request_data() {
         ),
         Some(0b0010)
     );
-    rig.request(1, 0b0100, 0b0100);
+    rig.request(PEER_1, 0b0100, 0b0100);
     assert!(rig.spin().is_empty());
 }
 
 #[test]
 fn send_only_peers_receive_metadata_but_never_partial_payloads() {
     let mut rig = Rig::new(ForkName::Fulu);
-    rig.connect(1, false, false);
+    rig.connect(PEER_1, false, false);
     rig.publish(0);
-    rig.request(1, 0, 0b1111);
+    rig.request(PEER_1, 0, 0b1111);
     let frames = rig.spin();
     let wire = rig.wire(frames[0].1);
     let rpc = protobuf::RPCView::decode_view(&wire).unwrap();
@@ -411,7 +420,7 @@ fn send_only_peers_receive_metadata_but_never_partial_payloads() {
 #[test]
 fn fulu_header_is_shared_across_topics_and_failed_send_is_retried() {
     let mut rig = Rig::new(ForkName::Fulu);
-    rig.connect(1, true, true);
+    rig.connect(PEER_1, true, true);
     rig.publish(0);
     rig.publish(1);
     let frames = rig.spin();
@@ -452,9 +461,9 @@ fn fulu_header_is_shared_across_topics_and_failed_send_is_retried() {
 #[test]
 fn malformed_context_metadata_and_floods_do_not_allocate_cell_storage() {
     let mut rig = Rig::new(ForkName::Gloas);
-    rig.connect(1, true, false);
+    rig.connect(PEER_1, true, false);
     rig.publish(0);
-    let mut message = rig.message(1, 0, 1);
+    let mut message = rig.message(PEER_1, 0, 1);
     message.metadata.n_rows = 3;
     rig.exchange.metadata(message, &rig.ingress, &rig.peers, rig.now);
     assert!(rig.exchange.exchanges.is_empty());
@@ -476,9 +485,9 @@ fn malformed_context_metadata_and_floods_do_not_allocate_cell_storage() {
 #[test]
 fn expiry_withdraws_without_reading_expired_payloads() {
     let mut rig = Rig::new(ForkName::Gloas);
-    rig.connect(1, true, false);
+    rig.connect(PEER_1, true, false);
     rig.publish(0);
-    rig.request(1, 0, 1);
+    rig.request(PEER_1, 0, 1);
     assert_eq!(rig.spin().len(), 1);
     rig.now += Duration::from_secs(12);
     rig.ingress.allocator_mut().advance(rig.now, 0).unwrap();
@@ -501,28 +510,37 @@ fn expiry_withdraws_without_reading_expired_payloads() {
 #[test]
 fn disconnect_clears_state_and_late_drops_do_not_restore_it() {
     let mut rig = Rig::new(ForkName::Fulu);
-    rig.connect(1, true, true);
+    rig.connect(PEER_1, true, true);
     rig.publish(0);
     let frames = rig.spin();
     assert_eq!(frames.len(), 1);
-    let group = rig.message(1, 0, 0).group;
-    assert!(!rig.exchange.headers.needed(1, group));
-    rig.exchange
-        .peer_event(&PeerEvent::P2pDisconnect { p2p_peer: 1, peer_id: PeerId::default() }, rig.now);
+    let group = rig.message(PEER_1, 0, 0).group;
+    assert!(!rig.exchange.headers.needed(PEER_1, group));
+    let stale = PeerConnectionId::new(PEER_1.index(), PEER_1.generation() - 1);
+    rig.exchange.peer_event(
+        &PeerEvent::P2pDisconnect { p2p_peer: stale, peer_id: PeerId::default() },
+        rig.now,
+    );
+    assert!(rig.exchange.peer_exchanges.contains_key(&PEER_1));
+    assert!(!rig.exchange.headers.needed(PEER_1, group));
+    rig.exchange.peer_event(
+        &PeerEvent::P2pDisconnect { p2p_peer: PEER_1, peer_id: PeerId::default() },
+        rig.now,
+    );
     assert!(rig.exchange.exchanges.is_empty());
     assert!(rig.exchange.peer_exchanges.is_empty());
-    rig.dropped(1, frames[0].1);
-    assert!(rig.exchange.headers.needed(1, group));
+    rig.dropped(PEER_1, frames[0].1);
+    assert!(rig.exchange.headers.needed(PEER_1, group));
 }
 
 #[test]
 fn withdrawn_capabilities_discard_sent_headers_and_late_drops() {
     let mut rig = Rig::new(ForkName::Fulu);
-    rig.connect(1, true, true);
+    rig.connect(PEER_1, true, true);
     rig.publish(0);
     let frames = rig.spin();
     let event = PeerEvent::P2pGossipPartialCaps {
-        p2p_peer: 1,
+        p2p_peer: PEER_1,
         subnet: 0,
         digest: rig.domain.digest(),
         requests: false,
@@ -530,9 +548,9 @@ fn withdrawn_capabilities_discard_sent_headers_and_late_drops() {
     };
     rig.exchange.peer_event(&event, rig.now);
     rig.peers.handle_event(event, rig.now, &mut |_| {});
-    rig.dropped(1, frames[0].1);
-    assert!(rig.exchange.headers.needed(1, rig.message(1, 0, 0).group));
-    rig.request(1, 0, 1);
+    rig.dropped(PEER_1, frames[0].1);
+    assert!(rig.exchange.headers.needed(PEER_1, rig.message(PEER_1, 0, 0).group));
+    rig.request(PEER_1, 0, 1);
     assert!(rig.spin().is_empty());
     assert!(rig.exchange.exchanges.is_empty());
 }
@@ -541,9 +559,9 @@ fn withdrawn_capabilities_discard_sent_headers_and_late_drops() {
 fn stale_requests_after_an_ignored_withdrawal_never_revive_expired_cells() {
     for format in [ForkName::Fulu, ForkName::Gloas] {
         let mut rig = Rig::new(format);
-        rig.connect(1, true, false);
+        rig.connect(PEER_1, true, false);
         rig.publish(0);
-        rig.request(1, 0, 1);
+        rig.request(PEER_1, 0, 1);
         assert_eq!(rig.spin().len(), 1);
         rig.now += Duration::from_secs(12);
         rig.ingress.allocator_mut().advance(rig.now, 0).unwrap();
@@ -552,7 +570,7 @@ fn stale_requests_after_an_ignored_withdrawal_never_revive_expired_cells() {
         // An additive metadata implementation can keep requesting old cells
         // after receiving the all-zero withdrawal.
         for _ in 0..100 {
-            rig.request(1, 0, 15);
+            rig.request(PEER_1, 0, 15);
             assert!(rig.spin().is_empty());
         }
         assert_eq!(rig.ingress.producer_mut().next_seq(), seq);
@@ -563,9 +581,9 @@ fn stale_requests_after_an_ignored_withdrawal_never_revive_expired_cells() {
 #[test]
 fn queued_frames_keep_their_original_domain_across_fork_and_digest_changes() {
     let mut rig = Rig::new(ForkName::Fulu);
-    rig.connect(1, true, false);
+    rig.connect(PEER_1, true, false);
     rig.publish(0);
-    rig.request(1, 0, 1);
+    rig.request(PEER_1, 0, 1);
     let frames = rig.spin();
     for next in
         [GossipDomain::new([1; 4], ForkName::Fulu), GossipDomain::new([2; 4], ForkName::Gloas)]
@@ -590,24 +608,24 @@ fn queued_frames_keep_their_original_domain_across_fork_and_digest_changes() {
 #[test]
 fn drops_retry_latest_requests_only_and_coalesce_without_disturbing_other_peers() {
     let mut rig = Rig::new(ForkName::Fulu);
-    rig.connect(1, true, false);
-    rig.connect(2, true, false);
+    rig.connect(PEER_1, true, false);
+    rig.connect(PEER_2, true, false);
     rig.publish(0);
-    rig.request(1, 0, 1);
-    rig.request(2, 0, 1);
+    rig.request(PEER_1, 0, 1);
+    rig.request(PEER_2, 0, 1);
     let first = rig.spin();
     assert_eq!(first.len(), 2);
-    let dropped = first.iter().find(|(peer, _)| *peer == 1).unwrap().1;
-    rig.request(1, 0, 2);
+    let dropped = first.iter().find(|(peer, _)| *peer == PEER_1).unwrap().1;
+    rig.request(PEER_1, 0, 2);
     let second = rig.spin();
     assert_eq!(second.len(), 1);
 
-    rig.dropped(1, dropped);
+    rig.dropped(PEER_1, dropped);
     assert!(rig.spin().is_empty(), "retry waits for its backoff");
     rig.now += RETRY;
     let retried = rig.spin();
     assert_eq!(retried.len(), 1);
-    assert_eq!(retried[0].0, 1);
+    assert_eq!(retried[0].0, PEER_1);
     let wire = rig.wire(retried[0].1);
     let rpc = protobuf::RPCView::decode_view(&wire).unwrap();
     let payload = rpc.partial.as_option().unwrap().partial_message.unwrap();
@@ -617,16 +635,16 @@ fn drops_retry_latest_requests_only_and_coalesce_without_disturbing_other_peers(
         "known headers survive retries"
     );
 
-    rig.dropped(1, second[0].1);
+    rig.dropped(PEER_1, second[0].1);
     rig.now += RETRY;
     assert!(
         rig.spin().is_empty(),
         "another drop from the old batch must not reset its replacement"
     );
-    rig.request(2, 0, 1);
+    rig.request(PEER_2, 0, 1);
     assert!(rig.spin().is_empty());
 
-    rig.dropped(1, retried[0].1);
+    rig.dropped(PEER_1, retried[0].1);
     rig.now += RETRY;
     assert_eq!(rig.spin().len(), 1, "a dropped replacement still triggers recovery");
 }
@@ -634,14 +652,14 @@ fn drops_retry_latest_requests_only_and_coalesce_without_disturbing_other_peers(
 #[test]
 fn stream_closure_preserves_requests_for_the_replacement_stream() {
     let mut rig = Rig::new(ForkName::Gloas);
-    rig.connect(1, true, false);
+    rig.connect(PEER_1, true, false);
     rig.publish(0);
-    rig.request(1, 0, 3);
+    rig.request(PEER_1, 0, 3);
     let first = rig.spin();
     assert_eq!(first.len(), 1);
     rig.exchange.peer_event(
         &PeerEvent::P2pStreamClosed {
-            stream_id: P2pStreamId::new(1, 4, StreamProtocol::GossipSubV13, false),
+            stream_id: P2pStreamId::new(PEER_1, 4, StreamProtocol::GossipSubV13, false),
         },
         rig.now,
     );
@@ -649,7 +667,7 @@ fn stream_closure_preserves_requests_for_the_replacement_stream() {
     let retried = rig.spin();
     assert_eq!(retried.len(), 1);
     assert_eq!(rig.wire(first[0].1), rig.wire(retried[0].1));
-    rig.dropped(1, first[0].1);
+    rig.dropped(PEER_1, first[0].1);
     rig.now += RETRY;
     assert!(rig.spin().is_empty());
 }
@@ -657,16 +675,16 @@ fn stream_closure_preserves_requests_for_the_replacement_stream() {
 #[test]
 fn heartbeat_frame_quota_is_per_peer_and_drops_do_not_refund_it() {
     let mut rig = Rig::new(ForkName::Gloas);
-    rig.connect(1, true, false);
+    rig.connect(PEER_1, true, false);
     rig.publish(0);
     let mut last = None;
     for attempt in 0..16 {
-        rig.request(1, 0, 1 << (attempt % ROWS));
+        rig.request(PEER_1, 0, 1 << (attempt % ROWS));
         let frames = rig.spin();
         assert_eq!(frames.len(), 1);
         last = Some(frames[0].1);
     }
-    rig.request(1, 0, 1);
+    rig.request(PEER_1, 0, 1);
     let seq = rig.output.next_seq();
     assert!(rig.spin().is_empty());
     assert_eq!(
@@ -675,37 +693,37 @@ fn heartbeat_frame_quota_is_per_peer_and_drops_do_not_refund_it() {
         "rate limiting must happen before reserving a descriptor"
     );
 
-    rig.connect(2, true, false);
-    rig.request(2, 0, 1);
+    rig.connect(PEER_2, true, false);
+    rig.request(PEER_2, 0, 1);
     let frames = rig.spin();
     assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].0, 2);
+    assert_eq!(frames[0].0, PEER_2);
 
-    rig.dropped(1, last.unwrap());
+    rig.dropped(PEER_1, last.unwrap());
     rig.now += RETRY;
     assert!(rig.spin().is_empty());
     rig.now += HEARTBEAT - RETRY;
     let frames = rig.spin();
     assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].0, 1);
+    assert_eq!(frames[0].0, PEER_1);
 }
 
 #[test]
 fn heartbeat_byte_quota_checks_the_entire_frame_before_writing() {
     for format in [ForkName::Fulu, ForkName::Gloas] {
         let mut rig = Rig::new(format);
-        rig.connect(1, true, false);
+        rig.connect(PEER_1, true, false);
         rig.publish(0);
-        rig.request(1, 0, 1);
+        rig.request(PEER_1, 0, 1);
         let frame = rig.spin()[0].1;
         let wire_len = frame.acquire(&mut rig.network, rig.now).unwrap().wire_len();
-        let budget = rig.exchange.peer_exchanges.get_mut(&1).unwrap();
+        let budget = rig.exchange.peer_exchanges.get_mut(&PEER_1).unwrap();
         budget.record(frame.read().seq(), budget.remaining_bytes() - wire_len + 1);
-        rig.request(1, 0, 2);
+        rig.request(PEER_1, 0, 2);
         let seq = rig.output.next_seq();
         assert!(rig.spin().is_empty());
         assert_eq!(rig.output.next_seq(), seq);
-        let key = ExchangeKey { peer: 1, group: rig.message(1, 0, 0).group };
+        let key = ExchangeKey { peer: PEER_1, group: rig.message(PEER_1, 0, 0).group };
         assert_eq!(rig.exchange.exchanges[&key].sent, 0);
 
         rig.now += HEARTBEAT;
@@ -718,32 +736,32 @@ fn heartbeat_byte_quota_checks_the_entire_frame_before_writing() {
 #[test]
 fn subscription_changes_and_slot_expiry_cannot_reset_the_heartbeat_budget() {
     let mut rig = Rig::new(ForkName::Gloas);
-    rig.connect(1, true, false);
+    rig.connect(PEER_1, true, false);
     rig.publish(0);
-    rig.request(1, 0, 1);
+    rig.request(PEER_1, 0, 1);
     let frame = rig.spin()[0].1;
-    let budget = rig.exchange.peer_exchanges.get_mut(&1).unwrap();
+    let budget = rig.exchange.peer_exchanges.get_mut(&PEER_1).unwrap();
     budget.record(frame.read().seq(), budget.remaining_bytes());
     for event in [
         PeerEvent::P2pGossipTopicUnsubscribe {
-            p2p_peer: 1,
+            p2p_peer: PEER_1,
             topic: GossipTopic::DataColumnSidecar(0),
             digest: rig.domain.digest(),
         },
-        PeerEvent::P2pGossipExtensions { p2p_peer: 1, partial_messages: true },
+        PeerEvent::P2pGossipExtensions { p2p_peer: PEER_1, partial_messages: true },
     ] {
         rig.exchange.peer_event(&event, rig.now);
-        rig.request(1, 0, 1);
+        rig.request(PEER_1, 0, 1);
         assert!(rig.spin().is_empty());
-        assert_eq!(rig.exchange.peer_exchanges[&1].remaining_bytes(), 0);
+        assert_eq!(rig.exchange.peer_exchanges[&PEER_1].remaining_bytes(), 0);
     }
     rig.exchange
         .expire(1, &rig.peers, &mut rig.output, rig.now, &mut |_| panic!("no remaining quota"));
-    assert_eq!(rig.exchange.peer_exchanges[&1].remaining_bytes(), 0);
+    assert_eq!(rig.exchange.peer_exchanges[&PEER_1].remaining_bytes(), 0);
     // Old-slot drops must not reset new exchange state or schedule a retry.
-    let key = ExchangeKey { peer: 1, group: rig.message(1, 0, 0).group };
+    let key = ExchangeKey { peer: PEER_1, group: rig.message(PEER_1, 0, 0).group };
     assert!(rig.exchange.admit(key, 1, ROWS, rig.now + Duration::from_secs(12), rig.now).is_some());
-    rig.dropped(1, frame);
+    rig.dropped(PEER_1, frame);
     assert_eq!(rig.exchange.exchanges[&key].retry_at, rig.now);
     assert!(rig.exchange.ready.is_empty());
 }
@@ -756,10 +774,12 @@ fn untrusted_roots_cannot_crowd_out_trusted_exchanges() {
     let (half, per_peer) = (rig.exchange.capacity / 2, rig.exchange.peer_capacity);
     let flooders = half.div_ceil(per_peer) + 1;
     for peer in 1..=flooders + 1 {
+        let peer = PeerConnectionId::new(peer, 1);
         rig.connect(peer, true, false);
     }
     let mut invented = 0u64;
     for peer in 1..=flooders {
+        let peer = PeerConnectionId::new(peer, 1);
         for _ in 0..per_peer {
             let mut message = rig.message(peer, 0, 1);
             message.group.block_root[..8].copy_from_slice(&invented.to_le_bytes());
@@ -771,7 +791,7 @@ fn untrusted_roots_cannot_crowd_out_trusted_exchanges() {
     assert_eq!(rig.exchange.untrusted, half);
     assert_eq!(rig.exchange.exchanges.len(), half);
 
-    let honest = flooders + 1;
+    let honest = PeerConnectionId::new(flooders + 1, 1);
     rig.request(honest, 0, 1);
     let key = ExchangeKey { peer: honest, group: rig.message(honest, 0, 1).group };
     assert!(!rig.exchange.exchanges.contains_key(&key), "untrusted, and the share is full");
@@ -786,24 +806,24 @@ fn untrusted_roots_cannot_crowd_out_trusted_exchanges() {
 #[test]
 fn trusted_context_promotes_early_metadata() {
     let mut rig = Rig::new(ForkName::Gloas);
-    rig.connect(1, true, false);
-    rig.request(1, 0, 1);
+    rig.connect(PEER_1, true, false);
+    rig.request(PEER_1, 0, 1);
     assert_eq!(rig.exchange.untrusted, 1);
 
     rig.exchange.context(rig.request, rig.ingress.slot_window().1, rig.now);
     assert_eq!(rig.exchange.untrusted, 0);
-    let key = ExchangeKey { peer: 1, group: rig.message(1, 0, 1).group };
+    let key = ExchangeKey { peer: PEER_1, group: rig.message(PEER_1, 0, 1).group };
     assert!(rig.exchange.exchanges[&key].trusted);
 }
 
 #[test]
 fn unsubscribe_removes_only_the_columns_a_peer_holds() {
     let mut rig = Rig::new(ForkName::Gloas);
-    rig.connect(1, true, false);
-    rig.request(1, 0, 1);
-    let key = ExchangeKey { peer: 1, group: rig.message(1, 0, 1).group };
+    rig.connect(PEER_1, true, false);
+    rig.request(PEER_1, 0, 1);
+    let key = ExchangeKey { peer: PEER_1, group: rig.message(PEER_1, 0, 1).group };
     let unsubscribe = |column| PeerEvent::P2pGossipTopicUnsubscribe {
-        p2p_peer: 1,
+        p2p_peer: PEER_1,
         topic: GossipTopic::DataColumnSidecar(column),
         digest: [0; 4],
     };
@@ -813,6 +833,6 @@ fn unsubscribe_removes_only_the_columns_a_peer_holds() {
 
     rig.exchange.peer_event(&unsubscribe(0), rig.now);
     assert!(rig.exchange.exchanges.is_empty());
-    assert_eq!(rig.exchange.peer_exchanges[&1].per_column[0], 0);
+    assert_eq!(rig.exchange.peer_exchanges[&PEER_1].per_column[0], 0);
     assert_eq!(rig.exchange.untrusted, 0);
 }

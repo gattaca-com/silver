@@ -4,8 +4,8 @@ use buffa::{
     types::{bytes_encoded_len, encode_bytes, encode_string, string_encoded_len},
 };
 use silver_common::{
-    Error, GossipTopic, MESSAGE_ID_LEN, MessageId, P2pStreamId, PeerEvent, TCacheProducer,
-    TCacheRead, TProducer, cell_store::PartialColumnsMode,
+    Error, GossipTopic, MESSAGE_ID_LEN, MessageId, P2pStreamId, PeerConnectionId, PeerEvent,
+    TCacheProducer, TCacheRead, TProducer, cell_store::PartialColumnsMode,
 };
 
 use crate::{
@@ -205,7 +205,7 @@ pub(super) fn handle_ihaves<'a>(
     dedup: &DedupCache,
     mcache_publish: &mut TProducer,
     emit: &mut impl FnMut(GossipHandlerEvent),
-    on_ihave: &mut impl FnMut(usize, usize, &mut Vec<MessageId>),
+    on_ihave: &mut impl FnMut(PeerConnectionId, usize, &mut Vec<MessageId>),
     scratch_buffer: &mut Vec<MessageId>,
 ) {
     if haves.is_empty() {
@@ -705,7 +705,12 @@ mod tests {
         .encode_to_vec();
         let view = RPCView::decode_view(&rpc).unwrap();
         let ihave = &view.control.as_option().unwrap().ihave;
-        let stream_id = P2pStreamId::new(7, 0, silver_common::StreamProtocol::GossipSub, true);
+        let stream_id = P2pStreamId::new(
+            PeerConnectionId::new(7, 2),
+            0,
+            silver_common::StreamProtocol::GossipSub,
+            true,
+        );
         let mut producer = TCache::producer(TCacheId::ControlGossip, 1 << 16);
 
         let mut iwant = None;
@@ -722,12 +727,12 @@ mod tests {
                     iwant: read,
                 }) = event
                 {
-                    assert_eq!(p2p_peer, 7);
+                    assert_eq!(p2p_peer, stream_id.peer());
                     iwant = Some(read);
                 }
             },
             &mut |peer, received, wanted| {
-                assert_eq!((peer, received), (7, 5));
+                assert_eq!((peer, received), (stream_id.peer(), 5));
                 assert_eq!(wanted[..], ids[1..], "the seen id is not offered");
                 wanted.truncate(2);
             },
@@ -790,7 +795,12 @@ mod tests {
         }
         .encode_to_vec();
         let view = RPCView::decode_view(&rpc).unwrap();
-        let stream_id = P2pStreamId::new(7, 0, silver_common::StreamProtocol::GossipSub, true);
+        let stream_id = P2pStreamId::new(
+            PeerConnectionId::new(7, 2),
+            0,
+            silver_common::StreamProtocol::GossipSub,
+            true,
+        );
 
         let mut caps = Vec::new();
         let mut subscribes = 0;
@@ -811,7 +821,7 @@ mod tests {
             _ => panic!("unexpected event"),
         });
         assert_eq!(subscribes, 2);
-        assert_eq!(caps, [(7, 3, true, true)]);
+        assert_eq!(caps, [(stream_id.peer(), 3, true, true)]);
     }
 
     #[test]

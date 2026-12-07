@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use flux::tile::Tile;
 use silver_common::{
-    Identify, P2pSend, PeerEvent, PeerId, RpcOutbound, RpcRequestOutbound,
+    Identify, P2pSend, PeerConnectionId, PeerEvent, PeerId, RpcOutbound, RpcRequestOutbound,
     ssz_view::{METADATA_SIZE, STATUS_V2_SIZE},
     test_util::ShmemDir,
 };
@@ -55,7 +55,7 @@ pub fn wait_for_silver_connect(
     silver: &mut PublisherStack,
     client: &mut LhClient,
     timeout: Duration,
-) -> Option<usize> {
+) -> Option<PeerConnectionId> {
     let mut handle = None;
     drive_until(silver, client, timeout, |s, c| {
         // Side-effect: drain the peer-events queue into `handle`.
@@ -79,7 +79,7 @@ pub fn wait_for_silver_connect(
 pub fn wait_for_silver_identify(
     silver: &mut PublisherStack,
     client: &mut LhClient,
-    peer: usize,
+    peer: PeerConnectionId,
     timeout: Duration,
 ) -> Option<Identify> {
     let mut captured: Option<Identify> = None;
@@ -108,7 +108,7 @@ pub fn libp2p_to_silver_peer_id(pid: libp2p::PeerId) -> PeerId {
 /// injector adapter (mirrors how the harness produces gossip).
 pub fn inject_silver_rpc_request(
     silver: &mut PublisherStack,
-    peer: usize,
+    peer: PeerConnectionId,
     application_id: u64,
     request: silver_common::RpcRequest,
 ) {

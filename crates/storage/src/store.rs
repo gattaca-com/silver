@@ -12,8 +12,8 @@ use fxhash::{FxHashMap, FxHashSet};
 use silver_beacon_state_data::{SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
     BeaconApiResponse, BlockLookup, CustodyChange, Enr, P2pSend, P2pStreamId, PayloadResolution,
-    PeerEvent, RpcOutbound, RpcRequestInbound, RpcResponse, RpcResponseOutbound, ServedBlock,
-    SyncUpdate, TCacheRead, TCacheReader, TRead,
+    PeerConnectionId, PeerEvent, RpcOutbound, RpcRequestInbound, RpcResponse, RpcResponseOutbound,
+    ServedBlock, SyncUpdate, TCacheRead, TCacheReader, TRead,
     merkle::B256,
     rpc_rate_limit::{RPC_ERR_RATE_LIMITED, RPC_RATE_LIMITED_MSG},
     ssz_view::{
@@ -726,7 +726,7 @@ impl Store {
     pub(super) fn backfill_data_column(
         &mut self,
         sidecar: TRead,
-        peer: usize,
+        peer: PeerConnectionId,
         now: Instant,
         emit: &mut impl FnMut(IoEvent),
     ) {

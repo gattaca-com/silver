@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use silver_common::{DataKind, Origin, RequestId, Scope, SyncRequest};
+use silver_common::{DataKind, Origin, PeerConnectionId, RequestId, Scope, SyncRequest};
 
 use super::{
     ControlCounters, Placement, SyncAction,
@@ -29,7 +29,7 @@ impl Range {
         kind: DataKind,
         origin: Origin,
         columns: u128,
-        exclude: Option<usize>,
+        exclude: Option<PeerConnectionId>,
     ) -> SyncAction {
         SyncAction::Request {
             request_id: self.request_id,
@@ -50,7 +50,7 @@ struct Inflight {
     placement: Placement,
     served: u32,
     reported: u32,
-    silent_from: Option<usize>,
+    silent_from: Option<PeerConnectionId>,
 }
 
 #[derive(Clone, Copy)]
@@ -146,7 +146,7 @@ impl Ranges {
         &mut self,
         peers: &PeerView,
         request_id: u64,
-        peer: usize,
+        peer: PeerConnectionId,
         delivered: bool,
         now: Instant,
     ) -> Option<(Slot, Slot)> {
@@ -162,7 +162,7 @@ impl Ranges {
         // span, must not erase the first silence: the range would go back to
         // the silent peer.
         if !confirmed && served == 0 && (silent || r.silent_from.is_some()) {
-            silver_log::debug!(peer, start = span.0, end = span.1, "silent range, confirming");
+            silver_log::debug!(?peer, start = span.0, end = span.1, "silent range, confirming");
             r.silent_from.get_or_insert(peer);
             r.placement = Placement::AwaitingPeer { retry_at: now };
             return None;

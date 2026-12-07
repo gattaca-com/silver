@@ -9,8 +9,8 @@ use std::{
 };
 
 use silver_common::{
-    BeaconApiResponse, BlockLookup, CustodyChange, PayloadResolution, Prefill, ServedBlock,
-    SyncNeed, SyncUpdate, TCacheId, TCacheReader, TReadMode,
+    BeaconApiResponse, BlockLookup, CustodyChange, PayloadResolution, PeerConnectionId, Prefill,
+    ServedBlock, SyncNeed, SyncUpdate, TCacheId, TCacheReader, TReadMode,
 };
 use tempfile::TempDir;
 
@@ -174,7 +174,12 @@ fn fork_tree_persist_serve_promote() {
     range[0..8].copy_from_slice(&slot.to_le_bytes()); // start_slot
     range[8..16].copy_from_slice(&1u64.to_le_bytes()); // count
     range[16..24].copy_from_slice(&1u64.to_le_bytes()); // step
-    let sid = P2pStreamId::new(1234, 1, StreamProtocol::BeaconBlocksByRange, false);
+    let sid = P2pStreamId::new(
+        PeerConnectionId::new(1234, 0),
+        1,
+        StreamProtocol::BeaconBlocksByRange,
+        false,
+    );
 
     // BlockByRoot request buffer (one root) staged in a tcache.
     let mut req_producer = TCache::producer(TCacheId::NetworkIngress, 1024 * 1024);
@@ -473,7 +478,12 @@ fn range_query_terminates_on_cycle() {
     range[0..8].copy_from_slice(&5u64.to_le_bytes()); // start_slot
     range[8..16].copy_from_slice(&10u64.to_le_bytes()); // count
     range[16..24].copy_from_slice(&1u64.to_le_bytes()); // step
-    let sid = P2pStreamId::new(1, 1, StreamProtocol::BeaconBlocksByRange, false);
+    let sid = P2pStreamId::new(
+        PeerConnectionId::new(1, 0),
+        1,
+        StreamProtocol::BeaconBlocksByRange,
+        false,
+    );
     let req_producer = TCache::producer(TCacheId::NetworkIngress, 1024 * 1024);
     let mut req_consumer =
         TCacheReader::single(req_producer.cache_ref(), "cycle_req_cons", TReadMode::Sliding)
@@ -503,7 +513,12 @@ fn envelope_range_request_served_empty() {
     let req_producer = TCache::producer(TCacheId::NetworkIngress, 1024 * 1024);
     let mut req_consumer =
         TCacheReader::single(req_producer.cache_ref(), "env_req_cons", TReadMode::Sliding).unwrap();
-    let sid = P2pStreamId::new(9, 1, StreamProtocol::ExecutionPayloadEnvelopesByRange, false);
+    let sid = P2pStreamId::new(
+        PeerConnectionId::new(9, 0),
+        1,
+        StreamProtocol::ExecutionPayloadEnvelopesByRange,
+        false,
+    );
     let mut req = [0u8; EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE];
     req[0..8].copy_from_slice(&10u64.to_le_bytes());
     req[8..16].copy_from_slice(&5u64.to_le_bytes());
@@ -549,7 +564,12 @@ fn envelope_range_request_serves_past_a_hole() {
     let req_producer = TCache::producer(TCacheId::NetworkIngress, 1024 * 1024);
     let mut req_consumer =
         TCacheReader::single(req_producer.cache_ref(), "env_req_cons", TReadMode::Sliding).unwrap();
-    let sid = P2pStreamId::new(9, 1, StreamProtocol::ExecutionPayloadEnvelopesByRange, false);
+    let sid = P2pStreamId::new(
+        PeerConnectionId::new(9, 0),
+        1,
+        StreamProtocol::ExecutionPayloadEnvelopesByRange,
+        false,
+    );
     let mut req = [0u8; EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE];
     req[0..8].copy_from_slice(&10u64.to_le_bytes());
     req[8..16].copy_from_slice(&3u64.to_le_bytes());
@@ -653,7 +673,12 @@ fn column_fork_persist_serve_promote() {
     range[16..20].copy_from_slice(&20u32.to_le_bytes());
     range[20..28].copy_from_slice(&3u64.to_le_bytes());
     range[28..36].copy_from_slice(&7u64.to_le_bytes());
-    let sid = P2pStreamId::new(1, 1, StreamProtocol::DataColumnSidecarsByRange, false);
+    let sid = P2pStreamId::new(
+        PeerConnectionId::new(1, 0),
+        1,
+        StreamProtocol::DataColumnSidecarsByRange,
+        false,
+    );
 
     let mut req_producer = TCache::producer(TCacheId::NetworkIngress, 1 << 20);
     let mut req_consumer =
@@ -1450,8 +1475,18 @@ fn range_queries_interleave_fairly() {
     range[0..8].copy_from_slice(&10u64.to_le_bytes());
     range[8..16].copy_from_slice(&2u64.to_le_bytes());
     range[16..24].copy_from_slice(&1u64.to_le_bytes());
-    let stream_a = P2pStreamId::new(1, 1, StreamProtocol::BeaconBlocksByRange, false);
-    let stream_b = P2pStreamId::new(2, 2, StreamProtocol::BeaconBlocksByRange, false);
+    let stream_a = P2pStreamId::new(
+        PeerConnectionId::new(1, 0),
+        1,
+        StreamProtocol::BeaconBlocksByRange,
+        false,
+    );
+    let stream_b = P2pStreamId::new(
+        PeerConnectionId::new(2, 0),
+        2,
+        StreamProtocol::BeaconBlocksByRange,
+        false,
+    );
     let req_producer = TCache::producer(TCacheId::NetworkIngress, 1 << 20);
     let mut req_consumer =
         TCacheReader::single(req_producer.cache_ref(), "fair_req_cons", TReadMode::Sliding)
@@ -1829,7 +1864,7 @@ fn columns_by_range(start: u64, count: u64, columns: &[u64]) -> silver_common::R
 fn request(
     store: &mut super::Store,
     consumer: &mut TCacheReader,
-    peer: usize,
+    peer: PeerConnectionId,
     protocol: silver_common::StreamProtocol,
     request: silver_common::RpcRequest,
 ) {
@@ -1889,11 +1924,29 @@ fn just_finalized_data_is_served_once_promoted() {
     by_root.flush().unwrap();
     let by_root = silver_common::RpcRequest::BlockByRoot(by_root.read());
     let range = blocks_by_range(slot, 1);
-    request(&mut store, &mut consumer, 1, StreamProtocol::BeaconBlocksByRange, range);
-    request(&mut store, &mut consumer, 2, StreamProtocol::BeaconBlocksByRoot, by_root);
+    request(
+        &mut store,
+        &mut consumer,
+        PeerConnectionId::new(1, 0),
+        StreamProtocol::BeaconBlocksByRange,
+        range,
+    );
+    request(
+        &mut store,
+        &mut consumer,
+        PeerConnectionId::new(2, 0),
+        StreamProtocol::BeaconBlocksByRoot,
+        by_root,
+    );
     // Column 127 is promoted last, so it is still queued after the first turn.
     let range = columns_by_range(slot, 1, &[0, 127]);
-    request(&mut store, &mut consumer, 3, StreamProtocol::DataColumnSidecarsByRange, range);
+    request(
+        &mut store,
+        &mut consumer,
+        PeerConnectionId::new(3, 0),
+        StreamProtocol::DataColumnSidecarsByRange,
+        range,
+    );
 
     let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
     store.file_io(|_| [0u8; 4], &mut producer, &mut |_| {}).unwrap();
@@ -1934,7 +1987,13 @@ fn columns_by_range_are_served_once_in_column_order() {
     store.update_head(slot, root, PayloadResolution::Full, 0, [0u8; 32]);
 
     let range = columns_by_range(slot, 1, &[5, 3, 5]);
-    request(&mut store, &mut consumer, 1, StreamProtocol::DataColumnSidecarsByRange, range);
+    request(
+        &mut store,
+        &mut consumer,
+        PeerConnectionId::new(1, 0),
+        StreamProtocol::DataColumnSidecarsByRange,
+        range,
+    );
     let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
     let sent = serve_peers(&mut store, |_| [0u8; 4], &mut producer);
 
@@ -2020,7 +2079,7 @@ fn range_over_skipped_slots_completes() {
     request(
         &mut store,
         &mut consumer,
-        1,
+        PeerConnectionId::new(1, 0),
         StreamProtocol::BeaconBlocksByRange,
         blocks_by_range(40, 6),
     );

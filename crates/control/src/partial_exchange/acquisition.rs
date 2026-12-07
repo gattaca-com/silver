@@ -5,7 +5,7 @@ use std::{
 
 use fxhash::{FxHashMap, FxHashSet};
 use silver_common::{
-    DataColumnsEvent, GossipDomain, GossipTopic, SyncNeed,
+    DataColumnsEvent, GossipDomain, GossipTopic, PeerConnectionId, SyncNeed,
     cell_store::{AssemblyRequest, CellStoreConfig, ColumnGroupKey},
     column_util::columns_of,
 };
@@ -27,7 +27,7 @@ enum OfferOutcome {
 
 #[derive(Clone, Copy)]
 struct Request {
-    peer: Option<usize>,
+    peer: Option<PeerConnectionId>,
     rows: u128,
     deadline: Instant,
     attempts: u8,
@@ -103,7 +103,7 @@ impl Request {
         self.rows == 0 && self.attempts >= MAX_ATTEMPTS
     }
 
-    fn assign(&mut self, peer: usize, missing: u128, offered: u128, now: Instant) {
+    fn assign(&mut self, peer: PeerConnectionId, missing: u128, offered: u128, now: Instant) {
         self.peer = Some(peer);
         self.rows = if offered == 0 { missing } else { offered };
         self.offered = offered != 0;
@@ -111,7 +111,7 @@ impl Request {
         self.attempts += 1;
     }
 
-    fn cancel(&mut self) -> Option<usize> {
+    fn cancel(&mut self) -> Option<PeerConnectionId> {
         if self.rows == 0 {
             return None;
         }
@@ -169,10 +169,10 @@ pub(super) struct Acquisition {
     blocks: FxHashMap<[u8; 32], BlockAcquisition>,
     completed: FxHashMap<[u8; 32], u128>,
     changed: Vec<ExchangeKey>,
-    peer_load: FxHashMap<usize, usize>,
+    peer_load: FxHashMap<PeerConnectionId, usize>,
     /// Peers that offered rows and did not deliver them this slot.
-    broken_offers: FxHashSet<usize>,
-    pending_penalties: Vec<usize>,
+    broken_offers: FxHashSet<PeerConnectionId>,
+    pending_penalties: Vec<PeerConnectionId>,
     capacity: usize,
     completion_capacity: usize,
     columns: u128,
@@ -266,7 +266,7 @@ impl Acquisition {
     }
 
     /// Each peer at most once per slot.
-    pub fn take_penalties(&mut self) -> impl Iterator<Item = usize> + '_ {
+    pub fn take_penalties(&mut self) -> impl Iterator<Item = PeerConnectionId> + '_ {
         self.pending_penalties.drain(..)
     }
 
@@ -408,7 +408,7 @@ impl Acquisition {
                                     if complete { idle } else { offered.count_ones() as usize },
                                     idle,
                                     peer.meshed,
-                                    usize::MAX - peer.connection,
+                                    std::cmp::Reverse(peer.connection.index()),
                                 )
                             });
                         if let Some((peer, offered)) = candidate {

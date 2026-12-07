@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use silver_common::{RpcSeverity, StreamProtocol, SyncRequest};
+use silver_common::{PeerConnectionId, RpcSeverity, StreamProtocol, SyncRequest};
 
 use crate::PeerManager;
 
@@ -17,7 +17,7 @@ impl PeerManager {
     pub(super) fn progress_outbound_attempt(
         &mut self,
         request_id: u64,
-        peer_id: usize,
+        peer_id: PeerConnectionId,
         protocol: StreamProtocol,
         now: Instant,
     ) {
@@ -43,7 +43,7 @@ impl PeerManager {
         }
         silver_log::debug!(
             request_id = attempt.request_id,
-            peer_id = attempt.peer_id,
+            peer_id = ?attempt.peer_id,
             protocol = ?attempt.request.protocol(),
             delivered,
             last,
@@ -67,7 +67,7 @@ impl PeerManager {
     pub(crate) fn finish_attempt(
         &mut self,
         request_id: u64,
-        peer_id: usize,
+        peer_id: PeerConnectionId,
         protocol: StreamProtocol,
         delivered: bool,
     ) {
@@ -82,7 +82,7 @@ impl PeerManager {
 
     pub(crate) fn fail_attempt_on_stream_close(
         &mut self,
-        peer_id: usize,
+        peer_id: PeerConnectionId,
         protocol: StreamProtocol,
     ) {
         if let Some(pos) = self.outbound_attempts.iter().position(|attempt| {
@@ -92,7 +92,7 @@ impl PeerManager {
         }
     }
 
-    pub(crate) fn fail_attempts_on_disconnect(&mut self, peer_id: usize) {
+    pub(crate) fn fail_attempts_on_disconnect(&mut self, peer_id: PeerConnectionId) {
         self.finish_attempts_where(false, |attempt| attempt.peer_id == peer_id);
     }
 
@@ -126,12 +126,16 @@ impl PeerManager {
     /// in-flight slot must be released here or it leaks until disconnect
     /// (2 leaks brick the peer for that protocol —
     /// `MAX_RPC_PROTOCOL_IN_FLIGHT`).
-    pub(super) fn release_outbound_in_flight(&mut self, conn: usize, protocol: StreamProtocol) {
+    pub(super) fn release_outbound_in_flight(
+        &mut self,
+        conn: PeerConnectionId,
+        protocol: StreamProtocol,
+    ) {
         if let Some(peer) = self.peers.get_mut(&conn) {
             let ord = protocol.ordinal() as usize;
             peer.outbound_in_flight[ord] = peer.outbound_in_flight[ord].saturating_sub(1);
             silver_log::debug!(
-                conn,
+                ?conn,
                 ?protocol,
                 in_flight = peer.outbound_in_flight[ord],
                 "released in-flight slot for failed send"
@@ -143,7 +147,7 @@ impl PeerManager {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OutboundAttempt {
     pub request_id: u64,
-    pub peer_id: usize,
+    pub peer_id: PeerConnectionId,
     /// What was asked for. `protocol` is derived, and the scope is what lets
     /// the by-root column cap tell one root from another.
     pub request: SyncRequest,

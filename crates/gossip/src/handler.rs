@@ -10,9 +10,9 @@ use flux::spine::SpineAdapter;
 use silver_common::{
     BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn,
     GossipMsgOut, GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
-    MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerControl, PeerEvent, RpcOffence, RpcSeverity,
-    SelfBuiltGossip, SilverSpine, StreamProtocol, TCacheError, TCacheId, TCacheProducer,
-    TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode, TileId,
+    MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId, PeerControl, PeerEvent,
+    RpcOffence, RpcSeverity, SelfBuiltGossip, SilverSpine, StreamProtocol, TCacheError, TCacheId,
+    TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode, TileId,
     cell_store::PartialColumnsMode, msg_id_valid_snappy,
 };
 
@@ -58,6 +58,7 @@ pub struct GossipHandler {
 
     extensions: ExtensionTracker,
     publish_budget: PublishBudget,
+    disconnected: Vec<PeerConnectionId>,
     partial_columns: PartialColumnsMode,
 
     /// Our `(topic, digest)` subscriptions, and the SUBSCRIBE frame announcing
@@ -89,6 +90,7 @@ impl GossipHandler {
             mcache,
             extensions: ExtensionTracker::default(),
             publish_budget: PublishBudget::new(slot_duration),
+            disconnected: Vec::new(),
             partial_columns: PartialColumnsMode::Off,
             subscriptions: Vec::new(),
             subscriptions_frame: Vec::new(),
@@ -98,6 +100,12 @@ impl GossipHandler {
             events: VecDeque::with_capacity(64),
             reader: TCacheReader::new(tcaches),
         })
+    }
+
+    /// The transport publishes final gossip frames before the disconnect, on a
+    /// separate queue.
+    pub fn on_disconnect(&mut self, peer: PeerConnectionId) {
+        self.disconnected.push(peer);
     }
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
@@ -350,7 +358,7 @@ impl GossipHandler {
                 if let Ok(tcache) =
                     control::copy_subscriptions(&mut self.mcache_publish, &[&wire], mode)
                 {
-                    silver_log::debug!(p2p_connection, ?topic, "Emit new gossip subscribe");
+                    silver_log::debug!(?p2p_connection, ?topic, "Emit new gossip subscribe");
                     emit(GossipHandlerEvent::SendGossip(GossipMsgOut {
                         peer_id: p2p_connection,
                         tcache,
@@ -365,7 +373,7 @@ impl GossipHandler {
                 match control::copy_encoded(&mut self.mcache_publish, &self.subscriptions_frame) {
                     Ok(tcache) => {
                         silver_log::debug!(
-                            p2p_connection,
+                            ?p2p_connection,
                             subscriptions = self.subscriptions.len(),
                             "Emit gossip subscriptions"
                         );
@@ -375,7 +383,9 @@ impl GossipHandler {
                             traffic: GossipTraffic::CONTROL,
                         }));
                     }
-                    Err(e) => silver_log::warn!(p2p_connection, ?e, "subscriptions frame not sent"),
+                    Err(e) => {
+                        silver_log::warn!(?p2p_connection, ?e, "subscriptions frame not sent")
+                    }
                 }
             }
             PeerControl::P2pGossipUnsubscribe { p2p: _, p2p_connection, topic, digest } => {
@@ -385,7 +395,7 @@ impl GossipHandler {
                         &wire,
                     ])
                 {
-                    silver_log::debug!(p2p_connection, ?topic, "Emit new gossip unsubscribe");
+                    silver_log::debug!(?p2p_connection, ?topic, "Emit new gossip unsubscribe");
                     emit(GossipHandlerEvent::SendGossip(GossipMsgOut {
                         peer_id: p2p_connection,
                         tcache,
@@ -398,7 +408,7 @@ impl GossipHandler {
                 if let Ok(tcache) =
                     control::copy_grafts_to_protobuf_output(&mut self.mcache_publish, &[&wire])
                 {
-                    silver_log::debug!(p2p_connection, ?topic, "Emit new gossip graft");
+                    silver_log::debug!(?p2p_connection, ?topic, "Emit new gossip graft");
                     emit(GossipHandlerEvent::SendGossip(GossipMsgOut {
                         peer_id: p2p_connection,
                         tcache,
@@ -419,7 +429,7 @@ impl GossipHandler {
                     &[&wire],
                     backoff_seconds,
                 ) {
-                    silver_log::debug!(p2p_connection, ?topic, "Emit new gossip prune");
+                    silver_log::debug!(?p2p_connection, ?topic, "Emit new gossip prune");
                     emit(GossipHandlerEvent::SendGossip(GossipMsgOut {
                         peer_id: p2p_connection,
                         tcache,
@@ -437,7 +447,7 @@ impl GossipHandler {
         &mut self,
         adapter: &mut SpineAdapter<SilverSpine>,
         data_columns: Option<&mut TProducer>,
-        on_ihave: &mut impl FnMut(usize, usize, &mut Vec<MessageId>),
+        on_ihave: &mut impl FnMut(PeerConnectionId, usize, &mut Vec<MessageId>),
     ) -> bool {
         self.spin_columns(adapter, data_columns, on_ihave)
     }
@@ -446,7 +456,7 @@ impl GossipHandler {
         &mut self,
         adapter: &mut SpineAdapter<SilverSpine>,
         data_columns: Option<&mut I>,
-        on_ihave: &mut impl FnMut(usize, usize, &mut Vec<MessageId>),
+        on_ihave: &mut impl FnMut(PeerConnectionId, usize, &mut Vec<MessageId>),
     ) -> bool {
         let mut events = std::mem::take(&mut self.events);
         let did_work =
@@ -460,7 +470,7 @@ impl GossipHandler {
         adapter: &mut SpineAdapter<SilverSpine>,
         mut data_columns: Option<&mut I>,
         emit: &mut impl FnMut(GossipHandlerEvent),
-        on_ihave: &mut impl FnMut(usize, usize, &mut Vec<MessageId>),
+        on_ihave: &mut impl FnMut(PeerConnectionId, usize, &mut Vec<MessageId>),
     ) -> bool {
         let mut did_work = false;
         let now = Instant::now();
@@ -637,6 +647,11 @@ impl GossipHandler {
             GossipTrafficBytes::Recv.add(GossipTraffic::CONTROL, buffer.len() - counted);
         });
 
+        for peer in self.disconnected.drain(..) {
+            self.extensions.streams.remove(&peer);
+            self.publish_budget.remove(peer);
+        }
+
         // Free read data.
         self.reader.free();
 
@@ -720,11 +735,10 @@ impl ActiveDomains {
 /// Latest inbound gossip stream per peer. Gossipsub 1.3 extensions count
 /// only in the first RPC of a meshsub 1.3 stream; any replacement stream
 /// resets the peer's capability, so a 1.2 or announcement-less stream
-/// turns it off. Keys are connection-slab indices, so the map is bounded
-/// by the connection limit and slots are reused.
+/// turns it off.
 #[derive(Default)]
 struct ExtensionTracker {
-    streams: fxhash::FxHashMap<usize, P2pStreamId>,
+    streams: fxhash::FxHashMap<PeerConnectionId, P2pStreamId>,
 }
 
 impl ExtensionTracker {
@@ -753,7 +767,9 @@ mod tests {
 
     use super::*;
 
-    fn v13_stream(peer: usize, stream: u64) -> P2pStreamId {
+    const PEER: PeerConnectionId = PeerConnectionId::new(1, 2);
+
+    fn v13_stream(peer: PeerConnectionId, stream: u64) -> P2pStreamId {
         P2pStreamId::new(peer, stream, StreamProtocol::GossipSubV13, true)
     }
 
@@ -812,7 +828,7 @@ mod tests {
         handler.open_tcaches().unwrap();
         handler.set_partial_columns_mode(PartialColumnsMode::Enabled);
 
-        let announce = PeerControl::P2pGossipAnnounceSubscriptions { p2p_connection: 7 };
+        let announce = PeerControl::P2pGossipAnnounceSubscriptions { p2p_connection: PEER };
         handler.handle_peer_control(announce);
         assert!(handler.pop_event().is_none(), "nothing to announce");
 
@@ -824,10 +840,10 @@ mod tests {
         ]);
 
         handler.handle_peer_control(announce);
-        let Some(GossipHandlerEvent::SendGossip(GossipMsgOut { peer_id: 7, tcache, .. })) =
+        let Some(GossipHandlerEvent::SendGossip(GossipMsgOut { peer_id: PEER, tcache, .. })) =
             handler.pop_event()
         else {
-            panic!("one frame to connection 7")
+            panic!("expected a frame to the subscribing peer")
         };
         assert!(handler.pop_event().is_none());
 
@@ -854,7 +870,7 @@ mod tests {
     #[test]
     fn extension_tracker_scopes_announcements_to_streams() {
         let mut tracker = ExtensionTracker::default();
-        let first = v13_stream(1, 4);
+        let first = v13_stream(PEER, 4);
 
         assert_eq!(tracker.first_rpc(&first, || true), Some(true));
         // Repeated or late announcements on the same stream are ignored.
@@ -862,16 +878,20 @@ mod tests {
         assert_eq!(tracker.first_rpc(&first, || true), None);
 
         // Replacement stream without an announcement resets to off.
-        let reopened = v13_stream(1, 8);
+        let reopened = v13_stream(PEER, 8);
         assert_eq!(tracker.first_rpc(&reopened, || false), Some(false));
         assert_eq!(tracker.first_rpc(&reopened, || true), None);
 
         // A renegotiated 1.2 stream cannot announce extensions.
-        let downgraded = P2pStreamId::new(1, 12, StreamProtocol::GossipSub, true);
+        let downgraded = P2pStreamId::new(PEER, 12, StreamProtocol::GossipSub, true);
         assert_eq!(tracker.first_rpc(&downgraded, || true), Some(false));
 
-        // Peers are tracked independently.
-        assert_eq!(tracker.first_rpc(&v13_stream(2, 4), || true), Some(true));
+        // Reusing the connection slot leaves the old stream distinct.
+        assert_eq!(
+            tracker.first_rpc(&v13_stream(PeerConnectionId::new(1, 3), 4), || true),
+            Some(true)
+        );
+        assert_eq!(tracker.first_rpc(&downgraded, || true), None);
     }
 
     #[test]

@@ -9,7 +9,7 @@ impl Rig {
     fn full_outcome(&mut self, bytes: &[u8]) -> ColumnOutcome {
         let ssz = tcache_write(&mut self.rpc_p, bytes);
         let column = PendingColumn {
-            stream_id: P2pStreamId::new(1, 0, StreamProtocol::DataColumnSidecarsByRange, true),
+            stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::DataColumnSidecarsByRange, true),
             sidecar: self.tile.reader.acquire(ssz),
             ssz_cache: SszCache::Rpc,
             domain: None,
@@ -104,9 +104,10 @@ fn pending_sparse_cells_join_full_sidecars_in_the_kzg_batch_and_isolate_invalid_
         let root = block_root(&block, format == ForkName::Gloas);
         let domain = rig.tile.validator.domain_at(SLOT).unwrap();
         let context = CommitmentContext { block_root: root, slot: SLOT, format, blob_count: 2 };
-        let candidate = allocator.optimistic(context, domain, None, 1).unwrap();
+        let candidate = allocator.optimistic(context, domain, None, PEER_A).unwrap();
         let mut requests = Vec::new();
-        for (row, blob) in blobs.iter().enumerate() {
+        let replacement = PeerConnectionId::new(PEER_A.index(), PEER_A.generation() + 1);
+        for (row, (peer, blob)) in [PEER_A, replacement].into_iter().zip(&blobs).enumerate() {
             let pending = allocator
                 .stage(
                     CellKey { block_root: root, column: 3, row },
@@ -121,7 +122,7 @@ fn pending_sparse_cells_join_full_sidecars_in_the_kzg_batch_and_isolate_invalid_
                 domain,
                 deadline: candidate.expires,
                 origin: CellOrigin::Gossip {
-                    stream_id: P2pStreamId::new(row + 1, 0, StreamProtocol::GossipSubV13, true),
+                    stream_id: P2pStreamId::new(peer, 0, StreamProtocol::GossipSubV13, true),
                     topic: GossipTopic::DataColumnSidecar(3),
                     received: Nanos(row as u64 + 1),
                 },
@@ -199,7 +200,7 @@ fn pending_sparse_cells_join_full_sidecars_in_the_kzg_batch_and_isolate_invalid_
                 rejected.push(p2p_peer);
             }
         });
-        assert_eq!(rejected, [2]);
+        assert_eq!(rejected, [replacement]);
         assert!(rig.tile.tracker.holds(&root, 7));
         assert!(!rig.tile.tracker.holds(&root, 3));
         assert_eq!(
@@ -318,9 +319,9 @@ fn fulu_headers_use_snapshot_ancestry_and_validate_signature_and_inclusion() {
         format: ForkName::Fulu,
         blob_count: data.commitments().len() / 48,
     };
-    let candidate = allocator.optimistic(context, domain, None, 1).unwrap();
+    let candidate = allocator.optimistic(context, domain, None, PEER_A).unwrap();
     let origin = CellOrigin::Gossip {
-        stream_id: P2pStreamId::new(1, 0, StreamProtocol::GossipSubV13, true),
+        stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSubV13, true),
         topic: GossipTopic::DataColumnSidecar(index),
         received: Nanos::now(),
     };

@@ -1,5 +1,5 @@
 use fxhash::FxHashMap;
-use silver_common::GossipTopic;
+use silver_common::{GossipTopic, PeerConnectionId};
 
 type TopicKey = ([u8; 4], GossipTopic);
 
@@ -7,10 +7,10 @@ type TopicKey = ([u8; 4], GossipTopic);
 /// inverse of each peer's `subscriptions`, so a topic's subscribers are found
 /// without a walk over every peer.
 #[derive(Default)]
-pub(super) struct TopicSubscribers(FxHashMap<TopicKey, Vec<usize>>);
+pub(super) struct TopicSubscribers(FxHashMap<TopicKey, Vec<PeerConnectionId>>);
 
 impl TopicSubscribers {
-    pub(super) fn of(&self, digest: [u8; 4], topic: GossipTopic) -> &[usize] {
+    pub(super) fn of(&self, digest: [u8; 4], topic: GossipTopic) -> &[PeerConnectionId] {
         self.0.get(&(digest, topic)).map_or(&[], Vec::as_slice)
     }
 
@@ -23,13 +23,13 @@ impl TopicSubscribers {
         }
     }
 
-    pub(super) fn add(&mut self, key: TopicKey, conn: usize) {
+    pub(super) fn add(&mut self, key: TopicKey, conn: PeerConnectionId) {
         let subscribers = self.0.entry(key).or_default();
-        debug_assert!(!subscribers.contains(&conn), "{conn} subscribed twice to {key:?}");
+        debug_assert!(!subscribers.contains(&conn), "{conn:?} subscribed twice to {key:?}");
         subscribers.push(conn);
     }
 
-    pub(super) fn remove(&mut self, key: &TopicKey, conn: usize) {
+    pub(super) fn remove(&mut self, key: &TopicKey, conn: PeerConnectionId) {
         if let Some(subscribers) = self.0.get_mut(key) &&
             let Some(index) = subscribers.iter().position(|&c| c == conn)
         {
@@ -40,7 +40,7 @@ impl TopicSubscribers {
     pub(super) fn remove_peer<'k>(
         &mut self,
         keys: impl Iterator<Item = &'k TopicKey>,
-        conn: usize,
+        conn: PeerConnectionId,
     ) {
         for key in keys {
             self.remove(key, conn);
@@ -70,7 +70,7 @@ mod tests {
         let mut announced = 0;
         for (conn, peer) in mgr.peers.iter() {
             for &(digest, topic) in peer.subscriptions.keys() {
-                assert!(mgr.subscribers.of(digest, topic).contains(&conn), "{conn} {topic:?}");
+                assert!(mgr.subscribers.of(digest, topic).contains(&conn), "{conn:?} {topic:?}");
                 announced += 1;
             }
         }
@@ -84,27 +84,27 @@ mod tests {
         let (mut mgr, mut cap) = fixture(vec![TOPIC], ScoreParams::default());
         mgr.set_active_domains(OLD, Some(NEW), &mut |_| {});
         for conn in 1..=3 {
-            connect(&mut mgr, &mut cap, conn, conn as u8, now);
-            mgr.on_subscribe(conn, TOPIC, OLD, now, &mut |_| {});
-            mgr.on_subscribe(conn, TOPIC, NEW, now, &mut |_| {});
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
+            mgr.on_subscribe(connection_id(conn), TOPIC, OLD, now, &mut |_| {});
+            mgr.on_subscribe(connection_id(conn), TOPIC, NEW, now, &mut |_| {});
         }
-        mgr.on_subscribe(1, TOPIC, OLD, now, &mut |_| {});
+        mgr.on_subscribe(connection_id(1), TOPIC, OLD, now, &mut |_| {});
         assert_eq!(mgr.subscribers.of(OLD, TOPIC).len(), 3, "a repeat is not indexed twice");
         assert_mirrors_peers(&mgr);
 
-        mgr.on_unsubscribe(2, TOPIC, OLD, now, &mut |_| {});
+        mgr.on_unsubscribe(connection_id(2), TOPIC, OLD, now, &mut |_| {});
         assert_eq!(mgr.subscribers.of(OLD, TOPIC).len(), 2);
         assert_mirrors_peers(&mgr);
 
-        mgr.on_disconnected(1, now, "test", &mut |_| {});
-        mgr.on_p2p_peer_goodbye(3, now, 1, &mut |_| {});
-        assert_eq!(mgr.subscribers.of(NEW, TOPIC), [2]);
+        mgr.on_disconnected(connection_id(1), now, "test", &mut |_| {});
+        mgr.on_p2p_peer_goodbye(connection_id(3), now, 1, &mut |_| {});
+        assert_eq!(mgr.subscribers.of(NEW, TOPIC), [connection_id(2)]);
         assert_mirrors_peers(&mgr);
 
         mgr.set_active_domains(NEW, None, &mut |_| {});
         mgr.run_sweep(now, &mut |_| {});
         assert!(mgr.subscribers.of(OLD, TOPIC).is_empty());
-        assert_eq!(mgr.subscribers.of(NEW, TOPIC), [2]);
+        assert_eq!(mgr.subscribers.of(NEW, TOPIC), [connection_id(2)]);
         assert_mirrors_peers(&mgr);
     }
 }

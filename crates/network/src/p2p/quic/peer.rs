@@ -13,8 +13,8 @@ use quinn_proto::{
     VarInt,
 };
 use silver_common::{
-    CacheFrameRef, ClusterLinkStats, GossipTraffic, P2pConnectionStats, P2pStreamId, PeerId,
-    RpcOffence, RpcSeverity, StreamProtocol, TRead,
+    CacheFrameRef, ClusterLinkStats, GossipTraffic, P2pConnectionStats, P2pStreamId,
+    PeerConnectionId, PeerId, RpcOffence, RpcSeverity, StreamProtocol, TRead,
 };
 
 use crate::{
@@ -104,13 +104,18 @@ impl Peer {
     pub(crate) fn new(
         handle: ConnectionHandle,
         connection: Connection,
+        generation: u32,
         peer_id: PeerId,
         inbound_limits: InboundLimits,
     ) -> Self {
         let now = Instant::now();
         let inbound = connection.side() == Side::Server;
         Self {
-            id: RemotePeer { peer_id, connection: handle.0, addr: connection.remote_address() },
+            id: RemotePeer {
+                peer_id,
+                connection: PeerConnectionId::new(handle.0, generation),
+                addr: connection.remote_address(),
+            },
             handle,
             connection,
             streams: FxHashMap::with_capacity_and_hasher(16, BuildHasherDefault::default()),
@@ -453,7 +458,7 @@ impl Peer {
             let stats = self.connection.stats();
             P2pConnectionStats {
                 id: self.id.peer_id,
-                connection: self.id.connection,
+                connection: self.id.connection.index(),
                 addr: self.id.addr,
                 connected: self.created_at.elapsed(),
                 rtt: stats.path.rtt,
@@ -1715,8 +1720,13 @@ mod tests {
                 super::super::create_client_config(&client_kp, Some(server_kp.peer_id())).unwrap();
             let (client_handle, client_conn) =
                 client_ep.connect(now, client_config, server_addr, "x").unwrap();
-            let mut client_peer =
-                Peer::new(client_handle, client_conn, PeerId::default(), InboundLimits::default());
+            let mut client_peer = Peer::new(
+                client_handle,
+                client_conn,
+                0,
+                PeerId::default(),
+                InboundLimits::default(),
+            );
 
             let mut buf = Vec::new();
             let mut scratch = vec![0u8; 2048];
@@ -1735,6 +1745,7 @@ mod tests {
                             server_peer = Some(Peer::new(
                                 handle,
                                 conn,
+                                0,
                                 PeerId::default(),
                                 InboundLimits::default(),
                             ));
@@ -2179,8 +2190,8 @@ mod tests {
             nodes.connected(pair.client_peer.id());
             let handle = pair.client_peer.handle;
             client_h.context.cluster_nodes = Some(nodes);
-            assert_eq!(client_h.context.cluster_peer(7), Some(handle.0));
-            assert_eq!(client_h.context.raft_id(handle.0), Some(7));
+            assert_eq!(client_h.context.cluster_peer(7), Some(PeerConnectionId::new(handle.0, 0)));
+            assert_eq!(client_h.context.raft_id(PeerConnectionId::new(handle.0, 0)), Some(7));
 
             if !local_close {
                 pair.server_peer.shutdown(now, &mut server_h.rpc_codec_pool);
@@ -2198,14 +2209,14 @@ mod tests {
             );
             p2p.peers.insert(handle, client_peer);
             if local_close {
-                p2p.disconnect(handle.0, now);
+                p2p.disconnect(PeerConnectionId::new(handle.0, 0), now);
             }
 
             let poll = Poll::new().unwrap();
             let mut socket = Socket::new("127.0.0.1:0".parse().unwrap(), &poll, Token(0)).unwrap();
             p2p.poll(now, &poll, &mut socket, &mut client_h.context, &mut |_| {});
             assert_eq!(client_h.context.cluster_peer(7), None);
-            assert_eq!(client_h.context.raft_id(handle.0), None);
+            assert_eq!(client_h.context.raft_id(PeerConnectionId::new(handle.0, 0)), None);
             assert!(p2p.peers.contains_key(&handle), "cleanup must precede the drained reap");
 
             let after_drain = now + Duration::from_secs(60);
@@ -2215,7 +2226,7 @@ mod tests {
             let non_member = Keypair::from_secret(&[3; 32]).unwrap().peer_id();
             p2p.connect(non_member, "127.0.0.1:5000".parse().unwrap(), after_drain).unwrap();
             assert_eq!(p2p.peers[&handle].id().peer_id, non_member);
-            assert_eq!(client_h.context.raft_id(handle.0), None);
+            assert_eq!(client_h.context.raft_id(PeerConnectionId::new(handle.0, 0)), None);
         }
     }
 
@@ -2235,14 +2246,14 @@ mod tests {
         let mut p2p =
             P2p::new(client_keypair, client_ep, 16, FxHashMap::default(), InboundLimits::default());
         p2p.peers.insert(handle, client_peer);
-        assert_eq!(context.raft_id(handle.0), None);
+        assert_eq!(context.raft_id(PeerConnectionId::new(handle.0, 0)), None);
 
         p2p.ban_peer(server, Instant::now());
         p2p.set_cluster_member(&mut context, 7, server, "127.0.0.1:9000".parse().unwrap());
-        assert_eq!(context.raft_id(handle.0), Some(7));
+        assert_eq!(context.raft_id(PeerConnectionId::new(handle.0, 0)), Some(7));
         assert!(!p2p.banned.contains(&server), "a member's key is never refused");
         p2p.remove_cluster_member(&mut context, 7);
-        assert_eq!(context.raft_id(handle.0), None);
+        assert_eq!(context.raft_id(PeerConnectionId::new(handle.0, 0)), None);
     }
 
     /// Both sides enable meshsub 1.3: the stream negotiates 1.3 and the
@@ -2253,7 +2264,8 @@ mod tests {
         let mut server_h = PeerHarness::new();
         let mut pair = PeerPair::new();
 
-        let stream_id = P2pStreamId::new(0, 0, StreamProtocol::GossipSub, false);
+        let stream_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 0, StreamProtocol::GossipSub, false);
         client_h.send_gossip(stream_id, b"ping", &mut pair.client_peer);
         let want = [&GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME[1..], b"ping"].concat();
         wait_for(&mut pair, &mut client_h, &mut server_h, 200, |_, s| {
@@ -2338,7 +2350,8 @@ mod tests {
             ));
             let first = pair.client_peer.open_stream(protocol).unwrap();
             pair.client_peer.outbound_gossip = Some(first);
-            let stream_id = P2pStreamId::new(0, first.into(), protocol, false);
+            let stream_id =
+                P2pStreamId::new(PeerConnectionId::new(0, 0), first.into(), protocol, false);
             client_h.send_gossip(stream_id, b"first", &mut pair.client_peer);
             for _ in 0..200 {
                 pair.step(now, &mut client_h, &mut server_h, &mut |_| {}, &mut |_| {});
@@ -2528,7 +2541,8 @@ mod tests {
             write: GossipWriteState::Idle,
         });
 
-        let stream_id = P2pStreamId::new(0, 0, StreamProtocol::GossipSub, false);
+        let stream_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 0, StreamProtocol::GossipSub, false);
         client_h.send_gossip(stream_id, b"ping", &mut pair.client_peer);
         let second = pair.client_peer.outbound_gossip.unwrap();
         wait_for(&mut pair, &mut client_h, &mut server_h, 200, |_, s| {
@@ -2902,7 +2916,7 @@ mod tests {
                     panic!("expected the evicted segmented frame");
                 };
                 let P2pSend::SegmentedGossip { frame: dropped, .. } =
-                    dropped.into_message(peer.handle.0)
+                    dropped.into_message(PeerConnectionId::new(peer.handle.0, 0))
                 else {
                     panic!("expected a segmented message");
                 };
@@ -2913,6 +2927,69 @@ mod tests {
         }
         peer.clear_streams(&mut h.rpc_codec_pool);
         assert_eq!(peer.outbound_lease_wheel.active_count(), 0);
+    }
+
+    #[test]
+    fn outbound_sends_reject_a_stale_generation_in_an_occupied_slot() {
+        use silver_common::{ClusterMsgOut, RpcRequest, RpcRequestOutbound};
+
+        let mut h = PeerHarness::new();
+        h.reopen(TCacheId::ControlGossip, TReadMode::Strict);
+        let pair = PeerPair::new();
+        let remote = pair.client_peer.id().clone();
+        let live = remote.connection;
+        let stale = PeerConnectionId::new(live.index(), live.generation().wrapping_sub(1));
+        let mut endpoint = pair.into_client();
+        let now = Instant::now();
+        let frame = CacheFrameRef::write(
+            &mut h.gossip_out_producer,
+            now + Duration::from_secs(1),
+            b"x",
+            [CacheSegment::Framing { offset: 0, length: 1 }].into_iter(),
+        )
+        .unwrap();
+
+        let msg =
+            GossipMsgOut { peer_id: stale, tcache: frame.read(), traffic: GossipTraffic::CONTROL };
+        assert!(matches!(
+            endpoint.enqueue_gossip(msg, &mut h.context, now),
+            SendResult::UnknownPeer
+        ));
+        assert!(matches!(
+            endpoint.enqueue_segmented_gossip(stale, frame, msg.traffic, None, &mut h.context, now),
+            SendResult::UnknownPeer
+        ));
+        assert!(matches!(endpoint.enqueue_identify(stale), SendResult::UnknownPeer));
+        for rpc in [
+            RpcOutbound::Request(RpcRequestOutbound {
+                peer: stale,
+                application_id: 1,
+                request: RpcRequest::Ping([0; 8]),
+            }),
+            RpcOutbound::Response(RpcResponseOutbound {
+                stream_id: P2pStreamId::new(stale, 0, StreamProtocol::Ping, true),
+                response: RpcResponse::Ping([0; 8]),
+            }),
+        ] {
+            assert!(matches!(
+                endpoint.enqueue_rpc_out(rpc, &mut h.context),
+                SendResult::UnknownPeer
+            ));
+        }
+
+        let mut routes = ClusterNodes::default();
+        routes.set_member(7, remote.peer_id);
+        routes.connected(&RemotePeer { connection: stale, ..remote });
+        h.context.cluster_nodes = Some(routes);
+        let mut reservation = h.cluster_out_producer.reserve(1, true).unwrap();
+        reservation.write_all(b"x").unwrap();
+        let cluster = ClusterMsgOut { to: 7, data: reservation.read() };
+        assert!(matches!(
+            endpoint.enqueue_cluster_out(cluster, &mut h.context),
+            SendResult::UnknownPeer
+        ));
+
+        assert!(matches!(endpoint.enqueue_identify(live), SendResult::Ok));
     }
 
     #[test]
@@ -2931,7 +3008,7 @@ mod tests {
         let mut reservation = h.gossip_out_producer.reserve(5, true).unwrap();
         reservation.write_all(b"first").unwrap();
         let first = GossipMsgOut {
-            peer_id: handle.0,
+            peer_id: PeerConnectionId::new(handle.0, 0),
             tcache: reservation.read(),
             traffic: GossipTraffic::CONTROL,
         };
@@ -2950,7 +3027,7 @@ mod tests {
         .unwrap();
         let SendResult::Dropped(Some(P2pSend::Gossip(dropped))) = endpoint
             .enqueue_segmented_gossip(
-                handle.0,
+                PeerConnectionId::new(handle.0, 0),
                 frame,
                 GossipTraffic::CONTROL,
                 Some(7),
@@ -2960,13 +3037,13 @@ mod tests {
         else {
             panic!("expected the evicted contiguous message");
         };
-        assert_eq!(dropped.peer_id, handle.0);
+        assert_eq!(dropped.peer_id, PeerConnectionId::new(handle.0, 0));
         assert_eq!(dropped.tcache.seq(), first.tcache.seq());
 
         let mut reservation = h.gossip_out_producer.reserve(5, true).unwrap();
         reservation.write_all(b"third").unwrap();
         let third = GossipMsgOut {
-            peer_id: handle.0,
+            peer_id: PeerConnectionId::new(handle.0, 0),
             tcache: reservation.read(),
             traffic: GossipTraffic::CONTROL,
         };
@@ -2979,7 +3056,7 @@ mod tests {
         else {
             panic!("expected the evicted segmented message");
         };
-        assert_eq!(peer_id, handle.0);
+        assert_eq!(peer_id, PeerConnectionId::new(handle.0, 0));
         assert_eq!(partial_cells, Some(7));
         assert_eq!(dropped.read().seq(), frame.read().seq());
         assert!(matches!(
@@ -2993,7 +3070,9 @@ mod tests {
         else {
             panic!("expected gossip buffer");
         };
-        let P2pSend::Gossip(queued) = buffer.pop().unwrap().into_message(handle.0) else {
+        let P2pSend::Gossip(queued) =
+            buffer.pop().unwrap().into_message(PeerConnectionId::new(handle.0, 0))
+        else {
             panic!("expected the replacement message to remain queued");
         };
         assert_eq!(queued.tcache.seq(), third.tcache.seq());
@@ -3012,7 +3091,7 @@ mod tests {
         let mut reservation = h.gossip_out_producer.reserve(5, false).unwrap();
         reservation.write_all(b"first").unwrap();
         let msg = GossipMsgOut {
-            peer_id: handle.0,
+            peer_id: PeerConnectionId::new(handle.0, 0),
             tcache: reservation.descriptor(),
             traffic: GossipTraffic::CONTROL,
         };
@@ -3021,7 +3100,7 @@ mod tests {
         else {
             panic!("expected rejection of the incomplete message");
         };
-        assert_eq!(dropped.peer_id, handle.0);
+        assert_eq!(dropped.peer_id, PeerConnectionId::new(handle.0, 0));
         assert_eq!(dropped.tcache.seq(), msg.tcache.seq());
 
         let frame = CacheFrameRef::write(
@@ -3037,7 +3116,7 @@ mod tests {
             partial_cells,
             ..
         })) = endpoint.enqueue_segmented_gossip(
-            handle.0,
+            PeerConnectionId::new(handle.0, 0),
             frame,
             GossipTraffic::CONTROL,
             Some(3),
@@ -3047,7 +3126,7 @@ mod tests {
         else {
             panic!("expected rejection of the expired frame");
         };
-        assert_eq!(peer_id, handle.0);
+        assert_eq!(peer_id, PeerConnectionId::new(handle.0, 0));
         assert_eq!(partial_cells, Some(3));
         assert_eq!(dropped.read().seq(), frame.read().seq());
         assert!(endpoint.peers[&handle].outbound_gossip.is_none());
@@ -3064,8 +3143,12 @@ mod tests {
         let peer = endpoint.peers.get_mut(&handle).unwrap();
         let stream = peer.open_stream(StreamProtocol::BeaconBlocksByRoot).unwrap();
         peer.streams.get_mut(&stream).unwrap().out_buffer = OutboundBuffer::Rpc(OutBuffer::new(1));
-        let stream_id =
-            P2pStreamId::new(handle.0, stream.into(), StreamProtocol::BeaconBlocksByRoot, false);
+        let stream_id = P2pStreamId::new(
+            PeerConnectionId::new(handle.0, 0),
+            stream.into(),
+            StreamProtocol::BeaconBlocksByRoot,
+            false,
+        );
 
         let mut reservation = h.rpc_out_producer.reserve(5, true).unwrap();
         reservation.write_all(b"block").unwrap();
@@ -3098,7 +3181,7 @@ mod tests {
             panic!("expected RPC buffer");
         };
         assert!(matches!(
-            buffer.pop().unwrap().into_message(handle.0),
+            buffer.pop().unwrap().into_message(PeerConnectionId::new(handle.0, 0)),
             RpcOutbound::Response(RpcResponseOutbound { response: RpcResponse::Complete, .. })
         ));
         assert!(buffer.is_empty());
@@ -3114,7 +3197,7 @@ mod tests {
             StreamProtocol::ExecutionPayloadEnvelopesByRange,
             StreamProtocol::ExecutionPayloadEnvelopesByRoot,
         ] {
-            let id = P2pStreamId::new(0, 1, protocol, true);
+            let id = P2pStreamId::new(PeerConnectionId::new(0, 0), 1, protocol, true);
             let OutboundBuffer::Rpc(buffer) = out_buffer(&id, true) else {
                 panic!("{protocol:?}: expected RPC buffer");
             };

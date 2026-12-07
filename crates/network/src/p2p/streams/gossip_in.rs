@@ -348,7 +348,9 @@ mod tests {
     use std::net::SocketAddr;
 
     use quinn_proto::StreamId;
-    use silver_common::{StreamProtocol, TCache, TCacheId, TCacheReader, TRead, TReadMode};
+    use silver_common::{
+        PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheReader, TRead, TReadMode,
+    };
 
     use super::*;
     use crate::p2p::{
@@ -418,7 +420,8 @@ mod tests {
         let mut limits = InboundRateLimits::new(InboundLimits::default(), Instant::now());
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
         let mut consumer = producer.cache_ref().consumer("t").expect("consumer");
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let mut io = MockIo { data: wire, pos: 0, eof: false };
 
         let state = GossipReadState::default()
@@ -450,7 +453,8 @@ mod tests {
         }
         let mut limits = InboundRateLimits::new(InboundLimits::default(), Instant::now());
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let mut io = MockIo { data: wire, pos: 0, eof: false };
         let dropped = NetworkCounters::GossipEmptyFrameDropped.get();
 
@@ -490,7 +494,8 @@ mod tests {
     fn trickled_body_falls_behind_its_minimum_rate() {
         let mut limits = InboundRateLimits::new(InboundLimits::default(), Instant::now());
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let mut io = MockIo { data: vec![0xe8, 0x07, 0xaa], pos: 0, eof: false };
         let t0 = Instant::now();
         let mut state = GossipReadState::default()
@@ -519,7 +524,8 @@ mod tests {
 
         let mut limits = InboundRateLimits::new(InboundLimits::default(), Instant::now());
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let mut io = MockIo { data: wire, pos: 0, eof: false };
 
         let t0 = Instant::now();
@@ -550,7 +556,8 @@ mod tests {
 
         let mut limits = InboundRateLimits::new(InboundLimits::default(), Instant::now());
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 22);
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let mut io = MockIo { data: prefix[..prefix_len].to_vec(), pos: 0, eof: false };
         let t0 = Instant::now();
         let mut state = GossipReadState::default()
@@ -584,8 +591,10 @@ mod tests {
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 17);
         let mut consumer =
             TCacheReader::single(producer.cache_ref(), "", TReadMode::Sliding).unwrap();
-        let slow_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
-        let fast_id = P2pStreamId::new(1, 4, StreamProtocol::GossipSub, true);
+        let slow_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
+        let fast_id =
+            P2pStreamId::new(PeerConnectionId::new(1, 0), 4, StreamProtocol::GossipSub, true);
         let now = Instant::now();
         let mut evict = None;
 
@@ -709,7 +718,8 @@ mod tests {
     fn body_about_to_complete_outlasts_an_eviction_request() {
         let mut limits = InboundRateLimits::new(InboundLimits::default(), Instant::now());
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let t0 = Instant::now();
         let (state, mut io, mut evict) =
             nearly_complete_body_asked_to_evict(&mut producer, &mut limits, &p2p_id, t0);
@@ -733,7 +743,8 @@ mod tests {
     fn stalled_body_is_evicted_when_its_stay_ends() {
         let mut limits = InboundRateLimits::new(InboundLimits::default(), Instant::now());
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let t0 = Instant::now();
         let (state, mut io, held) =
             nearly_complete_body_asked_to_evict(&mut producer, &mut limits, &p2p_id, t0);
@@ -775,7 +786,8 @@ mod tests {
 
         let mut limits = InboundRateLimits::new(InboundLimits::default(), Instant::now());
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let mut io = MockIo { data: wire, pos: 0, eof: false };
         let header = size_of::<P2pStreamId>();
 
@@ -816,7 +828,8 @@ mod tests {
 
         let mut limits = InboundRateLimits::new(InboundLimits::default(), Instant::now());
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let mut io = MockIo { data: wire, pos: 0, eof: true };
         let header = size_of::<P2pStreamId>();
 
@@ -856,7 +869,8 @@ mod tests {
 
         let mut limits = InboundRateLimits::new(InboundLimits::default(), Instant::now());
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let mut io = MockIo { data: Vec::new(), pos: 0, eof: false };
         let header = size_of::<P2pStreamId>();
 
@@ -895,7 +909,8 @@ mod tests {
         let mut limits = InboundRateLimits::new(InboundLimits::default(), Instant::now());
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
         let mut consumer = producer.cache_ref().consumer("t").expect("consumer");
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let mut io = MockIo { data: wire, pos: 0, eof: false };
 
         let state = GossipReadState::default()
@@ -940,8 +955,10 @@ mod tests {
             let mut producer = TCache::producer(TCacheId::NetworkIngress, CAPACITY);
             let mut consumer =
                 TCacheReader::single(producer.cache_ref(), "", TReadMode::Sliding).unwrap();
-            let slow_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
-            let fast_id = P2pStreamId::new(1, 4, StreamProtocol::GossipSub, true);
+            let slow_id =
+                P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
+            let fast_id =
+                P2pStreamId::new(PeerConnectionId::new(1, 0), 4, StreamProtocol::GossipSub, true);
             let header = size_of::<P2pStreamId>();
             let now = Instant::now();
             let mut partial = vec![100u8];
@@ -1109,7 +1126,7 @@ mod tests {
         assert!(limits.admit_gossip(MAX_GOSSIP_FRAME_SIZE + 10 - wire.len() + 1, now));
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
         let before = producer.next_seq();
-        let id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
+        let id = P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let mut io = MockIo { data: wire, pos: 0, eof: false };
         let error = GossipReadState::default()
             .spin(&mut io, &mut producer, &mut None, &id, now, &mut limits, &mut |_| {
@@ -1129,7 +1146,7 @@ mod tests {
         wire.extend_from_slice(&[0x44; 256]);
         assert!(limits.admit_gossip(MAX_GOSSIP_FRAME_SIZE + 10 - MIN_GOSSIP_FRAME_CHARGE, now));
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
+        let id = P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let mut io = MockIo { data: Vec::new(), pos: 0, eof: false };
         let mut state = GossipReadState::default();
         let mut emitted = 0;
@@ -1142,7 +1159,8 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(emitted, 1);
-        let id = P2pStreamId::new(0, 8, StreamProtocol::GossipSubV13, true);
+        let id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 8, StreamProtocol::GossipSubV13, true);
         let mut io = MockIo { data: vec![0], pos: 0, eof: false };
         assert!(matches!(
             GossipReadState::default().spin(
@@ -1172,7 +1190,7 @@ mod tests {
         let mut wire = vec![100];
         wire.extend_from_slice(&[0x44; 100]);
         let mut io = MockIo { data: wire, pos: 0, eof: false };
-        let id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, true);
+        let id = P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let mut state = GossipReadState::default();
         for _ in 0..3 {
             state = state

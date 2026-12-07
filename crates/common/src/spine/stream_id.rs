@@ -3,20 +3,24 @@ use std::{hash::Hash, ptr::addr_of, slice};
 use flux::type_hash_derive::TypeHash;
 use quinn_proto::{ConnectionHandle, StreamId, VarInt};
 
-use crate::StreamProtocol;
+use crate::{PeerConnectionId, StreamProtocol};
 
 /// Synthetic stream used as the origin of gossip submitted locally rather
 /// than received from a connected peer. Its impossible connection handle
 /// means normal gossip fanout excludes no live peer.
-pub const LOCAL_GOSSIP_STREAM_ID: P2pStreamId =
-    P2pStreamId::new(usize::MAX, 0, StreamProtocol::GossipSub, false);
+pub const LOCAL_GOSSIP_STREAM_ID: P2pStreamId = P2pStreamId::new(
+    PeerConnectionId::new(usize::MAX, u32::MAX),
+    0,
+    StreamProtocol::GossipSub,
+    false,
+);
 
 /// P2p stream id.
 /// N.B. for PartialEq and Hash only connection and stream fields are used.
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub struct P2pStreamId {
-    connection: usize,
+    connection: PeerConnectionId,
     stream: u64,
     protocol: StreamProtocol,
     incoming: bool,
@@ -25,7 +29,7 @@ pub struct P2pStreamId {
 
 impl P2pStreamId {
     pub const fn new(
-        connection: usize,
+        connection: PeerConnectionId,
         stream: u64,
         protocol: StreamProtocol,
         incoming: bool,
@@ -37,7 +41,7 @@ impl P2pStreamId {
         self.protocol
     }
 
-    pub fn peer(&self) -> usize {
+    pub fn peer(&self) -> PeerConnectionId {
         self.connection
     }
 
@@ -60,7 +64,7 @@ impl P2pStreamId {
 
 impl From<&P2pStreamId> for ConnectionHandle {
     fn from(value: &P2pStreamId) -> Self {
-        ConnectionHandle(value.connection)
+        ConnectionHandle(value.connection.index())
     }
 }
 

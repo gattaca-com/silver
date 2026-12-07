@@ -729,7 +729,7 @@ pub enum EfVerdict {
 }
 
 #[cfg(feature = "ef_tests")]
-use silver_common::StreamProtocol;
+use silver_common::{PeerConnectionId, StreamProtocol};
 
 /// EF `gossip_validation` harness API: the spine-fed inputs (clock, blocks)
 /// set directly, and one sidecar carried through validation and its KZG batch.
@@ -757,7 +757,8 @@ impl DataColumnsTile {
                 self.validator.cache_gloas_commitments(root, buf);
             }
         }
-        let stream_id = P2pStreamId::new(0, 0, StreamProtocol::GossipSub, true);
+        let stream_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 0, StreamProtocol::GossipSub, true);
         self.handle_beacon_block(block, stream_id, producers);
     }
 
@@ -768,7 +769,12 @@ impl DataColumnsTile {
         producers: &mut SilverSpineProducers,
     ) -> EfVerdict {
         let column = PendingColumn {
-            stream_id: P2pStreamId::new(1, 1, StreamProtocol::GossipSub, true),
+            stream_id: P2pStreamId::new(
+                PeerConnectionId::new(1, 0),
+                1,
+                StreamProtocol::GossipSub,
+                true,
+            ),
             sidecar: self.reader.acquire(ssz),
             ssz_cache: SszCache::Gossip,
             domain: None,
@@ -1053,8 +1059,9 @@ mod tests {
     use silver_beacon_state_data::{BeaconState, BeaconStateOwner, BlobParameters, ForkName};
     use silver_common::{
         BlockSource, BlockStage, EngineGetBlobsResp, EngineReq, HeadChange, LOCAL_GOSSIP_STREAM_ID,
-        MESSAGE_ID_LEN, MessageId, Nanos, P2pStreamId, PayloadResolution, StreamProtocol, TCache,
-        TCacheId, TCacheProducer, TCacheRead, TCacheReader, TProducer, block_root_fulu,
+        MESSAGE_ID_LEN, MessageId, Nanos, P2pStreamId, PayloadResolution, PeerConnectionId,
+        StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TProducer,
+        block_root_fulu,
         column_util::SidecarIdentity,
         ssz_view::{
             BYTES_PER_KZG_PROOF, DATA_COLUMN_SIDECAR_MIN, DataColumnSidecarFuluView,
@@ -1067,6 +1074,8 @@ mod tests {
 
     mod publication;
 
+    const PEER_A: PeerConnectionId = PeerConnectionId::new(1, 1);
+    const PEER_B: PeerConnectionId = PeerConnectionId::new(2, 1);
     const CUSTODY_COLUMNS: u128 = (1u128 << 3) | (1u128 << 7);
 
     /// A tile on its own spine, with an injector adapter to read what it
@@ -1182,7 +1191,7 @@ mod tests {
             let mut id = [0u8; 20];
             id.copy_from_slice(&bytes[..20]);
             let gossip = NewGossipMsg {
-                stream_id: P2pStreamId::new(1, 0, StreamProtocol::GossipSub, true),
+                stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSub, true),
                 topic: GossipTopic::DataColumnSidecar(index),
                 domain: self
                     .tile
@@ -1205,7 +1214,7 @@ mod tests {
             self.tile.handle_data_column_sidecar(
                 PendingColumn {
                     stream_id: P2pStreamId::new(
-                        1,
+                        PEER_A,
                         0,
                         StreamProtocol::DataColumnSidecarsByRange,
                         true,
@@ -1232,7 +1241,7 @@ mod tests {
             let read = self.tile.reader.acquire(ssz);
             self.tile.handle_beacon_block(
                 read,
-                P2pStreamId::new(1, 0, StreamProtocol::GossipSub, true),
+                P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSub, true),
                 &mut self.conn.producers,
             );
         }
@@ -1656,7 +1665,7 @@ mod tests {
             let read = consumer.acquire(ssz);
 
             rig.tile.beacon_block(
-                P2pStreamId::new(2, 2, protocol, true),
+                P2pStreamId::new(PEER_B, 2, protocol, true),
                 read,
                 &mut rig.conn.producers,
             );
@@ -1699,7 +1708,7 @@ mod tests {
                 },
                 PendingColumn {
                     stream_id: P2pStreamId::new(
-                        2,
+                        PEER_B,
                         2,
                         StreamProtocol::DataColumnSidecarsByRange,
                         true,
@@ -1746,7 +1755,12 @@ mod tests {
         let read = consumer.acquire(ssz);
         rig.tile.data_columns(
             PendingColumn {
-                stream_id: P2pStreamId::new(2, 2, StreamProtocol::DataColumnSidecarsByRange, true),
+                stream_id: P2pStreamId::new(
+                    PEER_B,
+                    2,
+                    StreamProtocol::DataColumnSidecarsByRange,
+                    true,
+                ),
                 sidecar: read,
                 ssz_cache: SszCache::Rpc,
                 domain: None,
@@ -1798,7 +1812,7 @@ mod tests {
 
             rig.tile.handle_beacon_block(
                 read,
-                P2pStreamId::new(2, 2, StreamProtocol::GossipSub, true),
+                P2pStreamId::new(PEER_B, 2, StreamProtocol::GossipSub, true),
                 &mut rig.conn.producers,
             );
             let out = rig.drain();
@@ -1826,7 +1840,7 @@ mod tests {
         let read = consumer.acquire(ssz);
 
         let ret = rig.tile.beacon_block(
-            P2pStreamId::new(2, 2, StreamProtocol::BeaconBlocksByRange, true),
+            P2pStreamId::new(PEER_B, 2, StreamProtocol::BeaconBlocksByRange, true),
             read,
             &mut rig.conn.producers,
         );
@@ -1851,7 +1865,7 @@ mod tests {
         let read = consumer.acquire(ssz);
 
         let ret = rig.tile.beacon_block(
-            P2pStreamId::new(2, 2, StreamProtocol::BeaconBlocksByRoot, true),
+            P2pStreamId::new(PEER_B, 2, StreamProtocol::BeaconBlocksByRoot, true),
             read,
             &mut rig.conn.producers,
         );
@@ -1894,7 +1908,7 @@ mod tests {
             let disposition = rig.tile.handle_column(
                 ColumnOutcome::AlreadyHeld { block_root, slot: 7 },
                 PendingColumn {
-                    stream_id: P2pStreamId::new(2, 2, protocol, true),
+                    stream_id: P2pStreamId::new(PEER_B, 2, protocol, true),
                     sidecar: read,
                     ssz_cache: if protocol.is_gossip() { SszCache::Gossip } else { SszCache::Rpc },
                     domain: None,

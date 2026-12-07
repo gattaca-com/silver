@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use silver_common::{DataKind, Origin, Scope, SyncUpdate, hex32};
+use silver_common::{DataKind, Origin, PeerConnectionId, Scope, SyncUpdate, hex32};
 
 use super::{
     BATCH, ControlCounters, Ctx, SETTLE_TIMEOUT, SyncAction,
@@ -87,7 +87,7 @@ impl Syncing {
         ctx: &mut Ctx,
         window: &mut SyncWindow,
         request_id: u64,
-        peer: usize,
+        peer: PeerConnectionId,
         delivered: bool,
         now: Instant,
     ) {

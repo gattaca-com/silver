@@ -16,9 +16,9 @@ use by_root::ByRootRequests;
 use peers::PeerView;
 use silver_chain_spec::SpecConfig;
 use silver_common::{
-    BeaconStateEvent, BlockSource, BlockStage, DataKind, PeerEvent, PeerStatus, RpcInbound,
-    RpcRequest, RpcRequestInbound, RpcResponse, RpcResponseInbound, SLOTS_PER_EPOCH, SyncNeed,
-    SyncRequest, SyncUpdate, SyncingStrategy, ssz_view::StatusView,
+    BeaconStateEvent, BlockSource, BlockStage, DataKind, PeerConnectionId, PeerEvent, PeerStatus,
+    RpcInbound, RpcRequest, RpcRequestInbound, RpcResponse, RpcResponseInbound, SLOTS_PER_EPOCH,
+    SyncNeed, SyncRequest, SyncUpdate, SyncingStrategy, ssz_view::StatusView,
 };
 use silver_peer::SyncingConfig;
 use sync_window::{FETCH_CEILING, SyncWindow};
@@ -42,7 +42,7 @@ pub(super) const BACKFILL_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub enum SyncAction {
     /// Ask the peer manager to place this, with any peer but `exclude`. It
     /// answers whether any peer took it.
-    Request { request_id: u64, request: SyncRequest, exclude: Option<usize> },
+    Request { request_id: u64, request: SyncRequest, exclude: Option<PeerConnectionId> },
     /// Nobody can serve what we need; go looking for peers who can.
     DiscoverPeers,
 }
@@ -182,7 +182,7 @@ impl Phase {
         ctx: &mut Ctx,
         window: &mut SyncWindow,
         request_id: u64,
-        peer: usize,
+        peer: PeerConnectionId,
         delivered: bool,
         now: Instant,
     ) {
@@ -434,11 +434,11 @@ impl SyncEngine {
         }
     }
 
-    fn on_peer_status(&mut self, peer: usize, status: &[u8]) {
+    fn on_peer_status(&mut self, peer: PeerConnectionId, status: &[u8]) {
         let finalized_root = *StatusView::finalized_root(status);
         let (head_slot, finalized_epoch) =
             (StatusView::head_slot(status), StatusView::finalized_epoch(status));
-        silver_log::debug!(peer, head_slot, finalized_epoch, "sync: peer status");
+        silver_log::debug!(?peer, head_slot, finalized_epoch, "sync: peer status");
         if self.ctx.peers.is_rejected(&finalized_root) {
             return;
         }
@@ -450,7 +450,7 @@ impl SyncEngine {
         self.mark_dirty();
     }
 
-    fn on_peer_disconnected(&mut self, peer: usize) {
+    fn on_peer_disconnected(&mut self, peer: PeerConnectionId) {
         self.dirty |= self.ctx.peers.remove(peer);
     }
 
@@ -485,7 +485,13 @@ impl SyncEngine {
         self.mark_dirty();
     }
 
-    pub fn on_terminator(&mut self, request_id: u64, peer: usize, delivered: bool, now: Instant) {
+    pub fn on_terminator(
+        &mut self,
+        request_id: u64,
+        peer: PeerConnectionId,
+        delivered: bool,
+        now: Instant,
+    ) {
         self.ctx.backfill.on_terminator(
             &self.ctx.peers,
             &mut self.ctx.root_requests,

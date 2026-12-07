@@ -1,5 +1,5 @@
 use silver_common::{
-    ColumnOrigin, DataKind, SszCache,
+    ColumnOrigin, DataKind, PeerConnectionId, SszCache,
     cell_store::CellKey,
     ssz_view::{DataColumnSidecarFuluView, DataColumnSidecarGloasView},
     test_util::follow_producer_floor,
@@ -28,7 +28,7 @@ impl Rig {
         self.exchange.available(available, &self.peers, self.now, false);
     }
 
-    fn offer(&mut self, peer: usize, column: u64, rows: u128) {
+    fn offer(&mut self, peer: PeerConnectionId, column: u64, rows: u128) {
         let mut message = self.message(peer, rows, 0);
         message.group.column = column;
         self.exchange.metadata(message, &self.ingress, &self.peers, self.now);
@@ -49,7 +49,7 @@ impl Rig {
         recovered
     }
 
-    fn requests(&mut self) -> Vec<(usize, u64, u128, u128)> {
+    fn requests(&mut self) -> Vec<(PeerConnectionId, u64, u128, u128)> {
         self.spin()
             .into_iter()
             .map(|(peer, frame)| {
@@ -95,10 +95,10 @@ fn only_trusted_context_requests_missing_rows_and_rpc_completion_cancels_demand(
     for format in [ForkName::Fulu, ForkName::Gloas] {
         let mut rig = Rig::new(format);
         rig.enable_requests();
-        rig.connect(1, false, false);
-        rig.connect(2, false, true);
-        rig.offer(1, 1, 0b0110);
-        rig.offer(2, 1, 0b0010);
+        rig.connect(PEER_1, false, false);
+        rig.connect(PEER_2, false, true);
+        rig.offer(PEER_1, 1, 0b0110);
+        rig.offer(PEER_2, 1, 0b0010);
         assert!(rig.acquire().is_empty());
         assert!(rig.requests().iter().all(|request| request.3 == 0));
         // This mirrors Columns' installed, validated-context handoff. The
@@ -109,15 +109,15 @@ fn only_trusted_context_requests_missing_rows_and_rpc_completion_cancels_demand(
         rig.demand(2);
         assert!(rig.acquire().is_empty());
         let requests = rig.requests();
-        assert!(requests.contains(&(1, 1, 0b1001, 0b0110)), "{requests:?}");
-        assert!(requests.iter().all(|request| request.0 == 1 || request.3 == 0));
+        assert!(requests.contains(&(PEER_1, 1, 0b1001, 0b0110)), "{requests:?}");
+        assert!(requests.iter().all(|request| request.0 == PEER_1 || request.3 == 0));
 
         rig.availability(1, 0b1011);
         rig.acquire();
-        assert!(rig.requests().contains(&(1, 1, 0b1011, 0b0100)));
+        assert!(rig.requests().contains(&(PEER_1, 1, 0b1011, 0b0100)));
         rig.complete(1);
         rig.acquire();
-        assert!(rig.requests().contains(&(1, 1, 0b1011, 0)));
+        assert!(rig.requests().contains(&(PEER_1, 1, 0b1011, 0)));
         // Losing sendable bytes must not turn an RPC-completed column into demand.
         rig.availability(1, 0);
         rig.demand(2);
@@ -132,12 +132,12 @@ fn verified_partial_rows_finish_the_canonical_sidecar_and_cancel_requests() {
     for format in [ForkName::Fulu, ForkName::Gloas] {
         let mut rig = Rig::new(format);
         rig.enable_requests();
-        rig.connect(1, false, true);
+        rig.connect(PEER_1, false, true);
         rig.availability(1, 0);
         rig.demand(2);
-        rig.offer(1, 1, 15);
+        rig.offer(PEER_1, 1, 15);
         rig.acquire();
-        assert!(rig.requests().contains(&(1, 1, 0, 15)));
+        assert!(rig.requests().contains(&(PEER_1, 1, 0, 15)));
         let mut complete = None;
         for row in 0..ROWS {
             let pending = rig
@@ -159,7 +159,7 @@ fn verified_partial_rows_finish_the_canonical_sidecar_and_cancel_requests() {
             rig.exchange.available(available, &rig.peers, rig.now, false);
             assert!(rig.acquire().is_empty());
             let bits = (1 << (row + 1)) - 1;
-            assert!(rig.requests().contains(&(1, 1, bits, 15 & !bits)));
+            assert!(rig.requests().contains(&(PEER_1, 1, bits, 15 & !bits)));
         }
         let read = rig.columns.acquire_strict(complete.unwrap()).unwrap();
         let bytes = read.buffer().unwrap().0;
@@ -184,12 +184,12 @@ fn verified_partial_rows_finish_the_canonical_sidecar_and_cancel_requests() {
 fn completion_before_context_and_unknown_metadata_never_start_requests() {
     let mut rig = Rig::new(ForkName::Gloas);
     rig.enable_requests();
-    rig.connect(1, false, true);
+    rig.connect(PEER_1, false, true);
     rig.complete(1);
     rig.demand(2);
     rig.availability(1, 0);
     for i in 10..200u8 {
-        let mut message = rig.message(1, 15, 0);
+        let mut message = rig.message(PEER_1, 15, 0);
         message.group.block_root = [i; 32];
         rig.exchange.metadata(message, &rig.ingress, &rig.peers, rig.now);
     }
@@ -209,22 +209,22 @@ fn sparse_columns_include_the_highest_bit_and_cancel_all_requests_on_fallback() 
         let columns = 1 | (1 << 127);
         let mut rig = Rig::with_columns(format, columns);
         rig.enable_requests();
-        rig.connect(1, false, true);
+        rig.connect(PEER_1, false, true);
         rig.demand(columns);
         for column in [0, 127] {
             rig.availability(column, 0);
         }
         assert!(rig.acquire().is_empty());
         let requests = rig.requests();
-        assert!(requests.contains(&(1, 0, 0, 15)));
-        assert!(requests.contains(&(1, 127, 0, 15)));
+        assert!(requests.contains(&(PEER_1, 0, 0, 15)));
+        assert!(requests.contains(&(PEER_1, 127, 0, 15)));
         rig.now += Duration::from_millis(750);
         assert!(
             matches!(rig.acquire().as_slice(), [SyncNeed::Missing { columns: missing, .. }] if *missing == columns)
         );
         let requests = rig.requests();
-        assert!(requests.contains(&(1, 0, 0, 0)));
-        assert!(requests.contains(&(1, 127, 0, 0)));
+        assert!(requests.contains(&(PEER_1, 0, 0, 0)));
+        assert!(requests.contains(&(PEER_1, 127, 0, 0)));
         rig.now += Duration::from_secs(1);
         assert!(rig.acquire().is_empty());
     }
@@ -234,21 +234,21 @@ fn sparse_columns_include_the_highest_bit_and_cancel_all_requests_on_fallback() 
 fn timeout_changes_peer_then_hands_remaining_columns_to_full_recovery_once() {
     let mut rig = Rig::new(ForkName::Gloas);
     rig.enable_requests();
-    rig.connect(1, false, true);
-    rig.connect(2, false, true);
+    rig.connect(PEER_1, false, true);
+    rig.connect(PEER_2, false, true);
     rig.demand(3);
     for column in 0..2 {
         rig.availability(column, 0);
     }
     assert!(rig.acquire().is_empty());
     let first = rig.requests();
-    assert!(first.contains(&(1, 0, 0, 15)));
-    assert!(first.contains(&(2, 1, 0, 15)));
+    assert!(first.contains(&(PEER_1, 0, 0, 15)));
+    assert!(first.contains(&(PEER_2, 1, 0, 15)));
     rig.now += Duration::from_millis(250);
     assert!(rig.acquire().is_empty());
     let second = rig.requests();
-    assert!(second.contains(&(2, 1, 0, 0)));
-    assert!(second.contains(&(1, 1, 0, 15)));
+    assert!(second.contains(&(PEER_2, 1, 0, 0)));
+    assert!(second.contains(&(PEER_1, 1, 0, 15)));
     rig.complete(0);
     rig.now += Duration::from_millis(250);
     let recovery = rig.acquire();
@@ -274,24 +274,24 @@ fn withdrawal_and_disconnect_switch_peer_without_penalizing_expired_promises() {
     for disconnect in [false, true] {
         let mut rig = Rig::new(ForkName::Gloas);
         rig.enable_requests();
-        rig.connect(1, false, true);
-        rig.connect(2, false, false);
+        rig.connect(PEER_1, false, true);
+        rig.connect(PEER_2, false, false);
         rig.availability(1, 0);
         rig.demand(2);
-        rig.offer(1, 1, 15);
-        rig.offer(2, 1, 15);
+        rig.offer(PEER_1, 1, 15);
+        rig.offer(PEER_2, 1, 15);
         rig.acquire();
-        assert!(rig.requests().contains(&(1, 1, 0, 15)));
+        assert!(rig.requests().contains(&(PEER_1, 1, 0, 15)));
         if disconnect {
-            let event = PeerEvent::P2pDisconnect { p2p_peer: 1, peer_id: PeerId::default() };
+            let event = PeerEvent::P2pDisconnect { p2p_peer: PEER_1, peer_id: PeerId::default() };
             rig.exchange.peer_event(&event, rig.now);
             rig.peers.handle_event(event, rig.now, &mut |_| {});
             rig.now += Duration::from_millis(20);
         } else {
-            rig.offer(1, 1, 0);
+            rig.offer(PEER_1, 1, 0);
         }
         assert!(rig.acquire().is_empty());
-        assert!(rig.requests().contains(&(2, 1, 0, 15)));
+        assert!(rig.requests().contains(&(PEER_2, 1, 0, 15)));
     }
 }
 
@@ -305,7 +305,7 @@ fn no_peers_or_no_installed_assembly_recovers_and_rejected_context_does_not() {
             rig.availability(0, 0);
             rig.availability(1, 0);
         } else {
-            rig.connect(1, false, true);
+            rig.connect(PEER_1, false, true);
         }
         assert!(rig.acquire().is_empty());
         rig.now += Duration::from_millis(750);
@@ -329,7 +329,7 @@ fn full_layout_requests_and_recovers_only_the_custody_columns() {
     let custody = 1 | (1 << 127);
     let mut rig = Rig::with_layout(ForkName::Fulu, u128::MAX, custody);
     rig.enable_requests();
-    rig.connect(1, false, true);
+    rig.connect(PEER_1, false, true);
     rig.demand(custody);
     for column in [0, 127] {
         rig.availability(column, 0);
@@ -356,16 +356,16 @@ fn full_layout_requests_and_recovers_only_the_custody_columns() {
 fn dropped_request_retries_without_extending_the_acquisition_deadline() {
     let mut rig = Rig::new(ForkName::Gloas);
     rig.enable_requests();
-    rig.connect(1, false, true);
+    rig.connect(PEER_1, false, true);
     rig.availability(1, 0);
     rig.demand(2);
     rig.acquire();
     let first = rig.spin();
     assert_eq!(first.len(), 1);
-    rig.dropped(1, first[0].1);
+    rig.dropped(PEER_1, first[0].1);
     rig.now += RETRY;
     assert!(rig.acquire().is_empty());
-    assert!(rig.requests().contains(&(1, 1, 0, 15)));
+    assert!(rig.requests().contains(&(PEER_1, 1, 0, 15)));
     rig.now += Duration::from_millis(650);
     assert_eq!(rig.acquire().len(), 1);
     assert!(rig.requests().iter().all(|request| request.3 == 0));
@@ -375,7 +375,7 @@ fn dropped_request_retries_without_extending_the_acquisition_deadline() {
 fn live_fulu_to_gloas_cutover_uses_new_context_group_and_requests_without_a_header() {
     let mut rig = Rig::new(ForkName::Fulu);
     rig.enable_requests();
-    rig.connect(1, true, true);
+    rig.connect(PEER_1, true, true);
     rig.availability(1, 0);
     rig.demand(2);
     rig.acquire();
@@ -401,12 +401,12 @@ fn live_fulu_to_gloas_cutover_uses_new_context_group_and_requests_without_a_head
     rig.peers.set_active_domains(next_domain.digest(), Some(rig.domain.digest()), &mut |_| {});
     for event in [
         PeerEvent::P2pGossipTopicSubscribe {
-            p2p_peer: 1,
+            p2p_peer: PEER_1,
             topic: GossipTopic::DataColumnSidecar(1),
             digest: next_domain.digest(),
         },
         PeerEvent::P2pGossipPartialCaps {
-            p2p_peer: 1,
+            p2p_peer: PEER_1,
             subnet: 1,
             digest: next_domain.digest(),
             requests: true,
@@ -445,7 +445,7 @@ fn live_fulu_to_gloas_cutover_uses_new_context_group_and_requests_without_a_head
     );
 
     rig.exchange.context(rig.request, set.expires, rig.now);
-    rig.offer(1, 1, 15); // Delayed Fulu metadata cannot create current-slot demand.
+    rig.offer(PEER_1, 1, 15); // Delayed Fulu metadata cannot create current-slot demand.
     assert!(rig.acquire().is_empty());
     assert!(rig.spin().is_empty());
 }
@@ -456,21 +456,21 @@ fn live_fulu_to_gloas_cutover_uses_new_context_group_and_requests_without_a_head
 fn broken_offers_are_reported_once_and_excluded_for_the_slot() {
     let mut rig = Rig::new(ForkName::Gloas);
     rig.enable_requests();
-    for peer in 1..=3 {
+    for peer in [PEER_1, PEER_2, PEER_3] {
         rig.connect(peer, false, true);
     }
     for column in 0..2 {
         rig.availability(column, 0);
     }
     rig.demand(3);
-    for peer in 1..=2 {
+    for peer in [PEER_1, PEER_2] {
         for column in 0..2 {
             rig.offer(peer, column, 15);
         }
     }
     assert!(rig.acquire().is_empty());
     let liars: Vec<_> = rig.requests().iter().filter(|r| r.3 != 0).map(|r| r.0).collect();
-    assert!(liars.iter().all(|&peer| peer != 3), "offers win: {liars:?}");
+    assert!(liars.iter().all(|&peer| peer != PEER_3), "offers win: {liars:?}");
 
     rig.now += Duration::from_millis(250);
     assert!(rig.acquire().is_empty());
@@ -483,7 +483,7 @@ fn broken_offers_are_reported_once_and_excluded_for_the_slot() {
     assert_eq!(penalised, expected);
     let retried: Vec<_> = rig.requests().into_iter().filter(|r| r.3 != 0).collect();
     assert!(!retried.is_empty());
-    assert!(retried.iter().all(|r| r.0 == 3), "liars are skipped: {retried:?}");
+    assert!(retried.iter().all(|r| r.0 == PEER_3), "liars are skipped: {retried:?}");
 
     rig.now += Duration::from_millis(250);
     rig.acquire();
@@ -497,7 +497,7 @@ fn broken_offers_are_reported_once_and_excluded_for_the_slot() {
 fn unequal_liars_cannot_spend_the_retries() {
     let mut rig = Rig::new(ForkName::Gloas);
     rig.enable_requests();
-    for peer in 1..=3 {
+    for peer in [PEER_1, PEER_2, PEER_3] {
         rig.connect(peer, false, true);
     }
     for column in 0..2 {
@@ -505,21 +505,21 @@ fn unequal_liars_cannot_spend_the_retries() {
     }
     rig.demand(3);
     for column in 0..2 {
-        rig.offer(1, column, 15);
-        rig.offer(2, column, 7);
-        rig.offer(3, column, 15);
+        rig.offer(PEER_1, column, 15);
+        rig.offer(PEER_2, column, 7);
+        rig.offer(PEER_3, column, 15);
     }
     assert!(rig.acquire().is_empty());
     let first: Vec<_> = rig.requests().into_iter().filter(|r| r.3 != 0).collect();
     assert_eq!(first.len(), 2);
-    assert!(first.iter().any(|r| r.0 == 3), "not every column to one peer: {first:?}");
-    assert!(first.iter().all(|r| r.0 != 2), "a partial offer loses: {first:?}");
+    assert!(first.iter().any(|r| r.0 == PEER_3), "not every column to one peer: {first:?}");
+    assert!(first.iter().all(|r| r.0 != PEER_2), "a partial offer loses: {first:?}");
 
     rig.now += Duration::from_millis(250);
     assert!(rig.acquire().is_empty(), "no fallback");
-    assert_eq!(rig.exchange.take_penalties().collect::<Vec<_>>(), [1, 3]);
+    assert_eq!(rig.exchange.take_penalties().collect::<Vec<_>>(), [PEER_1, PEER_3]);
     let retried: Vec<_> = rig.requests().into_iter().filter(|r| r.3 != 0).collect();
-    assert!(retried.iter().all(|r| r.0 == 2), "the last peer standing: {retried:?}");
+    assert!(retried.iter().all(|r| r.0 == PEER_2), "the last peer standing: {retried:?}");
     assert!(!retried.is_empty(), "the attempts were not charged");
 }
 
@@ -529,10 +529,10 @@ fn unequal_liars_cannot_spend_the_retries() {
 fn unsent_request_is_not_a_broken_offer() {
     let mut rig = Rig::new(ForkName::Gloas);
     rig.enable_requests();
-    rig.connect(1, false, true);
+    rig.connect(PEER_1, false, true);
     rig.availability(0, 0);
     rig.demand(1);
-    rig.offer(1, 0, 15);
+    rig.offer(PEER_1, 0, 15);
     assert!(rig.acquire().is_empty());
 
     rig.now += Duration::from_millis(250);

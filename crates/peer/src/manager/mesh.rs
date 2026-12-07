@@ -7,11 +7,13 @@
 //! the semantic `GossipTopic`; only membership and forward routing are
 //! per-digest.
 
+use silver_common::PeerConnectionId;
+
 /// One digest's mesh: the connections we have grafted for `(topic, digest)`.
 #[derive(Debug)]
 pub(super) struct Mesh {
     pub(super) digest: [u8; 4],
-    pub(super) peers: Vec<usize>,
+    pub(super) peers: Vec<PeerConnectionId>,
 }
 
 impl Mesh {
@@ -63,7 +65,7 @@ impl TopicMeshes {
 
     /// Membership is a semantic fact: `true` if `conn` is meshed on any
     /// live digest of this topic.
-    pub(super) fn contains(&self, conn: usize) -> bool {
+    pub(super) fn contains(&self, conn: PeerConnectionId) -> bool {
         self.iter().any(|m| m.peers.contains(&conn))
     }
 
@@ -79,7 +81,7 @@ impl TopicMeshes {
     }
 
     /// Remove `conn` from every sub-mesh; returns whether it was present.
-    pub(super) fn remove(&mut self, conn: usize) -> bool {
+    pub(super) fn remove(&mut self, conn: PeerConnectionId) -> bool {
         let mut removed = false;
         for mesh in self.iter_mut() {
             if let Some(index) = mesh.peers.iter().position(|c| *c == conn) {
@@ -127,6 +129,7 @@ impl TopicMeshes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manager::fixture::connection_id;
 
     const A: [u8; 4] = [0xaa; 4];
     const B: [u8; 4] = [0xbb; 4];
@@ -134,9 +137,9 @@ mod tests {
     #[test]
     fn single_multi_single_lifecycle() {
         let mut m = TopicMeshes::single(A, 4);
-        m.get_mut(A).unwrap().peers.extend([1, 2]);
+        m.get_mut(A).unwrap().peers.extend([1, 2].map(connection_id));
         assert!(matches!(m, TopicMeshes::Single(_)));
-        assert!(m.contains(1) && m.contains(2));
+        assert!(m.contains(connection_id(1)) && m.contains(connection_id(2)));
         assert_eq!(m.total(), 2);
 
         // Enter overlap: second, empty mesh for B.
@@ -144,28 +147,28 @@ mod tests {
         assert!(matches!(m, TopicMeshes::Multi(_)));
         assert!(m.has_digest(A) && m.has_digest(B));
         assert_eq!(m.get(B).unwrap().peers.len(), 0);
-        m.get_mut(B).unwrap().peers.push(3);
+        m.get_mut(B).unwrap().peers.push(connection_id(3));
         assert_eq!(m.total(), 3);
         assert_eq!(m.digests().collect::<Vec<_>>(), vec![A, B]);
 
         // Drain: keep only B; A's peers are returned for pruning.
         let dropped = m.set_domains(B, None, 4);
-        assert_eq!(dropped[0].as_ref().unwrap().peers, vec![1, 2]);
+        assert_eq!(dropped[0].as_ref().unwrap().peers, [1, 2].map(connection_id));
         assert!(matches!(m, TopicMeshes::Single(_)));
         assert!(m.has_digest(B) && !m.has_digest(A));
-        assert!(m.contains(3));
+        assert!(m.contains(connection_id(3)));
     }
 
     #[test]
     fn remove_clears_all_submeshes_and_total_dedupes() {
         let mut m = TopicMeshes::single(A, 4);
-        m.get_mut(A).unwrap().peers.push(1);
+        m.get_mut(A).unwrap().peers.push(connection_id(1));
         m.set_domains(A, Some(B), 4);
-        m.get_mut(B).unwrap().peers.push(1); // same peer meshed on both
+        m.get_mut(B).unwrap().peers.push(connection_id(1)); // same peer meshed on both
         assert_eq!(m.total(), 1, "a peer on both digests counts once");
-        assert!(m.remove(1));
+        assert!(m.remove(connection_id(1)));
         assert_eq!(m.total(), 0);
-        assert!(!m.remove(1));
+        assert!(!m.remove(connection_id(1)));
     }
 
     #[test]
@@ -173,15 +176,15 @@ mod tests {
         let mut m = TopicMeshes::single(A, 4);
         m.set_domains(A, Some(A), 4);
         assert!(matches!(m, TopicMeshes::Single(_)));
-        m.get_mut(A).unwrap().peers.push(1);
+        m.get_mut(A).unwrap().peers.push(connection_id(1));
         let dropped = m.set_domains(B, None, 4);
-        assert_eq!(dropped[0].as_ref().unwrap().peers, [1]);
+        assert_eq!(dropped[0].as_ref().unwrap().peers, [connection_id(1)]);
         assert_eq!(m.digests().collect::<Vec<_>>(), [B]);
-        m.get_mut(B).unwrap().peers.push(2);
+        m.get_mut(B).unwrap().peers.push(connection_id(2));
         m.set_domains(B, Some(A), 4);
         m.set_domains([0xcc; 4], Some(B), 4);
         assert!(!m.has_digest(A));
-        assert_eq!(m.get(B).unwrap().peers, [2]);
+        assert_eq!(m.get(B).unwrap().peers, [connection_id(2)]);
         assert!(m.has_digest([0xcc; 4]));
     }
 }

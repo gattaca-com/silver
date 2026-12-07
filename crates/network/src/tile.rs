@@ -289,7 +289,7 @@ impl NetworkTile {
                 let result = match msg {
                     P2pSend::Gossip(gossip_msg_out) => {
                         gossips += 1;
-                        silver_log::debug!(peer=gossip_msg_out.peer_id, "send gossip");
+                        silver_log::debug!(peer=?gossip_msg_out.peer_id, "send gossip");
                         self.inner.enqueue_gossip(gossip_msg_out, now)
                     },
                     P2pSend::SegmentedGossip { peer_id, frame, traffic, partial_cells } => {
@@ -311,7 +311,7 @@ impl NetworkTile {
                     SendResult::Dropped(Some(msg)) => Some(msg),
                     SendResult::Dropped(None) => {
                         silver_log::error!(
-                            peer = msg.peer_id(),
+                            peer = ?msg.peer_id(),
                             protocol = ?msg.protocol(),
                             "endpoint dropped a message without identifying it"
                         );
@@ -327,7 +327,7 @@ impl NetworkTile {
                     }
                     SendResult::ConnectionClosing => {
                         silver_log::debug!(
-                            peer = msg.peer_id(),
+                            peer = ?msg.peer_id(),
                             protocol = ?msg.protocol(),
                             "send refused: connection closing"
                         );
@@ -335,7 +335,7 @@ impl NetworkTile {
                     }
                     SendResult::UnknownPeer => {
                         // Can happen if peer has disconnected.
-                        silver_log::debug!(peer=msg.peer_id(), protocol=?msg.protocol(), "Tried to send to unknown peer");
+                        silver_log::debug!(peer=?msg.peer_id(), protocol=?msg.protocol(), "Tried to send to unknown peer");
                         Some(msg)
                     }
                 };

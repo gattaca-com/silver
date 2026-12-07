@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use flux::tile::Tile;
 use silver_common::{
-    P2pSend, P2pStreamId, PeerEvent, RpcInbound, RpcOutbound, RpcRequest, RpcRequestInbound,
-    RpcRequestOutbound, RpcResponse, RpcResponseInbound, RpcResponseOutbound, StreamProtocol,
-    TCacheProducer, ssz_view::BLOCKS_BY_RANGE_REQ_SIZE, test_util::ShmemDir,
+    P2pSend, P2pStreamId, PeerConnectionId, PeerEvent, RpcInbound, RpcOutbound, RpcRequest,
+    RpcRequestInbound, RpcRequestOutbound, RpcResponse, RpcResponseInbound, RpcResponseOutbound,
+    StreamProtocol, TCacheProducer, ssz_view::BLOCKS_BY_RANGE_REQ_SIZE, test_util::ShmemDir,
 };
 use silver_e2e::{PublisherStack, keypair_from_seed, on_free_loopback_ports};
 use tracing_subscriber::filter::LevelFilter;
@@ -65,9 +65,9 @@ fn wait_for_connections(
     b: &mut PublisherStack,
     a_remote: &silver_common::PeerId,
     b_remote: &silver_common::PeerId,
-) -> (usize, usize) {
-    let mut a_handle: Option<usize> = None;
-    let mut b_handle: Option<usize> = None;
+) -> (PeerConnectionId, PeerConnectionId) {
+    let mut a_handle: Option<PeerConnectionId> = None;
+    let mut b_handle: Option<PeerConnectionId> = None;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && (a_handle.is_none() || b_handle.is_none()) {
         spin_both(a, b);

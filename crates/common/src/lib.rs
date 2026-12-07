@@ -5,7 +5,7 @@ use std::time::Duration;
 pub use crate::{
     error::Error,
     gossip::*,
-    id::{Keypair, PeerId, decode_protobuf_pubkey, encode_secp256k1_protobuf},
+    id::{Keypair, PeerConnectionId, PeerId, decode_protobuf_pubkey, encode_secp256k1_protobuf},
     identity::{
         AGENT_VERSION, Eth2Addr, Identify, PROTOCOL_VERSION, encode_observed_addr,
         parse_eth2_multiaddr,

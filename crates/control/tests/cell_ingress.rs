@@ -12,7 +12,7 @@ use flux::{
 use silver_chain_spec::{ForkName, SpecConfig};
 use silver_columns::cell_store::CellStore;
 use silver_common::{
-    GossipDomain, GossipTopic, Nanos, P2pStreamId, SilverSpine, StreamProtocol,
+    GossipDomain, GossipTopic, Nanos, P2pStreamId, PeerConnectionId, SilverSpine, StreamProtocol,
     SubReservationError, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheRef,
     TReadMode, TReservation,
     cell_store::{
@@ -260,7 +260,12 @@ fn gossip_full_sidecars_and_cells_share_one_cache_through_validation_and_expiry(
             };
             let origin = if row == 0 {
                 CellOrigin::Gossip {
-                    stream_id: P2pStreamId::new(42, 7, StreamProtocol::GossipSub, true),
+                    stream_id: P2pStreamId::new(
+                        PeerConnectionId::new(42, 1),
+                        7,
+                        StreamProtocol::GossipSub,
+                        true,
+                    ),
                     topic: GossipTopic::DataColumnSidecar(1),
                     received: Nanos::now(),
                 }

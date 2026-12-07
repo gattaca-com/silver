@@ -134,7 +134,8 @@ mod tests {
 
     use quinn_proto::StreamId;
     use silver_common::{
-        StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheReader, TProducer, TRead, TReadMode,
+        PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheReader,
+        TProducer, TRead, TReadMode,
     };
 
     use super::*;
@@ -219,7 +220,8 @@ mod tests {
 
     #[test]
     fn blocked_write_keeps_enqueue_lease() {
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, false);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, false);
         let (_consumer, _producer, msg) = queued_msg("test_gossip_wstall");
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
@@ -239,7 +241,8 @@ mod tests {
 
     #[test]
     fn completed_write_keeps_lease_until_quinn_owner_drops() {
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, false);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, false);
         let (_consumer, _producer, msg) = queued_msg("test_gossip_wprogress");
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
@@ -271,7 +274,8 @@ mod tests {
             written: vec![],
             budget: 2,
         };
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, false);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, false);
 
         let mut state = GossipWriteState::Announcing { written: 0, partial_columns: false };
         for _ in 0..64 {
@@ -305,7 +309,8 @@ mod tests {
             written: vec![],
             budget: 17,
         };
-        let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, false);
+        let p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, false);
         let mut state = GossipWriteState::Idle.spin(&mut io, &p2p_id).unwrap();
         assert!(
             matches!(state, GossipWriteState::Writing { ref chunk, .. } if chunk.len() == payload.len() - 17)
