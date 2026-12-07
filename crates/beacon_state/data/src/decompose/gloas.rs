@@ -2,7 +2,7 @@ use blst::min_pk::PublicKey;
 
 use super::common::{
     DecomposeError, F7_OFF, F9_OFF, F11_OFF, F12_OFF, F15_OFF, F16_OFF, F21_OFF, F24_OFF, OFFSET,
-    Offsets, u32_le,
+    Offsets, StateLayout, u32_le, validate_offsets,
 };
 use crate::{
     BeaconState, EpochStateFinalized, FinalizedBuilders, PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE,
@@ -59,11 +59,24 @@ pub(super) fn decompose(
     cfg: &SpecConfig,
     pubkeys: Option<&[PublicKey]>,
 ) -> Result<BeaconState, DecomposeError> {
-    if ssz.len() < GLOAS_FIXED_PART {
-        return Err(DecomposeError::TruncatedFixedPart { len: ssz.len(), need: GLOAS_FIXED_PART });
+    decompose_with_layout(ssz, cfg, pubkeys, StateLayout::Gloas)
+}
+
+/// Decodes a state laid out as Gloas, or as a later fork that only drops
+/// Gloas fields.
+pub(super) fn decompose_with_layout(
+    ssz: &[u8],
+    cfg: &SpecConfig,
+    pubkeys: Option<&[PublicKey]>,
+    layout: StateLayout,
+) -> Result<BeaconState, DecomposeError> {
+    debug_assert_ne!(layout, StateLayout::Fulu);
+    let fixed_part = layout.at(GLOAS_FIXED_PART);
+    if ssz.len() < fixed_part {
+        return Err(DecomposeError::TruncatedFixedPart { len: ssz.len(), need: fixed_part });
     }
-    let off = read_offsets(ssz)?;
-    let epoch = EpochStateFinalized::from_ssz_gloas(ssz);
+    let off = read_offsets(ssz, layout)?;
+    let epoch = EpochStateFinalized::from_ssz_gloas(ssz, layout);
     let slot = SlotStateFinalized::from_ssz_gloas(ssz, &off)?;
     let builders =
         FinalizedBuilders::from_ssz(&ssz[off.builders..off.builder_pending_withdrawals])?;
@@ -85,26 +98,25 @@ pub(super) fn decompose(
     )
 }
 
-fn read_offsets(ssz: &[u8]) -> Result<GloasOffsets, DecomposeError> {
-    let historical_roots = u32_le(ssz, F7_OFF) as usize;
-    let eth1_votes = u32_le(ssz, F9_OFF) as usize;
-    let validators = u32_le(ssz, F11_OFF) as usize;
-    let balances = u32_le(ssz, F12_OFF) as usize;
-    let prev_participation = u32_le(ssz, F15_OFF) as usize;
-    let cur_participation = u32_le(ssz, F16_OFF) as usize;
-    let inactivity = u32_le(ssz, F21_OFF) as usize;
-    let hist_summaries = u32_le(ssz, G_HIST_SUMMARIES_OFF) as usize;
-    let pending_deposits = u32_le(ssz, G_PENDING_DEPOSITS_OFF) as usize;
-    let pending_withdrawals = u32_le(ssz, G_PENDING_PARTIAL_OFF) as usize;
-    let pending_consolidations = u32_le(ssz, G_PENDING_CONSOLIDATIONS_OFF) as usize;
-    let builders = u32_le(ssz, G_BUILDERS_OFF) as usize;
-    let builder_pending_withdrawals = u32_le(ssz, G_BUILDER_PENDING_WITHDRAWALS_OFF) as usize;
-    let latest_execution_payload_bid = u32_le(ssz, G_LATEST_EXECUTION_PAYLOAD_BID_OFF) as usize;
-    let payload_expected_withdrawals = u32_le(ssz, G_PAYLOAD_EXPECTED_WITHDRAWALS_OFF) as usize;
+fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, DecomposeError> {
+    let offset = |gloas_pos: usize| u32_le(ssz, layout.at(gloas_pos)) as usize;
+    let historical_roots = offset(F7_OFF);
+    let eth1_votes = layout.has_eth1().then(|| offset(F9_OFF));
+    let validators = offset(F11_OFF);
+    let balances = offset(F12_OFF);
+    let prev_participation = offset(F15_OFF);
+    let cur_participation = offset(F16_OFF);
+    let inactivity = offset(F21_OFF);
+    let hist_summaries = offset(G_HIST_SUMMARIES_OFF);
+    let pending_deposits = offset(G_PENDING_DEPOSITS_OFF);
+    let pending_withdrawals = offset(G_PENDING_PARTIAL_OFF);
+    let pending_consolidations = offset(G_PENDING_CONSOLIDATIONS_OFF);
+    let builders = offset(G_BUILDERS_OFF);
+    let builder_pending_withdrawals = offset(G_BUILDER_PENDING_WITHDRAWALS_OFF);
+    let latest_execution_payload_bid = offset(G_LATEST_EXECUTION_PAYLOAD_BID_OFF);
+    let payload_expected_withdrawals = offset(G_PAYLOAD_EXPECTED_WITHDRAWALS_OFF);
 
-    let raw = [
-        historical_roots,
-        eth1_votes,
+    let in_order = [historical_roots].into_iter().chain(eth1_votes).chain([
         validators,
         balances,
         prev_participation,
@@ -118,27 +130,15 @@ fn read_offsets(ssz: &[u8]) -> Result<GloasOffsets, DecomposeError> {
         builder_pending_withdrawals,
         latest_execution_payload_bid,
         payload_expected_withdrawals,
-    ];
-    if raw[0] < GLOAS_FIXED_PART {
-        return Err(DecomposeError::FirstOffsetBeforeFixedPart {
-            off: raw[0],
-            fixed: GLOAS_FIXED_PART,
-        });
-    }
-    for (i, w) in raw.windows(2).enumerate() {
-        if w[0] > w[1] {
-            return Err(DecomposeError::NonMonotonicOffsets { i, a: w[0], b: w[1] });
-        }
-    }
-    if *raw.last().unwrap() > ssz.len() {
-        return Err(DecomposeError::OffsetPastEnd { off: *raw.last().unwrap(), len: ssz.len() });
-    }
+    ]);
+    validate_offsets(in_order, layout.at(GLOAS_FIXED_PART), ssz.len())?;
 
     Ok(GloasOffsets {
         // `eph` (Fulu's EPH offset) is unused in Gloas; set to `hist_summaries`
         // so the reused `inactivity..eph` slice bounds the inactivity body at
         // the historical_summaries start — its true Gloas end.
         shared: Offsets {
+            layout,
             historical_roots,
             eth1_votes,
             validators,

@@ -22,7 +22,6 @@ const EXECUTION_PAYLOAD_BID_FIXED: usize = 224;
 const KZG_COMMITMENT_SSZ: usize = 48;
 
 pub const GLOAS_FORK_VERSION: Version = [0x07, 0, 0, 0];
-pub const HEZE_FORK_VERSION: Version = [0x08, 0, 0, 0];
 pub const PTC_WINDOW_LEN: usize = (2 + MIN_SEED_LOOKAHEAD as usize) * SLOTS_PER_EPOCH as usize;
 pub const BUILDER_PENDING_PAYMENTS_LEN: usize = 2 * SLOTS_PER_EPOCH as usize;
 pub(crate) const BUILDER_PENDING_PAYMENT_SSZ: usize = 52;

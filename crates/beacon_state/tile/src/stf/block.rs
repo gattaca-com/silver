@@ -32,7 +32,7 @@ use crate::{
         process_execution_payload, process_execution_payload_bid, process_execution_requests,
         process_parent_execution_payload, process_payload_attestations, process_proposer_slashings,
         process_sync_aggregate, process_voluntary_exits, process_withdrawals_fulu,
-        process_withdrawals_gloas, upgrade_to_gloas,
+        process_withdrawals_gloas, upgrade_to_gloas, upgrade_to_heze,
     },
 };
 
@@ -321,6 +321,7 @@ pub fn process_slots(
         view.slot.advance_slot();
 
         maybe_upgrade_to_gloas(cfg, view, &mut epoch_w);
+        maybe_upgrade_to_heze(cfg, view, &mut epoch_w);
         while view.slot.state().slot < target_slot {
             process_slot(view, &epoch_w.reader(), longtail, *longtail_idx);
             if (view.slot.state().slot + 1).is_multiple_of(SLOTS_PER_EPOCH) {
@@ -344,6 +345,14 @@ fn maybe_upgrade_to_gloas(
     if cfg.is_gloas_activation_epoch(current_epoch) && !epoch.reader().since_gloas(view.imm) {
         silver_log::info!(epoch = current_epoch, "state upgraded to gloas");
         upgrade_to_gloas(view, epoch);
+    }
+}
+
+fn maybe_upgrade_to_heze(cfg: &SpecConfig, view: &mut StateWriterView, epoch: &mut EpochWriteView) {
+    let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
+    if cfg.is_heze_activation_epoch(current_epoch) && !epoch.reader().since_heze(view.imm) {
+        silver_log::info!(epoch = current_epoch, "state upgraded to heze");
+        upgrade_to_heze(view, epoch);
     }
 }
 
@@ -715,6 +724,28 @@ mod tests {
     fn fresh_state() -> TestState {
         // Empty registry; slot tier anchored at the empty base's slot (0).
         TestState::new(EpochStateFinalized::default(), &[])
+    }
+
+    #[test]
+    fn heze_upgrade_clears_the_eth1_fields() {
+        let mut st = fresh_state();
+        let epoch_idx = st.state_id.epoch_idx;
+        let (mut view, epoch, _) = st.view();
+        let vote = Eth1Data { deposit_root: [0xAA; 32], deposit_count: 42, block_hash: [0xBB; 32] };
+        view.eth1.push(vote);
+        let slot = view.slot.state_mut();
+        slot.eth1_data = vote;
+        slot.eth1_deposit_index = 7;
+        slot.deposit_requests_start_index = 9;
+
+        let mut epoch_w = epoch.roll_inheriting(epoch_idx);
+        upgrade_to_heze(&mut view, &mut epoch_w);
+
+        assert!(epoch_w.reader().since_heze(view.imm));
+        assert_eq!(view.eth1.len(), 0);
+        let slot = view.slot.state();
+        assert_eq!(slot.eth1_data.deposit_count, 0);
+        assert_eq!((slot.eth1_deposit_index, slot.deposit_requests_start_index), (0, 0));
     }
 
     /// EF `sanity_blocks` doesn't exercise the eth1 majority threshold

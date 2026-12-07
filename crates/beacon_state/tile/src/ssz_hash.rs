@@ -68,6 +68,18 @@ pub(crate) fn hash_common_fields(rv: &StateView, execution_field: B256) -> [B256
     let slot = rv.slot.state();
     let es = rv.epoch.state();
     let lt = rv.longtail.state();
+    // Heze (EIP-8015) leaves these as inactive zero fields.
+    let [eth1_data, eth1_data_votes, eth1_deposit_index, deposit_requests_start_index] =
+        if rv.since_heze() {
+            [ZERO_HASH; 4]
+        } else {
+            [
+                slot.eth1_data.leaf(),
+                rv.eth1.hash_root(),
+                uint64_chunk(slot.eth1_deposit_index),
+                uint64_chunk(slot.deposit_requests_start_index),
+            ]
+        };
 
     [
         uint64_chunk(imm.genesis_time),
@@ -78,9 +90,9 @@ pub(crate) fn hash_common_fields(rv: &StateView, execution_field: B256) -> [B256
         rv.block_roots.hash_root(),
         rv.state_roots.hash_root(),
         imm.historical_roots_hash,
-        slot.eth1_data.leaf(),
-        rv.eth1.hash_root(),
-        uint64_chunk(slot.eth1_deposit_index),
+        eth1_data,
+        eth1_data_votes,
+        eth1_deposit_index,
         rv.validators_hash.hash_root(),
         rv.balances.hash_root(),
         rv.randao_mixes.hash_root(),
@@ -98,7 +110,7 @@ pub(crate) fn hash_common_fields(rv: &StateView, execution_field: B256) -> [B256
         uint64_chunk(slot.next_withdrawal_index),
         uint64_chunk(slot.next_withdrawal_validator_index),
         rv.longtail.historical_summaries_root(),
-        uint64_chunk(slot.deposit_requests_start_index),
+        deposit_requests_start_index,
         uint64_chunk(es.deposit_balance_to_consume),
         uint64_chunk(slot.exit_balance_to_consume),
         uint64_chunk(slot.earliest_exit_epoch),

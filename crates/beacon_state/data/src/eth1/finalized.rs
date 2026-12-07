@@ -76,7 +76,10 @@ impl Eth1Votes {
 
 impl Eth1Votes {
     pub(crate) fn from_ssz(ssz: &[u8], o: &Offsets) -> Result<Self, DecomposeError> {
-        let votes_bytes = &ssz[o.eth1_votes..o.validators];
+        let Some(start) = o.eth1_votes else {
+            return Ok(Self::default());
+        };
+        let votes_bytes = &ssz[start..o.validators];
         if !votes_bytes.len().is_multiple_of(ETH1_DATA_SSZ_SIZE) {
             return Err(DecomposeError::Eth1VotesLenNotMultiple { len: votes_bytes.len() });
         }

@@ -2,7 +2,7 @@ use flux_profiler::timed;
 
 use super::common::{
     DecomposeError, F7_OFF, F9_OFF, F11_OFF, F12_OFF, F15_OFF, F16_OFF, F21_OFF, F24_OFF, F27_OFF,
-    F34_OFF, F35_OFF, F36_OFF, FULU_FIXED_PART, Offsets, u32_le,
+    F34_OFF, F35_OFF, F36_OFF, FULU_FIXED_PART, Offsets, StateLayout, u32_le, validate_offsets,
 };
 use crate::{BeaconState, EpochStateFinalized, FinalizedBuilders, SlotStateFinalized, SpecConfig};
 
@@ -23,24 +23,12 @@ impl Offsets {
             u32_le(ssz, F36_OFF) as usize,
         ];
 
-        if raw[0] < FULU_FIXED_PART {
-            return Err(DecomposeError::FirstOffsetBeforeFixedPart {
-                off: raw[0],
-                fixed: FULU_FIXED_PART,
-            });
-        }
-        for (i, w) in raw.windows(2).enumerate() {
-            if w[0] > w[1] {
-                return Err(DecomposeError::NonMonotonicOffsets { i, a: w[0], b: w[1] });
-            }
-        }
-        if *raw.last().unwrap() > ssz.len() {
-            return Err(DecomposeError::OffsetPastEnd { off: *raw.last().unwrap(), len: ssz.len() });
-        }
+        validate_offsets(raw, FULU_FIXED_PART, ssz.len())?;
 
         Ok(Self {
+            layout: StateLayout::Fulu,
             historical_roots: raw[0],
-            eth1_votes: raw[1],
+            eth1_votes: Some(raw[1]),
             validators: raw[2],
             balances: raw[3],
             prev_participation: raw[4],

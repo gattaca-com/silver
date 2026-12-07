@@ -536,6 +536,11 @@ impl SpecConfig {
         epoch == self.gloas_fork_epoch
     }
 
+    #[inline]
+    pub fn is_heze_activation_epoch(&self, epoch: u64) -> bool {
+        epoch == self.heze_fork_epoch
+    }
+
     /// First Gloas slot, or `u64::MAX` if Gloas isn't scheduled.
     #[inline]
     pub fn gloas_fork_slot(&self) -> u64 {

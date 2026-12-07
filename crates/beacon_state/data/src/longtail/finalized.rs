@@ -81,8 +81,8 @@ impl LongtailState {
         let mut lt = Self::default();
 
         lt.committees.fill_rehashing(|current, next| {
-            read_sync_committee(ssz, F22, "current", current)?;
-            read_sync_committee(ssz, F23, "next", next)
+            read_sync_committee(ssz, o.layout.at(F22), "current", current)?;
+            read_sync_committee(ssz, o.layout.at(F23), "next", next)
         })?;
 
         let hs_bytes = &ssz[o.hist_summaries..o.pending_deposits];

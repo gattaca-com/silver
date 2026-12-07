@@ -5,6 +5,7 @@ use super::{
     ptc_window::PtcWindow,
 };
 use crate::{
+    ForkName,
     gloas::{PTC_WINDOW_LEN, PtcCommittee},
     ring::{Reset, Slot as RingSlot},
     types::{Epoch, EpochState, Fork, Immutable, Version},
@@ -92,8 +93,18 @@ impl<'a> EpochReadView<'a> {
     }
 
     #[inline]
+    pub fn fork_name(&self, imm: &Immutable) -> ForkName {
+        imm.fork_name(self.state().fork.current_version)
+    }
+
+    #[inline]
     pub fn since_gloas(&self, imm: &Immutable) -> bool {
-        imm.fork_name(self.state().fork.current_version).since_gloas()
+        self.fork_name(imm).since_gloas()
+    }
+
+    #[inline]
+    pub fn since_heze(&self, imm: &Immutable) -> bool {
+        self.fork_name(imm) >= ForkName::Heze
     }
 
     #[inline]
