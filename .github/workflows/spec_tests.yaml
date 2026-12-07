@@ -1,6 +1,6 @@
 name: spec-tests
 
-# Builds the mainnet EF vectors silver reads (fulu, gloas) at an exact
+# Builds the mainnet EF vectors silver reads (fulu, gloas, heze) at an exact
 # ethereum/consensus-specs commit. They are published as release
 # `spec-tests-<commit>`, in the layout of an upstream release tarball, for the
 # beacon_state Makefile to download when pinned to that commit.
@@ -35,6 +35,14 @@ jobs:
           - { fork: gloas, shard: 5, shards: 8 }
           - { fork: gloas, shard: 6, shards: 8 }
           - { fork: gloas, shard: 7, shards: 8 }
+          - { fork: heze, shard: 0, shards: 8 }
+          - { fork: heze, shard: 1, shards: 8 }
+          - { fork: heze, shard: 2, shards: 8 }
+          - { fork: heze, shard: 3, shards: 8 }
+          - { fork: heze, shard: 4, shards: 8 }
+          - { fork: heze, shard: 5, shards: 8 }
+          - { fork: heze, shard: 6, shards: 8 }
+          - { fork: heze, shard: 7, shards: 8 }
 
     steps:
       - name: Check commit hash
@@ -139,4 +147,4 @@ jobs:
         run: |
           gh release create "$TAG" mainnet.tar.gz --prerelease --latest=false \
             --title "EF spec tests at consensus-specs ${COMMIT:0:12}" \
-            --notes "Mainnet fulu and gloas vectors generated from https://github.com/ethereum/consensus-specs/commit/$COMMIT"
+            --notes "Mainnet fulu, gloas and heze vectors generated from https://github.com/ethereum/consensus-specs/commit/$COMMIT"

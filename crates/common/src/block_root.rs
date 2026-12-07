@@ -1,6 +1,7 @@
 use silver_common::{
+    body_offsets::BodyFork,
     merkle::{B256, merkleize, uint64_chunk},
-    ssz_hash::hash_tree_root_body_fulu,
+    ssz_hash::{hash_tree_root_body, hash_tree_root_body_fulu},
     ssz_view::{BeaconBlockBodyGloasView, SignedBeaconBlockView},
 };
 
@@ -10,10 +11,6 @@ use silver_common::{
 /// `silver_common::ssz_hash::hash_tree_root_body_fulu`.
 pub fn body_root(body: &[u8]) -> B256 {
     hash_tree_root_body_fulu(body)
-}
-
-pub fn body_root_at(body: &[u8], is_gloas: bool) -> B256 {
-    if is_gloas { BeaconBlockBodyGloasView::hash_tree_root(body) } else { body_root(body) }
 }
 
 /// SSZ `block_root` of a `BeaconBlockHeader` derived from a
@@ -35,8 +32,11 @@ pub fn block_root_gloas(signed_block: &[u8]) -> B256 {
     )
 }
 
-pub fn block_root(signed_block: &[u8], is_gloas: bool) -> B256 {
-    if is_gloas { block_root_gloas(signed_block) } else { block_root_fulu(signed_block) }
+pub fn block_root(signed_block: &[u8], fork: BodyFork) -> B256 {
+    block_root_from_body(
+        signed_block,
+        hash_tree_root_body(SignedBeaconBlockView::body(signed_block), fork),
+    )
 }
 
 fn block_root_from_body(signed_block: &[u8], body_root: B256) -> B256 {
@@ -52,13 +52,13 @@ fn block_root_from_body(signed_block: &[u8], body_root: B256) -> B256 {
 #[cfg(test)]
 mod tests {
     use silver_common::{
+        body_offsets::BodyOffsets,
         ssz_hash::{BlockFork, HashedBody},
         ssz_view::{
             BEACON_BLOCK_BODY_FIXED, BeaconBlockBodyFuluView, BeaconBlockBodyHezeView,
             ETH1_DATA_SIZE,
         },
     };
-    use silver_ssz::body_offsets::{BodyFork, BodyOffsets};
 
     use super::*;
     use crate::test_util::{SynthBid, SynthBlock};

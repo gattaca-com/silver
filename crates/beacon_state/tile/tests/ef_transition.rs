@@ -4,9 +4,7 @@ use std::{fs, path::Path};
 
 mod ef_common;
 
-use ef_common::{
-    compare_states, iter_test_cases, load_state, load_state_gloas, preset_tests_dir, snappy_decode,
-};
+use ef_common::{compare_states, iter_test_cases, loader_for, preset_tests_dir, snappy_decode};
 use silver_beacon_state_data::SpecConfig;
 
 /// `{post_fork: gloas, fork_epoch: N, blocks_count: M, ...}` flow-YAML meta.
@@ -26,15 +24,14 @@ fn parse_meta(dir: &Path) -> (u64, usize) {
     (fork_epoch, blocks_count)
 }
 
-/// Fulu → Gloas `transition` vectors: a Fulu `pre`, a run of blocks that
-/// crosses `fork_epoch` (the live `process_slots` upgrade fires), and a Gloas
-/// `post`.
-#[test]
-fn transition() {
-    let base = preset_tests_dir().join("gloas/transition/core");
+/// `transition` vectors: a `pre` state of the previous fork, a run of blocks
+/// that crosses `fork_epoch` (the live `process_slots` upgrade fires), and a
+/// `post` of `fork`.
+fn transition_fork(pre_fork: &str, fork: &str, schedule: impl Fn(&mut SpecConfig, u64)) {
+    let base = preset_tests_dir().join(fork).join("transition/core");
     let cases = iter_test_cases(&base);
     if cases.is_empty() {
-        eprintln!("transition: no test cases, skipping");
+        eprintln!("{fork}_transition: no test cases, skipping");
         return;
     }
 
@@ -47,9 +44,9 @@ fn transition() {
         }
         let (fork_epoch, blocks_count) = parse_meta(dir);
         let mut cfg = SpecConfig::reference();
-        cfg.gloas_fork_epoch = fork_epoch;
+        schedule(&mut cfg, fork_epoch);
 
-        let mut pre = load_state(&dir.join("pre.ssz_snappy"));
+        let mut pre = loader_for(pre_fork)(&dir.join("pre.ssz_snappy"));
         let mut rejected = false;
         for i in 0..blocks_count {
             let block = snappy_decode(&dir.join(format!("blocks_{i}.ssz_snappy")));
@@ -64,7 +61,7 @@ fn transition() {
             continue;
         }
 
-        let mut post = load_state_gloas(&post_path);
+        let mut post = loader_for(fork)(&post_path);
         let diffs = compare_states(name, &mut pre, &mut post);
         if diffs.is_empty() {
             pass += 1;
@@ -75,6 +72,22 @@ fn transition() {
             }
         }
     }
-    eprintln!("transition: {pass} passed, {fail} failed, {} skipped", cases.len() - pass - fail);
-    assert_eq!(fail, 0, "transition: {fail} test(s) failed");
+    eprintln!(
+        "{fork}_transition: {pass} passed, {fail} failed, {} skipped",
+        cases.len() - pass - fail
+    );
+    assert_eq!(fail, 0, "{fork}_transition: {fail} test(s) failed");
+}
+
+#[test]
+fn gloas_transition() {
+    transition_fork("fulu", "gloas", |cfg, epoch| cfg.gloas_fork_epoch = epoch);
+}
+
+#[test]
+fn heze_transition() {
+    transition_fork("gloas", "heze", |cfg, epoch| {
+        cfg.gloas_fork_epoch = 0;
+        cfg.heze_fork_epoch = epoch;
+    });
 }

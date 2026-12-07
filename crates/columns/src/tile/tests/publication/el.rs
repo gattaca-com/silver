@@ -134,7 +134,7 @@ fn block_context_waits_for_validation_and_works_in_either_arrival_order() {
     for format in [ForkName::Fulu, ForkName::Gloas] {
         for approval_first in [false, true] {
             let (mut rig, block) = rig_for(format, CUSTODY_COLUMNS, &blobs);
-            let root = block_root(&block, format == ForkName::Gloas);
+            let root = block_root(&block, format.into());
             rig.follow([0; 32]);
             rig.turn();
             if approval_first {
@@ -178,7 +178,7 @@ fn incomplete_el_rows_wait_for_allocation_and_merge_with_gossip_on_both_forks() 
     let response = frame(&[Some(&blobs[0]), None, Some(&blobs[2])]);
     for format in [ForkName::Fulu, ForkName::Gloas] {
         let (mut rig, block) = rig_for(format, CUSTODY_COLUMNS, &blobs);
-        let root = block_root(&block, format == ForkName::Gloas);
+        let root = block_root(&block, format.into());
         let mut allocator = rig.attach_cell_store(SLOT, CUSTODY_COLUMNS);
         let domain = rig.tile.validator.domain_at(SLOT).unwrap();
         rig.follow([0; 32]);
@@ -276,7 +276,7 @@ fn complete_el_response_uses_assemblies_for_current_and_late_contexts_on_both_fo
     for format in [ForkName::Fulu, ForkName::Gloas] {
         for current_slot in [SLOT, SLOT + 1] {
             let (mut rig, block) = rig_for(format, CUSTODY_COLUMNS, &blobs);
-            let root = block_root(&block, format == ForkName::Gloas);
+            let root = block_root(&block, format.into());
             let mut allocator = rig.attach_cell_store(current_slot, CUSTODY_COLUMNS);
             let domain = rig.tile.validator.domain_at(SLOT).unwrap();
             rig.follow([0; 32]);

@@ -47,7 +47,7 @@ mod identity;
 pub mod json_fields;
 mod node_chain;
 mod spine;
-pub use block_root::{block_root, block_root_fulu, block_root_gloas, body_root, body_root_at};
+pub use block_root::{block_root, block_root_fulu, block_root_gloas, body_root};
 pub use builder_bid::{BuilderBid, BuilderTerms};
 pub use client_version::ClientVersion;
 pub use custody::{Custody, CustodyChange};
@@ -58,7 +58,8 @@ pub use silver_beacon_state_data::{
     EPOCHS_PER_SYNC_COMMITTEE_PERIOD, FAR_FUTURE_EPOCH, ForkName, SLOTS_PER_EPOCH,
 };
 pub use silver_ssz::{
-    block_contents, envelope_contents, merkle, progressive, ssz_hash, ssz_hash_gloas, ssz_view,
+    block_body, block_contents, body_offsets, envelope_contents, merkle, progressive, ssz_hash,
+    ssz_hash_gloas, ssz_view,
 };
 pub use tape_scratch::{FrameOut, TapeError, TapeScratch};
 #[cfg(feature = "test-util")]

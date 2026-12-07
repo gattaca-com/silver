@@ -1,6 +1,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use silver_preset::{PRESET_BASE, SLOTS_PER_EPOCH};
 use silver_ssz::{
+    body_offsets::BodyFork,
     merkle::{B256, sha256},
     ssz_hash::hash_tree_root_fork_data,
 };
@@ -108,6 +109,16 @@ impl ForkName {
     /// Later forks keep Gloas' message formats unless they change them.
     pub const fn since_gloas(self) -> bool {
         self as u8 >= Self::Gloas as u8
+    }
+}
+
+impl From<ForkName> for BodyFork {
+    fn from(fork: ForkName) -> Self {
+        match fork {
+            ForkName::Heze => Self::Heze,
+            ForkName::Gloas => Self::Gloas,
+            _ => Self::Fulu,
+        }
     }
 }
 
@@ -489,6 +500,11 @@ impl SpecConfig {
     #[inline]
     pub fn fork_at_slot(&self, slot: u64) -> ForkName {
         self.fork_at(slot / SLOTS_PER_EPOCH)
+    }
+
+    #[inline]
+    pub fn body_fork_at_slot(&self, slot: u64) -> BodyFork {
+        self.fork_at_slot(slot).into()
     }
 
     pub fn fork_version(&self, fork: ForkName) -> [u8; 4] {

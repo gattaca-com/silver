@@ -2,11 +2,12 @@ use crate::{
     ssz_hash_gloas::{ExecutionRequestsView, RequestCountOutOfBounds},
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_BODY_HEZE_FIXED, BeaconBlockBodyFuluView,
-        BeaconBlockBodyHezeView, DEPOSIT_SIZE, ETH1_DATA_SIZE, EXECUTION_PAYLOAD_FIXED,
-        EXECUTION_PAYLOAD_HEADER_FIXED, MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTER_SLASHINGS_ELECTRA,
-        MAX_BLS_TO_EXECUTION_CHANGES, MAX_PAYLOAD_ATTESTATIONS, MAX_PROPOSER_SLASHINGS,
-        MAX_VOLUNTARY_EXITS, PAYLOAD_ATTESTATION_SIZE, PROPOSER_SLASHING_SIZE,
-        SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE, SYNC_AGGREGATE_SIZE,
+        BeaconBlockBodyGloasView, BeaconBlockBodyHezeView, DEPOSIT_SIZE, ETH1_DATA_SIZE,
+        EXECUTION_PAYLOAD_FIXED, EXECUTION_PAYLOAD_HEADER_FIXED, MAX_ATTESTATIONS_ELECTRA,
+        MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_BLS_TO_EXECUTION_CHANGES, MAX_PAYLOAD_ATTESTATIONS,
+        MAX_PROPOSER_SLASHINGS, MAX_VOLUNTARY_EXITS, PAYLOAD_ATTESTATION_SIZE,
+        PROPOSER_SLASHING_SIZE, SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE,
+        SYNC_AGGREGATE_SIZE,
     },
 };
 
@@ -72,6 +73,14 @@ impl BodyFork {
     #[inline]
     pub fn since_gloas(self) -> bool {
         matches!(self, Self::Gloas | Self::Heze)
+    }
+
+    pub fn check_canonical(self, body: &[u8]) -> bool {
+        match self {
+            Self::Fulu | Self::FuluBlinded => BeaconBlockBodyFuluView::check_canonical(body),
+            Self::Gloas => BeaconBlockBodyGloasView::check_canonical(body),
+            Self::Heze => BeaconBlockBodyHezeView::check_canonical(body),
+        }
     }
 
     fn fixed_len(self) -> usize {
@@ -202,7 +211,8 @@ impl<'a> BodyOffsets<'a> {
             let start = read_offset(fixed, field.offset_at);
             let end =
                 variable.get(i + 1).map_or(body.len(), |next| read_offset(fixed, next.offset_at));
-            fields[field.slot] = (start <= end && end <= body.len()).then(|| &body[start..end]);
+            let in_bounds = fixed_len <= start && start <= end && end <= body.len();
+            fields[field.slot] = in_bounds.then(|| &body[start..end]);
         }
         let offsets = Self { fork, fixed, fields, len: body.len(), serialized: Some(body) };
         offsets.check_execution_field()?;

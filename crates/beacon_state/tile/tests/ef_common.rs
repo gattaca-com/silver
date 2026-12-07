@@ -17,7 +17,7 @@ use silver_common::{NodeId, TCacheId};
 #[path = "support/loaded_state.rs"]
 mod loaded_state;
 #[allow(unused_imports)]
-pub use loaded_state::{LoadedState, load_state, load_state_gloas, snappy_decode};
+pub use loaded_state::{LoadedState, load_state, load_state_gloas, loader_for, snappy_decode};
 
 impl LoadedState {
     /// The loaded state's working slot number (resolved through the slot

@@ -101,7 +101,7 @@ fn pending_sparse_cells_join_full_sidecars_in_the_kzg_batch_and_isolate_invalid_
         }
         .into_bytes();
         let body = SignedBeaconBlockView::body(&block);
-        let root = block_root(&block, format == ForkName::Gloas);
+        let root = block_root(&block, format.into());
         let domain = rig.tile.validator.domain_at(SLOT).unwrap();
         let context = CommitmentContext { block_root: root, slot: SLOT, format, blob_count: 2 };
         let candidate = allocator.optimistic(context, domain, None, PEER_A).unwrap();

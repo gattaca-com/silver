@@ -203,11 +203,12 @@ impl BeaconStateTile {
         let slot = SignedBeaconBlockView::slot(data);
         let parent =
             self.fork_choice.find_node_idx(&parent_root).map(|idx| self.fork_choice.node(idx));
+        let fork = self.spec.body_fork_at_slot(slot);
         let parent_empty = parent.is_some_and(|parent| {
-            self.spec.gloas_active_at_slot(slot) &&
-                SignedBeaconBlockView::check_gloas_size(data) &&
+            fork.since_gloas() &&
+                SignedBeaconBlockView::check_gloas_size(data, fork) &&
                 *ExecutionPayloadBidView::parent_block_hash(SignedBeaconBlockView::gloas_bid(
-                    data,
+                    data, fork,
                 )) != parent.payload.bid_block_hash
         });
         producers.produce(BeaconStateEvent::BlockReceived {

@@ -191,7 +191,8 @@ impl ColumnValidator {
         {
             return;
         }
-        let commitments = SignedBeaconBlockView::gloas_block_commitments(buffer);
+        let fork = self.spec.body_fork_at_slot(SignedBeaconBlockView::slot(buffer));
+        let commitments = SignedBeaconBlockView::gloas_block_commitments(buffer, fork);
         if !commitments.is_empty() &&
             commitments.len().is_multiple_of(BYTES_PER_KZG_COMMITMENT) &&
             commitments.len() / BYTES_PER_KZG_COMMITMENT <=

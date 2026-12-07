@@ -2,11 +2,11 @@ use std::slice;
 
 use silver_beacon_state_data::{B256, BeaconBlockHeader, BeaconStateReader, EpochState};
 use silver_common::{
-    BeaconApiRequest, BlockLookup, ServedBlock, TCacheReader, body_root_at,
+    BeaconApiRequest, BlockLookup, ServedBlock, TCacheReader,
+    body_offsets::{BodyFork, BodyOffsets},
     json_fields::parse_uint64,
-    ssz_view::{
-        BeaconBlockBodyFuluView, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView,
-    },
+    ssz_hash::hash_tree_root_body,
+    ssz_view::{SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView},
 };
 
 use crate::{
@@ -249,10 +249,10 @@ impl Kind {
             }),
             Self::Attestations => with_bytes(resp, &block, reader, self, |resp, bytes| {
                 let body = SignedBeaconBlockView::body(bytes);
-                // Fulu and Gloas bodies both bound the list by these two offsets.
-                let start = BeaconBlockBodyFuluView::attestations_offset(body) as usize;
-                let end = BeaconBlockBodyFuluView::deposits_offset(body) as usize;
-                let Some(list) = body.get(start..end) else {
+                let fork = ctx.spec.body_fork_at_slot(block.slot);
+                let Some(list) =
+                    BodyOffsets::new(body, fork).ok().and_then(|offsets| offsets.attestations())
+                else {
                     return resp.error(500, "stored block is malformed");
                 };
                 respond_attestations(resp, ctx.spec.fork_at_slot(block.slot).name(), flags, list);
@@ -275,7 +275,7 @@ fn with_header(
     render: impl FnOnce(&mut Json<'_>, &SignedHeader),
 ) {
     with_bytes(resp, block, reader, Kind::Header, |resp, bytes| {
-        let signed = SignedHeader::read(block, bytes, ctx.spec.gloas_active_at_slot(block.slot));
+        let signed = SignedHeader::read(block, bytes, ctx.spec.body_fork_at_slot(block.slot));
         resp.json_body(|json| render(json, &signed));
     });
 }
@@ -337,7 +337,7 @@ fn with_bytes(
 }
 
 impl SignedHeader {
-    fn read(block: &ServedBlock, bytes: &[u8], is_gloas: bool) -> Self {
+    fn read(block: &ServedBlock, bytes: &[u8], fork: BodyFork) -> Self {
         Self {
             root: block.root,
             canonical: block.canonical,
@@ -346,7 +346,7 @@ impl SignedHeader {
                 proposer_index: SignedBeaconBlockView::proposer_index(bytes),
                 parent_root: *SignedBeaconBlockView::parent_root(bytes),
                 state_root: *SignedBeaconBlockView::state_root(bytes),
-                body_root: body_root_at(SignedBeaconBlockView::body(bytes), is_gloas),
+                body_root: hash_tree_root_body(SignedBeaconBlockView::body(bytes), fork),
             },
             signature: *SignedBeaconBlockView::signature(bytes),
         }

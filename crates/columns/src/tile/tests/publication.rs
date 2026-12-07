@@ -452,7 +452,7 @@ fn verified_assemblies_complete_da_persist_and_publish_once_in_both_forks() {
             SynthBlock::gloas(SLOT, SynthBid::new(&blob.commitment))
         }
         .into_bytes();
-        let root = block_root(&block, format == ForkName::Gloas);
+        let root = block_root(&block, format.into());
         let domain = rig.tile.validator.domain_at(SLOT).unwrap();
         if format == ForkName::Gloas {
             rig.block(&block);

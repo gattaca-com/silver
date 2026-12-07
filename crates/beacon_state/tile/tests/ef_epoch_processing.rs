@@ -2,9 +2,7 @@
 
 mod ef_common;
 
-use ef_common::{
-    LoadedState, compare_states, iter_test_cases, load_state, load_state_gloas, preset_tests_dir,
-};
+use ef_common::{LoadedState, compare_states, iter_test_cases, loader_for, preset_tests_dir};
 use silver_beacon_state::stf::{self, HISTORICAL_SUMMARY_PERIOD};
 use silver_beacon_state_data::EPOCHS_PER_SYNC_COMMITTEE_PERIOD;
 /// Gloas EF config: mainnet preset with Gloas active from genesis, so the
@@ -13,6 +11,12 @@ use silver_beacon_state_data::EPOCHS_PER_SYNC_COMMITTEE_PERIOD;
 fn gloas_cfg() -> silver_beacon_state_data::SpecConfig {
     let mut cfg = silver_beacon_state_data::SpecConfig::reference();
     cfg.gloas_fork_epoch = 0;
+    cfg
+}
+
+fn heze_cfg() -> silver_beacon_state_data::SpecConfig {
+    let mut cfg = gloas_cfg();
+    cfg.heze_fork_epoch = 0;
     cfg
 }
 
@@ -28,7 +32,7 @@ fn epoch_handler_fork(fork: &str, handler_name: &str, run: impl Fn(&mut LoadedSt
         return;
     }
 
-    let loader = if fork == "gloas" { load_state_gloas } else { load_state };
+    let loader = loader_for(fork);
 
     let mut pass = 0;
     let mut fail = 0;
@@ -256,6 +260,19 @@ fn gloas_pending_deposits() {
 fn gloas_pending_deposits_churn() {
     let cfg = gloas_cfg();
     epoch_handler_fork("gloas", "pending_deposits_churn", move |s| run_pending_deposits(&cfg, s));
+}
+
+/// EIP-8365 runs here: new `0x00` validators are dropped.
+#[test]
+fn heze_pending_deposits() {
+    let cfg = heze_cfg();
+    epoch_handler_fork("heze", "pending_deposits", move |s| run_pending_deposits(&cfg, s));
+}
+
+#[test]
+fn heze_pending_deposits_churn() {
+    let cfg = heze_cfg();
+    epoch_handler_fork("heze", "pending_deposits_churn", move |s| run_pending_deposits(&cfg, s));
 }
 
 #[test]

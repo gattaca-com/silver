@@ -33,7 +33,7 @@ impl UnfinalizedBlocks {
             if let Some((block_root, slot, parent_root)) = io::parse_unfinalized_name(name) {
                 let facts = match std::fs::read(dir.join(name)) {
                     Ok(ssz) if SignedBeaconBlockView::check_size(&ssz) => {
-                        PayloadFacts::of(&ssz, spec.gloas_active_at_slot(slot))
+                        PayloadFacts::of(&ssz, spec.body_fork_at_slot(slot))
                     }
                     _ => PayloadFacts::default(),
                 };

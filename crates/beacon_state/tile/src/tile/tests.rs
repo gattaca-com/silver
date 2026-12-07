@@ -1605,7 +1605,10 @@ fn a_block_already_in_fork_choice_is_reported_already_known() {
         proposer_index: 0,
         parent_root: ANCHOR_ROOT,
         state_root: [0u8; 32],
-        body_root: ssz_hash::hash_tree_root_body(SignedBeaconBlockView::body(&bytes), false),
+        body_root: ssz_hash::hash_tree_root_body(
+            SignedBeaconBlockView::body(&bytes),
+            BodyFork::Fulu,
+        ),
     };
     let block_root = hash_tree_root_block_header(&header);
     tile.fork_choice.on_block(anchor_child(block_root, tile.last_applied));
