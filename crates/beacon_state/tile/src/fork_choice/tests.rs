@@ -1552,3 +1552,16 @@ fn invalid_gloas_payload_stops_weighing_only_its_full_side() {
     assert_eq!(weight(&fc, root(2)), 42 * 2, "the empty-side child still counts");
     assert_eq!(weight(&fc, root(1)), 42 * 4);
 }
+
+#[test]
+fn repeated_ptc_observations_replace_only_the_selected_positions() {
+    let mut votes = super::node::PtcVotes::default();
+    votes.record(0, true, true);
+    votes.record(1, true, false);
+    let mut positions = [0; super::node::PTC_MASK_WORDS];
+    positions[0] = 1;
+    votes.record_mask(&positions, false, false);
+    assert_eq!((votes.present_count(), votes.da_count()), (1, 0));
+    votes.record(1, false, true);
+    assert_eq!((votes.present_count(), votes.da_count()), (0, 1));
+}
