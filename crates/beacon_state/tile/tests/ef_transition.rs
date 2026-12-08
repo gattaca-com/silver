@@ -85,6 +85,7 @@ fn gloas_transition() {
 }
 
 #[test]
+#[ignore = "v1.7.0-beta.5 Heze vectors predate EIP-7805's removal (consensus-specs #5927)"]
 fn heze_transition() {
     transition_fork("gloas", "heze", |cfg, epoch| {
         cfg.gloas_fork_epoch = 0;
