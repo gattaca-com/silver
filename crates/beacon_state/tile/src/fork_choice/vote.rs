@@ -212,6 +212,12 @@ impl ForkChoice {
         validator_count: usize,
         current_slot: Slot,
     ) {
+        if self
+            .find_node_idx(&target.block_root)
+            .is_some_and(|idx| self.nodes[idx].slot > target.attestation_slot)
+        {
+            return;
+        }
         if target.attestation_slot >= current_slot {
             self.pending_votes.push(target, validators);
         } else {

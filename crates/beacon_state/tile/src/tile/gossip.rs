@@ -1776,11 +1776,7 @@ impl BeaconStateTile {
             Some(_) => return Err(Feedback::reject("attestation target root mismatch")),
             None => return Err(Feedback::Ignore),
         }
-        if self.fork_choice.node(idx).slot <= att_slot {
-            Ok(Some(idx))
-        } else {
-            Err(Feedback::reject("attestation block newer than slot"))
-        }
+        Ok(Some(idx))
     }
 
     fn verify_aggregate_and_proof_sigs(
