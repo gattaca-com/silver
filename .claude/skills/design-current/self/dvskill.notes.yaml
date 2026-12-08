@@ -1,0 +1,282 @@
+overview: Two skills for an AI agent. design-current draws how existing code works. design-diff draws a proposed change and builds it into a pull request.
+terms:
+  brief: what one agent hands another to start a task.
+roles:
+  system:
+    text: draws designs, builds agreed changes
+  process:Agent:
+    text: talks to you, runs the rest
+    seen: bd166d5beb46
+    purpose: 'The user''s only contact: it starts every other part and brings back each result.'
+  process:Reader:
+    text: reads the doc as a newcomer
+    seen: e9ceedb658c7
+    purpose: A fresh agent with no context explains the doc back, so unclear text shows up.
+    closed: Nothing deeper to show. Each starts fresh with one brief, a written task, and returns one answer.
+  process:dv:
+    text: draws and checks, on command
+    seen: 82d214862700
+    purpose: Does every repeatable step, so the same files give the same pictures.
+    closed: No deeper picture yet. Planned, see `design-current/TODO.md`.
+  external:User:
+    text: asks, decides
+    seen: db1ed0f25135
+    purpose: The person who asks how something works or for a change, and who approves the result.
+  part:Agent.implement:
+    text: builds the agreed change
+    seen: 9c8acfd2bda8
+    purpose: Gets an agreed design built, and shows the user where the code differs.
+  part:dv.check.py:
+    text: tests every rule a program can
+    seen: fc55e512e12b
+    purpose: 'Catches mistakes before a person sees them: missing text, overlapping lines, crowded pictures and unexplained names.'
+  part:dv.cli.py:
+    text: runs the requested command
+    seen: 7cea174c02e1
+    purpose: 'The entry point: it reads the command line and calls the module that does that job.'
+  part:dv.design.py:
+    text: loads one design's files
+    seen: 6c4ea92a63e9
+    purpose: Reads a design's files from disk and gives every other module one way to look things up.
+  part:dv.doc.py:
+    text: writes the doc a person reads
+    seen: 2dab5009a99a
+    purpose: Turns the pictures and their text into the one markdown page that the user opens.
+  part:dv.extract_skill.py:
+    text: reads a skill folder's parts
+    seen: 24d054ac376b
+    purpose: Finds the agents, steps, commands and files in a skill folder, so the current design starts from code, not memory.
+  part:dv.facts.py:
+    text: holds facts and the agent's wording
+    seen: a8c24a333f03
+    purpose: Stores what was read from code beside the agent's wording, and flags wording whose code has since changed.
+  part:dv.focus.py:
+    text: lays out one box's inside
+    seen: 9da20635f930
+    purpose: 'Draws what is inside one box: its parts in a grid, or as chains of waiting steps.'
+  part:dv.implement.py:
+    text: takes a design to a PR
+    seen: 96e3b572cd30
+    purpose: 'Takes an agreed design to a pull request: records the agreement, compares the code with it, writes the request text.'
+  part:dv.kinds.py:
+    text: picks the drawing code per picture
+    seen: b5717e285873
+    purpose: Chooses which layout draws a picture, so the modules that call it need not know the layouts.
+  part:dv.mapgen.py:
+    text: splits the system into pictures
+    seen: 732215c616ff
+    purpose: Decides which boxes go into which picture, so that every picture stays small enough to read.
+  part:dv.svg.py:
+    text: holds styles and text widths
+    seen: 5e3bc738e765
+    purpose: Holds the shared drawing basics, so all pictures use one look and the same text measurements.
+  part:dv.system.py:
+    text: lays out the lanes view
+    seen: 4d3ff6c46354
+    purpose: 'Draws the lanes picture of a diff''s top level: who writes, who reads, and the stores between them.'
+  part:dv.typeview.py:
+    text: draws one data type
+    seen: c734ef78bdc9
+    purpose: 'Draws one container type: what goes in, how it is stored, and what comes out.'
+  part:Agent.current:
+    text: draws what exists today
+    seen: 7ba13babd425
+    purpose: Answers how something works now, with nothing proposed.
+  part:Agent.current.Extract:
+    text: has dv read the code
+    seen: 00835dad1405
+    purpose: Gets the parts and connections from the code itself, so nothing in the current design is recalled from memory.
+  part:Agent.current.Word:
+    text: writes the plain-words text
+    seen: 288ce95560f0
+    purpose: 'Adds what code cannot say: what each box is for and what each arrow carries.'
+  part:dv.scope.py:
+    text: finds what a change touches
+    seen: 795a1df2409b
+    purpose: Works out which pictures a proposed change shows up in, so the doc leaves out the rest.
+  process:Implementer:
+    text: builds the agreed change as code
+    seen: b68abd3719a4
+    purpose: Builds in its own context and never stops to ask; it logs each open decision.
+    closed: No deeper picture yet. Planned, see `design-current/TODO.md`.
+  process:Reviewer:
+    text: 'two reviews: shape and lifecycle'
+    seen: ee76339b74e8
+    purpose: An independent AI agent that reads the code change and reports where it breaks the design.
+    closed: Nothing deeper to show. Each starts fresh with one brief, a written task, and returns one answer.
+  part:Agent.implement.Code:
+    text: has the implementer build
+    seen: 61d825cbf036
+    purpose: Gets the code written by a separate agent, which logs each decision instead of stopping to ask.
+  part:Agent.implement.Drift:
+    text: compares code with design
+    seen: 4bf240236fc1
+    purpose: Finds every part that was built but not agreed, or agreed but not built.
+  part:Agent.diff:
+    text: draws a proposed change
+    seen: 597f99560757
+    purpose: Turns a change the user asked for into pictures, new parts in orange.
+  part:Agent.diff.Baseline:
+    text: records what exists first
+    seen: 127f8f90a573
+    purpose: Records today's design, so that the change is drawn against facts and not against memory.
+  part:Agent.diff.Change:
+    text: writes the change down
+    seen: c714b452972a
+    purpose: Lists what the change adds, removes or moves, each marked as proposed.
+  part:Agent.diff.Cut:
+    text: chooses the pictures to draw
+    seen: f5f3189c894e
+    purpose: Picks only the pictures where the change is visible, so the reader sees no unchanged picture.
+  part:Agent.diff.Judge:
+    text: checks the change for design faults
+    seen: 3723d63d49d2
+    purpose: Finds design problems in the change before any drawing, and reports them to the user.
+  part:Agent.diff.Version:
+    text: numbers a new doc version
+    seen: 8865deabce16
+    purpose: 'Keeps earlier docs intact: a change to what the design does gets a new numbered doc.'
+  part:Agent.implement.Brief:
+    text: lists what to build
+    seen: 180ae6f9a329
+    purpose: Records the user's yes, then gives the implementer exactly the agreed changes, so anything else counts as a difference.
+  part:Agent.implement.Send:
+    text: writes the pull request
+    seen: 9c3cd9e0ee97
+    purpose: Publishes the result only on the user's go, with the pictures in the description.
+  part:Agent.show:
+    text: renders, tests on a reader, replies
+    seen: 0959747b8f37
+    purpose: Checks that a newcomer can read the doc before the user sees it.
+  part:Agent.show.Look:
+    text: looks at each picture once
+    seen: ac1047d8d5b0
+    purpose: 'Catches what no program can: a misleading layout, or text that adds nothing.'
+  part:Agent.show.Read:
+    text: has a newcomer explain it back
+    seen: 265acbcd539f
+    purpose: Tests the doc on a reader who knows nothing of it, and fixes whatever that reader gets wrong.
+  part:Agent.show.Render:
+    text: draws and checks every picture
+    seen: b43e71a843ea
+    purpose: Produces the doc and its pictures, and stops on any rule a program can test.
+  part:Agent.show.Reply:
+    text: answers the user
+    seen: 8e5ba478c86a
+    purpose: Hands the doc to the user, starting with what the newcomer misread or had to guess.
+  box:design sources:
+    text: describe one design, as text
+    purpose: '`dv` takes only a name, so these files hold the design.'
+  box:doc and pictures:
+    text: show the design
+    purpose: Only `dv` writes them, so they match the design sources.
+  part:dv.steps.py:
+    text: lays out one mode's steps
+    seen: abca3c32a283
+    purpose: 'Draws a mode''s steps in one column: ways back on the left, calls on the right.'
+  box:code:
+    text: the repository's code
+    purpose: A program reads only files, so the built code crosses here.
+  part:Agent.implement.Audit:
+    text: has two reviewers read the code
+    seen: e149572fc790
+    purpose: Two independent reviewers check the code's shape and its lifecycle before the user spends time on it.
+  part:Agent.implement.Present:
+    text: shows every difference
+    seen: 5bfe7555e7b9
+    purpose: Lets the user accept each decision the implementer made, and pick what to redo.
+cargo:
+  channel:dv <command>:
+    text: any command
+    seen: e5ce78e27cf4
+  channel:dv bump:
+    text: start a version
+    seen: 3ad795696b38
+  channel:dv build:
+    text: draw and check
+    seen: 1fdcfede17bc
+  channel:dv rename:
+    text: rename a part
+    seen: 1965c76029c8
+  channel:dv check:
+    text: check only
+    seen: 1d960f2d5159
+  channel:dv pr:
+    text: write PR text
+    seen: 4c2a5e4c566b
+  channel:dv explained:
+    text: mark as read
+    seen: a1901f726713
+  channel:stdout:
+    text: results, failures
+    seen: f75a252d34c0
+  channel:request:
+    text: asks, says go
+    seen: a0cfbaaad23e
+  channel:brief:
+    text: doc and questions
+    seen: 3285ed5619de
+  channel:answers:
+    text: explanation, guesses
+    seen: fd1aa5723333
+  channel:reply:
+    text: doc link, result
+    seen: 6eb105e4f174
+  channel:dv current:
+    text: read code, draw
+    seen: 219b42bb8bc0
+  channel:report:
+    text: commits, tests
+    seen: 28635afc53e7
+  channel:review brief:
+    text: commits, design
+    seen: 1532b57c8fbb
+  channel:findings:
+    text: findings path, counts
+    seen: 342a58e5aedc
+  channel:dv drift:
+    text: compare, match decisions
+    seen: f729d54cc1e2
+  channel:dv agree:
+    text: record the yes
+    seen: 9f71a27c0f4f
+  channel:dv brief:
+    text: list changes
+    seen: ae7ee9b67e33
+  back:part:Agent.show.Read:
+    text: after a fix
+    seen: 265acbcd539f
+  channel:build brief:
+    text: the agreed design
+    seen: 43405835130a
+  channel:current: user asks how it works
+  channel:change: user asks a change
+  channel:build: user asks to build
+  channel:accept: user accepts a decision
+  channel:redo: user sends one back
+  channel:go: user says go
+  channel:stale: the code changed
+  write:part:Agent.diff.Cut:
+    text: doc, view specs
+    seen: f5f3189c894e
+  channel:diff: user asks to see it
+shows:
+  L0: You ask the Agent and get back a doc of pictures, or a pull request. The Agent runs `dv` and starts the Reader, Implementer and Reviewer, each a fresh agent given one task.
+  L1-AGENT: '`current` or `diff` draws a doc, and `show` tests it on a Reader and sends you its link. `build` runs `implement`, which ends in a pull request; a decision you accept goes back through `diff`.'
+  L2-CURRENT: Extract has `dv` read the code and draw the boxes; Word writes their text, and `dv current` checks it. When the code changes, it starts again at Extract.
+  L2-SHOW: Render has `dv` draw the doc, Look checks each picture, and Read has a fresh Reader explain it back. After each fix to a misreading, Render runs again; then Reply sends you the doc link.
+  L2-DIFF: Baseline records what exists, Change writes the change down, Judge checks it for design faults, Cut chooses the pictures, and Version numbers the doc. A change you ask for, or a decision you
+    accept, restarts it at Change.
+  L2-IMPLEMENT: Brief has `dv` list the changes, the Implementer builds them in Code, Drift compares code with design, and two Reviewers read it in Audit. Present shows you every difference; one you send
+    back restarts Brief, and your go makes Send write the pull request.
+names:
+  group:Agent+dv>dv: design sources
+  group:Agent>dv: design sources
+  group:dv>Agent: doc and pictures
+  group:dv>Reader+User: doc and pictures
+  group:dv>User: doc and pictures
+  own:dv: ''
+  group:the code tree: code
+  group:Implementer>dv: code
+facts:
+  edges: []

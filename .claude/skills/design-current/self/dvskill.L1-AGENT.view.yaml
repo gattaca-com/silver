@@ -1,0 +1,85 @@
+view: L1-AGENT
+kind: focus
+caption: L1 · `Agent` · in system
+aria: '`current` or `diff` draws a doc, and `show` tests it on a Reader and sends you its link. `build` runs `implement`, which ends in a pull request; a decision you accept goes back through `diff`.'
+lines:
+  shows: '`current` or `diff` draws a doc, and `show` tests it on a Reader and sends you its link. `build` runs `implement`, which ends in a pull request; a decision you accept goes back through `diff`.'
+  parts:
+  - name: current
+    purpose: Answers how something works now, with nothing proposed.
+  - name: diff
+    purpose: Turns a change the user asked for into pictures, new parts in orange.
+  - name: show
+    purpose: Checks that a newcomer can read the doc before the user sees it.
+  - name: implement
+    purpose: Gets an agreed design built, and shows the user where the code differs.
+picture:
+  tile: Agent
+  label: AGENT
+  areas:
+  - name: current
+    col: 1
+    row: 1
+    tag: opens below
+  - name: show
+    col: 2
+    row: 2
+    tag: opens below
+  - name: diff
+    col: 1
+    row: 2
+    tag: opens below
+  - name: implement
+    col: 2
+    row: 3
+    tag: opens below
+  in:
+  - queues:
+    - current
+    to: current
+    carries: ← User
+  - queues:
+    - diff
+    to: diff
+    carries: ← User
+  - queues:
+    - build
+    to: implement
+    carries: ← User
+  flow:
+  - from: current
+    to: show
+  - from: diff
+    to: show
+  - from: diff
+    to: implement
+    label: user accepts a decision
+  out:
+  - queue: reply
+    from:
+    - show
+    far: → User
+    carries: doc link, result
+  - queue: brief
+    from:
+    - show
+    far: → Reader
+    carries: doc and questions
+    answered: true
+  - queue: reply
+    from:
+    - implement
+    far: → User
+    carries: doc link, result
+  - queue: build brief
+    from:
+    - implement
+    far: → Implementer
+    carries: the agreed design
+    answered: true
+  legend:
+    area: mode
+    chip: request, prompt or reply
+    message: sends
+    answered: asks and gets an answer
+    feedback: goes back

@@ -1,0 +1,62 @@
+view: L2-SHOW
+kind: focus
+caption: L2 · `show` · in Agent
+aria: Render has `dv` draw the doc, Look checks each picture, and Read has a fresh Reader explain it back. After each fix to a misreading, Render runs again; then Reply sends you the doc link.
+lines:
+  shows: Render has `dv` draw the doc, Look checks each picture, and Read has a fresh Reader explain it back. After each fix to a misreading, Render runs again; then Reply sends you the doc link.
+picture:
+  tile: show
+  label: MODE
+  layout: steps
+  areas:
+  - name: Render
+    guard: deterministic
+  - name: Look
+    guard: agent-only
+  - name: Read
+    guard: agent-only
+  - name: Reply
+    guard: agent-only
+  in:
+  - hand: current, diff
+    to: Render
+  flow:
+  - from: Render
+    to: Look
+  - from: Look
+    to: Read
+  - from: Read
+    to: Reply
+  - from: Read
+    to: Render
+    label: after a fix
+    feedback: true
+  out:
+  - queue: dv build
+    from:
+    - Render
+    carries: draw and check
+  - queue: dv build
+    from:
+    - Look
+    carries: draw and check
+  - queue: brief
+    from:
+    - Read
+    far: → Reader
+    carries: doc and questions
+    answer: explanation, guesses
+  - tcache: design sources
+    from:
+    - Read
+    carries: '`.notes.yaml`'
+  - queue: reply
+    from:
+    - Reply
+    far: → User
+    carries: doc link, result
+  legend:
+    chip: command or prompt
+    write: writes files
+    feedback: goes back
+    far: name the other end

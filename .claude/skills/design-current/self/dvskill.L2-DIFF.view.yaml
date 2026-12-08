@@ -1,0 +1,84 @@
+view: L2-DIFF
+kind: focus
+caption: L2 · `diff` · in Agent
+aria: Baseline records what exists, Change writes the change down, Judge checks it for design faults, Cut chooses the pictures, and Version numbers the doc. A change you ask for, or a decision you accept,
+  restarts it at Change.
+lines:
+  shows: Baseline records what exists, Change writes the change down, Judge checks it for design faults, Cut chooses the pictures, and Version numbers the doc. A change you ask for, or a decision you accept,
+    restarts it at Change.
+picture:
+  tile: diff
+  label: MODE
+  layout: steps
+  areas:
+  - name: Baseline
+    guard: checked
+    gate: dv current
+  - name: Change
+    guard: agent-only
+  - name: Judge
+    guard: agent-only
+  - name: Cut
+    guard: checked
+    gate: dv build
+  - name: Version
+    guard: checked
+    gate: dv build
+  in:
+  - queues:
+    - diff
+    to: Baseline
+    far: ← User
+  - hand: implement
+    to: Change
+    carries: user accepts a decision
+  flow:
+  - from: Baseline
+    to: Change
+  - from: Change
+    to: Judge
+  - from: Judge
+    to: Cut
+  - from: Cut
+    to: Version
+  - from: Version
+    to: Change
+    label: user asks a change
+    feedback: true
+  out:
+  - queue: dv current
+    from:
+    - Baseline
+    carries: read code, draw
+  - tcache: design sources
+    from:
+    - Change
+    carries: '`.doc.yaml`'
+  - queue: dv rename
+    from:
+    - Change
+    carries: rename a part
+  - tcache: design sources
+    from:
+    - Cut
+    carries: doc, view specs
+  - queue: dv build
+    from:
+    - Cut
+    carries: draw and check
+  - hand: show
+    from:
+    - Version
+  - hand: implement
+    from:
+    - Version
+    carries: user asks to build
+  - queue: dv bump
+    from:
+    - Version
+    carries: start a version
+  legend:
+    chip: command, prompt or request
+    write: writes files
+    feedback: goes back
+    far: name the other end
