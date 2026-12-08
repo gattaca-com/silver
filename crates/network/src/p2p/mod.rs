@@ -19,7 +19,10 @@ pub use inbound_rate_limits::InboundLimits;
 use mio::{Poll, net::UdpSocket};
 use quic::SegmentedGossipLimits;
 pub(crate) use quic::{Peer, create_client_config};
-pub use quic::{SendResult, create_endpoint, create_server_config};
+pub use quic::{
+    SendResult, create_endpoint, create_server_config, set_backlog_waits, set_delay_common,
+    set_delay_rounds, set_delay_scale,
+};
 use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
 use silver_common::{
     CacheFrameRef, ClusterLinkStats, ClusterMsgOut, GossipMsgOut, GossipTraffic, Identify, Keypair,
@@ -78,6 +81,16 @@ pub enum NetEvent {
     /// drained.
     PeerDisconnected {
         peer: RemotePeer,
+    },
+    /// A peer's gossip fell behind (`high`): its oldest message has waited
+    /// `wait_ms` to be taken by the transport, with `bytes` queued. Or it
+    /// caught up, `drain_ms` later, `bytes` the most queued meanwhile.
+    GossipBacklog {
+        p2p_peer: PeerConnectionId,
+        high: bool,
+        bytes: u32,
+        wait_ms: u32,
+        drain_ms: u32,
     },
     /// A stream has completed multistream-select negotiation and is ready
     /// for application traffic.

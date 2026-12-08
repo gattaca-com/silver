@@ -64,6 +64,8 @@ pub struct PeerP2p<'a> {
     pub rx_datagrams: u64,
     pub tx_datagrams: u64,
     pub streams: u64,
+    pub cwnd: u64,
+    pub send_window: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

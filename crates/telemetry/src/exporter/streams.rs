@@ -28,6 +28,8 @@ pub(super) fn p2p_record(s: &P2pConnectionStats) -> PeerP2p<'_> {
         rx_datagrams: s.rx_datagrams,
         tx_datagrams: s.tx_datagrams,
         streams: s.streams,
+        cwnd: s.cwnd,
+        send_window: s.send_window,
     }
 }
 

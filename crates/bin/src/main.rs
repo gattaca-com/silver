@@ -231,6 +231,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
         .collect();
 
+    silver_network::set_delay_rounds(config.congestion_delay_rounds());
+    silver_network::set_delay_scale(config.congestion_delay_scale());
+    silver_network::set_delay_common(config.congestion_delay_common());
+    let (backlog_high_ms, backlog_low_ms) = config.gossip_backlog_waits_ms();
+    silver_network::set_backlog_waits(backlog_high_ms, backlog_low_ms);
     let server_config = silver_network::create_server_config(&keypair)?;
     let p2p_endpoint = P2p::new(
         keypair,

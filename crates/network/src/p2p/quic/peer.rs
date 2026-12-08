@@ -1,6 +1,7 @@
 use std::{
     cell::Cell,
     hash::BuildHasherDefault,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -57,10 +58,80 @@ const INBOUND_RPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// timer rather than re-polling at zero timeout.
 const ALLOC_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
+/// The transport holds no more stream data than the path's congestion window
+/// and a cushion over it: what it may send now, and some to write into. The
+/// rest of what is to go to a peer waits in its queues here, where it is
+/// counted and may still be dropped. The cushion is at most half the window,
+/// so a small window does not hide a queue larger than itself.
+const SEND_WINDOW_CUSHION: u64 = 64 << 10;
+
+fn send_window(cwnd: u64) -> u64 {
+    cwnd + SEND_WINDOW_CUSHION.min(cwnd / 2)
+}
+
+/// A peer's gossip is behind once its oldest message has waited the high mark
+/// to be taken by the transport, and is no longer once none has waited the
+/// low mark. The marks are in time, not bytes: a large message a fast path
+/// takes at once is no backlog, and a small one a slow path does not take is.
+/// In milliseconds, high then low. Set once at start, read by each peer as it
+/// is made.
+static BACKLOG_WAITS_MS: [AtomicU64; 2] = [AtomicU64::new(100), AtomicU64::new(25)];
+
+/// Sets the marks. The low one is at most the high.
+pub fn set_backlog_waits(high_ms: u64, low_ms: u64) {
+    BACKLOG_WAITS_MS[0].store(high_ms, Ordering::Relaxed);
+    BACKLOG_WAITS_MS[1].store(low_ms.min(high_ms), Ordering::Relaxed);
+}
+
+/// A peer's gossip queue against its marks.
+struct Backlog {
+    /// Set from the high mark's crossing to the low mark's: when, and the
+    /// most bytes queued since.
+    above: Option<(Instant, usize)>,
+    high: Duration,
+    low: Duration,
+}
+
+impl Backlog {
+    fn new() -> Self {
+        let mark = |i: usize| Duration::from_millis(BACKLOG_WAITS_MS[i].load(Ordering::Relaxed));
+        Self { above: None, high: mark(0), low: mark(1) }
+    }
+
+    /// The queue's oldest message has waited `wait`, `None` with nothing
+    /// waiting, and `bytes` are queued. At a crossing: whether it is the high
+    /// mark's, the bytes queued then or the most since, and the time since
+    /// the high mark's.
+    fn step(
+        &mut self,
+        now: Instant,
+        wait: Option<Duration>,
+        bytes: usize,
+    ) -> Option<(bool, usize, Duration)> {
+        match &mut self.above {
+            None if wait.is_some_and(|wait| wait >= self.high) => {
+                self.above = Some((now, bytes));
+                Some((true, bytes, Duration::ZERO))
+            }
+            Some((since, peak)) if wait.is_none_or(|wait| wait < self.low) => {
+                let crossing = (false, *peak, now.saturating_duration_since(*since));
+                self.above = None;
+                Some(crossing)
+            }
+            Some((_, peak)) => {
+                *peak = (*peak).max(bytes);
+                None
+            }
+            None => None,
+        }
+    }
+}
+
 pub(crate) struct Peer {
     id: RemotePeer,
     handle: ConnectionHandle,
     connection: Connection,
+    gossip_backlog: Backlog,
     streams: FxHashMap<StreamId, Stream>,
     inbound_gossip: Option<StreamId>,
     outbound_gossip: Option<StreamId>,
@@ -123,6 +194,7 @@ impl Peer {
             outbound_gossip: None,
             cluster_stream: None,
             cluster_overwrites: 0,
+            gossip_backlog: Backlog::new(),
             created_at: now,
             handshake_completed: false,
             awaiting_inbound_handshake: inbound,
@@ -251,6 +323,27 @@ impl Peer {
         self.queue_gossip(OutboundGossip::Segmented(acquired, traffic))
     }
 
+    /// Reports the gossip queue's crossings of its marks.
+    fn watch_gossip_backlog<E: FnMut(crate::NetEvent)>(&mut self, now: Instant, on_event: &mut E) {
+        let queue = self.outbound_gossip.and_then(|id| self.streams.get(&id));
+        let Some(OutboundBuffer::Gossip(queue)) = queue.map(|stream| &stream.out_buffer) else {
+            return;
+        };
+        let (bytes, wait) =
+            (queue.bytes, queue.oldest().map(|at| now.saturating_duration_since(at)));
+        let Some((high, bytes, drain)) = self.gossip_backlog.step(now, wait, bytes) else {
+            return;
+        };
+        silver_log::debug!(target: "path_stats", addr = %self.id.addr, high, bytes, "backlog");
+        on_event(crate::NetEvent::GossipBacklog {
+            p2p_peer: self.id.connection,
+            high,
+            bytes: bytes as u32,
+            wait_ms: wait.map_or(0, |wait| wait.as_millis() as u32),
+            drain_ms: drain.as_millis() as u32,
+        });
+    }
+
     fn queue_gossip(&mut self, msg: OutboundGossip) -> SendResult<OutboundGossip> {
         self.dirty = true;
         let stream_id = match self.outbound_gossip {
@@ -265,7 +358,8 @@ impl Peer {
         };
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             if let OutboundBuffer::Gossip(buffer) = &mut stream.out_buffer {
-                let dropped = buffer.add_msg(msg);
+                let len = msg.wire_len();
+                let dropped = buffer.add_sized(msg, len, Instant::now());
                 stream.needs_spin = true;
                 return dropped.map_or(SendResult::Ok, |msg| SendResult::Dropped(Some(msg)));
             }
@@ -456,6 +550,7 @@ impl Peer {
     pub(crate) fn stats(&self, now: Instant) -> Option<P2pConnectionStats> {
         (now - self.created_at > Duration::from_secs(10)).then(|| {
             let stats = self.connection.stats();
+            let cwnd = self.connection.congestion_state().window();
             P2pConnectionStats {
                 id: self.id.peer_id,
                 connection: self.id.connection.index(),
@@ -467,6 +562,8 @@ impl Peer {
                 tx_blocking: stats.frame_tx.data_blocked,
                 rx_datagrams: stats.udp_rx.datagrams,
                 tx_datagrams: stats.udp_tx.datagrams,
+                cwnd,
+                send_window: send_window(cwnd),
                 streams: self.streams.len() as u64,
                 inbound: self.connection.side() == Side::Server,
             }
@@ -546,6 +643,9 @@ impl Peer {
         while self.connection.poll_timeout().is_some_and(|t| t <= now) {
             self.connection.handle_timeout(now);
         }
+        let window = self.connection.congestion_state().window();
+        self.connection.set_send_window(send_window(window));
+        self.watch_gossip_backlog(now, on_event);
 
         if self.pending_shutdown.is_some_and(|(_, at)| now >= at) {
             self.shutdown(now, rpc_codec_pool);
@@ -1350,6 +1450,13 @@ impl OutboundBuffer {
 
 pub(super) struct OutBuffer<T> {
     msgs: Box<[Option<T>]>,
+    /// The size each message was queued with, and their sum.
+    sizes: Box<[u32]>,
+    pub(super) bytes: usize,
+    /// When each message was queued, and when the one taken last was: that
+    /// one is being written until the next is asked for.
+    queued_at: Box<[Option<Instant>]>,
+    in_hand: Option<Instant>,
     len: usize,
     head: usize,
     tail: usize,
@@ -1359,7 +1466,16 @@ impl<T> OutBuffer<T> {
     fn new(len: usize) -> Self {
         assert!(len.is_power_of_two());
         let msgs = std::iter::repeat_with(|| None).take(len).collect();
-        Self { msgs, len, head: 0, tail: 0 }
+        Self {
+            msgs,
+            sizes: vec![0; len].into(),
+            bytes: 0,
+            queued_at: vec![None; len].into(),
+            in_hand: None,
+            len,
+            head: 0,
+            tail: 0,
+        }
     }
 
     fn pos(&self, seq: usize) -> usize {
@@ -1367,6 +1483,22 @@ impl<T> OutBuffer<T> {
     }
 
     fn add_msg(&mut self, msg: T) -> Option<T> {
+        self.add_at(msg, 0, None)
+    }
+
+    /// `add_msg` for a message of `size` bytes queued at `now`: counted in
+    /// `bytes`, and its wait followed, while it is queued.
+    fn add_sized(&mut self, msg: T, size: usize, now: Instant) -> Option<T> {
+        self.add_at(msg, size, Some(now))
+    }
+
+    /// When the oldest message not yet written whole was queued: the one
+    /// being written, else the next to be.
+    pub(super) fn oldest(&self) -> Option<Instant> {
+        self.in_hand.or(self.queued_at[self.pos(self.tail)].filter(|_| !self.is_empty()))
+    }
+
+    fn add_at(&mut self, msg: T, size: usize, queued: Option<Instant>) -> Option<T> {
         if self.head - self.tail == self.msgs.len() {
             // Full: pos(head) == pos(tail), so the overwrite below replaces
             // the oldest message. Advance tail with it — otherwise head/tail
@@ -1374,15 +1506,24 @@ impl<T> OutBuffer<T> {
             // None, leaving the stream flagged needs_spin forever.
             self.tail += 1;
         }
-        let dropped = self.msgs[self.pos(self.head)].replace(msg);
+        let at = self.pos(self.head);
+        let dropped = self.msgs[at].replace(msg);
+        self.bytes = self.bytes - self.sizes[at] as usize + size;
+        self.sizes[at] = size as u32;
+        self.queued_at[at] = queued;
         self.head += 1;
         dropped
     }
 
     /// Called when the current read is complete.
     pub(super) fn pop(&mut self) -> Option<T> {
-        match self.msgs[self.pos(self.tail)].take() {
+        let at = self.pos(self.tail);
+        // The message taken before is written: this one is in hand now.
+        self.in_hand = None;
+        match self.msgs[at].take() {
             Some(msg) => {
+                self.bytes -= std::mem::take(&mut self.sizes[at]) as usize;
+                self.in_hand = self.queued_at[at].take();
                 self.tail += 1;
                 Some(msg)
             }
@@ -1399,6 +1540,60 @@ impl<T> OutBuffer<T> {
 
     pub(super) fn is_empty(&self) -> bool {
         self.head == self.tail
+    }
+}
+
+#[cfg(test)]
+mod backlog_tests {
+    use super::*;
+
+    #[test]
+    fn the_queue_counts_its_bytes_and_knows_its_oldest() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut queue = OutBuffer::new(2);
+        assert_eq!(queue.oldest(), None);
+        assert_eq!(queue.add_sized('a', 100, at(1)), None);
+        assert_eq!(queue.add_sized('b', 20, at(2)), None);
+        assert_eq!((queue.bytes, queue.oldest()), (120, Some(at(1))));
+        // Full: the oldest goes, and its bytes with it.
+        assert_eq!(queue.add_sized('c', 7, at(3)), Some('a'));
+        assert_eq!((queue.bytes, queue.oldest()), (27, Some(at(2))));
+        // Taken to be written, a message still waits until the next is asked for.
+        assert_eq!(queue.pop(), Some('b'));
+        assert_eq!((queue.bytes, queue.oldest()), (7, Some(at(2))));
+        assert_eq!(queue.pop(), Some('c'));
+        assert_eq!((queue.bytes, queue.oldest()), (0, Some(at(3))));
+        assert_eq!((queue.pop(), queue.bytes, queue.oldest()), (None, 0, None));
+    }
+
+    #[test]
+    fn a_backlog_is_a_wait_not_a_size() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let (high, low) = (ms(100), ms(25));
+        let mut backlog = Backlog { above: None, high, low };
+        // Much queued and taken at once: none.
+        assert_eq!(backlog.step(start, Some(ms(5)), 10 << 20), None);
+        assert_eq!(backlog.step(start, None, 0), None);
+        // Little queued and not taken: one, reported once.
+        assert_eq!(backlog.step(start, Some(high), 900), Some((true, 900, ms(0))));
+        assert_eq!(backlog.step(start + ms(50), Some(ms(150)), 5000), None);
+        assert_eq!(backlog.step(start + ms(60), Some(low), 300), None);
+        // Over when nothing has waited long: with the most queued meanwhile.
+        let low_crossing = backlog.step(start + ms(70), Some(ms(1)), 100);
+        assert_eq!(low_crossing, Some((false, 5000, ms(70))));
+        assert_eq!(backlog.step(start + ms(80), None, 0), None);
+        // An empty queue ends one too.
+        assert!(backlog.step(start + ms(500), Some(ms(400)), 1).is_some());
+        assert_eq!(backlog.step(start + ms(900), None, 0), Some((false, 1, ms(400))));
+
+        // The marks are the queue's own: a wait under a higher mark is none.
+        let mut backlog = Backlog { above: None, high: ms(300), low: ms(10) };
+        assert_eq!(backlog.step(start, Some(ms(299)), 900), None);
+        assert_eq!(backlog.step(start, Some(ms(300)), 900), Some((true, 900, ms(0))));
+        assert_eq!(backlog.step(start + ms(5), Some(ms(10)), 900), None);
+        assert_eq!(backlog.step(start + ms(9), Some(ms(9)), 0), Some((false, 900, ms(9))));
     }
 }
 

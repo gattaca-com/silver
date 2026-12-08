@@ -17,7 +17,7 @@ use quinn_proto::Transmit;
 use silver_common::WitherFilter;
 pub(crate) use udp::{RX_BATCH_MAX, RX_BUF_SIZE, RxBatch, TxBatch};
 
-pub(crate) const MAX_GSO_SEGMENTS: usize = 10;
+pub(crate) const MAX_GSO_SEGMENTS: usize = 6;
 
 pub struct Socket {
     socket: UdpSocket,

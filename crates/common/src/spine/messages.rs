@@ -715,6 +715,18 @@ pub enum PeerEvent {
         first_chunk_ms: u64,
         elapsed_ms: u64,
     },
+    /// The gossip to a peer fell behind (`high`): its oldest message has
+    /// waited `wait_ms` to be taken by the transport, `bytes` queued. Or it
+    /// caught up `drain_ms` later, `bytes` the most queued meanwhile. The
+    /// transport takes no more than the path's congestion window, so what
+    /// waits here is what the path is behind by.
+    P2pGossipBacklog {
+        p2p_peer: PeerConnectionId,
+        high: bool,
+        bytes: u32,
+        wait_ms: u32,
+        drain_ms: u32,
+    },
     /// A send was rejected or an older queued message was evicted.
     /// This event owns send-failure accounting; stream errors are diagnostics.
     P2pOutboundMessageDropped {
@@ -2015,6 +2027,10 @@ pub struct P2pConnectionStats {
     pub tx_blocking: u64,
     pub rx_datagrams: u64,
     pub tx_datagrams: u64,
+    /// Congestion window, bytes.
+    pub cwnd: u64,
+    /// Bound on the bytes the transport buffers for the peer.
+    pub send_window: u64,
     /// Live stream states on the connection. Climbing toward the remote's
     /// MAX_STREAMS limit precedes "cannot create stream" bursts.
     pub streams: u64,

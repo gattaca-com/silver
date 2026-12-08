@@ -48,6 +48,10 @@ const fn default_u64<const V: u64>() -> u64 {
     V
 }
 
+const fn default_bool<const V: bool>() -> bool {
+    V
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncCommitteeSubnets {
@@ -159,6 +163,26 @@ pub struct Config {
     attestation_subnet_count: u8,
     #[serde(default)]
     partial_columns: PartialColumnsMode,
+    /// Round trips in a row a path's delay must stay over the congestion
+    /// controller's threshold before its window steps down.
+    #[serde(default = "default_u32::<3>")]
+    congestion_delay_rounds: u32,
+    /// Each such round trip after scales the window by the path's base delay
+    /// over its smoothed delay. Off: it takes a fixed step off the window.
+    #[serde(default = "default_bool::<true>")]
+    congestion_delay_scale: bool,
+    /// Follow each path's own part of the delay, separating the part common
+    /// to the node's sending connections.
+    #[serde(default = "default_bool::<false>")]
+    congestion_delay_common: bool,
+    /// A peer's send queue is behind once its oldest message has waited this
+    /// long to be taken by the transport, in milliseconds.
+    #[serde(default = "default_u64::<100>")]
+    gossip_backlog_high_ms: u64,
+    /// The queue has caught up once no message has waited this long, in
+    /// milliseconds. At most the high mark.
+    #[serde(default = "default_u64::<25>")]
+    gossip_backlog_low_ms: u64,
     #[serde(default)]
     sync_committee_subnets: SyncCommitteeSubnets,
     /// Full multiselect protocol strings.
@@ -297,6 +321,13 @@ impl Config {
         let mut config: Self = toml::from_str(text)?;
         if config.gossip_max_bytes_per_second == 0 {
             return Err(Error::ConfigError("gossip_max_bytes_per_second must be positive".into()));
+        }
+        if config.gossip_backlog_high_ms == 0 ||
+            config.gossip_backlog_low_ms > config.gossip_backlog_high_ms
+        {
+            return Err(Error::ConfigError(
+                "gossip_backlog_high_ms must be positive and at least gossip_backlog_low_ms".into(),
+            ));
         }
         if config.max_inbound_streams_per_second == 0 {
             return Err(Error::ConfigError(
@@ -572,6 +603,23 @@ impl Config {
         self.partial_columns
     }
 
+    pub fn congestion_delay_rounds(&self) -> u32 {
+        self.congestion_delay_rounds
+    }
+
+    pub fn congestion_delay_scale(&self) -> bool {
+        self.congestion_delay_scale
+    }
+
+    pub fn congestion_delay_common(&self) -> bool {
+        self.congestion_delay_common
+    }
+
+    /// The high and low marks of a peer's send queue, in milliseconds.
+    pub fn gossip_backlog_waits_ms(&self) -> (u64, u64) {
+        (self.gossip_backlog_high_ms, self.gossip_backlog_low_ms)
+    }
+
     pub fn sync_committee_subnets(&self) -> SyncCommitteeSubnets {
         self.sync_committee_subnets
     }
@@ -679,6 +727,17 @@ mod tests {
         assert_eq!(config(MAX_SURROUND_EPOCHS).unwrap().surround_epochs(), MAX_SURROUND_EPOCHS);
         assert_eq!(config(0).unwrap().surround_epochs(), 0);
         assert!(config(MAX_SURROUND_EPOCHS + 1).is_err());
+    }
+
+    #[test]
+    fn backlog_marks_are_configurable_and_ordered() {
+        assert_eq!(Config::mainnet().unwrap().gossip_backlog_waits_ms(), (100, 25));
+        let text = "gossip_backlog_high_ms = 250\ngossip_backlog_low_ms = 50";
+        let cfg = Config::from_toml(text, Overrides::default()).unwrap();
+        assert_eq!(cfg.gossip_backlog_waits_ms(), (250, 50));
+        for text in ["gossip_backlog_high_ms = 0", "gossip_backlog_low_ms = 101"] {
+            assert!(Config::from_toml(text, Overrides::default()).is_err(), "{text}");
+        }
     }
 
     #[test]
