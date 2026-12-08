@@ -2190,9 +2190,11 @@ fn sign_block(bytes: &mut [u8]) {
 }
 
 /// A block that would park is checked against the head state first: an
-/// unsigned one is rejected, one from another proposer is ignored.
+/// unsigned one is rejected. Without its parent the head's lookahead does not
+/// bind it, as it may sit on a branch with another seed, so one from another
+/// proposer still asks for its parent.
 #[test]
-fn orphan_parks_only_with_the_expected_proposers_signature() {
+fn orphan_parks_only_with_its_proposers_signature() {
     let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
     seed_tile_with_keys(&mut tile, 4, 10);
     tile.sync_target = SyncUpdate::Following;
@@ -2219,7 +2221,7 @@ fn orphan_parks_only_with_the_expected_proposers_signature() {
     other_proposer[108..116].copy_from_slice(&1u64.to_le_bytes());
     sign_block(&mut other_proposer);
     let feedback = apply(&mut tile, &other_proposer);
-    assert!(matches!(feedback, Feedback::Ignore), "{feedback:?}");
+    assert!(matches!(feedback, Feedback::RequestParent { .. }), "{feedback:?}");
 
     let feedback = apply(&mut tile, &signed);
     assert!(matches!(feedback, Feedback::RequestParent { .. }), "{feedback:?}");
