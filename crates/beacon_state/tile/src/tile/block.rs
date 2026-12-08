@@ -498,7 +498,11 @@ impl BeaconStateTile {
                     head_slot = self.head_state_slot(),
                     "block rejected"
                 );
-                self.held.reject(parsed.block_root, parsed.header.slot);
+                self.held.reject(
+                    parsed.block_root,
+                    parsed.header.slot,
+                    RejectReason::FailedTransition,
+                );
                 Err(Feedback::reject_block(parsed.block_root, "block failed transition"))
             }
         }
