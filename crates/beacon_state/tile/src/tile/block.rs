@@ -900,9 +900,10 @@ impl BeaconStateTile {
     }
 
     /// A block that parks on `err` pins its bytes, and precheck returned before
-    /// the proposer checks. Without the parent the head state stands in: its
-    /// registry is the same up to recent deposits, and its lookahead is the
-    /// same unless the fork predates it.
+    /// the proposer checks. Without the parent the head state stands in for
+    /// the registry, which is the same up to recent deposits. Its lookahead is
+    /// not: a block on another branch has the seed of that branch, so a
+    /// mismatch there would drop the very block that leads to the other head.
     fn check_parking_proposer(&self, data: &[u8], err: PrecheckError) -> PrecheckError {
         let (PrecheckError::ParentMissing { block_root, .. } |
         PrecheckError::UnverifiedParentPayload { block_root, .. }) = err
@@ -910,10 +911,11 @@ impl BeaconStateTile {
             return err;
         };
         let parent_root = SignedBeaconBlockView::parent_root(data);
-        let state_id = self
+        let parent_state_id = self
             .fork_choice
             .find_node_idx(parent_root)
-            .map_or(self.last_applied, |idx| self.fork_choice.node(idx).state_id);
+            .map(|idx| self.fork_choice.node(idx).state_id);
+        let state_id = parent_state_id.unwrap_or(self.last_applied);
         let rv = self.state.read_view(state_id);
 
         let block_slot = SignedBeaconBlockView::slot(data);
@@ -922,8 +924,10 @@ impl BeaconStateTile {
         if proposer_index as usize >= rv.validators.count() {
             return unconfirmed;
         }
-        let expected = lookahead_proposer(&rv, block_slot);
-        if expected.is_some_and(|expected| expected != proposer_index) {
+        if parent_state_id.is_some() &&
+            lookahead_proposer(&rv, block_slot)
+                .is_some_and(|expected| expected != proposer_index)
+        {
             return unconfirmed;
         }
 
