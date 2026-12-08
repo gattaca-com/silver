@@ -374,6 +374,27 @@ fn a_relay_request_does_not_imply_successful_import() {
     );
 }
 
+/// Gossip validation never runs a block's own transition, so neither the
+/// relayed copy nor a repeat of it is charged to the delivering peer.
+#[test]
+fn transition_failures_charge_no_peer() {
+    for name in ["invalid_incorrect_state_root", "invalid_old_style_deposit_rejected"] {
+        let (pre_ssz, block_ssz) = sanity_fixture(name);
+        let mut rig = BlockPublications::new(&pre_ssz, &block_ssz, SyncUpdate::Following);
+
+        rig.on_gossip(&block_ssz);
+        let first = rig.drain();
+        assert_eq!(first.relays(), [fulu_relayed(&block_ssz)], "{name}");
+        assert_eq!(first.rejected(&block_ssz), [BlockSource::Gossip], "{name}");
+        assert_eq!(first.invalid_msgs, 0, "{name}");
+
+        rig.on_gossip(&block_ssz);
+        let repeat = rig.drain();
+        assert!(repeat.relays().is_empty(), "{name}");
+        assert_eq!(repeat.invalid_msgs, 0, "{name}");
+    }
+}
+
 #[test]
 fn a_block_with_a_bad_signature_reports_nothing() {
     let (pre_ssz, block_ssz) = sanity_fixture("attestation");

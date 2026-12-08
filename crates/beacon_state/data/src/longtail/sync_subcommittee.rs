@@ -7,11 +7,11 @@ use crate::{
 
 pub const SYNC_SUBCOMMITTEE_MASK_WORDS: usize = SYNC_SUBCOMMITTEE_SIZE.div_ceil(64);
 
+/// The committee assigned to `slot + 1` signs for `slot`.
 #[inline]
-pub fn uses_next_sync_committee(slot: Slot) -> bool {
-    let epoch = slot / SLOTS_PER_EPOCH;
-    let next_slot_epoch = slot.saturating_add(1) / SLOTS_PER_EPOCH;
-    epoch / EPOCHS_PER_SYNC_COMMITTEE_PERIOD != next_slot_epoch / EPOCHS_PER_SYNC_COMMITTEE_PERIOD
+pub fn uses_next_sync_committee(state_slot: Slot, slot: Slot) -> bool {
+    let period = |at: Slot| at / SLOTS_PER_EPOCH / EPOCHS_PER_SYNC_COMMITTEE_PERIOD;
+    period(state_slot) != period(slot.saturating_add(1))
 }
 
 pub enum SyncSubcommittee<'a> {
@@ -23,13 +23,11 @@ pub enum SyncSubcommittee<'a> {
 }
 
 impl<'a> SyncSubcommittee<'a> {
-    pub fn of(view: &StateReadView<'a>, subcommittee: usize) -> Self {
+    pub fn of(view: &StateReadView<'a>, slot: Slot, subcommittee: usize) -> Self {
         let base = subcommittee * SYNC_SUBCOMMITTEE_SIZE;
         let end = base + SYNC_SUBCOMMITTEE_SIZE;
         let committees = view.longtail.sync_committees();
-        // The spec selects from the state at `state.slot + 1`, not from the
-        // message slot. They differ during the clock-disparity window.
-        if uses_next_sync_committee(view.slot.slot_number()) {
+        if uses_next_sync_committee(view.slot.slot_number(), slot) {
             Self::Next(&committees.next().pubkeys[base..end])
         } else {
             Self::Current(&committees.indices()[base..end])

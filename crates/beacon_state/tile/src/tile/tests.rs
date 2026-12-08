@@ -3867,8 +3867,11 @@ fn sync_message_uses_gossip_clock_disparity() {
 fn sync_message_uses_next_committee_at_period_handoff() {
     let period_slots = EPOCHS_PER_SYNC_COMMITTEE_PERIOD * SLOTS_PER_EPOCH;
     let handoff_slot = period_slots - 1;
-    assert!(!silver_beacon_state_data::uses_next_sync_committee(handoff_slot - 1));
-    assert!(silver_beacon_state_data::uses_next_sync_committee(handoff_slot));
+    assert!(!silver_beacon_state_data::uses_next_sync_committee(
+        handoff_slot - 1,
+        handoff_slot - 1
+    ));
+    assert!(silver_beacon_state_data::uses_next_sync_committee(handoff_slot - 1, handoff_slot));
 
     // The test state's cached current committee contains validator 0, while
     // its default next-committee pubkeys do not. The same current member is
@@ -3898,6 +3901,44 @@ fn sync_message_uses_next_committee_at_period_handoff() {
         handoff.prepare_sync_message(&msg, 0),
         Err(Feedback::Reject { block_root: None, .. })
     ));
+}
+
+#[test]
+fn sync_message_committee_follows_message_slot_not_head() {
+    let period_slots = EPOCHS_PER_SYNC_COMMITTEE_PERIOD * SLOTS_PER_EPOCH;
+    let handoff_slot = period_slots - 1;
+    let imm = Immutable::default();
+
+    // The handoff block is missing, so the head stays a slot behind. A message
+    // for the handoff slot is still checked against the next committee, which
+    // does not hold validator 0.
+    let mut stale = make_tile_at_wall_slot(handoff_slot);
+    seed_tile_with_keys(&mut stale, 128, handoff_slot - 1);
+    let msg = test_signing::sign_sync_committee_message(
+        0,
+        0,
+        handoff_slot,
+        stale.head_block_root(),
+        &imm,
+    );
+    assert!(matches!(
+        stale.prepare_sync_message(&msg, 0),
+        Err(Feedback::Reject { block_root: None, .. })
+    ));
+
+    // The head reached the handoff slot, but a late message for the slot
+    // before it is still signed by the current committee.
+    let mut late = make_tile_at_wall_slot(handoff_slot);
+    seed_tile_with_keys(&mut late, 128, handoff_slot);
+    late.ticker.set_since_genesis_ms(handoff_slot * 12_000 + 250);
+    let msg = test_signing::sign_sync_committee_message(
+        0,
+        0,
+        handoff_slot - 1,
+        late.head_block_root(),
+        &imm,
+    );
+    assert!(late.prepare_sync_message(&msg, 0).is_ok());
 }
 
 #[test]
@@ -7346,7 +7387,7 @@ fn pooled_sync_messages_land_in_the_produced_block() {
         tile_with_producers_on(slot, state, SpecConfig::mainnet());
 
     let head = tile.state.read_view(tile.canonical_state_id());
-    let committee = SyncSubcommittee::of(&head, 1);
+    let committee = SyncSubcommittee::of(&head, slot - 1, 1);
     let participant = committee.validator_at(3, &head.validators).unwrap();
     let positions = committee.positions(participant, &head.validators);
     let balance_before = head.balances.get(participant);

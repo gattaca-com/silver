@@ -463,16 +463,9 @@ impl<'a> BodyOffsets<'a> {
             MAX_BLS_TO_EXECUTION_CHANGES,
         )?;
 
-        // Fulu removed the eth1 bridge deposit; the field must be empty.
-        if self.deposits().is_some_and(|d| !d.is_empty()) {
-            return Err(BlockBodyError::OperationCountOutOfBounds {
-                op: OperationKind::Deposits,
-                count: fixed_count(self.deposits(), DEPOSIT_SIZE).max(1),
-                max: 0,
-            });
-        }
-
         if self.fork.since_gloas() {
+            // Fulu leaves deposits to the state transition, not to gossip.
+            self.check_no_deposits()?;
             check(
                 OperationKind::PayloadAttestations,
                 fixed_count(self.payload_attestations(), PAYLOAD_ATTESTATION_SIZE),
@@ -482,6 +475,19 @@ impl<'a> BodyOffsets<'a> {
         }
 
         Ok(())
+    }
+
+    pub fn check_no_deposits(&self) -> Result<(), BlockBodyError> {
+        match self.deposits() {
+            Some(deposits) if !deposits.is_empty() => {
+                Err(BlockBodyError::OperationCountOutOfBounds {
+                    op: OperationKind::Deposits,
+                    count: (deposits.len() / DEPOSIT_SIZE).max(1),
+                    max: 0,
+                })
+            }
+            _ => Ok(()),
+        }
     }
 }
 
