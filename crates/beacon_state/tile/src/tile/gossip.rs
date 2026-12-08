@@ -172,8 +172,9 @@ impl PreparedVote {
 pub(super) enum AttestedBlock {
     Ready {
         payload_present: bool,
-        feeds_fork_choice: bool,
     },
+    /// Gossiped & pooled but kept out of fork choice.
+    NewerThanVote,
     /// Imported, but the payload the vote names is not yet valid.
     AwaitingPayload,
     Unknown,
@@ -187,11 +188,7 @@ enum Promotion {
 
 impl AttestedBlock {
     fn is_ready(self) -> bool {
-        matches!(self, Self::Ready { .. })
-    }
-
-    fn feeds_fork_choice(self) -> bool {
-        matches!(self, Self::Ready { feeds_fork_choice: true, .. })
+        matches!(self, Self::Ready { .. } | Self::NewerThanVote)
     }
 
     /// A failed committee check. Committees come from the head's shuffling,
@@ -199,7 +196,9 @@ impl AttestedBlock {
     fn committee_reject(self, reason: &'static str) -> Feedback {
         match self {
             Self::Unknown => Feedback::Ignore,
-            Self::Ready { .. } | Self::AwaitingPayload => Feedback::reject(reason),
+            Self::Ready { .. } | Self::NewerThanVote | Self::AwaitingPayload => {
+                Feedback::reject(reason)
+            }
         }
     }
 }
@@ -323,10 +322,7 @@ impl BeaconStateTile {
                 block_root,
                 target_epoch,
                 attestation_slot: att_slot,
-                payload_present: matches!(attested, AttestedBlock::Ready {
-                    payload_present: true,
-                    ..
-                }),
+                payload_present: attested == AttestedBlock::Ready { payload_present: true },
             },
             attested,
             shuffling: shuffling_id,
@@ -375,7 +371,7 @@ impl BeaconStateTile {
                 "attestation pool full"
             );
         }
-        if !p.attested.feeds_fork_choice() {
+        if p.attested == AttestedBlock::NewerThanVote {
             return Feedback::Accept;
         }
 
@@ -427,7 +423,7 @@ impl BeaconStateTile {
         att_slot: Slot,
     ) -> Option<SyncNeed> {
         match attested {
-            AttestedBlock::Ready { .. } => None,
+            AttestedBlock::Ready { .. } | AttestedBlock::NewerThanVote => None,
             AttestedBlock::Unknown => (!self.held.holds(block_root))
                 .then(|| SyncNeed::missing_block(*block_root, att_slot)),
             AttestedBlock::AwaitingPayload => (!self.fork_choice.is_payload_verified(block_root) &&
@@ -460,19 +456,17 @@ impl BeaconStateTile {
         let shuffling_id = self.unknown_root_votes.shuffling(id);
         let att_slot = data.slot();
         let block_root = *data.beacon_block_root();
-        let (payload_present, feeds_fork_choice) =
-            match self.check_attested_block(data, shuffling_id) {
-                Ok(AttestedBlock::Ready { payload_present, feeds_fork_choice }) => {
-                    (payload_present, feeds_fork_choice)
+        let payload_present = match self.check_attested_block(data, shuffling_id) {
+            Ok(AttestedBlock::Ready { payload_present }) => Some(payload_present),
+            Ok(AttestedBlock::NewerThanVote) => None,
+            Ok(attested) => {
+                if let Some(need) = self.awaited_need(attested, &block_root, att_slot) {
+                    producers.produce(need);
                 }
-                Ok(attested) => {
-                    if let Some(need) = self.awaited_need(attested, &block_root, att_slot) {
-                        producers.produce(need);
-                    }
-                    return Promotion::Waiting;
-                }
-                Err(_) => return Promotion::Dropped,
-            };
+                return Promotion::Waiting;
+            }
+            Err(_) => return Promotion::Dropped,
+        };
 
         let Some(shuffling) = self.shuffling_cache.find(shuffling_id) else {
             return Promotion::Dropped;
@@ -482,9 +476,9 @@ impl BeaconStateTile {
         if !self.unknown_root_votes.promote_into(id, &mut self.attestation_pool) {
             BeaconStateCounters::AttestationPoolFull.inc();
         }
-        if !feeds_fork_choice {
+        let Some(payload_present) = payload_present else {
             return Promotion::Promoted;
-        }
+        };
 
         let target = stf::VoteTarget {
             block_root,
@@ -1397,7 +1391,7 @@ impl BeaconStateTile {
 
         // A union-covered aggregate's votes are all already folded; it still
         // relays — union coverage must never gate forwarding.
-        if coverage != Coverage::ByUnion && attested.feeds_fork_choice() {
+        if coverage != Coverage::ByUnion && attested != AttestedBlock::NewerThanVote {
             self.record_attester_votes(parsed.agg_data, count);
         }
         Feedback::Accept
@@ -1719,9 +1713,16 @@ impl BeaconStateTile {
         if !self.fork_choice.shares_shuffling(block_root, shuffling) {
             return Err(Feedback::Ignore);
         }
-        let weighs = self.fork_choice.node(idx).slot <= data.slot();
+        let newer_than_vote = self.fork_choice.node(idx).slot > data.slot();
+        let ready = |payload_present| {
+            if newer_than_vote {
+                AttestedBlock::NewerThanVote
+            } else {
+                AttestedBlock::Ready { payload_present }
+            }
+        };
         if !self.spec.gloas_active_at(data.target_epoch()) || data.index() != 1 {
-            return Ok(AttestedBlock::Ready { payload_present: false, feeds_fork_choice: weighs });
+            return Ok(ready(false));
         }
         if self.fork_choice.node(idx).slot == data.slot() {
             return Err(Feedback::reject("payload present for same-slot block"));
@@ -1732,9 +1733,7 @@ impl BeaconStateTile {
         // Spec `verify_attestation_payload_status`: the EL's verdict on the
         // attested payload decides, an outstanding one defers the vote.
         match self.fork_choice.node(idx).execution_status {
-            ExecutionStatus::Valid => {
-                Ok(AttestedBlock::Ready { payload_present: true, feeds_fork_choice: weighs })
-            }
+            ExecutionStatus::Valid => Ok(ready(true)),
             ExecutionStatus::Optimistic => Ok(AttestedBlock::AwaitingPayload),
             ExecutionStatus::Invalid => Err(Feedback::reject("attested payload invalid")),
         }
