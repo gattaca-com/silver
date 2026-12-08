@@ -294,7 +294,7 @@ impl ColumnValidator {
             return ColumnOutcome::Reject { block_root, slot, column: Some(column_index) };
         }
 
-        if self.spec.is_gloas_at_slot(slot) {
+        if self.spec.gloas_active_at_slot(slot) {
             silver_log::warn!(?stream_id, slot, "Fulu sidecar at or after Gloas activation");
             return ColumnOutcome::Reject { block_root, slot, column: Some(column_index) };
         }

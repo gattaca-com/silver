@@ -77,7 +77,7 @@ impl BeaconStateTile {
             return Err(ProduceBlockFailure::SlotNotProposable);
         }
         let proposer = self.proposer_on_head(slot).ok_or(ProduceBlockFailure::Internal)?;
-        let is_gloas = self.spec.is_gloas_at_slot(slot);
+        let is_gloas = self.spec.gloas_active_at_slot(slot);
         // Before Gloas there are no proposer preferences.
         let dependent_root = is_gloas
             .then(|| {
@@ -148,7 +148,7 @@ impl BeaconStateTile {
 
     fn head_gas_limit(&self) -> u64 {
         let head = self.state.read_view(self.last_applied);
-        if head.is_gloas() {
+        if head.since_gloas() {
             head.slot.state().latest_execution_payload_bid.gas_limit
         } else {
             head.slot.state().latest_execution_payload_header.gas_limit

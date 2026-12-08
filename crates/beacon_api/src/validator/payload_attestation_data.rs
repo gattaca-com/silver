@@ -22,7 +22,7 @@ pub(crate) fn payload_attestation_data(req: &Request<'_>, ctx: &ApiCtx, resp: &m
         resp.error(400, "slot is a required Uint64 query parameter");
         return;
     };
-    if !ctx.spec.is_gloas_at_slot(slot) {
+    if !ctx.spec.gloas_active_at_slot(slot) {
         resp.error(400, "payload attestations start at the Gloas fork");
         return;
     }

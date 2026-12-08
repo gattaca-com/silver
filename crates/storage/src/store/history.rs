@@ -199,7 +199,7 @@ impl History {
         self.block_scratch = block;
     }
     pub(super) fn seed_pending(&mut self, slot: u64, block: &[u8], finalized: &Finalized) {
-        let is_gloas = self.spec.is_gloas_at_slot(slot);
+        let is_gloas = self.spec.gloas_active_at_slot(slot);
         let missing = finalized.coverage().columns_missing(slot);
         let envelope = is_gloas && finalized.coverage().envelope_missing(slot);
         self.pending.seed_block(slot, block, is_gloas, missing, envelope);

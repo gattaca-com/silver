@@ -73,7 +73,7 @@ impl BlockFacts {
             return None;
         }
         let slot = SignedBeaconBlockView::slot(buffer);
-        let is_gloas = spec.is_gloas_at_slot(slot);
+        let is_gloas = spec.gloas_active_at_slot(slot);
         let body = SignedBeaconBlockView::body(buffer);
         let canonical = if is_gloas {
             BeaconBlockBodyGloasView::check_canonical(body)
@@ -99,7 +99,7 @@ impl BlockFacts {
         spec: &SpecConfig,
         child_payload_parent: Option<B256>,
     ) -> Needs {
-        self.payload.needs(spec.is_gloas_at_slot(self.slot), child_payload_parent)
+        self.payload.needs(spec.gloas_active_at_slot(self.slot), child_payload_parent)
     }
 }
 

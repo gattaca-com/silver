@@ -454,7 +454,7 @@ pub fn wrap_aggregate_and_proof(
         &buf[PREFIX..],
         ssz_hash::hash_attestation_data(data.as_bytes()),
         &selection_proof,
-        fv == imm.gloas_fork_version,
+        imm.fork_name(fv).since_gloas(),
     );
     let domain_aap =
         bls::compute_domain(bls::DOMAIN_AGGREGATE_AND_PROOF, fv, &imm.genesis_validators_root);

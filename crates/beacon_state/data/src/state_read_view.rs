@@ -74,7 +74,7 @@ pub struct StateReadView<'a> {
 
 impl StateReadView<'_> {
     #[inline]
-    pub fn is_gloas(&self) -> bool {
-        self.epoch.is_gloas(self.imm.gloas_fork_version)
+    pub fn since_gloas(&self) -> bool {
+        self.epoch.since_gloas(self.imm)
     }
 }

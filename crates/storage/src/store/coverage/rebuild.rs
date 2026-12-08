@@ -85,7 +85,7 @@ impl Coverage {
                 child_read = None;
                 continue;
             }
-            let is_gloas = spec.is_gloas_at_slot(slot);
+            let is_gloas = spec.gloas_active_at_slot(slot);
             // The child's bid says whether this payload was revealed. The
             // child was read on the previous turn of this loop when it was
             // missing something too; otherwise it is read now, ahead of this
@@ -95,7 +95,8 @@ impl Coverage {
                 (true, Some(child)) => match child_read {
                     Some((read, payload_parent)) if read == child => Some(payload_parent),
                     _ => read_block(store_dir, child, block).then(|| {
-                        PayloadFacts::of(block, spec.is_gloas_at_slot(child)).parent_payload_hash
+                        PayloadFacts::of(block, spec.gloas_active_at_slot(child))
+                            .parent_payload_hash
                     }),
                 },
                 (true, None) => finalized_block
@@ -168,7 +169,7 @@ fn close_bottom(
     spec: &SpecConfig,
     block: &mut Vec<u8>,
 ) {
-    let is_gloas = spec.is_gloas_at_slot(slot);
+    let is_gloas = spec.gloas_active_at_slot(slot);
     if let (false, Some(parent_root)) = (is_gloas, parent_root) {
         span.wanted_parent = parent_root;
         return;

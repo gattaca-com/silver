@@ -204,7 +204,7 @@ impl BeaconStateTile {
         let parent =
             self.fork_choice.find_node_idx(&parent_root).map(|idx| self.fork_choice.node(idx));
         let parent_empty = parent.is_some_and(|parent| {
-            self.spec.is_gloas_at_slot(slot) &&
+            self.spec.gloas_active_at_slot(slot) &&
                 SignedBeaconBlockView::check_gloas_size(data) &&
                 *ExecutionPayloadBidView::parent_block_hash(SignedBeaconBlockView::gloas_bid(
                     data,

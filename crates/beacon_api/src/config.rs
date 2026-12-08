@@ -384,6 +384,7 @@ fn fork_version_key(fork: ForkName) -> &'static str {
         ForkName::Electra => "ELECTRA_FORK_VERSION",
         ForkName::Fulu => "FULU_FORK_VERSION",
         ForkName::Gloas => "GLOAS_FORK_VERSION",
+        ForkName::Heze => "HEZE_FORK_VERSION",
     }
 }
 
@@ -397,6 +398,7 @@ fn fork_epoch_key(fork: ForkName) -> &'static str {
         ForkName::Electra => "ELECTRA_FORK_EPOCH",
         ForkName::Fulu => "FULU_FORK_EPOCH",
         ForkName::Gloas => "GLOAS_FORK_EPOCH",
+        ForkName::Heze => "HEZE_FORK_EPOCH",
     }
 }
 

@@ -275,7 +275,7 @@ fn with_header(
     render: impl FnOnce(&mut Json<'_>, &SignedHeader),
 ) {
     with_bytes(resp, block, reader, Kind::Header, |resp, bytes| {
-        let signed = SignedHeader::read(block, bytes, ctx.spec.is_gloas_at_slot(block.slot));
+        let signed = SignedHeader::read(block, bytes, ctx.spec.gloas_active_at_slot(block.slot));
         resp.json_body(|json| render(json, &signed));
     });
 }

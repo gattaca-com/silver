@@ -68,7 +68,7 @@ pub(crate) fn attestation_data(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Respo
 
     let head_root = ctx.node_status.head_root;
     let head_payload = ctx.node_status.head_payload;
-    let is_gloas = ctx.spec.is_gloas_at_slot(slot);
+    let is_gloas = ctx.spec.gloas_active_at_slot(slot);
     match ctx
         .read_state(|view| AttestationData::read(&view, slot, head_root, head_payload, is_gloas))
     {

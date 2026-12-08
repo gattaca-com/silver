@@ -86,7 +86,7 @@ pub fn process_proposer_slashings(
     cfg: &SpecConfig,
     data: &[u8],
 ) -> Result<u64, ProposerSlashingError> {
-    let is_gloas = epoch.is_gloas(view.imm.gloas_fork_version);
+    let is_gloas = epoch.since_gloas(view.imm);
     let count = data.len() / PROPOSER_SLASHING_SIZE;
     let n = view.validators.count();
     let proposer_index = get_beacon_proposer_index(&view.slot, epoch);
@@ -236,7 +236,7 @@ pub fn process_attester_slashings(
     if data.is_empty() {
         return Ok(0);
     }
-    let is_gloas = epoch.is_gloas(view.imm.gloas_fork_version);
+    let is_gloas = epoch.since_gloas(view.imm);
     let proposer_index = get_beacon_proposer_index(&view.slot, epoch);
     let n = view.validators.count();
     let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;

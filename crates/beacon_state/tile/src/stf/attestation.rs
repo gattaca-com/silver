@@ -318,7 +318,7 @@ impl<'a> BlockAttestations<'a> {
         scratch: &mut StfScratch,
     ) -> Result<u64, AttestationError> {
         let current_slot = view.slot.state().slot;
-        let is_gloas = self.epoch.is_gloas(view.imm.gloas_fork_version);
+        let is_gloas = self.epoch.since_gloas(view.imm);
         validate::validate_attestation_data(
             att,
             current_slot,

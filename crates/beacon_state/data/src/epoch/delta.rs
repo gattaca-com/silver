@@ -7,7 +7,7 @@ use super::{
 use crate::{
     gloas::{PTC_WINDOW_LEN, PtcCommittee},
     ring::{Reset, Slot as RingSlot},
-    types::{Epoch, EpochState, Fork, Version},
+    types::{Epoch, EpochState, Fork, Immutable, Version},
 };
 
 #[derive(Clone, Default)]
@@ -92,8 +92,8 @@ impl<'a> EpochReadView<'a> {
     }
 
     #[inline]
-    pub fn is_gloas(&self, gloas_fork_version: Version) -> bool {
-        self.state().fork.current_version == gloas_fork_version
+    pub fn since_gloas(&self, imm: &Immutable) -> bool {
+        imm.fork_name(self.state().fork.current_version).since_gloas()
     }
 
     #[inline]

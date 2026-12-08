@@ -118,7 +118,8 @@ pub struct BeaconState {
 
 impl BeaconState {
     pub fn is_finalized_post_gloas(&self) -> bool {
-        self.epoch.finalized().state().fork.current_version == self.immutable.gloas_fork_version
+        let version = self.epoch.finalized().state().fork.current_version;
+        self.immutable.fork_name(version).since_gloas()
     }
 
     /// Anchor a fresh per-fork delta on every always-rolled tier (epoch/

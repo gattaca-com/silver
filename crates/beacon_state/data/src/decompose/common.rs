@@ -281,6 +281,7 @@ impl Immutable {
         self.genesis_fork_version = cfg.genesis_fork_version;
         self.capella_fork_version = cfg.capella_fork_version;
         self.gloas_fork_version = cfg.gloas_fork_version;
+        self.heze_fork_version = cfg.heze_fork_version;
     }
 
     #[timed]

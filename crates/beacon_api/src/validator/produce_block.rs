@@ -19,7 +19,7 @@ pub(crate) fn produce_block_v3(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Respo
     let Some(slot) = proposal_slot(req, resp) else {
         return;
     };
-    if ctx.spec.is_gloas_at_slot(slot) {
+    if ctx.spec.gloas_active_at_slot(slot) {
         return resp.error(400, "produceBlockV3 serves forks through Fulu; use produceBlockV4");
     }
     let Some((randao_reveal, graffiti)) = proposal_query(req, resp) else {
@@ -47,7 +47,7 @@ pub(crate) fn produce_block_v4(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Respo
     let Some(slot) = proposal_slot(req, resp) else {
         return;
     };
-    if !ctx.spec.is_gloas_at_slot(slot) {
+    if !ctx.spec.gloas_active_at_slot(slot) {
         return resp.error(400, "produceBlockV4 serves Gloas onward; use produceBlockV3");
     }
     if req.eth_consensus_version != Some(ctx.spec.fork_at_slot(slot).name()) {
@@ -174,7 +174,7 @@ impl ProduceBlockRequest {
                 return resp.error(500, "the block could not be produced");
             }
         };
-        if spec.is_gloas_at_slot(self.slot) && !self.include_payload {
+        if spec.gloas_active_at_slot(self.slot) && !self.include_payload {
             return self.respond_without_payload(resp, &block, reader, spec);
         }
         let Some(payload) = block.payload else {
@@ -190,7 +190,7 @@ impl ProduceBlockRequest {
             silver_log::error!(slot = self.slot, "produced block's payload frame is misframed");
             return resp.error(500, "the block could not be read");
         };
-        if spec.is_gloas_at_slot(self.slot) {
+        if spec.gloas_active_at_slot(self.slot) {
             let Some(envelope) = &block.envelope_header else {
                 return resp.error(500, "the local envelope is unavailable");
             };
@@ -259,7 +259,7 @@ impl ProduceBlockRequest {
         };
         let payload_value = wei_decimal(&block.execution_payload_value);
         let block_value = wei_decimal(&block.consensus_block_value);
-        let payload_header = if spec.is_gloas_at_slot(self.slot) {
+        let payload_header = if spec.gloas_active_at_slot(self.slot) {
             ("Eth-Execution-Payload-Included", "false")
         } else {
             ("Eth-Execution-Payload-Blinded", "true")

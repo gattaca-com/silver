@@ -60,7 +60,7 @@ impl BeaconStateTile {
         let envelope = SignedExecutionPayloadEnvelopeView::message(signed);
         let payload_bytes = ExecutionPayloadEnvelopeView::payload(envelope);
         let slot = ExecutionPayloadView::slot_number(payload_bytes);
-        if !self.spec.is_gloas_at_slot(slot) {
+        if !self.spec.gloas_active_at_slot(slot) {
             return Err(LocalGossipFailure::Invalid);
         }
         if slot > self.ticker.current_slot() {

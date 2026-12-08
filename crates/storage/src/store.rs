@@ -697,7 +697,7 @@ impl Store {
         }
         let facts = match block_ssz.buffer() {
             Ok((buffer, _)) if SignedBeaconBlockView::check_size(buffer) => {
-                PayloadFacts::of(buffer, self.spec.is_gloas_at_slot(slot))
+                PayloadFacts::of(buffer, self.spec.gloas_active_at_slot(slot))
             }
             _ => PayloadFacts::default(),
         };

@@ -8,7 +8,8 @@ use ef_common::{
 use silver_beacon_state::stf::{self, HISTORICAL_SUMMARY_PERIOD};
 use silver_beacon_state_data::EPOCHS_PER_SYNC_COMMITTEE_PERIOD;
 /// Gloas EF config: mainnet preset with Gloas active from genesis, so the
-/// `cfg.is_gloas_at(epoch)`-gated STF branches fire on the loaded Gloas states.
+/// `cfg.gloas_active_at(epoch)`-gated STF branches fire on the loaded Gloas
+/// states.
 fn gloas_cfg() -> silver_beacon_state_data::SpecConfig {
     let mut cfg = silver_beacon_state_data::SpecConfig::reference();
     cfg.gloas_fork_epoch = 0;

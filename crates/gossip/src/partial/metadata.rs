@@ -61,8 +61,10 @@ impl PartialGroup {
             {
                 None
             }
-            ForkName::Gloas
-                if version == GLOAS_GROUP_ID_VERSION && group_id.len() == GLOAS_GROUP_ID_SIZE =>
+            format
+                if format.since_gloas() &&
+                    version == GLOAS_GROUP_ID_VERSION &&
+                    group_id.len() == GLOAS_GROUP_ID_SIZE =>
             {
                 Some(u64::from_le_bytes(group_id[33..].try_into().ok()?))
             }

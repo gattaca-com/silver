@@ -24,7 +24,7 @@ pub(crate) fn post_register_validator(req: &Request<'_>, ctx: &ApiCtx, resp: &mu
         resp.error(415, UNSUPPORTED_MEDIA_TYPE);
         return;
     }
-    if ctx.spec.is_gloas_at_slot(ctx.node_status.wall_slot) {
+    if ctx.spec.gloas_active_at_slot(ctx.node_status.wall_slot) {
         return resp.error(400, "validator registrations are served through Fulu");
     }
     if !ctx.has_sidecar {
