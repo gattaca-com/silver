@@ -76,6 +76,7 @@ impl Coverage {
 struct Entry {
     slot: Slot,
     coverage: Coverage,
+    silent_envelope: bool,
     seen_blocks: SeenBlocks,
 }
 
@@ -123,7 +124,15 @@ impl SyncWindow {
     }
 
     pub fn coverage(&self, slot: Slot) -> Coverage {
-        self.entry(slot).coverage
+        let entry = self.entry(slot);
+        let mut coverage = entry.coverage;
+        // A delivered envelope overrides a peer's silence. Only the actual
+        // column report (or the child's EMPTY link) then settles custody.
+        if entry.silent_envelope && !coverage.envelope_covered {
+            coverage.envelope_covered = true;
+            coverage.columns_covered = true;
+        }
+        coverage
     }
 
     pub(super) fn seen_blocks(&self, slot: Slot) -> SeenBlocks {
@@ -195,6 +204,21 @@ impl SyncWindow {
 
     pub fn envelope_covered(&mut self, slot: Slot) {
         self.update(slot, |e| e.coverage.envelope_covered = true);
+    }
+
+    pub(super) fn note_envelope_silence(&mut self, slot: Slot, needs: Needs) {
+        self.update(slot, |e| {
+            e.silent_envelope =
+                matches!(e.coverage.block, BlockState::Parked | BlockState::Applied) &&
+                    e.coverage.owes(DataKind::Envelope, slot, needs);
+        });
+    }
+
+    pub fn payload_withheld(&mut self, slot: Slot) {
+        self.update(slot, |e| {
+            e.coverage.envelope_covered = true;
+            e.coverage.columns_covered = true;
+        });
     }
 
     /// Slots above the tail, up to `up_to`, for which we have neither a block

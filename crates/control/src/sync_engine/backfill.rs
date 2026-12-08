@@ -109,7 +109,9 @@ impl Backfill {
         // The one emptiness storage cannot prove: a run with no block above it
         // has no link over it. As on the live chase, peers that hold the span
         // and served nothing are the proof.
-        let Some(span) = self.ranges.on_terminator(peers, request_id, peer, delivered, now) else {
+        let Some((DataKind::Block, span)) =
+            self.ranges.on_terminator(peers, request_id, peer, delivered, now)
+        else {
             return;
         };
         for slot in span.0..=span.1 {

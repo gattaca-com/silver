@@ -139,9 +139,9 @@ impl Ranges {
         }
     }
 
-    /// Returns a block span that two peers holding it answered with silence.
-    /// One peer's silence is not believed: it re-offers the range to any
-    /// other peer.
+    /// Returns a span that peers holding it answered with silence. One
+    /// peer's silence over blocks is not believed: it re-offers the range to
+    /// any other peer. One peer's silence over envelopes is.
     pub(super) fn on_terminator(
         &mut self,
         peers: &PeerView,
@@ -149,15 +149,16 @@ impl Ranges {
         peer: PeerConnectionId,
         delivered: bool,
         now: Instant,
-    ) -> Option<(Slot, Slot)> {
+    ) -> Option<(DataKind, (Slot, Slot))> {
         let (kind, r) = self.inflight_of(request_id)?;
         let (range, served, reported) = (r.range, r.served, r.reported);
         let span = (range.start, range.end());
         let silent = delivered &&
             served == 0 &&
-            kind == DataKind::Block &&
+            kind != DataKind::Columns &&
             peers.claims_span(peer, span.0..=span.1);
-        let confirmed = silent && r.silent_from.is_some_and(|first| first != peer);
+        let confirmed = silent &&
+            (kind == DataKind::Envelope || r.silent_from.is_some_and(|first| first != peer));
         // A confirming request that fails, or lands on a peer without the
         // span, must not erase the first silence: the range would go back to
         // the silent peer.
@@ -180,7 +181,7 @@ impl Ranges {
             }),
             false => RangeState::Idle,
         };
-        silent.then_some(span)
+        silent.then_some((kind, span))
     }
 
     pub(super) fn reoffer_unplaced(
