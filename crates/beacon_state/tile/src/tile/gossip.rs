@@ -2037,7 +2037,6 @@ impl BeaconStateTile {
         &mut self,
         read: TCacheRead,
         m: NewGossipMsg,
-        mut do_relay: bool,
         pre_verified: bool,
         producers: &mut Producers,
     ) -> bool {
@@ -2053,10 +2052,7 @@ impl BeaconStateTile {
         let feedback = match m.topic {
             GossipTopic::BeaconBlock if self.sync_target.is_syncing() => {
                 match self.admit_block(data, source, pre_verified) {
-                    Ok(parsed) if do_relay => {
-                        Self::relay_gossip(&m, Some(parsed.block_root), producers)
-                    }
-                    Ok(_) => {}
+                    Ok(parsed) => Self::relay_gossip(&m, Some(parsed.block_root), producers),
                     Err(err) => match self.block_gossip_verdict(&m, err.feedback()) {
                         Feedback::Reject { reason, .. } => {
                             self.reject_gossip(&m, data, reason, producers)
@@ -2076,16 +2072,15 @@ impl BeaconStateTile {
                     pre_verified,
                     producers,
                     |block_root, p| {
-                        if do_relay && relay_once_parsed {
+                        if relay_once_parsed {
                             Self::relay_gossip(&m, Some(block_root), p);
                             relayed = true;
                         }
                     },
                 );
-                if do_relay && !relayed && m.stream_id == LOCAL_GOSSIP_STREAM_ID {
+                if !relayed && m.stream_id == LOCAL_GOSSIP_STREAM_ID {
                     self.relay_once_applied(&m, data, feedback, producers);
                 }
-                do_relay = false; // relayed on callback or once applied.
                 self.block_gossip_verdict(&m, feedback)
             }
             GossipTopic::BeaconAttestation(subnet) => self.handle_attestation(data, subnet),
@@ -2112,28 +2107,11 @@ impl BeaconStateTile {
         match feedback {
             Feedback::Reject { reason, .. } => self.reject_gossip(&m, data, reason, producers),
             Feedback::Accept => {
-                if do_relay {
-                    Self::relay_gossip(&m, None, producers);
-                }
+                Self::relay_gossip(&m, None, producers);
                 self.publish_status(producers);
             }
-            Feedback::RequestParent { .. } => self.park_block(
-                feedback,
-                BlockSourceMsg::Gossip(m, acquired.clone()),
-                data,
-                producers,
-            ),
-            Feedback::AwaitParentPayload { block_root, .. } => {
-                if do_relay {
-                    Self::relay_gossip(&m, Some(block_root), producers);
-                }
-                self.park_block(
-                    feedback,
-                    BlockSourceMsg::Gossip(m, acquired.clone()),
-                    data,
-                    producers,
-                );
-            }
+            Feedback::RequestParent { .. } | Feedback::AwaitParentPayload { .. } => self
+                .park_block(feedback, BlockSourceMsg::Gossip(m, acquired.clone()), data, producers),
             Feedback::Request(need) => {
                 producers.produce(need);
                 Self::local_verdict(&m, feedback, producers);

@@ -428,7 +428,7 @@ fn local_duplicate_preferences_are_authenticated_before_registration() {
     let signature = test_signing::sign(0, &bls::compute_signing_root(&root, &domain));
     bytes[76..].copy_from_slice(&signature);
     let msg = gossip_msg(&mut gossip, &bytes, GossipTopic::ProposerPreferences);
-    tile.handle_gossip(msg.ssz, msg, true, false, &mut adapter.producers);
+    tile.handle_gossip(msg.ssz, msg, false, &mut adapter.producers);
     assert!(tile.seen_proposer_preferences.contains(1, &ANCHOR_ROOT));
     assert!(!tile.seen_proposer_preferences.is_local(1, &ANCHOR_ROOT));
     let mut relays = Vec::new();
@@ -442,13 +442,13 @@ fn local_duplicate_preferences_are_authenticated_before_registration() {
     bytes[76..].fill(0);
     let mut msg = gossip_msg(&mut gossip, &bytes, GossipTopic::ProposerPreferences);
     msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
-    tile.handle_gossip(msg.ssz, msg, true, false, &mut adapter.producers);
+    tile.handle_gossip(msg.ssz, msg, false, &mut adapter.producers);
     assert!(!tile.seen_proposer_preferences.is_local(1, &ANCHOR_ROOT));
 
     bytes[76..].copy_from_slice(&signature);
     let mut msg = gossip_msg(&mut gossip, &bytes, GossipTopic::ProposerPreferences);
     msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
-    tile.handle_gossip(msg.ssz, msg, true, false, &mut adapter.producers);
+    tile.handle_gossip(msg.ssz, msg, false, &mut adapter.producers);
     assert!(tile.seen_proposer_preferences.is_local(1, &ANCHOR_ROOT));
     sink.consume(|event: PeerEvent, _| {
         assert!(!matches!(event, PeerEvent::SendGossip { .. }), "duplicates are not relayed");
@@ -469,7 +469,7 @@ fn local_preferences_relay_only_after_successful_validation() {
     bytes[68..76].copy_from_slice(&60_000_000u64.to_le_bytes());
     let mut invalid = gossip_msg(&mut gossip, &bytes, GossipTopic::ProposerPreferences);
     invalid.stream_id = LOCAL_GOSSIP_STREAM_ID;
-    tile.handle_gossip(invalid.ssz, invalid, true, false, &mut adapter.producers);
+    tile.handle_gossip(invalid.ssz, invalid, false, &mut adapter.producers);
     assert!(!tile.seen_proposer_preferences.contains(1, &ANCHOR_ROOT));
     adapter.consume(|event: PeerEvent, _| {
         assert!(
@@ -488,7 +488,7 @@ fn local_preferences_relay_only_after_successful_validation() {
     bytes[76..].copy_from_slice(&test_signing::sign(0, &bls::compute_signing_root(&root, &domain)));
     let mut valid = gossip_msg(&mut gossip, &bytes, GossipTopic::ProposerPreferences);
     valid.stream_id = LOCAL_GOSSIP_STREAM_ID;
-    tile.handle_gossip(valid.ssz, valid, true, false, &mut adapter.producers);
+    tile.handle_gossip(valid.ssz, valid, false, &mut adapter.producers);
     assert!(tile.seen_proposer_preferences.is_local(1, &ANCHOR_ROOT));
     let mut relays = Vec::new();
     adapter.consume(|event: PeerEvent, _| {

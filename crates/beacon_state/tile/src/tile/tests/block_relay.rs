@@ -119,11 +119,6 @@ impl BlockPublications {
         self.tile.on_gossip(m, &mut self.adapter.producers);
     }
 
-    fn on_gossip_unrelayed(&mut self, block_ssz: &[u8]) {
-        let m = gossip_msg(&mut self.gossip, block_ssz, GossipTopic::BeaconBlock);
-        self.tile.handle_gossip(m.ssz, m, false, false, &mut self.adapter.producers);
-    }
-
     fn on_rpc_block(&mut self, block_ssz: &[u8]) {
         let (_, read) = publish_block_bytes(&mut self.rpc, block_ssz);
         self.tile.on_rpc_inbound(live_block_response(read), &mut self.adapter.producers);
@@ -148,13 +143,6 @@ impl BlockPublications {
             Path::Rpc => self.on_rpc_block(block_ssz),
             Path::Replay => self.on_replay(block_ssz),
             Path::Local => self.on_local_gossip(GossipTopic::BeaconBlock, block_ssz),
-            Path::LocalUnrelayed => {
-                let m = NewGossipMsg {
-                    stream_id: LOCAL_GOSSIP_STREAM_ID,
-                    ..gossip_msg(&mut self.gossip, block_ssz, GossipTopic::BeaconBlock)
-                };
-                self.tile.handle_gossip(m.ssz, m, false, false, &mut self.adapter.producers);
-            }
         }
     }
 
@@ -189,7 +177,6 @@ enum Path {
     Rpc,
     Replay,
     Local,
-    LocalUnrelayed,
 }
 
 const SYNC_MODES: [SyncUpdate; 2] =
@@ -298,31 +285,6 @@ fn a_blob_block_is_relayed_once_across_staging_and_import() {
     let imported = rig.drain();
     assert_eq!(stages_of(&imported.receipts()), [BlockStage::Applied]);
     assert!(imported.relays().is_empty(), "DA completion does not relay the block again");
-}
-
-/// `drain_awaiting_payload` disables relay when retrying a Gloas block.
-/// No fixture covers that retry, so this checks the handler's flag directly.
-#[test]
-fn disabling_relay_suppresses_the_gossip_notification() {
-    let (pre_ssz, block_ssz) = sanity_fixture("attestation");
-    let expected = fulu_relayed(&block_ssz);
-    for target in
-        [SyncUpdate::Following, SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] }]
-    {
-        let mut rig = BlockPublications::new(&pre_ssz, &block_ssz, target);
-        rig.on_gossip_unrelayed(&block_ssz);
-
-        let published = rig.drain();
-        assert!(published.relays().is_empty(), "{target:?}: relay is disabled");
-        if target.is_following() {
-            assert!(
-                published.receipts().iter().any(|r| {
-                    r.block_root == expected.block_root && r.stage == BlockStage::Applied
-                }),
-                "disabling relay still imports the block"
-            );
-        }
-    }
 }
 
 /// A missing parent fails precheck before signature verification. The parent's
@@ -667,10 +629,7 @@ fn closed_gossip_keys_skip_hashing_but_reject_malformed_blocks() {
         for cause in ["free", "open", "local", "reported", "covered", "slashed"] {
             let mut rig = BlockPublications::new(&pre, &block, target);
             if cause != "free" {
-                rig.on_block(
-                    if cause == "local" { Path::LocalUnrelayed } else { Path::Gossip },
-                    &block,
-                );
+                rig.on_block(if cause == "local" { Path::Local } else { Path::Gossip }, &block);
             }
             match cause {
                 "reported" => rig.on_gossip(&conflict),
@@ -759,7 +718,7 @@ fn conflicting_rpc_block_is_processed_and_reported() {
 fn local_double_proposal_is_refused() {
     let (pre_ssz, block_ssz) = sanity_fixture("attestation");
     for target in SYNC_MODES {
-        for first in [Path::Gossip, Path::Rpc, Path::Local, Path::LocalUnrelayed] {
+        for first in [Path::Gossip, Path::Rpc, Path::Local] {
             let mut rig = BlockPublications::new(&pre_ssz, &block_ssz, target);
             let second = rig.equivocation_of(&block_ssz);
             rig.on_block(first, &block_ssz);
@@ -783,18 +742,12 @@ fn local_double_proposal_is_refused() {
 fn local_proposals_never_become_evidence() {
     let (pre, block) = sanity_fixture("attestation");
     for target in SYNC_MODES {
-        for (first, copy) in [
-            (Path::Local, None),
-            (Path::LocalUnrelayed, Some(Path::Gossip)),
-            (Path::LocalUnrelayed, Some(Path::Rpc)),
-            (Path::LocalUnrelayed, Some(Path::Replay)),
-        ] {
-            let case = format!("{target:?}, first by {first:?}, copy by {copy:?}");
+        for copy in [None, Some(Path::Gossip), Some(Path::Rpc), Some(Path::Replay)] {
+            let case = format!("{target:?}, copy by {copy:?}");
             let mut rig = BlockPublications::new(&pre, &block, target);
             let conflict = rig.equivocation_of(&block);
-            rig.on_block(first, &block);
-            let relays = usize::from(matches!(first, Path::Local));
-            assert_eq!(rig.drain().relays().len(), relays, "{case}");
+            rig.on_block(Path::Local, &block);
+            assert_eq!(rig.drain().relays().len(), 1, "{case}");
             if let Some(path) = copy {
                 rig.on_block(path, &block);
                 rig.drain();
