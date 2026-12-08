@@ -769,7 +769,13 @@ impl BeaconStateTile {
         }
 
         if let Some(reason) = self.held.rejected_reason(&parent_root) {
-            return Err(PrecheckError::ParentRejected { parent_root, block_root, reason });
+            let payload_processed = self.held.payload_processed(&parent_root);
+            return Err(PrecheckError::ParentRejected {
+                parent_root,
+                block_root,
+                reason,
+                payload_processed,
+            });
         }
         let Some(parent_idx) = self.fork_choice.find_node_idx(&parent_root) else {
             let last_applied_slot = self.head_state_slot();
@@ -804,7 +810,12 @@ impl BeaconStateTile {
             parent_node.execution_status == ExecutionStatus::Invalid
         {
             let reason = RejectReason::InvalidPayload;
-            return Err(PrecheckError::ParentRejected { parent_root, block_root, reason });
+            return Err(PrecheckError::ParentRejected {
+                parent_root,
+                block_root,
+                reason,
+                payload_processed: true,
+            });
         }
 
         // A block must strictly extend its parent's slot.

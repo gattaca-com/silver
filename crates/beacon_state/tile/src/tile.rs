@@ -1287,13 +1287,23 @@ impl BeaconStateTile {
         }
     }
 
+    /// The production verdict path minus the staged-block and envelope
+    /// branches, which EF setups never reach.
     pub fn ef_payload_verdict(
         &mut self,
         block_root: B256,
         status: PayloadValidationStatus,
         latest_valid_hash: Option<B256>,
     ) {
-        self.on_payload_verdict(&block_root, latest_valid_hash, status, |_| {});
+        if matches!(self.held.on_payload_verdict(&block_root, status), StagedVerdict::NotStaged) {
+            self.on_payload_verdict(&block_root, latest_valid_hash, status, |_| {});
+        }
+    }
+
+    /// A setup block the vector declares failed: recorded as a failed
+    /// transition, as importing it would.
+    pub fn ef_mark_block_failed(&mut self, block_root: B256, slot: Slot) {
+        self.held.reject(block_root, slot);
     }
 
     /// An envelope seen on gossip and verified against its bid, with the EL
@@ -1402,6 +1412,11 @@ impl BeaconStateTile {
                 self.mark_envelope_verified(block_root, ssz);
                 self.recompute_head(|_| {});
                 Feedback::Accept
+            }
+            gossip::EnvelopeCheck::AwaitBlock(block_root)
+                if self.held.failed_transition(&block_root) =>
+            {
+                Feedback::reject("envelope block failed validation")
             }
             gossip::EnvelopeCheck::AwaitBlock(_) | gossip::EnvelopeCheck::Ignore => {
                 Feedback::Ignore

@@ -6,9 +6,8 @@ use thiserror::Error;
 use crate::tile::Feedback;
 
 /// Why a root is remembered as rejected. The gossip verdict on a re-delivery
-/// or a child depends on which: a failed transition never reached the EL, so
-/// the spec REJECTs; an EL-invalid payload sits on a consensus-valid block, so
-/// it IGNOREs.
+/// depends on which: a failed transition is REJECTed; an EL-invalid payload
+/// sits on a consensus-valid block, so it is IGNOREd.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RejectReason {
     FailedTransition,
@@ -26,11 +25,17 @@ pub enum PrecheckError {
     )]
     ParentMissing { parent_root: B256, block_root: B256, last_applied_slot: Slot, block_slot: Slot },
     #[error(
-        "block parent rejected: parent_root=0x{} block_root=0x{} reason={reason:?}",
+        "block parent rejected: parent_root=0x{} block_root=0x{} reason={reason:?} \
+         payload_processed={payload_processed}",
         b256_hex(parent_root),
         b256_hex(block_root)
     )]
-    ParentRejected { parent_root: B256, block_root: B256, reason: RejectReason },
+    ParentRejected {
+        parent_root: B256,
+        block_root: B256,
+        reason: RejectReason,
+        payload_processed: bool,
+    },
     #[error("past block: block_slot={block_slot} finalized_slot={finalized_slot}")]
     PreFinalized { block_slot: Slot, finalized_slot: Slot },
     #[error("block body is not canonical SSZ: block_slot={block_slot} body_len={body_len}")]
@@ -116,7 +121,7 @@ impl PrecheckError {
             Self::AwaitingData { .. } |
             Self::SecondProposal { .. } |
             Self::Rejected { reason: RejectReason::InvalidPayload, .. } |
-            Self::ParentRejected { reason: RejectReason::InvalidPayload, .. } => Feedback::Ignore,
+            Self::ParentRejected { payload_processed: true, .. } => Feedback::Ignore,
             Self::PastSlot { .. } => Feedback::reject("block slot not after parent"),
             Self::BlockKnown { block_root } => Feedback::BlockKnown(block_root),
             Self::SlashableProposal { .. } => Feedback::Slashable(Offence::DoubleProposal),
@@ -126,7 +131,7 @@ impl PrecheckError {
             Self::Rejected { block_root, reason: RejectReason::FailedTransition } => {
                 Feedback::reject_block(block_root, "block already rejected")
             }
-            Self::ParentRejected { block_root, reason: RejectReason::FailedTransition, .. } => {
+            Self::ParentRejected { block_root, payload_processed: false, .. } => {
                 Feedback::reject_block(block_root, "block parent rejected")
             }
             Self::BidParentRootMismatch { block_root } => {

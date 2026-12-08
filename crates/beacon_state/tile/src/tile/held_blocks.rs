@@ -130,6 +130,7 @@ impl OrphanPool {
 struct Rejected {
     slot: Slot,
     reason: RejectReason,
+    payload_processed: bool,
 }
 
 pub(super) enum StagedVerdict {
@@ -186,9 +187,18 @@ impl HeldBlocks {
         self.rejected.get(block_root).map(|r| r.reason)
     }
 
+    pub(super) fn failed_transition(&self, block_root: &B256) -> bool {
+        self.rejected_reason(block_root) == Some(RejectReason::FailedTransition)
+    }
+
+    pub(super) fn payload_processed(&self, block_root: &B256) -> bool {
+        self.rejected.get(block_root).is_some_and(|r| r.payload_processed)
+    }
+
     pub(super) fn reject(&mut self, block_root: B256, slot: Slot) {
         let reason = RejectReason::FailedTransition;
-        self.rejected.insert(block_root, Rejected { slot, reason });
+        let payload_processed = false;
+        self.rejected.insert(block_root, Rejected { slot, reason, payload_processed });
     }
 
     pub(super) fn stage(&mut self, staged: StagedBlock) -> B256 {
@@ -216,6 +226,12 @@ impl HeldBlocks {
         status: PayloadValidationStatus,
     ) -> StagedVerdict {
         let Entry::Occupied(mut staged) = self.staged.entry(*block_root) else {
+            if let Some(rejected) = self.rejected.get_mut(block_root) {
+                rejected.payload_processed |= matches!(
+                    status,
+                    PayloadValidationStatus::Valid | PayloadValidationStatus::Invalid
+                );
+            }
             return StagedVerdict::NotStaged;
         };
         match status {
@@ -224,7 +240,8 @@ impl HeldBlocks {
                 let staged = staged.remove();
                 let slot = staged.parsed.header.slot;
                 let reason = RejectReason::InvalidPayload;
-                self.rejected.insert(*block_root, Rejected { slot, reason });
+                let payload_processed = true;
+                self.rejected.insert(*block_root, Rejected { slot, reason, payload_processed });
                 self.orphans.drop_children(block_root);
                 return StagedVerdict::Rejected(staged.source);
             }

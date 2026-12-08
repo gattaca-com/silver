@@ -1607,6 +1607,9 @@ impl BeaconStateTile {
         if !SignedPayload::check_canonical(ssz) {
             return Feedback::reject("envelope malformed");
         }
+        if self.held.failed_transition(&block_root) {
+            return Feedback::reject("envelope block failed validation");
+        }
         let envelope = SignedPayload::message(ssz);
         let slot = ExecutionPayloadView::slot_number(Envelope::payload(envelope));
         let builder_index = Envelope::builder_index(envelope);
