@@ -12,9 +12,9 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, EngineNewPayloadEnvelopeReq, EngineReq,
-    GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, NewGossipMsg,
-    PayloadValidationStatus, PeerEvent, SyncNeed, TCacheRead, TRead,
-    compute_subnet_for_attestation, hex32,
+    ExecutionBlockHeader, GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure,
+    MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus, PeerEvent, SyncNeed, TCacheRead,
+    TRead, compute_subnet_for_attestation, hex32,
     metrics::timed,
     ssz_view::{
         AttestationDataView, AttesterSlashingView, BuilderExitRequestView,
@@ -1437,9 +1437,9 @@ impl BeaconStateTile {
             .insert(block_root, stf::envelope_execution_requests(signed));
     }
 
-    /// Consensus checks cannot tie an envelope's body to its block hash, so a
-    /// rejected body says nothing about the committed payload: another
-    /// envelope may carry it.
+    /// Only gossip ties an envelope's body to its block hash, so a rejected
+    /// body says nothing about the committed payload: another envelope may
+    /// carry it.
     pub(super) fn refetch_forged_envelope(
         &mut self,
         block_root: B256,
@@ -1515,6 +1515,16 @@ impl BeaconStateTile {
             EnvelopeCheck::Ignore => return Feedback::Ignore,
             EnvelopeCheck::Reject => return Feedback::reject("envelope invalid"),
         };
+        if source == BlockSource::Gossip &&
+            !self.envelope_seen(&block_root) &&
+            !envelope_block_hash_matches(ssz)
+        {
+            silver_log::info!(
+                block = hex32(&block_root),
+                "execution_payload_envelope rejected: block hash not computed correctly"
+            );
+            return Feedback::reject("envelope block hash");
+        }
         self.submit_verified_envelope(acquired, ssz, block_root, state_id, source, producers)
     }
 
@@ -1536,8 +1546,8 @@ impl BeaconStateTile {
         self.envelope_arrivals.record(block_root, slot, self.ticker.millis_since_genesis());
         let slot_state = rv.slot;
 
-        let verified = self.fork_choice.is_payload_verified(&block_root);
-        if verified || self.pending_envelopes.awaits_verdict(&block_root) {
+        if self.envelope_seen(&block_root) {
+            let verified = self.fork_choice.is_payload_verified(&block_root);
             producers.produce(SyncNeed::envelope_arrived(block_root, slot));
             // The copy awaiting its verdict is announced once judged, and an
             // invalid payload is never announced.
@@ -1580,6 +1590,11 @@ impl BeaconStateTile {
         });
 
         Feedback::Accept
+    }
+
+    fn envelope_seen(&self, block_root: &B256) -> bool {
+        self.fork_choice.is_payload_verified(block_root) ||
+            self.pending_envelopes.awaits_verdict(block_root)
     }
 
     /// The spec only ignores an envelope for an unseen block. Checking its
@@ -2408,4 +2423,17 @@ impl Display for GossipFields<'_> {
             _ => write!(f, "len={}", data.len()),
         }
     }
+}
+
+/// Spec #5770: gossip recomputes the execution block hash, so a builder
+/// cannot sign several bodies under one hash.
+pub(super) fn envelope_block_hash_matches(signed: &[u8]) -> bool {
+    let envelope = SignedPayload::message(signed);
+    let payload = Envelope::payload(envelope);
+    ExecutionBlockHeader::gloas(
+        payload,
+        Envelope::parent_beacon_block_root(envelope),
+        Envelope::execution_requests(envelope),
+    )
+    .is_some_and(|header| header.hash() == *ExecutionPayloadView::block_hash(payload))
 }

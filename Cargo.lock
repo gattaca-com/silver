@@ -5007,6 +5007,7 @@ dependencies = [
  "secp256k1",
  "serde",
  "serde_json",
+ "sha2",
  "sha3",
  "shared_memory",
  "silver_beacon_state_data",

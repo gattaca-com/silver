@@ -358,9 +358,21 @@ impl ProductionRig {
     }
 }
 
-/// Consensus checks cannot tie a body to its block hash, so the signer can
-/// publish a second body under the committed hash. The EL's rejection of it
-/// must not shut out the real payload.
+/// Spec #5770: gossip recomputes the block hash, so a signer's second body
+/// under the committed hash is rejected before the EL sees it.
+#[test]
+fn gossip_rejects_a_body_that_does_not_hash_to_its_block_hash() {
+    let (mut rig, signed, _) = ProductionRig::self_build_for_publication(0);
+    let forged = rig.forge_body(&signed);
+
+    assert!(matches!(rig.gossip_envelope(&forged), Feedback::Reject { .. }));
+    assert!(engine_requests(&mut rig.sink).is_empty());
+    assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept);
+}
+
+/// RPC copies skip the block-hash check, so a signer's second body under the
+/// committed hash can reach the EL. The EL's rejection of it must not shut
+/// out the real payload.
 #[test]
 fn envelope_the_el_rejects_does_not_shut_out_the_real_one() {
     let (mut rig, signed, _) = ProductionRig::self_build_for_publication(0);
@@ -369,7 +381,7 @@ fn envelope_the_el_rejects_does_not_shut_out_the_real_one() {
     );
     let forged = rig.forge_body(&signed);
 
-    assert_eq!(rig.gossip_envelope(&forged), Feedback::Accept);
+    assert_eq!(rig.rpc_envelope(&forged), Feedback::Accept);
     engine_requests(&mut rig.sink);
     rig.new_payload_verdict(root, PayloadValidationStatus::Invalid);
 
@@ -415,7 +427,7 @@ fn envelope_becomes_available_only_after_a_verdict_other_than_invalid() {
     );
     let forged = rig.forge_body(&signed);
 
-    rig.gossip_envelope(&forged);
+    rig.rpc_envelope(&forged);
     assert!(rig.available_envelopes().is_empty(), "verdict pending");
     rig.new_payload_verdict(root, PayloadValidationStatus::Invalid);
     assert!(rig.available_envelopes().is_empty());
@@ -452,7 +464,7 @@ fn invalid_verdict_asks_sync_for_the_envelope_again() {
         SignedExecutionPayloadEnvelopeView::message(&signed),
     );
     let forged = rig.forge_body(&signed);
-    rig.gossip_envelope(&forged);
+    rig.rpc_envelope(&forged);
     rig.sync_needs();
 
     rig.new_payload_verdict(root, PayloadValidationStatus::Invalid);
@@ -468,7 +480,7 @@ fn copy_of_a_rejected_envelope_never_reaches_the_el_again() {
         SignedExecutionPayloadEnvelopeView::message(&signed),
     );
     let forged = rig.forge_body(&signed);
-    rig.gossip_envelope(&forged);
+    rig.rpc_envelope(&forged);
     engine_requests(&mut rig.sink);
     rig.new_payload_verdict(root, PayloadValidationStatus::Invalid);
 
