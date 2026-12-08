@@ -61,6 +61,7 @@ fn gloas_fork() {
 }
 
 #[test]
+#[ignore = "v1.7.0-beta.5 Heze vectors predate EIP-7805's removal (consensus-specs #5927)"]
 fn heze_fork() {
     fork_upgrade("gloas", "heze", stf::upgrade_to_heze);
 }

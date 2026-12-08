@@ -270,16 +270,19 @@ fn gloas_rewards_random() {
 }
 
 #[test]
+#[ignore = "v1.7.0-beta.5 Heze vectors predate EIP-7805's removal (consensus-specs #5927)"]
 fn heze_rewards_basic() {
     run_rewards_handler_fork("heze", "basic");
 }
 
 #[test]
+#[ignore = "v1.7.0-beta.5 Heze vectors predate EIP-7805's removal (consensus-specs #5927)"]
 fn heze_rewards_leak() {
     run_rewards_handler_fork("heze", "leak");
 }
 
 #[test]
+#[ignore = "v1.7.0-beta.5 Heze vectors predate EIP-7805's removal (consensus-specs #5927)"]
 fn heze_rewards_random() {
     run_rewards_handler_fork("heze", "random");
 }

@@ -264,12 +264,14 @@ fn gloas_pending_deposits_churn() {
 
 /// EIP-8365 runs here: new `0x00` validators are dropped.
 #[test]
+#[ignore = "v1.7.0-beta.5 Heze vectors predate EIP-7805's removal (consensus-specs #5927)"]
 fn heze_pending_deposits() {
     let cfg = heze_cfg();
     epoch_handler_fork("heze", "pending_deposits", move |s| run_pending_deposits(&cfg, s));
 }
 
 #[test]
+#[ignore = "v1.7.0-beta.5 Heze vectors predate EIP-7805's removal (consensus-specs #5927)"]
 fn heze_pending_deposits_churn() {
     let cfg = heze_cfg();
     epoch_handler_fork("heze", "pending_deposits_churn", move |s| run_pending_deposits(&cfg, s));

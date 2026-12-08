@@ -316,6 +316,7 @@ fn fulu_beacon_block_header() {
 /// Rebuilt from its fields by the production encoder, every body is
 /// byte-identical.
 #[test]
+#[ignore = "v1.7.0-beta.5 Heze vectors predate EIP-7805's removal (consensus-specs #5927)"]
 fn heze_beacon_block_body_encodes_from_its_fields() {
     run_ssz_static("heze", "BeaconBlockBody", |ssz| {
         let offsets = BodyOffsets::new(ssz, BodyFork::Heze).unwrap();
