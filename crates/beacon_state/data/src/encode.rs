@@ -11,8 +11,8 @@ use std::io::{self, Write};
 use blst::min_pk::PublicKey;
 
 use crate::{
-    BeaconState,
-    decompose::{FULU_FIXED_PART, gloas::GLOAS_FIXED_PART},
+    BeaconState, ForkName,
+    decompose::{FULU_FIXED_PART, StateLayout, gloas::GLOAS_FIXED_PART},
     types::{B256, Checkpoint, Eth1Data, SyncCommittee},
 };
 
@@ -101,6 +101,26 @@ impl Section {
         Section::LatestExecutionPayloadBid,
         Section::PayloadExpectedWithdrawals,
     ];
+
+    /// Gloas without `eth1_data_votes` (EIP-8015). Offsets keep the Gloas
+    /// indexing, with an empty `eth1_data_votes` body.
+    pub(crate) const HEZE: [Section; GLOAS_CHECKPOINT_SECTIONS - 1] = [
+        Section::FixedPart,
+        Section::HistoricalRoots,
+        Section::Validators,
+        Section::Balances,
+        Section::PreviousParticipation,
+        Section::CurrentParticipation,
+        Section::InactivityScores,
+        Section::HistoricalSummaries,
+        Section::PendingDeposits,
+        Section::PendingPartialWithdrawals,
+        Section::PendingConsolidations,
+        Section::Builders,
+        Section::BuilderPendingWithdrawals,
+        Section::LatestExecutionPayloadBid,
+        Section::PayloadExpectedWithdrawals,
+    ];
 }
 
 /// Validators emitted per checkpoint chunk: `131_072 * 121 B ≈ 15 MiB`, on par
@@ -131,6 +151,14 @@ pub(crate) fn write_b256_slice<W: Write>(w: &mut W, s: &[B256]) -> io::Result<()
 }
 
 impl BeaconState {
+    fn finalized_layout(&self) -> StateLayout {
+        match self.finalized_fork() {
+            ForkName::Heze => StateLayout::Heze,
+            ForkName::Gloas => StateLayout::Gloas,
+            _ => StateLayout::Fulu,
+        }
+    }
+
     /// Byte lengths of the 12 variable-length fields, in SSZ-declared order.
     pub(crate) fn var_len_section_lens_fulu(&self) -> [usize; FULU_VAR_LEN_SECTIONS] {
         let n = self.validators.finalized().validator_count();
@@ -159,6 +187,8 @@ impl BeaconState {
     /// order (offset-slot order): the 11 Fulu-shared bodies (no
     /// `execution_payload_header`) then the four Gloas-only bodies.
     pub(crate) fn var_len_section_lens_gloas(&self) -> [usize; GLOAS_VAR_LEN_SECTIONS] {
+        let eth1_votes = self.eth1.finalized().len() * ETH1_DATA_SSZ;
+        debug_assert!(self.finalized_layout().has_eth1() || eth1_votes == 0);
         let n = self.validators.finalized().validator_count();
         let dep = self.pending.deposits.with_finalized_locked(|q| q.len());
         let wdr = self.pending.partial_withdrawals.with_finalized_locked(|q| q.len());
@@ -168,7 +198,7 @@ impl BeaconState {
         let sl = self.slot_states.finalized().state();
         [
             self.immutable.historical_roots.len() * 32,
-            self.eth1.finalized().len() * ETH1_DATA_SSZ,
+            eth1_votes,
             n * VALIDATOR_SSZ,
             n * 8,
             n,
@@ -195,8 +225,9 @@ impl BeaconState {
 
     fn offsets_from_lens_gloas(
         lens: &[usize; GLOAS_VAR_LEN_SECTIONS],
+        layout: StateLayout,
     ) -> [u32; GLOAS_VAR_LEN_SECTIONS] {
-        Self::offsets_with_base(lens, GLOAS_FIXED_PART)
+        Self::offsets_with_base(lens, layout.at(GLOAS_FIXED_PART))
     }
 
     fn offsets_with_base<const N: usize>(lens: &[usize; N], base: usize) -> [u32; N] {
@@ -211,8 +242,9 @@ impl BeaconState {
 
     /// Total SSZ length of the encoded state.
     pub fn ssz_len(&self) -> usize {
-        if self.is_finalized_post_gloas() {
-            GLOAS_FIXED_PART + self.var_len_section_lens_gloas().iter().sum::<usize>()
+        let layout = self.finalized_layout();
+        if layout != StateLayout::Fulu {
+            layout.at(GLOAS_FIXED_PART) + self.var_len_section_lens_gloas().iter().sum::<usize>()
         } else {
             FULU_FIXED_PART + self.var_len_section_lens_fulu().iter().sum::<usize>()
         }
@@ -220,15 +252,20 @@ impl BeaconState {
 
     /// Fork-selected checkpoint section list for the streaming cursor.
     pub(crate) fn checkpoint_sections(&self) -> &'static [Section] {
-        if self.is_finalized_post_gloas() { &Section::GLOAS } else { &Section::FULU }
+        match self.finalized_layout() {
+            StateLayout::Fulu => &Section::FULU,
+            StateLayout::Gloas => &Section::GLOAS,
+            StateLayout::Heze => &Section::HEZE,
+        }
     }
 
     /// Variable-body offsets for the streaming checkpoint cursor, widened to
     /// the Gloas array; Fulu fills only the leading [`VAR_LEN_SECTIONS`].
     pub(crate) fn checkpoint_offsets(&self) -> [u32; GLOAS_VAR_LEN_SECTIONS] {
         let mut out = [0u32; GLOAS_VAR_LEN_SECTIONS];
-        if self.is_finalized_post_gloas() {
-            out = Self::offsets_from_lens_gloas(&self.var_len_section_lens_gloas());
+        let layout = self.finalized_layout();
+        if layout != StateLayout::Fulu {
+            out = Self::offsets_from_lens_gloas(&self.var_len_section_lens_gloas(), layout);
         } else {
             out[..FULU_VAR_LEN_SECTIONS]
                 .copy_from_slice(&Self::offsets_from_lens_fulu(&self.var_len_section_lens_fulu()));
@@ -260,10 +297,11 @@ impl BeaconState {
     }
 
     fn encode_ssz_gloas(&self, w: &mut Vec<u8>) -> io::Result<()> {
+        let layout = self.finalized_layout();
         let lens = self.var_len_section_lens_gloas();
-        w.reserve(GLOAS_FIXED_PART + lens.iter().sum::<usize>());
-        let offsets = Self::offsets_from_lens_gloas(&lens);
-        for section in Section::GLOAS {
+        w.reserve(layout.at(GLOAS_FIXED_PART) + lens.iter().sum::<usize>());
+        let offsets = Self::offsets_from_lens_gloas(&lens, layout);
+        for &section in self.checkpoint_sections() {
             self.write_section(section, &offsets, w)?;
         }
         Ok(())
@@ -397,12 +435,14 @@ impl BeaconState {
 
         // F7_OFF historical_roots
         w_u32(w, off[0])?;
-        // F8 eth1_data
-        write_eth1_data(w, &sl.eth1_data)?;
-        // F9_OFF eth1_data_votes
-        w_u32(w, off[1])?;
-        // F10 eth1_deposit_index
-        w_u64(w, sl.eth1_deposit_index)?;
+        if self.finalized_layout().has_eth1() {
+            // F8 eth1_data
+            write_eth1_data(w, &sl.eth1_data)?;
+            // F9_OFF eth1_data_votes
+            w_u32(w, off[1])?;
+            // F10 eth1_deposit_index
+            w_u64(w, sl.eth1_deposit_index)?;
+        }
         // F11_OFF/F12_OFF validators, balances
         w_u32(w, off[2])?;
         w_u32(w, off[3])?;
@@ -443,7 +483,9 @@ impl BeaconState {
         w_u64(w, sl.next_withdrawal_index)?;
         w_u64(w, sl.next_withdrawal_validator_index)?;
         w_u32(w, hist_summaries)?;
-        w_u64(w, sl.deposit_requests_start_index)?;
+        if self.finalized_layout().has_eth1() {
+            w_u64(w, sl.deposit_requests_start_index)?;
+        }
         w_u64(w, est.deposit_balance_to_consume)?;
         w_u64(w, sl.exit_balance_to_consume)?;
         w_u64(w, sl.earliest_exit_epoch)?;
@@ -626,7 +668,7 @@ pub fn decode_checkpoint_pubkeys(bytes: &[u8]) -> Result<Vec<PublicKey>, Pubkeys
 #[cfg(test)]
 mod tests {
     use crate::{
-        BeaconState, EpochGroup, EpochStateFinalized, SpecConfig, ValSeed,
+        BeaconState, EpochGroup, EpochStateFinalized, ForkName, SpecConfig, ValSeed,
         decode_checkpoint_pubkeys,
         encode::{PERSIST_CHUNK_BYTES, Section},
     };
@@ -699,33 +741,31 @@ mod tests {
     /// byte-exact `encode → decompose → encode` fixed point, and the
     /// chunk-streamed path must match the one-pass path over the 16 Gloas
     /// sections.
-    #[test]
-    fn encode_decompose_gloas_fixed_point() {
-        let cfg = SpecConfig::mainnet();
+    fn state_at_fork(version: [u8; 4], cfg: &SpecConfig) -> BeaconState {
         let mut bs = BeaconState::empty_test(0);
-        // `is_finalized_post_gloas` compares the finalized epoch fork against
-        // `immutable.gloas_fork_version`; hold both at the cfg version so decode
-        // routes to Gloas too.
         bs.immutable.gloas_fork_version = cfg.gloas_fork_version;
+        bs.immutable.heze_fork_version = cfg.heze_fork_version;
         let mut epoch = EpochStateFinalized::default();
-        epoch.state.fork.current_version = cfg.gloas_fork_version;
+        epoch.state.fork.current_version = version;
         bs.epoch = EpochGroup::new(epoch);
-        assert!(bs.is_finalized_post_gloas());
+        bs
+    }
 
+    /// One-pass, chunk-streamed and decompose → re-encode must all agree.
+    fn encode_round_trip(bs: &BeaconState, cfg: &SpecConfig) -> Vec<u8> {
         let mut once = Vec::with_capacity(bs.ssz_len());
         bs.encode_ssz(&mut once).expect("encode");
         assert_eq!(once.len(), bs.ssz_len(), "ssz_len disagrees with encoded length");
 
-        let reloaded = BeaconState::decompose(&once, &cfg, None)
-            .expect("decompose of self-encoded gloas state");
-        assert!(reloaded.is_finalized_post_gloas());
+        let reloaded = BeaconState::decompose(&once, cfg, None).expect("decompose");
+        assert_eq!(reloaded.finalized_fork(), bs.finalized_fork());
         let mut twice = Vec::with_capacity(reloaded.ssz_len());
         reloaded.encode_ssz(&mut twice).expect("re-encode");
-        assert_eq!(once, twice, "gloas encode → decompose → encode is not a fixed point");
+        assert_eq!(once, twice, "encode → decompose → encode is not a fixed point");
 
         let offsets = bs.checkpoint_offsets();
         let mut streamed = Vec::with_capacity(bs.ssz_len());
-        for section in Section::GLOAS {
+        for &section in bs.checkpoint_sections() {
             let mut chunk = 0;
             while !bs
                 .write_section_chunk(section, chunk, &offsets, PERSIST_CHUNK_BYTES, &mut streamed)
@@ -734,7 +774,16 @@ mod tests {
                 chunk += 1;
             }
         }
-        assert_eq!(once, streamed, "gloas chunk-streamed SSZ differs from one-pass");
+        assert_eq!(once, streamed, "chunk-streamed SSZ differs from one-pass");
+        once
+    }
+
+    #[test]
+    fn encode_decompose_gloas_fixed_point() {
+        let cfg = SpecConfig::mainnet();
+        let bs = state_at_fork(cfg.gloas_fork_version, &cfg);
+        assert_eq!(bs.finalized_fork(), ForkName::Gloas);
+        encode_round_trip(&bs, &cfg);
     }
 
     /// Write the decompressed-pubkey sidecar, decode it, rebuild the validators

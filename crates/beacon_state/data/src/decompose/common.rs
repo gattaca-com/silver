@@ -1,6 +1,7 @@
 use flux_profiler::timed;
 use silver_ssz::ssz_view::BEACON_BLOCK_HEADER_SIZE;
 
+use super::heze;
 use crate::{
     BalancesGroup, BeaconState, BlockRootsGroup, BuildersGroup, CurrentParticipationGroup,
     EPOCHS_PER_HISTORICAL_VECTOR, EPOCHS_PER_SLASHINGS_VECTOR, EpochGroup, EpochStateFinalized,
@@ -163,10 +164,33 @@ pub(crate) fn read_fork(s: &[u8]) -> types::Fork {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StateLayout {
+    Fulu,
+    Gloas,
+    Heze,
+}
+
+impl StateLayout {
+    /// Fixed-part position of a field, given its Gloas position.
+    pub(crate) const fn at(self, gloas_pos: usize) -> usize {
+        match self {
+            Self::Fulu | Self::Gloas => gloas_pos,
+            Self::Heze => heze::position(gloas_pos),
+        }
+    }
+
+    pub(crate) const fn has_eth1(self) -> bool {
+        !matches!(self, Self::Heze)
+    }
+}
+
 /// Validated variable-field offsets, monotonic and within `ssz`.
 pub(crate) struct Offsets {
+    pub(crate) layout: StateLayout,
     pub(crate) historical_roots: usize,
-    pub(crate) eth1_votes: usize,
+    /// `None` from Heze (EIP-8015).
+    pub(crate) eth1_votes: Option<usize>,
     pub(crate) validators: usize,
     pub(crate) balances: usize,
     pub(crate) prev_participation: usize,
@@ -177,6 +201,38 @@ pub(crate) struct Offsets {
     pub(crate) pending_deposits: usize,
     pub(crate) pending_withdrawals: usize,
     pub(crate) pending_consolidations: usize,
+}
+
+impl Offsets {
+    fn historical_roots_end(&self) -> usize {
+        self.eth1_votes.unwrap_or(self.validators)
+    }
+}
+
+/// Checks variable-field offsets, in serialization order, start after the
+/// fixed part, never decrease and end within `len`.
+pub(crate) fn validate_offsets(
+    offsets: impl IntoIterator<Item = usize>,
+    fixed: usize,
+    len: usize,
+) -> Result<(), DecomposeError> {
+    let mut last = None;
+    for (i, off) in offsets.into_iter().enumerate() {
+        match last {
+            None if off < fixed => {
+                return Err(DecomposeError::FirstOffsetBeforeFixedPart { off, fixed });
+            }
+            Some(prev) if prev > off => {
+                return Err(DecomposeError::NonMonotonicOffsets { i: i - 1, a: prev, b: off });
+            }
+            _ => {}
+        }
+        last = Some(off);
+    }
+    match last {
+        Some(off) if off > len => Err(DecomposeError::OffsetPastEnd { off, len }),
+        _ => Ok(()),
+    }
 }
 
 impl BeaconState {
@@ -198,7 +254,10 @@ impl BeaconState {
         builders: FinalizedBuilders,
         cfg: &SpecConfig,
     ) -> Result<Self, DecomposeError> {
-        let is_gloas = epoch.state().fork.current_version == cfg.gloas_fork_version;
+        let mut immutable = Immutable::default();
+        immutable.fill_from_ssz(ssz, cfg);
+        immutable.fill_historical_roots_hash(ssz, offsets)?;
+        let is_gloas = immutable.fork_name(epoch.state().fork.current_version).since_gloas();
         let format = if is_gloas { HashFormat::Progressive } else { HashFormat::Fixed };
 
         let eth1 = Eth1Group::new(Eth1Votes::from_ssz(ssz, offsets)?);
@@ -224,10 +283,6 @@ impl BeaconState {
 
         let inactivity =
             InactivityScoresGroup::new(cap, n, &ssz[offsets.inactivity..offsets.eph], format)?;
-
-        let mut immutable = Immutable::default();
-        immutable.fill_from_ssz(ssz, cfg);
-        immutable.fill_historical_roots_hash(ssz, offsets)?;
 
         // Longtail's sync-committee → validator-index resolution reads the
         // registry.
@@ -258,11 +313,13 @@ impl BeaconState {
             current_participation,
             inactivity,
             slashings: SlashingsGroup::vector(
-                &ssz[F14..F14 + EPOCHS_PER_SLASHINGS_VECTOR * size_of::<u64>()],
+                &ssz[offsets.layout.at(F14)..offsets.layout.at(F14) + SLASHINGS_SSZ],
             )?,
             block_roots: BlockRootsGroup::vector(&ssz[F5..F5 + ROOT_RING_SSZ])?,
             state_roots: StateRootsGroup::vector(&ssz[F6..F6 + ROOT_RING_SSZ])?,
-            randao_mixes: RandaoMixesGroup::vector(&ssz[F13..F13 + RANDAO_RING_SSZ])?,
+            randao_mixes: RandaoMixesGroup::vector(
+                &ssz[offsets.layout.at(F13)..offsets.layout.at(F13) + RANDAO_RING_SSZ],
+            )?,
             slot_states: SlotStateGroup::new(slot),
             epoch: EpochGroup::new(epoch),
             longtail,
@@ -290,7 +347,7 @@ impl Immutable {
         ssz: &[u8],
         o: &Offsets,
     ) -> Result<(), DecomposeError> {
-        let hr_bytes = &ssz[o.historical_roots..o.eth1_votes];
+        let hr_bytes = &ssz[o.historical_roots..o.historical_roots_end()];
         if !hr_bytes.len().is_multiple_of(32) {
             return Err(DecomposeError::HistoricalRootsLenNotMultiple { len: hr_bytes.len() });
         }

@@ -117,6 +117,18 @@ pub const fn packed_active_fields(n: usize) -> B256 {
     chunk
 }
 
+/// `active_fields(width=n, gaps=gaps)`: a field removed at a later fork keeps
+/// its position as an inactive gap.
+pub const fn packed_active_fields_with_gaps(n: usize, gaps: &[usize]) -> B256 {
+    let mut chunk = packed_active_fields(n);
+    let mut i = 0;
+    while i < gaps.len() {
+        chunk[gaps[i] / 8] &= !(1 << (gaps[i] % 8));
+        i += 1;
+    }
+    chunk
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

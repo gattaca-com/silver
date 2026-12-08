@@ -6,10 +6,11 @@ use crate::{BeaconState, SpecConfig, decode_checkpoint_pubkeys};
 pub(crate) mod common;
 mod fulu;
 pub(crate) mod gloas;
+mod heze;
 mod indices;
 
 pub use common::DecomposeError;
-pub(crate) use common::{FULU_FIXED_PART, u64_le};
+pub(crate) use common::{FULU_FIXED_PART, StateLayout, u64_le};
 
 impl BeaconState {
     pub fn from_checkpoint(
@@ -38,7 +39,11 @@ impl BeaconState {
         pubkeys: Option<&[blst::min_pk::PublicKey]>,
     ) -> Result<Self, DecomposeError> {
         // `fork.current_version` sits at F3 + 4 (after `previous_version`).
-        if ssz.get(F3 + 4..F3 + 8) == Some(cfg.gloas_fork_version.as_slice()) {
+        let version = ssz.get(F3 + 4..F3 + 8);
+        if version == Some(cfg.heze_fork_version.as_slice()) {
+            return heze::decompose(ssz, cfg, pubkeys);
+        }
+        if version == Some(cfg.gloas_fork_version.as_slice()) {
             return gloas::decompose(ssz, cfg, pubkeys);
         }
         Self::decompose_fulu(ssz, cfg, pubkeys)

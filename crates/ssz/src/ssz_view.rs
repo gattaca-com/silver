@@ -2412,6 +2412,55 @@ impl BeaconBlockBodyGloasView {
     }
 }
 
+// -- BeaconBlockBody (Heze) -------------------------------------------
+//
+// [Modified in Heze:EIP8015] `eth1_data` and `deposits` removed.
+//   [0..96)    randao_reveal
+//   [96..128)  graffiti
+//   [128..132) offset: proposer_slashings
+//   [132..136) offset: attester_slashings
+//   [136..140) offset: attestations
+//   [140..144) offset: voluntary_exits
+//   [144..304) sync_aggregate (160B)
+//   [304..308) offset: bls_to_execution_changes
+//   [308..312) offset: signed_execution_payload_bid
+//   [312..316) offset: payload_attestations
+//   [316..320) offset: parent_execution_requests
+
+const HEZE_BODY_SYNC_AGGREGATE_AT: usize = 144;
+const HEZE_BODY_AFTER_SYNC_AGGREGATE: usize = HEZE_BODY_SYNC_AGGREGATE_AT + SYNC_AGGREGATE_SIZE;
+pub const BEACON_BLOCK_BODY_HEZE_FIXED: usize = HEZE_BODY_AFTER_SYNC_AGGREGATE + 4 * 4;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[repr(C)]
+pub struct BeaconBlockBodyHezeView;
+
+impl BeaconBlockBodyHezeView {
+    #[inline]
+    pub fn graffiti(buf: &[u8]) -> &[u8; 32] {
+        fixed(buf, 96)
+    }
+    #[inline]
+    pub fn sync_aggregate(buf: &[u8]) -> &[u8; SYNC_AGGREGATE_SIZE] {
+        fixed(buf, HEZE_BODY_SYNC_AGGREGATE_AT)
+    }
+
+    /// Serialization order: proposer_slashings, attester_slashings,
+    /// attestations, voluntary_exits, bls_to_execution_changes,
+    /// signed_execution_payload_bid, payload_attestations,
+    /// parent_execution_requests.
+    pub const VARIABLE_OFFSETS: [usize; 8] = [
+        128,
+        132,
+        136,
+        140,
+        HEZE_BODY_AFTER_SYNC_AGGREGATE,
+        HEZE_BODY_AFTER_SYNC_AGGREGATE + 4,
+        HEZE_BODY_AFTER_SYNC_AGGREGATE + 8,
+        HEZE_BODY_AFTER_SYNC_AGGREGATE + 12,
+    ];
+}
+
 // -- AttestationData (inner 128B; reused inside Attestation,
 // IndexedAttestation, SingleAttestation, AggregateAndProof)
 // -------------------------------

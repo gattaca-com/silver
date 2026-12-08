@@ -30,7 +30,7 @@ pub(crate) use epoch::{
     is_valid_builder_deposit_signature, unrealized_checkpoints,
 };
 pub use epoch_shuffling::{EpochShuffling, ShufflingRef};
-pub use fork_transition::upgrade_to_gloas;
+pub use fork_transition::{upgrade_to_gloas, upgrade_to_heze};
 pub use gloas::*;
 pub(crate) use gloas::{
     apply_parent_execution_payload, get_expected_withdrawals_gloas, get_ptc,

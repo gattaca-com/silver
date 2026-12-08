@@ -1,6 +1,7 @@
 use silver_beacon_state_data::{
-    BUILDER_INDEX_SELF_BUILD, Builder, EpochWriteView, ExecutionPayloadBid, FAR_FUTURE_EPOCH, Fork,
-    MIN_SEED_LOOKAHEAD, PAYLOAD_BUILDER_VERSION, PendingDeposit, SLOTS_PER_EPOCH, StateWriterView,
+    BUILDER_INDEX_SELF_BUILD, Builder, EpochWriteView, Eth1Data, ExecutionPayloadBid,
+    FAR_FUTURE_EPOCH, Fork, MIN_SEED_LOOKAHEAD, PAYLOAD_BUILDER_VERSION, PendingDeposit,
+    SLOTS_PER_EPOCH, StateWriterView,
     gloas::{
         EXECUTION_PAYLOAD_AVAILABILITY_BYTES, PTC_WINDOW_LEN, PtcCommittee, zeroed_ptc_window,
     },
@@ -61,6 +62,23 @@ pub fn upgrade_to_gloas(view: &mut StateWriterView, epoch: &mut EpochWriteView) 
     onboard_builders_from_pending_deposits(view);
 
     view.adopt_gloas();
+}
+
+/// Clears what EIP-8015 removes, so an upgraded state matches one decoded from
+/// Heze SSZ.
+pub fn upgrade_to_heze(view: &mut StateWriterView, epoch: &mut EpochWriteView) {
+    let previous_version = epoch.reader().fork().current_version;
+    epoch.state_mut().fork = Fork {
+        previous_version,
+        current_version: view.imm.heze_fork_version,
+        epoch: view.slot.state().slot / SLOTS_PER_EPOCH,
+    };
+
+    let slot = view.slot.state_mut();
+    slot.eth1_data = Eth1Data::default();
+    slot.eth1_deposit_index = 0;
+    slot.deposit_requests_start_index = 0;
+    view.eth1.clear();
 }
 
 /// `initialize_ptc_window`: the empty previous epoch followed by the PTCs for

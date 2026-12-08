@@ -1,14 +1,17 @@
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BeaconBlockHeader, BodyFork, BodyOffsets, Checkpoint, Epoch, ForkWriter, SLOTS_PER_EPOCH,
-    Slot, StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
+    B256, BeaconBlockHeader, BodyFork, BodyOffsets, Checkpoint, Epoch, ForkName, ForkWriter,
+    SLOTS_PER_EPOCH, Slot, StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
     SyncNeed, SyncUpdate, TCacheRead, TRead, hex32,
     ssz_hash::{BlockFork, HashedBody},
-    ssz_view::{self, BeaconBlockBodyFuluView, BeaconBlockBodyGloasView, SignedBeaconBlockView},
+    ssz_view::{
+        self, BeaconBlockBodyFuluView, BeaconBlockBodyGloasView, BeaconBlockBodyHezeView,
+        SignedBeaconBlockView,
+    },
 };
 
 use super::{
@@ -63,7 +66,7 @@ impl AppliedBlock {
         // its epoch boundary, read-only on the live view.
         let unrealized = stf::unrealized_checkpoints(&fork.view, es, header.slot / SLOTS_PER_EPOCH);
         let slot_state = fork.view.slot.state();
-        let execution_block_hash = if block_fork.is_gloas() {
+        let execution_block_hash = if block_fork.since_gloas() {
             slot_state.latest_block_hash
         } else {
             slot_state.latest_execution_payload_header.block_hash
@@ -201,7 +204,7 @@ impl BeaconStateTile {
             return Feedback::Ignore;
         }
 
-        if !parsed.fork.is_gloas() {
+        if !parsed.fork.since_gloas() {
             producers.produce(EngineReq::NewPayload(EngineNewPayloadReq {
                 data: ssz.to_read(),
                 block_root: parsed.block_root,
@@ -326,7 +329,7 @@ impl BeaconStateTile {
 
     /// Gloas checks data availability on the payload envelope, not the block.
     pub(super) fn waits_for_columns(&self, parsed: &ParsedBlock) -> bool {
-        !parsed.fork.is_gloas() &&
+        !parsed.fork.since_gloas() &&
             parsed.has_data_columns &&
             self.columns_pending(&parsed.block_root)
     }
@@ -623,7 +626,7 @@ impl BeaconStateTile {
             votes,
         } = applied;
 
-        let is_gloas = parsed.fork.is_gloas();
+        let is_gloas = parsed.fork.since_gloas();
         let (parent_payload_status, bid_block_hash, payload_verified) = if is_gloas {
             (parsed.parent_payload_status, bid_block_hash, false)
         } else {
@@ -722,18 +725,15 @@ impl BeaconStateTile {
         debug_assert!(SignedBeaconBlockView::check_size(data));
         let block_slot = SignedBeaconBlockView::slot(data);
         let body = SignedBeaconBlockView::body(data);
-        let is_gloas = self.spec.gloas_active_at(block_slot / SLOTS_PER_EPOCH);
-
-        let canonical = if is_gloas {
-            BeaconBlockBodyGloasView::check_canonical(body)
-        } else {
-            BeaconBlockBodyFuluView::check_canonical(body)
+        let (canonical, body_fork) = match self.spec.fork_at_slot(block_slot) {
+            ForkName::Heze => (BeaconBlockBodyHezeView::check_canonical(body), BodyFork::Heze),
+            ForkName::Gloas => (BeaconBlockBodyGloasView::check_canonical(body), BodyFork::Gloas),
+            _ => (BeaconBlockBodyFuluView::check_canonical(body), BodyFork::Fulu),
         };
         if !canonical {
             return Err(PrecheckError::NonCanonicalBody { block_slot, body_len: body.len() });
         }
 
-        let body_fork = if is_gloas { BodyFork::Gloas } else { BodyFork::Fulu };
         BodyOffsets::validated(body, body_fork)
             .map_err(|kind| PrecheckError::BodyOverLimits { block_slot, kind })
     }
@@ -797,7 +797,14 @@ impl BeaconStateTile {
         let parent_slot = rv.slot.slot_number();
 
         let parent_payload_status = if is_gloas {
-            self.precheck_gloas_bid(body, parent_node, &rv, block_epoch, parent_root, block_root)?
+            self.precheck_gloas_bid(
+                &offsets,
+                parent_node,
+                &rv,
+                block_epoch,
+                parent_root,
+                block_root,
+            )?
         } else {
             PayloadStatus::Full
         };
@@ -941,22 +948,18 @@ impl BeaconStateTile {
     #[allow(clippy::too_many_arguments)]
     fn precheck_gloas_bid(
         &self,
-        body: &[u8],
+        body: &BodyOffsets<'_>,
         parent_node: &ForkChoiceNode,
         rv: &StateReadView<'_>,
         block_epoch: Epoch,
         parent_root: B256,
         block_root: B256,
     ) -> Result<PayloadStatus, PrecheckError> {
-        let bid_off =
-            ssz_view::BeaconBlockBodyGloasView::signed_execution_payload_bid_offset(body) as usize;
-        let bid_end =
-            ssz_view::BeaconBlockBodyGloasView::payload_attestations_offset(body) as usize;
         let bid = body
-            .get(bid_off..bid_end)
+            .signed_bid()
             .filter(|bid| ssz_view::SignedExecutionPayloadBidView::check_size(bid))
             .map(ssz_view::SignedExecutionPayloadBidView::message)
-            .ok_or(PrecheckError::NonCanonicalBody { block_slot: 0, body_len: body.len() })?;
+            .ok_or(PrecheckError::NonCanonicalBody { block_slot: 0, body_len: body.ssz_len() })?;
 
         let max = self.spec.blob_params_at(block_epoch).max_blobs_per_block as usize;
         let got = ssz_view::ExecutionPayloadBidView::blob_kzg_commitments(bid).len() /

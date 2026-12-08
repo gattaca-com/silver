@@ -14,7 +14,7 @@ use silver_beacon_state::{
     stf::{self, ShufflingRef},
 };
 use silver_beacon_state_data::{
-    BeaconBlockHeader, Payload, SLOTS_PER_EPOCH, SpecConfig, bls::SigBatch,
+    BeaconBlockHeader, BodyFork, BodyOffsets, Payload, SLOTS_PER_EPOCH, SpecConfig, bls::SigBatch,
     hash_tree_root_block_header,
 };
 use silver_common::ssz_view::{
@@ -570,10 +570,12 @@ fn gloas_parent_execution_payload() {
         if body_off > op.len() {
             return false;
         }
-        let body = &op[body_off..];
+        let Ok(body) = BodyOffsets::new(&op[body_off..], BodyFork::Gloas) else {
+            return false;
+        };
         s.with_view_and_epoch(|view, e| {
             let parent_slot = view.slot.state().latest_block_header.slot;
-            stf::process_parent_execution_payload(view, e, &cfg, body, parent_slot).is_ok()
+            stf::process_parent_execution_payload(view, e, &cfg, &body, parent_slot).is_ok()
         })
     });
 }

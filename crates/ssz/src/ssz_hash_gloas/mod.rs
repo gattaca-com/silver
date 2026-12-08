@@ -2,8 +2,7 @@
 //! from fulu ([`crate::ssz_hash`]); only the trees differ — progressive, no
 //! limits. One file per container: each type owns its `hash_tree_root` next to
 //! its [`ProgressiveContainer`](crate::progressive::ProgressiveContainer)
-//! `ACTIVE_FIELDS`. Today every field is active, so the masks are
-//! `packed_active_fields(N)`.
+//! `ACTIVE_FIELDS`. Heze's `BeaconBlockBody` is the first mask with gaps.
 
 mod attestation;
 mod block_body;
@@ -13,6 +12,7 @@ mod execution_requests;
 mod payload_attestation;
 mod proposer_preferences;
 
+pub(crate) use block_body::gloas_body_root;
 pub use execution_requests::{
     EMPTY_EXECUTION_REQUESTS, EMPTY_EXECUTION_REQUESTS_ROOT, ExecutionRequestsView,
     RequestCountOutOfBounds,

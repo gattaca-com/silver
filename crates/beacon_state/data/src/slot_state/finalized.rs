@@ -2,7 +2,9 @@ use super::{delta::SlotStateDelta, epoch_balances::EpochBalances};
 use crate::{
     DecomposeError, PayloadWithdrawals,
     decompose::{
-        common::{F2, F4, F8, F10, F25, F26, F28, F30, F31, F32, F33, Offsets, b256, u64_le},
+        common::{
+            F2, F4, F8, F10, F25, F26, F28, F30, F31, F32, F33, Offsets, StateLayout, b256, u64_le,
+        },
         gloas::{
             G_BUILDER_PENDING_PAYMENTS, G_CONSOLIDATION_BALANCE_TO_CONSUME,
             G_DEPOSIT_REQUESTS_START_INDEX, G_EARLIEST_CONSOLIDATION_EPOCH, G_EARLIEST_EXIT_EPOCH,
@@ -85,22 +87,21 @@ impl SlotStateFinalized {
     }
 
     pub(crate) fn from_ssz_gloas(ssz: &[u8], off: &GloasOffsets) -> Result<Self, DecomposeError> {
-        let slot = SlotState {
+        let layout = off.shared.layout;
+        let u64_at = |gloas_pos| u64_le(ssz, layout.at(gloas_pos));
+        let mut slot = SlotState {
             slot: u64_le(ssz, F2),
             latest_block_header: BeaconBlockHeader::from_ssz(&ssz[F4..]),
-            eth1_data: Eth1Data::from_ssz(&ssz[F8..]),
-            eth1_deposit_index: u64_le(ssz, F10),
-            latest_block_hash: b256(ssz, G_LATEST_BLOCK_HASH),
-            next_withdrawal_index: u64_le(ssz, G_NEXT_WITHDRAWAL_INDEX),
-            next_withdrawal_validator_index: u64_le(ssz, G_NEXT_WITHDRAWAL_VALIDATOR_INDEX),
-            deposit_requests_start_index: u64_le(ssz, G_DEPOSIT_REQUESTS_START_INDEX),
-            exit_balance_to_consume: u64_le(ssz, G_EXIT_BALANCE_TO_CONSUME),
-            earliest_exit_epoch: u64_le(ssz, G_EARLIEST_EXIT_EPOCH),
-            consolidation_balance_to_consume: u64_le(ssz, G_CONSOLIDATION_BALANCE_TO_CONSUME),
-            earliest_consolidation_epoch: u64_le(ssz, G_EARLIEST_CONSOLIDATION_EPOCH),
-            next_withdrawal_builder_index: u64_le(ssz, G_NEXT_WITHDRAWAL_BUILDER_INDEX),
-            execution_payload_availability: read_availability(ssz),
-            builder_pending_payments: read_pending_payments(ssz),
+            latest_block_hash: b256(ssz, layout.at(G_LATEST_BLOCK_HASH)),
+            next_withdrawal_index: u64_at(G_NEXT_WITHDRAWAL_INDEX),
+            next_withdrawal_validator_index: u64_at(G_NEXT_WITHDRAWAL_VALIDATOR_INDEX),
+            exit_balance_to_consume: u64_at(G_EXIT_BALANCE_TO_CONSUME),
+            earliest_exit_epoch: u64_at(G_EARLIEST_EXIT_EPOCH),
+            consolidation_balance_to_consume: u64_at(G_CONSOLIDATION_BALANCE_TO_CONSUME),
+            earliest_consolidation_epoch: u64_at(G_EARLIEST_CONSOLIDATION_EPOCH),
+            next_withdrawal_builder_index: u64_at(G_NEXT_WITHDRAWAL_BUILDER_INDEX),
+            execution_payload_availability: read_availability(ssz, layout),
+            builder_pending_payments: read_pending_payments(ssz, layout),
             latest_execution_payload_bid: ExecutionPayloadBid::from_ssz(
                 &ssz[off.latest_execution_payload_bid..off.payload_expected_withdrawals],
             )?,
@@ -108,26 +109,34 @@ impl SlotStateFinalized {
             // `latest_execution_payload_header` has no Gloas SSZ field.
             ..Default::default()
         };
+        if layout.has_eth1() {
+            slot.eth1_data = Eth1Data::from_ssz(&ssz[F8..]);
+            slot.eth1_deposit_index = u64_le(ssz, F10);
+            slot.deposit_requests_start_index = u64_le(ssz, G_DEPOSIT_REQUESTS_START_INDEX);
+        }
 
         Ok(Self::new(slot))
     }
 }
 
-fn read_availability(ssz: &[u8]) -> [u8; EXECUTION_PAYLOAD_AVAILABILITY_BYTES] {
+fn read_availability(
+    ssz: &[u8],
+    layout: StateLayout,
+) -> [u8; EXECUTION_PAYLOAD_AVAILABILITY_BYTES] {
+    let at = layout.at(G_EXECUTION_PAYLOAD_AVAILABILITY);
     let mut bits = [0u8; EXECUTION_PAYLOAD_AVAILABILITY_BYTES];
-    bits.copy_from_slice(
-        &ssz[G_EXECUTION_PAYLOAD_AVAILABILITY..
-            G_EXECUTION_PAYLOAD_AVAILABILITY + EXECUTION_PAYLOAD_AVAILABILITY_BYTES],
-    );
+    bits.copy_from_slice(&ssz[at..at + EXECUTION_PAYLOAD_AVAILABILITY_BYTES]);
     bits
 }
 
-fn read_pending_payments(ssz: &[u8]) -> [BuilderPendingPayment; BUILDER_PENDING_PAYMENTS_LEN] {
+fn read_pending_payments(
+    ssz: &[u8],
+    layout: StateLayout,
+) -> [BuilderPendingPayment; BUILDER_PENDING_PAYMENTS_LEN] {
+    let at = layout.at(G_BUILDER_PENDING_PAYMENTS);
     let mut payments = [BuilderPendingPayment::default(); BUILDER_PENDING_PAYMENTS_LEN];
     for (i, p) in payments.iter_mut().enumerate() {
-        *p = BuilderPendingPayment::from_ssz(
-            &ssz[G_BUILDER_PENDING_PAYMENTS + i * BUILDER_PENDING_PAYMENT_SSZ..],
-        );
+        *p = BuilderPendingPayment::from_ssz(&ssz[at + i * BUILDER_PENDING_PAYMENT_SSZ..]);
     }
     payments
 }

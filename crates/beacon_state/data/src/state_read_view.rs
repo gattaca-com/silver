@@ -77,4 +77,9 @@ impl StateReadView<'_> {
     pub fn since_gloas(&self) -> bool {
         self.epoch.since_gloas(self.imm)
     }
+
+    #[inline]
+    pub fn since_heze(&self) -> bool {
+        self.epoch.since_heze(self.imm)
+    }
 }

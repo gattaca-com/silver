@@ -17,7 +17,7 @@ use crate::{
     decompose::common::{b256, u32_le, u64_le},
     gloas::{
         BUILDER_PENDING_PAYMENTS_LEN, BuilderPendingPayment, EXECUTION_PAYLOAD_AVAILABILITY_BYTES,
-        ExecutionPayloadBid, GLOAS_FORK_VERSION, HEZE_FORK_VERSION,
+        ExecutionPayloadBid, GLOAS_FORK_VERSION,
     },
     merkle::{
         MerkleStack, ZERO_HASHES, const_hash_concat, hash_concat, hash_fixed_bytes, hash_vector,
@@ -214,6 +214,8 @@ impl Default for EpochState {
 // in the BeaconState and will eventually carry its own hash tree (not yet
 // implemented). Length is whatever the validators layer reports; reading
 // past `base_count` with no edit returns the spec default (0 / false).
+
+pub const HEZE_FORK_VERSION: Version = [0x08, 0, 0, 0];
 
 #[derive(Clone)]
 pub struct Immutable {

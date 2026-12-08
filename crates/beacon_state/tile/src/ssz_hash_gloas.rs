@@ -8,7 +8,10 @@ use silver_beacon_state_data::{
     gloas::BUILDER_PENDING_PAYMENTS_LEN,
 };
 use silver_common::{
-    progressive::{ProgressiveContainer, ProgressiveHasher, packed_active_fields},
+    progressive::{
+        ProgressiveContainer, ProgressiveHasher, packed_active_fields,
+        packed_active_fields_with_gaps,
+    },
     ssz_view::ExecutionPayloadBidView,
 };
 
@@ -26,6 +29,14 @@ pub(crate) enum BeaconStateGloas {}
 
 impl ProgressiveContainer for BeaconStateGloas {
     const ACTIVE_FIELDS: B256 = packed_active_fields(46);
+}
+
+/// EIP-8015 removes `eth1_data`, `eth1_data_votes`, `eth1_deposit_index` and
+/// `deposit_requests_start_index`.
+pub(crate) enum BeaconStateHeze {}
+
+impl ProgressiveContainer for BeaconStateHeze {
+    const ACTIVE_FIELDS: B256 = packed_active_fields_with_gaps(46, &[8, 9, 10, 28]);
 }
 
 impl BeaconStateGloas {
@@ -53,7 +64,11 @@ impl BeaconStateGloas {
             rv.epoch.ptc_window().hash_root(),
         ]);
 
-        Self::progressive_root(&fields)
+        if rv.since_heze() {
+            BeaconStateHeze::progressive_root(&fields)
+        } else {
+            Self::progressive_root(&fields)
+        }
     }
 }
 

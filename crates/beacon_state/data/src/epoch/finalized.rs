@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     decompose::{
-        common::{F17, F18, F19, F20, F29, F37, read_checkpoint, read_fork, u64_le},
+        common::{F17, F18, F19, F20, F29, F37, StateLayout, read_checkpoint, read_fork, u64_le},
         gloas::{G_DEPOSIT_BALANCE_TO_CONSUME, G_PROPOSER_LOOKAHEAD, G_PTC_WINDOW},
     },
     gloas::zeroed_ptc_window,
@@ -47,32 +47,43 @@ impl EpochStateFinalized {
 
     #[timed]
     pub(crate) fn from_ssz_fulu(ssz: &[u8]) -> Self {
-        Self { state: read_epoch_state(ssz, F37, F29), ..Default::default() }
+        Self { state: read_epoch_state(ssz, StateLayout::Fulu, F37, F29), ..Default::default() }
     }
 
-    pub(crate) fn from_ssz_gloas(ssz: &[u8]) -> Self {
+    pub(crate) fn from_ssz_gloas(ssz: &[u8], layout: StateLayout) -> Self {
+        let ptc_window_at = layout.at(G_PTC_WINDOW);
         let mut ptc_window = zeroed_ptc_window();
         for (c, committee) in ptc_window.iter_mut().enumerate() {
             for (j, v) in committee.iter_mut().enumerate() {
-                *v = u64_le(ssz, G_PTC_WINDOW + (c * PTC_SIZE + j) * 8);
+                *v = u64_le(ssz, ptc_window_at + (c * PTC_SIZE + j) * 8);
             }
         }
 
         Self {
-            state: read_epoch_state(ssz, G_PROPOSER_LOOKAHEAD, G_DEPOSIT_BALANCE_TO_CONSUME),
+            state: read_epoch_state(
+                ssz,
+                layout,
+                layout.at(G_PROPOSER_LOOKAHEAD),
+                layout.at(G_DEPOSIT_BALANCE_TO_CONSUME),
+            ),
             ptc_window: PtcWindow::new(ptc_window),
             increments: EffectiveIncrements::default(),
         }
     }
 }
 
-fn read_epoch_state(ssz: &[u8], lookahead_off: usize, deposit_balance_off: usize) -> EpochState {
+fn read_epoch_state(
+    ssz: &[u8],
+    layout: StateLayout,
+    lookahead_off: usize,
+    deposit_balance_off: usize,
+) -> EpochState {
     EpochState {
         proposer_lookahead: std::array::from_fn(|i| u64_le(ssz, lookahead_off + i * 8)),
-        justification_bits: ssz[F17] & 0x0F,
-        previous_justified_checkpoint: read_checkpoint(ssz, F18),
-        current_justified_checkpoint: read_checkpoint(ssz, F19),
-        finalized_checkpoint: read_checkpoint(ssz, F20),
+        justification_bits: ssz[layout.at(F17)] & 0x0F,
+        previous_justified_checkpoint: read_checkpoint(ssz, layout.at(F18)),
+        current_justified_checkpoint: read_checkpoint(ssz, layout.at(F19)),
+        finalized_checkpoint: read_checkpoint(ssz, layout.at(F20)),
         deposit_balance_to_consume: u64_le(ssz, deposit_balance_off),
         fork: read_fork(ssz),
     }
