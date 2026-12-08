@@ -17,9 +17,10 @@ use crate::{
 
 /// A body holds its ingress reservation until complete, and the ring cannot
 /// reuse space past it. After the grace, its bytes must keep up with the
-/// minimum rate: 20 Mbit/s.
-pub(crate) const GOSSIP_BODY_GRACE: Duration = Duration::from_secs(1);
-pub(crate) const GOSSIP_BODY_MIN_BYTES_PER_SECOND: u64 = 20_000_000 / 8;
+/// minimum rate: 128 KiB/s. The 3 s grace lets a multi-RTT slow-start flight
+/// on a high-latency link land its first bursts before the rate floor binds.
+pub(crate) const GOSSIP_BODY_GRACE: Duration = Duration::from_secs(3);
+pub(crate) const GOSSIP_BODY_MIN_BYTES_PER_SECOND: u64 = 128 * 1024;
 /// A body asked to give up its reservation keeps it this long if it is
 /// expected to complete by then.
 pub(crate) const GOSSIP_EVICTION_STAY: Duration = Duration::from_millis(100);
@@ -504,7 +505,7 @@ mod tests {
             })
             .unwrap();
 
-        let step = Duration::from_millis(900);
+        let step = GOSSIP_BODY_GRACE - Duration::from_millis(100);
         io.data.push(0xaa);
         state = state
             .spin(&mut io, &mut producer, &mut None, &p2p_id, t0 + step, &mut limits, &mut |_| {})
