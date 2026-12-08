@@ -613,6 +613,7 @@ fn status_event_carries_the_head_s_execution_status() {
         parent_payload_status: PayloadStatus::Full,
         payload_verified: true,
         is_gloas: false,
+        timely: true,
     });
     assert_eq!(tile.fork_choice.find_head(), CHILD_ROOT);
     assert!(head_optimistic(&mut tile));
@@ -878,6 +879,7 @@ impl HeadRig {
             parent_payload_status: payload.parent_status,
             payload_verified: payload.verified,
             is_gloas: payload.is_gloas,
+            timely: true,
         });
         self.tile.last_applied = state_id;
         self.tile.recompute_head(|_| {});
@@ -1587,6 +1589,7 @@ fn anchor_child(block_root: B256, state_id: StateId) -> BlockImport {
         parent_payload_status: PayloadStatus::Full,
         payload_verified: true,
         is_gloas: false,
+        timely: true,
     }
 }
 
@@ -3283,6 +3286,7 @@ fn import_test_block(
         parent_payload_status: PayloadStatus::Full,
         payload_verified: true,
         is_gloas: false,
+        timely: true,
     });
 }
 
@@ -5351,6 +5355,7 @@ impl ThreeForks {
             parent_payload_status: PayloadStatus::Full,
             payload_verified: true,
             is_gloas: false,
+            timely: true,
         });
     }
 
@@ -5793,6 +5798,7 @@ fn finalize_promotes_every_tier_into_checkpoint_encode() {
         parent_payload_status: PayloadStatus::Full,
         payload_verified: true,
         is_gloas: false,
+        timely: true,
     });
     tile.last_applied = f_id;
     tile.fork_choice.set_finalized_checkpoint(f_cp);

@@ -1091,10 +1091,12 @@ impl BeaconStateTile {
         };
 
         let builds_on_parent_payload = bid.parent_block_hash == head_parent_hash;
-        if bid.parent_block_root == head_slot.latest_block_header.parent_root &&
-            builds_on_parent_payload
-        {
-            return true;
+        let header = &head_slot.latest_block_header;
+        if bid.parent_block_root == header.parent_root && builds_on_parent_payload {
+            // A proposer only builds on the head's parent to re-org the head.
+            return head.slot + 1 == bid.slot &&
+                (!head.timely ||
+                    self.equivocates(head.slot, header.proposer_index, &head.block_root));
         }
         if bid.parent_block_root != head.block_root {
             return false;

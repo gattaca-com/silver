@@ -635,6 +635,8 @@ impl BeaconStateTile {
 
         let current_slot = self.ticker.current_slot();
         self.fork_choice.on_tick(current_slot);
+        let timely = parsed.header.slot == current_slot &&
+            self.ticker.is_before_attesting_interval(is_gloas);
 
         // `process_attestation` leaves the head/target consistency of
         // `validate_on_attestation` to fork choice.
@@ -661,6 +663,7 @@ impl BeaconStateTile {
             parent_payload_status,
             payload_verified,
             is_gloas,
+            timely,
         });
 
         // Block-included attester slashings: mark the slashed validators
@@ -677,18 +680,13 @@ impl BeaconStateTile {
         // when it shares the head's shuffling dependent root, so a block whose
         // proposer was chosen on another branch cannot pull the head over. Set
         // before `recompute_head` so `apply_score_changes` folds it in.
-        let before_deadline = self.ticker.is_before_attesting_interval(is_gloas);
         let same_dependent_root = || {
             let epoch = current_slot / SLOTS_PER_EPOCH;
             self.fork_choice.shuffling_dependent_root(&head_before, epoch) ==
                 self.fork_choice.shuffling_dependent_root(&parsed.block_root, epoch)
         };
 
-        if parsed.header.slot == current_slot &&
-            before_deadline &&
-            self.fork_choice.proposer_boost_root == [0u8; 32] &&
-            same_dependent_root()
-        {
+        if timely && self.fork_choice.proposer_boost_root == [0u8; 32] && same_dependent_root() {
             self.refresh_justified_balances();
             self.fork_choice.set_proposer_boost(parsed.block_root);
         }
