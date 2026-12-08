@@ -773,6 +773,22 @@ fn synced_envelope_reports_it_waits_for_its_block() {
     assert_eq!(u.rig.sync_needs(), [SyncNeed::envelope_waiting(root, slot)]);
 }
 
+/// A lapped envelope is not held, so it is asked for again, and a copy parks
+/// in its place.
+#[test]
+fn copy_of_a_lapped_synced_envelope_parks_in_its_place() {
+    let mut u = UnseenBlockRig::new();
+    let (signed, root, slot) = (u.signed.clone(), u.root, u.rig.proposal.slot);
+    u.rig.rpc_envelope(&signed);
+    u.rig.lap_the_ring();
+    assert!(!u.holds(&root));
+    u.rig.sync_needs();
+
+    u.rig.rpc_envelope(&signed);
+    assert!(u.holds(&root));
+    assert_eq!(u.rig.sync_needs(), [SyncNeed::envelope_waiting(root, slot)]);
+}
+
 #[test]
 fn synced_forgery_is_refetched_at_import() {
     let mut u = UnseenBlockRig::new();
@@ -841,6 +857,15 @@ impl ProductionRig {
         let slot = self.proposal.slot;
         self.tile.handle_data_columns_available(root, slot, &mut self.adapter.producers);
     }
+
+    fn lap_the_ring(&mut self) {
+        const JUNK_BYTES: usize = 1 << 12;
+        for _ in 0..2 * TEST_RING_BYTES / JUNK_BYTES {
+            let (_, read) = publish_block_bytes(&mut self.gossip, &[0; JUNK_BYTES]);
+            drop(self.tile.reader.acquire(read));
+            self.tile.reader.free();
+        }
+    }
 }
 
 /// The EL does not need the columns, so it checks the payload while they
@@ -891,12 +916,7 @@ fn envelope_waiting_on_columns_is_released_once_da_is_not_required() {
 fn envelope_lapped_in_its_ring_is_fetched_at_its_verdict() {
     let (mut rig, _, root) = ProductionRig::gossiped_envelope();
     rig.sync_needs();
-    const JUNK_BYTES: usize = 1 << 12;
-    for _ in 0..2 * TEST_RING_BYTES / JUNK_BYTES {
-        let (_, read) = publish_block_bytes(&mut rig.gossip, &[0; JUNK_BYTES]);
-        drop(rig.tile.reader.acquire(read));
-        rig.tile.reader.free();
-    }
+    rig.lap_the_ring();
     rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
 
     assert!(!rig.tile.fork_choice.is_payload_verified(&root));

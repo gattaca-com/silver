@@ -63,29 +63,59 @@ impl EnvelopeArrival {
 
 /// Announced only once the EL has not rejected it: consensus checks cannot tie
 /// the body to its block hash, so a forged body would otherwise be persisted
-/// and served.
+/// and served. Each stage holds one envelope per block root.
 pub(super) struct PendingEnvelopes {
-    waiting: Waiting<EnvelopeBlocker, EnvelopeMeta>,
+    awaiting_block: Waiting<B256, EnvelopeMeta>,
+    awaiting_verdict: Waiting<B256, EnvelopeMeta>,
+    awaiting_columns: Waiting<B256, EnvelopeMeta>,
 }
 
 impl PendingEnvelopes {
-    /// Sync fetches up to `cap` envelopes ahead of their blocks, and as many
-    /// imported ones can wait on their columns.
+    /// Sync fetches up to `cap` envelopes ahead of their blocks.
     pub(super) fn new(cap: usize) -> Self {
-        Self { waiting: Waiting::new(2 * cap) }
+        Self {
+            awaiting_block: Waiting::new(cap),
+            awaiting_verdict: Waiting::new(cap),
+            awaiting_columns: Waiting::new(cap),
+        }
     }
 
-    /// False when the buffer is full.
+    fn waiting(&self, blocker: EnvelopeBlocker) -> &Waiting<B256, EnvelopeMeta> {
+        match blocker {
+            EnvelopeBlocker::BlockImported(_) => &self.awaiting_block,
+            EnvelopeBlocker::Verdict(_) => &self.awaiting_verdict,
+            EnvelopeBlocker::ColumnsAvailable(_) => &self.awaiting_columns,
+        }
+    }
+
+    fn waiting_mut(&mut self, blocker: EnvelopeBlocker) -> &mut Waiting<B256, EnvelopeMeta> {
+        match blocker {
+            EnvelopeBlocker::BlockImported(_) => &mut self.awaiting_block,
+            EnvelopeBlocker::Verdict(_) => &mut self.awaiting_verdict,
+            EnvelopeBlocker::ColumnsAvailable(_) => &mut self.awaiting_columns,
+        }
+    }
+
+    /// A copy lapped in the ring is not held.
+    fn live(&self, blocker: EnvelopeBlocker) -> Option<&Pending<EnvelopeMeta>> {
+        let waiting = self.waiting(blocker).waiting_on(&blocker.root());
+        waiting.first().filter(|envelope| envelope.read.is_live())
+    }
+
+    /// False when the buffer is full. A lapped copy is replaced.
     pub(super) fn park(
         &mut self,
         blocker: EnvelopeBlocker,
         pending: Pending<EnvelopeMeta>,
     ) -> bool {
-        debug_assert!(self.waiting.waiting_on(&blocker).is_empty());
-        let parked = self.waiting.park(blocker, pending);
+        debug_assert!(self.live(blocker).is_none());
+        let root = blocker.root();
+        let waiting = self.waiting_mut(blocker);
+        waiting.discard(&root);
+        let parked = waiting.park(root, pending);
         if !parked {
             silver_log::warn!(
-                block = hex32(&blocker.root()),
+                block = hex32(&root),
                 ?blocker,
                 "pending-envelope buffer full; envelope dropped"
             );
@@ -96,32 +126,38 @@ impl PendingEnvelopes {
     /// A lapped envelope is fetched again.
     pub(super) fn unblock(
         &mut self,
-        blocker: &EnvelopeBlocker,
+        blocker: EnvelopeBlocker,
         producers: &mut Producers,
     ) -> Option<Pending<EnvelopeMeta>> {
-        match self.waiting.unblock(blocker).next()? {
+        let root = blocker.root();
+        let waiting = self.waiting_mut(blocker);
+        let mut released = waiting.unblock(&root);
+        let unblocked = released.next();
+        waiting.recycle(released);
+        match unblocked? {
             Unblocked::Ready(pending) => Some(pending),
             Unblocked::Lost(meta) => {
-                let block_root = blocker.root();
                 silver_log::warn!(
-                    block = hex32(&block_root),
+                    block = hex32(&root),
                     slot = meta.slot,
                     "parked envelope lapped; refetching"
                 );
-                self.request(block_root, meta.slot, producers);
+                self.request(root, meta.slot, producers);
                 None
             }
         }
     }
 
+    /// The EL has the envelope, so its verdict is pending even when the ring
+    /// lapped the copy held here.
     pub(super) fn awaits_verdict(&self, block_root: &B256) -> bool {
-        !self.waiting.waiting_on(&EnvelopeBlocker::Verdict(*block_root)).is_empty()
+        !self.awaiting_verdict.waiting_on(block_root).is_empty()
     }
 
     /// Passed its block's checks: the EL has it, or only its columns are left.
     pub(super) fn checked(&self, block_root: &B256) -> bool {
-        self.awaits_verdict(block_root) ||
-            !self.waiting.waiting_on(&EnvelopeBlocker::ColumnsAvailable(*block_root)).is_empty()
+        self.live(EnvelopeBlocker::Verdict(*block_root)).is_some() ||
+            self.live(EnvelopeBlocker::ColumnsAvailable(*block_root)).is_some()
     }
 
     pub(super) fn holds(&self, block_root: &B256) -> bool {
@@ -130,15 +166,12 @@ impl PendingEnvelopes {
 
     /// The slot of the envelope parked until `block_root` imports.
     pub(super) fn awaiting_block(&self, block_root: &B256) -> Option<Slot> {
-        let parked = self.waiting.waiting_on(&EnvelopeBlocker::BlockImported(*block_root));
-        parked.first().map(|envelope| envelope.meta.slot)
+        let parked = self.live(EnvelopeBlocker::BlockImported(*block_root));
+        parked.map(|envelope| envelope.meta.slot)
     }
 
-    pub(super) fn awaiting_columns(&self) -> impl Iterator<Item = B256> + '_ {
-        self.waiting.iter().filter_map(|(blocker, _)| match blocker {
-            EnvelopeBlocker::ColumnsAvailable(root) => Some(*root),
-            EnvelopeBlocker::BlockImported(_) | EnvelopeBlocker::Verdict(_) => None,
-        })
+    pub(super) fn next_awaiting_columns(&self) -> Option<B256> {
+        self.awaiting_columns.iter().next().map(|(root, _)| *root)
     }
 
     /// A signer publishes one envelope per slot, so a second root under the
@@ -148,38 +181,36 @@ impl PendingEnvelopes {
         let same_signer = |pending: &Pending<EnvelopeMeta>| {
             pending.meta.arrival.signed() &&
                 pending.meta.slot == slot &&
+                pending.read.is_live() &&
                 pending.read.buffer().is_ok_and(|(ssz, _)| signer(ssz) == builder_index)
         };
         !self.holds(block_root) &&
-            !self.waiting.iter().any(|(blocker, waiting)| {
-                matches!(blocker, EnvelopeBlocker::BlockImported(_)) &&
-                    waiting.iter().any(same_signer)
-            })
+            !self.awaiting_block.iter().any(|(_, parked)| parked.iter().any(same_signer))
     }
 
     pub(super) fn drop_signed_before(&mut self, oldest_slot: Slot) {
-        self.waiting.retain(|blocker, pending| {
-            !matches!(blocker, EnvelopeBlocker::BlockImported(_)) ||
-                !pending.meta.arrival.signed() ||
-                pending.meta.slot >= oldest_slot
+        self.awaiting_block.trim(|_, parked| {
+            parked.retain(|p| !p.meta.arrival.signed() || p.meta.slot >= oldest_slot)
         });
     }
 
     /// A block at or below the finalized slot is never imported, so an
     /// envelope synced or replayed ahead of it is never released.
     pub(super) fn drop_synced_through(&mut self, finalized_slot: Slot) {
-        self.waiting.retain(|blocker, pending| {
-            !matches!(blocker, EnvelopeBlocker::BlockImported(_)) ||
-                pending.meta.arrival.signed() ||
-                pending.meta.slot > finalized_slot
+        self.awaiting_block.trim(|_, parked| {
+            parked.retain(|p| p.meta.arrival.signed() || p.meta.slot > finalized_slot)
         });
     }
 
     /// Drops checked envelopes whose block left fork choice.
     pub(super) fn drop_checked_unless(&mut self, keep: impl Fn(&B256) -> bool) {
-        self.waiting.retain(|blocker, _| {
-            matches!(blocker, EnvelopeBlocker::BlockImported(_)) || keep(&blocker.root())
-        });
+        for waiting in [&mut self.awaiting_verdict, &mut self.awaiting_columns] {
+            waiting.trim(|root, checked| {
+                if !keep(root) {
+                    checked.clear();
+                }
+            });
+        }
     }
 
     /// A held envelope needs no second copy.

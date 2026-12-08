@@ -9,14 +9,14 @@ use silver_common::{
 
 use super::{
     BeaconStateTile, Feedback, Producers,
-    pending_blocks::{BlockArrival, BlockBlocker, BlockMeta, BlockSourceMsg},
+    pending_blocks::{BlockArrival, BlockBlocker, BlockMeta},
 };
 
 impl BeaconStateTile {
     #[timed]
     pub(super) fn clear_finalized_held(&mut self, finalized_slot: u64) {
         silver_log::debug!(
-            orphan_parents = self.pending_blocks.blockers().count(),
+            orphan_parents = self.pending_blocks.orphan_parents(),
             finalized_slot,
             "clear held blocks at finalization"
         );
@@ -38,7 +38,7 @@ impl BeaconStateTile {
         &mut self,
         parent_root: B256,
         block_root: B256,
-        msg: BlockSourceMsg,
+        block: Pending<BlockArrival>,
         block_slot: Slot,
         producers: &mut Producers,
     ) -> bool {
@@ -64,7 +64,7 @@ impl BeaconStateTile {
 
         let blocker = BlockBlocker::ParentImported(parent_root);
         debug_assert!(!self.met(blocker));
-        if !self.pending_blocks.park(blocker, self.pending_block(block_root, block_slot, msg)) {
+        if !self.pending_blocks.park(blocker, self.pending_block(block_root, block_slot, block)) {
             return false;
         }
         if !self.pending_blocks.holds(&parent_root) {
@@ -96,8 +96,13 @@ impl BeaconStateTile {
         });
     }
 
-    fn pending_block(&self, root: B256, slot: Slot, msg: BlockSourceMsg) -> Pending<BlockMeta> {
-        let (arrival, read) = msg.into_parts();
+    fn pending_block(
+        &self,
+        root: B256,
+        slot: Slot,
+        block: Pending<BlockArrival>,
+    ) -> Pending<BlockMeta> {
+        let Pending { read, meta: arrival } = block;
         let parked_at = self.ticker.current_slot();
         Pending { read, meta: BlockMeta { root, slot, arrival, parked_at } }
     }
@@ -107,12 +112,12 @@ impl BeaconStateTile {
         parent_root: B256,
         block_root: B256,
         block_slot: Slot,
-        msg: BlockSourceMsg,
+        block: Pending<BlockArrival>,
         producers: &mut Producers,
     ) -> bool {
         let blocker = BlockBlocker::ParentPayloadVerified(parent_root);
         debug_assert!(!self.met(blocker));
-        if !self.pending_blocks.park(blocker, self.pending_block(block_root, block_slot, msg)) {
+        if !self.pending_blocks.park(blocker, self.pending_block(block_root, block_slot, block)) {
             return false;
         }
         self.pending_envelopes.request(parent_root, block_slot, producers);
@@ -120,9 +125,11 @@ impl BeaconStateTile {
     }
 
     pub(super) fn replay_blocked(&mut self, blocker: BlockBlocker, producers: &mut Producers) {
-        for child in self.pending_blocks.unblock(&blocker) {
+        let mut children = self.pending_blocks.unblock(blocker);
+        for child in &mut children {
             self.replay_pending_block(blocker, child, producers);
         }
+        self.pending_blocks.recycle(blocker, children);
     }
 
     /// An orphan held on a missing parent passes validation for the first time
@@ -165,15 +172,15 @@ impl BeaconStateTile {
     pub(super) fn park_block(
         &mut self,
         feedback: Feedback,
-        msg: BlockSourceMsg,
+        block: Pending<BlockArrival>,
         data: &[u8],
         producers: &mut Producers,
     ) {
-        let block_source = msg.source();
+        let block_source = block.meta.source();
         let admitted = match feedback {
             Feedback::RequestParent { parent_root, block_root } => {
                 let block_slot = SignedBeaconBlockView::slot(data);
-                self.buffer_orphan(parent_root, block_root, msg, block_slot, producers)
+                self.buffer_orphan(parent_root, block_root, block, block_slot, producers)
                     .then_some(block_root)
             }
             Feedback::AwaitParentPayload { parent_root, block_root } => self
@@ -181,7 +188,7 @@ impl BeaconStateTile {
                     parent_root,
                     block_root,
                     SignedBeaconBlockView::slot(data),
-                    msg,
+                    block,
                     producers,
                 )
                 .then_some(block_root),
@@ -272,7 +279,7 @@ impl BeaconStateTile {
             Feedback::Future => {}
             _ => self.park_block(
                 feedback,
-                BlockSourceMsg::Rpc(sender, acquired.clone()),
+                Pending { read: acquired.clone(), meta: BlockArrival::Rpc(sender) },
                 data,
                 producers,
             ),

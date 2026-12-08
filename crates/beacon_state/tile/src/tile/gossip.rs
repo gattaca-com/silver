@@ -37,7 +37,7 @@ use super::{
     attestation_pool::{InsertOutcome, Participants},
     block::lookahead_proposer,
     fork_data_roots::ForkDataRoots,
-    pending_blocks::{BlockBlocker, BlockSourceMsg},
+    pending_blocks::{BlockArrival, BlockBlocker},
     pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     seen_aggregates::Coverage,
     seen_proposer_preferences::ProposerPreferences,
@@ -1487,8 +1487,7 @@ impl BeaconStateTile {
     /// `da_required` is a mode, not an event: once it turns off, every
     /// envelope waiting on columns is available.
     pub(super) fn release_envelopes_awaiting_columns(&mut self, producers: &mut Producers) {
-        let roots: Vec<_> = self.pending_envelopes.awaiting_columns().collect();
-        for root in roots {
+        while let Some(root) = self.pending_envelopes.next_awaiting_columns() {
             self.release_available_envelope(root, producers);
         }
     }
@@ -1500,7 +1499,7 @@ impl BeaconStateTile {
     ) {
         let columns = EnvelopeBlocker::ColumnsAvailable(block_root);
         debug_assert!(self.envelope_met(columns));
-        if let Some(envelope) = self.pending_envelopes.unblock(&columns, producers) {
+        if let Some(envelope) = self.pending_envelopes.unblock(columns, producers) {
             self.release_el_verified_envelope(block_root, envelope, producers);
         }
     }
@@ -1529,7 +1528,6 @@ impl BeaconStateTile {
         let source = meta.arrival.source();
         Self::emit_envelope_available(&read, source, meta.slot, block_root, true, producers);
         self.settle_judged_payload(block_root, producers);
-        self.promote_unknown_root_votes(producers);
     }
 
     /// The spec stores a payload only once the EL has verified it, SYNCING and
@@ -1541,6 +1539,7 @@ impl BeaconStateTile {
         debug_assert!(self.met(BlockBlocker::ParentPayloadVerified(block_root)));
         self.replay_blocked(BlockBlocker::ParentPayloadVerified(block_root), producers);
         self.recompute_head(|event| producers.produce(event));
+        self.promote_unknown_root_votes(producers);
     }
 
     fn emit_envelope_available(
@@ -1641,21 +1640,25 @@ impl BeaconStateTile {
             None => return Feedback::reject("envelope bid versioned hashes"),
         };
 
-        self.payload_execution_requests.insert(block_root, stf::envelope_execution_requests(ssz));
-        producers.produce(SyncNeed::envelope_arrived(block_root, slot));
-        producers.produce(EngineReq::NewPayloadEnvelope(EngineNewPayloadEnvelopeReq {
-            data: acquired.to_read(),
-            block_root,
-            block_source: source,
-            hash_count,
-            versioned_hashes,
-        }));
+        // Parked first: a verdict nothing waits for would judge the block.
+        let data = acquired.to_read();
         let verdict = EnvelopeBlocker::Verdict(block_root);
         debug_assert!(!self.envelope_met(verdict));
         let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(source) };
         if !self.pending_envelopes.park(verdict, Pending { read: acquired, meta }) {
             self.pending_envelopes.request(block_root, slot, producers);
+            return Feedback::Ignore;
         }
+
+        self.payload_execution_requests.insert(block_root, stf::envelope_execution_requests(ssz));
+        producers.produce(SyncNeed::envelope_arrived(block_root, slot));
+        producers.produce(EngineReq::NewPayloadEnvelope(EngineNewPayloadEnvelopeReq {
+            data,
+            block_root,
+            block_source: source,
+            hash_count,
+            versioned_hashes,
+        }));
 
         Feedback::Accept
     }
@@ -1770,7 +1773,7 @@ impl BeaconStateTile {
     pub(super) fn drain_pending_envelope(&mut self, block_root: B256, producers: &mut Producers) {
         let imported = EnvelopeBlocker::BlockImported(block_root);
         debug_assert!(self.envelope_met(imported));
-        let Some(Pending { read, meta }) = self.pending_envelopes.unblock(&imported, producers)
+        let Some(Pending { read, meta }) = self.pending_envelopes.unblock(imported, producers)
         else {
             return;
         };
@@ -2211,7 +2214,12 @@ impl BeaconStateTile {
                 self.publish_status(producers);
             }
             Feedback::RequestParent { .. } | Feedback::AwaitParentPayload { .. } => self
-                .park_block(feedback, BlockSourceMsg::Gossip(m, acquired.clone()), data, producers),
+                .park_block(
+                    feedback,
+                    Pending { read: acquired.clone(), meta: BlockArrival::Gossip(m) },
+                    data,
+                    producers,
+                ),
             Feedback::Request(need) => {
                 producers.produce(need);
                 Self::local_verdict(&m, feedback, producers);

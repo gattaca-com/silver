@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use silver_beacon_state_data::SLOTS_PER_EPOCH;
-use silver_common::{Nanos, Pending, SszCache, Unblocked, Waiting, ssz_view::NUMBER_OF_COLUMNS};
+use silver_common::{
+    Nanos, Pending, Released, SYNC_FETCH_CEILING, SszCache, Waiting, ssz_view::NUMBER_OF_COLUMNS,
+};
 
 use crate::{
     BlockRoot,
@@ -9,14 +11,13 @@ use crate::{
 };
 
 const MAX_GOSSIP_KEYS: usize = 2 * SLOTS_PER_EPOCH as usize;
-/// Sync fetches columns at most this many slots above its tail, one key per
-/// Gloas slot.
-const MAX_FETCHED_KEYS: usize = 128;
+/// One key per slot sync fetches ahead.
+const MAX_FETCHED_KEYS: usize = SYNC_FETCH_CEILING as usize;
 const EXPIRY_SWEEP: Duration = Duration::from_secs(12);
 
 pub(super) struct ColumnMeta {
     pub(super) block_root: BlockRoot,
-    pub(super) column_index: u8,
+    pub(super) column_index: u64,
     pub(super) source: ColumnSource,
 }
 
@@ -39,6 +40,7 @@ impl PendingColumns {
         Self { waiting, hold, swept_at: Nanos::now() }
     }
 
+    /// A copy lapped in the ring is replaced.
     pub(super) fn park(
         &mut self,
         blocker: BlockRoot,
@@ -47,46 +49,49 @@ impl PendingColumns {
         column: PendingColumn,
     ) -> bool {
         debug_assert!(column_index < NUMBER_OF_COLUMNS as u64);
-        let column_index = column_index as u8;
-        let siblings = self.waiting.waiting_on(&blocker);
+        let PendingColumn { sidecar, source } = column;
+        let pending =
+            Pending { read: sidecar, meta: ColumnMeta { block_root, column_index, source } };
+        let siblings = self.waiting.waiting_on_mut(&blocker);
+        let held = siblings.iter_mut().find(|held| {
+            held.meta.block_root == block_root && held.meta.column_index == column_index
+        });
+        if let Some(held) = held {
+            if held.read.is_live() {
+                return false;
+            }
+            *held = pending;
+            return true;
+        }
+
+        let siblings = siblings.len();
         let gossip_keys = || {
             self.waiting
                 .iter()
-                .filter(|(_, held)| {
-                    debug_assert!(!held.is_empty(), "an emptied key leaves `Waiting`");
-                    held.first().is_some_and(|first| first.meta.source.gossip_subnet.is_some())
-                })
+                .filter(|(_, held)| held[0].meta.source.gossip_subnet.is_some())
                 .count()
         };
-        if siblings.is_empty() &&
-            column.source.gossip_subnet.is_some() &&
-            gossip_keys() >= MAX_GOSSIP_KEYS
+        if siblings >= NUMBER_OF_COLUMNS ||
+            (siblings == 0 && source.gossip_subnet.is_some() && gossip_keys() >= MAX_GOSSIP_KEYS)
         {
             return false;
         }
-        let duplicate = siblings.iter().any(|held| {
-            held.meta.block_root == block_root && held.meta.column_index == column_index
-        });
-        if duplicate || siblings.len() >= NUMBER_OF_COLUMNS {
-            return false;
-        }
-        let PendingColumn { sidecar, source } = column;
-        let meta = ColumnMeta { block_root, column_index, source };
-        self.waiting.park(blocker, Pending { read: sidecar, meta })
+        self.waiting.park(blocker, pending)
     }
 
-    pub(super) fn unblock(
-        &mut self,
-        blocker: &BlockRoot,
-    ) -> impl Iterator<Item = Unblocked<ColumnMeta>> + use<> {
+    pub(super) fn unblock(&mut self, blocker: &BlockRoot) -> Released<ColumnMeta> {
         if !self.waiting.waiting_on(blocker).is_empty() {
             silver_log::info!(root = hex::encode(blocker), "draining data columns for root");
         }
         self.waiting.unblock(blocker)
     }
 
+    pub(super) fn recycle(&mut self, released: Released<ColumnMeta>) {
+        self.waiting.recycle(released);
+    }
+
     pub(super) fn reject(&mut self, blocker: &BlockRoot) {
-        drop(self.waiting.unblock(blocker));
+        self.waiting.discard(blocker);
     }
 
     /// The age is the time since this reader took the sidecar.
@@ -111,12 +116,14 @@ impl PendingColumns {
         mut drop: impl FnMut(&Pending<ColumnMeta>) -> bool,
         mut dropped: impl FnMut(&ColumnMeta),
     ) {
-        self.waiting.retain(|_, held| {
-            let drop = drop(held);
-            if drop {
-                dropped(&held.meta);
-            }
-            !drop
+        self.waiting.trim(|_, held| {
+            held.retain(|pending| {
+                let drop = drop(pending);
+                if drop {
+                    dropped(&pending.meta);
+                }
+                !drop
+            })
         });
     }
 
@@ -127,7 +134,7 @@ impl PendingColumns {
 
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.waiting.iter().next().is_none()
+        self.waiting.is_empty()
     }
 
     #[cfg(test)]

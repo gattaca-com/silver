@@ -251,7 +251,7 @@ fn stalled_after_syncing_imports_gossip() {
         head_slot: 400,
         head_root: [9; 32],
     });
-    rig.tile.on_sync_update(SyncUpdate::Stalled);
+    rig.tile.on_sync_update(SyncUpdate::Stalled, &mut rig.adapter.producers);
     rig.on_gossip(&block_ssz);
 
     assert!(rig.drain().receipts().contains(&Receipt {

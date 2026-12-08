@@ -238,12 +238,13 @@ impl Ranges {
         now: Instant,
         emit: &mut impl FnMut(SyncAction) -> bool,
     ) {
+        // A block fetched past the columns the ring holds waits for them and
+        // chases them by root.
+        let mut last = up_to.min(window.ceiling());
+        if needs.reachable(DataKind::Columns, last) {
+            last = last.min(window.tail().saturating_add(needs.column_ceiling));
+        }
         for kind in DataKind::ALL {
-            let last = match kind {
-                DataKind::Columns => window.tail().saturating_add(needs.column_ceiling),
-                DataKind::Block | DataKind::Envelope => Slot::MAX,
-            };
-            let last = last.min(up_to).min(window.ceiling());
             let state = &mut self.ranges[kind.index()];
             if matches!(state, RangeState::WithPeers(_)) || !needs.reachable(kind, last) {
                 continue;

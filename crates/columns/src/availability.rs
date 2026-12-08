@@ -46,20 +46,23 @@ struct BlockColumns {
     /// Validated, held until a block validates, or in the KZG batch.
     received: u128,
     /// Reported at the next `report_waiting`.
-    grown: bool,
+    report_queued: bool,
     /// Proposer signature already BLS-verified for this block root. The root
     /// does not pin the signature or signing fork, so both must match.
     signature: Option<([u8; 96], [u8; 4])>,
 }
 
 impl BlockColumns {
-    /// True on the first growth since the last report.
+    /// True when `received` grew.
     fn receive(&mut self, columns: u128) -> bool {
-        if self.received | columns == self.received {
-            return false;
-        }
+        let grew = self.received | columns != self.received;
         self.received |= columns;
-        !mem::replace(&mut self.grown, true)
+        grew
+    }
+
+    /// True when no report was queued yet.
+    fn queue_report(&mut self) -> bool {
+        !mem::replace(&mut self.report_queued, true)
     }
 }
 
@@ -69,7 +72,7 @@ impl BlockColumns {
 pub(crate) struct ColumnTracker {
     custody: Custody,
     blocks: Wheel<BlockRoot, BlockColumns, 4>,
-    grown: Vec<(BlockRoot, u64)>,
+    to_report: Vec<(BlockRoot, u64)>,
 }
 
 impl ColumnTracker {
@@ -77,13 +80,16 @@ impl ColumnTracker {
         Self {
             custody: Custody::new(custody_columns),
             blocks: Wheel::new(retention),
-            grown: Vec::new(),
+            to_report: Vec::new(),
         }
     }
 
-    pub(crate) fn receive(&mut self, root: BlockRoot, slot: u64, columns: u128) {
-        if self.blocks.entry(root).or_default().receive(columns) {
-            self.grown.push((root, slot));
+    /// Sync keys what it is told by slot, so only a fetched or validated
+    /// column reports its root: an unchecked gossip sidecar can name any root.
+    pub(crate) fn receive(&mut self, root: BlockRoot, slot: u64, columns: u128, vouched: bool) {
+        let block = self.blocks.entry(root).or_default();
+        if block.receive(columns) && vouched && block.queue_report() {
+            self.to_report.push((root, slot));
         }
     }
 
@@ -92,13 +98,13 @@ impl ColumnTracker {
     pub(crate) fn report_again(&mut self, root: BlockRoot, slot: u64, column_index: u64) {
         let Entry::Occupied(mut block) = self.blocks.entry(root) else { return };
         let block = block.get_mut();
-        if block.received & (1u128 << column_index) != 0 && !mem::replace(&mut block.grown, true) {
-            self.grown.push((root, slot));
+        if block.received & (1u128 << column_index) != 0 && block.queue_report() {
+            self.to_report.push((root, slot));
         }
     }
 
     /// A validated column stays received.
-    pub(crate) fn forget(&mut self, root: BlockRoot, column_index: u8) {
+    pub(crate) fn forget(&mut self, root: BlockRoot, column_index: u64) {
         if let Entry::Occupied(mut block) = self.blocks.entry(root) {
             let block = block.get_mut();
             block.received &= !(1u128 << column_index) | block.validated;
@@ -106,13 +112,13 @@ impl ColumnTracker {
     }
 
     /// Once per root and pass; a complete custody set reports `Arrived`
-    /// instead.
-    pub(crate) fn report_waiting(&mut self, producers: &mut SilverSpineProducers) {
-        for (root, slot) in self.grown.drain(..) {
+    /// instead. Only range sync reads these, so a synced node sends none.
+    pub(crate) fn report_waiting(&mut self, syncing: bool, producers: &mut SilverSpineProducers) {
+        for (root, slot) in self.to_report.drain(..) {
             let Entry::Occupied(mut block) = self.blocks.entry(root) else { continue };
             let block = block.get_mut();
-            block.grown = false;
-            if !CustodyMask(self.custody.at(slot)).is_covered_by(block.validated) {
+            block.report_queued = false;
+            if syncing && !CustodyMask(self.custody.at(slot)).is_covered_by(block.validated) {
                 producers.produce(SyncNeed::columns_waiting(root, slot, block.received));
             }
         }
@@ -131,8 +137,8 @@ impl ColumnTracker {
     pub(crate) fn record(&mut self, root: BlockRoot, slot: u64, columns: u128) -> (bool, bool) {
         let custody = self.custody_at(slot);
         let block = self.blocks.entry(root).or_default();
-        if block.receive(columns) {
-            self.grown.push((root, slot));
+        if block.receive(columns) && block.queue_report() {
+            self.to_report.push((root, slot));
         }
         let before = block.validated;
         block.validated |= columns;

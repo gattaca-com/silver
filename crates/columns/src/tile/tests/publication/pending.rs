@@ -69,6 +69,32 @@ fn held_sidecar_fetched_again_is_reported_again() {
     assert_eq!(rig.drain().waiting, [(ROOT, SLOT, 1 << 3)]);
 }
 
+/// Sync keys what it hears by slot, and a gossip sidecar held for an unseen
+/// block can name any root. Its root is reported once a fetched copy vouches
+/// for it.
+#[test]
+fn gossip_held_sidecar_waits_for_a_fetched_copy_to_report() {
+    let mut rig = Rig::gloas(CUSTODY_COLUMNS);
+    let blob = BlockBlob::counting();
+    rig.gossip_sidecar(3, &blob.gloas_sidecar(3, SLOT, &ROOT));
+    rig.turn();
+    assert!(rig.drain().waiting.is_empty());
+
+    rig.rpc_sidecar(&blob.gloas_sidecar(7, SLOT, &ROOT));
+    rig.turn();
+    assert_eq!(rig.drain().waiting, [(ROOT, SLOT, CUSTODY_COLUMNS)]);
+}
+
+/// Only range sync reads waiting reports, so a synced node sends none.
+#[test]
+fn synced_node_reports_no_waiting_sidecar() {
+    let mut rig = Rig::gloas(CUSTODY_COLUMNS);
+    rig.follow([1; 32]);
+    rig.rpc_sidecar(&BlockBlob::counting().gloas_sidecar(3, SLOT, &ROOT));
+    rig.turn();
+    assert!(rig.drain().waiting.is_empty());
+}
+
 /// `Status` names a head this tile may never have seen staged. It releases
 /// the sidecars waiting on that head and chases nothing.
 #[test]

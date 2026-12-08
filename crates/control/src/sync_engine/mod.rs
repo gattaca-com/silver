@@ -21,7 +21,7 @@ use silver_common::{
     SyncNeed, SyncRequest, SyncUpdate, SyncingStrategy, ssz_view::StatusView,
 };
 use silver_peer::SyncingConfig;
-use sync_window::{FETCH_CEILING, SyncWindow};
+use sync_window::{FETCH_CEILING, SyncWindow, column_ceiling};
 use syncing::Syncing;
 
 use crate::ControlCounters;
@@ -137,6 +137,7 @@ impl LocalView {
 struct Ctx {
     cfg: SyncingConfig,
     custody_columns: u128,
+    column_ceiling: u64,
     spec: Arc<SpecConfig>,
     next_request_id: u64,
     local: LocalView,
@@ -276,6 +277,10 @@ impl SyncEngine {
         Self {
             ctx: Ctx {
                 custody_columns,
+                column_ceiling: column_ceiling(
+                    custody_columns,
+                    spec.max_scheduled_blobs_per_block(),
+                ),
                 spec,
                 next_request_id: 0,
                 local: LocalView::default(),
@@ -333,6 +338,8 @@ impl SyncEngine {
     pub fn grow_custody(&mut self, columns: u128) {
         assert!(self.ctx.custody_columns & !columns == 0, "custody only grows");
         self.ctx.custody_columns = columns;
+        self.ctx.column_ceiling =
+            column_ceiling(columns, self.ctx.spec.max_scheduled_blobs_per_block());
         if let Phase::Syncing(syncing) = &mut self.phase {
             syncing.grow_custody(columns);
         }
@@ -398,6 +405,11 @@ impl SyncEngine {
                 DataKind::Envelope => self.on_envelope_covered(slot, root),
                 DataKind::Block => debug_assert!(false, "a block arrives as `BlockReceived`"),
             },
+            // Nothing checked the root yet, so a block already seen at the slot
+            // under another root outranks it.
+            SyncNeed::Waiting { root, slot, .. }
+                if self.window.seen_blocks(slot).count != 0 &&
+                    self.window.seen_blocks(slot).root != root => {}
             SyncNeed::Waiting { root, slot, kind, columns } => match kind {
                 // A by-root chase is left alone: the columns may still be lost
                 // before their block validates.

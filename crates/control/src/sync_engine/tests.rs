@@ -2157,14 +2157,35 @@ fn column_range_skips_received_columns() {
     assert_eq!(e.window.coverage(3).columns_received, 0b111, "a loss keeps the slot covered");
 }
 
-/// A supernode's columns for one slot are sixteen times a small node's, so
-/// fewer of its slots fit in the ring and its column ranges stay short.
+/// A waiting report names a root nothing has checked. Once a block is seen
+/// at the slot, a report for another root leaves the slot owed.
 #[test]
-fn column_ranges_stop_at_the_column_ceiling() {
+fn waiting_report_for_another_root_than_the_seen_block_is_ignored() {
+    let mut e = syncing_with_custody(0b111);
+    e.on_beacon_state_event(&BeaconStateEvent::BlockReceived {
+        slot: 2,
+        block_root: [2; 32],
+        stage: BlockStage::AwaitData,
+        source: BlockSource::Rpc,
+        parent_slot: Some(1),
+        parent_empty: false,
+    });
+
+    e.on_sync_need(SyncNeed::columns_waiting([9; 32], 2, 0b111), Instant::now());
+    assert_eq!(e.window.coverage(2).columns_received, 0);
+    columns_waiting(&mut e, 2, 0b111);
+    assert_eq!(e.window.coverage(2).columns_received, 0b111);
+}
+
+/// A supernode's columns for one slot are sixteen times a small node's, so
+/// fewer of its slots fit in the ring and its ranges stay short. Blocks stop
+/// there too: past it, each would chase its columns by root.
+#[test]
+fn ranges_stop_at_the_column_ceiling() {
     let max_blobs = SpecConfig::mainnet().max_scheduled_blobs_per_block();
     let ceiling = super::sync_window::column_ceiling(u128::MAX, max_blobs);
     assert!(ceiling < BATCH);
     let issued = drive_all(&mut syncing_with_custody(u128::MAX), Instant::now());
-    assert_eq!(issued.block.map(|(_, _, count)| count), Some(BATCH));
+    assert_eq!(issued.block.map(|(_, _, count)| count), Some(ceiling));
     assert_eq!(issued.columns.map(|(_, start, count, _)| (start, count)), Some((1, ceiling)));
 }

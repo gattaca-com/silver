@@ -15,11 +15,10 @@ use silver_beacon_state_data::{B256, BeaconStateReader, SLOTS_PER_EPOCH, SpecCon
 use silver_common::TCacheRead;
 use silver_common::{
     BeaconStateEvent, BlockStage, ColumnOrigin, DataColumnsEvent, DataKind, EngineResp, ForkName,
-    GossipTopic, IngestionTime, LockedProposal, Nanos, NewGossipMsg, Origin, P2pStreamId,
-    PeerEvent, Pending, RequestId, RpcInbound, RpcOffence, RpcSeverity, SilverSpine,
-    SilverSpineProducers, SszCache, SyncNeed, SyncUpdate, TCacheError, TCacheId, TCacheProducer,
-    TCacheReader, TCacheTable, TILE_IDLE_WAIT, TProducer, TRead, TReadMode, TileId, Unblocked,
-    block_root,
+    GossipTopic, LockedProposal, Nanos, NewGossipMsg, Origin, P2pStreamId, PeerEvent, Pending,
+    RequestId, RpcInbound, RpcOffence, RpcSeverity, SilverSpine, SilverSpineProducers, SszCache,
+    SyncNeed, SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheReader, TCacheTable,
+    TILE_IDLE_WAIT, TProducer, TRead, TReadMode, TileId, Unblocked, block_root,
     cell_store::{
         CellStoreConfig, CellStoreEvent, CellValidationOutcome, CommitmentContext, ContextData,
         RetentionEvent, StoreError,
@@ -327,7 +326,7 @@ impl DataColumnsTile {
                     DataColumnCounters::PendingColumnsUncommitted.inc();
                     return ColumnDisposition::Ignored;
                 }
-                self.tracker.receive(block_root, slot, 1u128 << column_index);
+                self.tracker.receive(block_root, slot, 1u128 << column_index, fetched);
                 ColumnDisposition::Parked
             }
             ColumnOutcome::AwaitParent { parent_root, block_root, column_index, slot } => {
@@ -339,7 +338,7 @@ impl DataColumnsTile {
                     return ColumnDisposition::Ignored;
                 }
                 silver_log::info!(?stream_id, "column parent pending — buffering");
-                self.tracker.receive(block_root, slot, 1u128 << column_index);
+                self.tracker.receive(block_root, slot, 1u128 << column_index, fetched);
                 ColumnDisposition::Parked
             }
             ColumnOutcome::Record { block_root, column_index, slot, relay_eligible } => {
@@ -362,7 +361,7 @@ impl DataColumnsTile {
                 if !queued {
                     return ColumnDisposition::Ignored;
                 }
-                self.tracker.receive(block_root, slot, 1u128 << column_index);
+                self.tracker.receive(block_root, slot, 1u128 << column_index, true);
                 ColumnDisposition::Batched
             }
         }
@@ -459,7 +458,8 @@ impl DataColumnsTile {
         blocker: BlockRoot,
         producers: &mut SilverSpineProducers,
     ) {
-        for unblocked in self.pending_columns.unblock(&blocker) {
+        let mut released = self.pending_columns.unblock(&blocker);
+        for unblocked in &mut released {
             let meta = match unblocked {
                 Unblocked::Ready(Pending { read, meta }) => {
                     let column = PendingColumn { sidecar: read, source: meta.source };
@@ -475,10 +475,11 @@ impl DataColumnsTile {
                     meta
                 }
             };
-            if !self.kzg_batch.holds(&meta.block_root, meta.column_index.into()) {
+            if !self.kzg_batch.holds(&meta.block_root, meta.column_index) {
                 self.tracker.forget(meta.block_root, meta.column_index);
             }
         }
+        self.pending_columns.recycle(released);
     }
 
     fn record_validated_column(&mut self, p: PendingKzg, producers: &mut SilverSpineProducers) {
@@ -525,6 +526,7 @@ impl DataColumnsTile {
         }
     }
 
+    /// Arrival validates nothing, so no held sidecar is released here.
     #[timed]
     fn handle_beacon_block(
         &mut self,
@@ -532,10 +534,8 @@ impl DataColumnsTile {
         stream_id: P2pStreamId,
         producers: &mut SilverSpineProducers,
     ) {
-        let parent_root = match t_read.buffer() {
-            Ok((buf, _)) if SignedBeaconBlockView::check_size(buf) => {
-                *SignedBeaconBlockView::parent_root(buf)
-            }
+        match t_read.buffer() {
+            Ok((buf, _)) if SignedBeaconBlockView::check_size(buf) => {}
             Ok((buf, _)) => {
                 silver_log::warn!(?stream_id, len = buf.len(), "malformed beacon block");
                 return;
@@ -544,16 +544,8 @@ impl DataColumnsTile {
                 silver_log::error!(?e, ?stream_id, "failed to read beacon block cache buffer");
                 return;
             }
-        };
-
-        let root = self.beacon_block(stream_id, t_read, producers);
-
-        if let Some((block_root, is_gloas)) = root &&
-            is_gloas
-        {
-            self.release_pending_columns(block_root, producers);
         }
-        self.release_pending_columns(parent_root, producers);
+        self.beacon_block(stream_id, t_read, producers);
     }
 
     #[timed]
@@ -679,7 +671,7 @@ impl DataColumnsTile {
             let p = self.kzg_batch.pending.swap_remove(i);
             if batch::kzg_entry(&p, &self.validator).is_none() {
                 silver_log::error!(stream_id = ?p.stream_id, "batched sidecar inputs unavailable at flush");
-                self.tracker.forget(p.block_root, p.column_index as u8);
+                self.tracker.forget(p.block_root, p.column_index);
                 producers.produce(SyncNeed::missing_column(p.block_root, p.slot, p.column_index));
                 continue;
             }
@@ -718,7 +710,7 @@ impl DataColumnsTile {
     fn resolve_rejected(&mut self, p: &PendingKzg, producers: &mut SilverSpineProducers) {
         silver_log::warn!(stream_id = ?p.stream_id, "failed to verify sidecar kzg proof");
         DataColumnCounters::KzgBatchRejects.inc();
-        self.tracker.forget(p.block_root, p.column_index as u8);
+        self.tracker.forget(p.block_root, p.column_index);
         producers.produce(PeerEvent::RpcMisbehaviour {
             p2p_peer: p.stream_id.peer(),
             severity: RpcSeverity::Fatal,
@@ -738,7 +730,7 @@ pub enum EfVerdict {
 }
 
 #[cfg(feature = "ef_tests")]
-use silver_common::{PeerConnectionId, StreamProtocol};
+use silver_common::{IngestionTime, PeerConnectionId, StreamProtocol};
 
 /// EF `gossip_validation` harness API: the spine-fed inputs (clock, blocks)
 /// set directly, and one sidecar carried through validation and its KZG batch.
@@ -766,6 +758,7 @@ impl DataColumnsTile {
             {
                 self.validator.cache_gloas_commitments(root, slot, commitments);
             }
+            self.release_pending_columns(root, producers);
         }
         let stream_id =
             P2pStreamId::new(PeerConnectionId::new(0, 0), 0, StreamProtocol::GossipSub, true);
@@ -1058,7 +1051,7 @@ impl Tile<SilverSpine> for DataColumnsTile {
         if let Some(cells) = &mut self.cells {
             cells.flush_updates(&mut self.tracker, &mut adapter.producers);
         }
-        self.tracker.report_waiting(&mut adapter.producers);
+        self.tracker.report_waiting(!self.sync_state.is_synced(), &mut adapter.producers);
         self.el_fetcher.rotate(now);
     }
 }
@@ -1069,10 +1062,10 @@ mod tests {
 
     use silver_beacon_state_data::{BeaconState, BeaconStateOwner, BlobParameters, ForkName};
     use silver_common::{
-        BlockSource, BlockStage, EngineGetBlobsResp, EngineReq, HeadChange, LOCAL_GOSSIP_STREAM_ID,
-        MESSAGE_ID_LEN, MessageId, Nanos, P2pStreamId, PayloadResolution, PeerConnectionId,
-        StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TProducer,
-        block_root_fulu,
+        BlockSource, BlockStage, EngineGetBlobsResp, EngineReq, HeadChange, IngestionTime,
+        LOCAL_GOSSIP_STREAM_ID, MESSAGE_ID_LEN, MessageId, Nanos, P2pStreamId, PayloadResolution,
+        PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheRead,
+        TCacheReader, TProducer, block_root_fulu,
         column_util::SidecarIdentity,
         ssz_view::{
             BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_PROOF, DATA_COLUMN_SIDECAR_MIN,

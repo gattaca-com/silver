@@ -1,7 +1,7 @@
 use fxhash::FxHashMap;
 use silver_common::{
-    PeerConnectionId, PeerId, ProtoIdentify, StreamProtocol, TCacheError, TCacheId,
-    TCacheProducer, TCacheReader, TProducer, TReadMode, TileId,
+    PeerConnectionId, PeerId, ProtoIdentify, StreamProtocol, TCacheError, TCacheId, TCacheProducer,
+    TCacheReader, TProducer, TReadMode, TileId,
     ssz_view::{DATA_COLUMN_SIDECAR_MAX, MAX_PAYLOAD_SIZE},
 };
 

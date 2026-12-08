@@ -42,7 +42,7 @@ crate::declare_counters! {
         // Sidecars the ring overwrote while they waited for their block.
         PendingColumnsLapped,
         // Gloas sidecars of a validated block whose commitments are not cached:
-        // nothing will release them, so they stay owed.
+        // they stay owed, so its block's chase asks for them again.
         PendingColumnsUncommitted,
     }
 }

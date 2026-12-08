@@ -19,7 +19,7 @@ pub use crate::{
         ReadMode as TReadMode, Reservation as TReservation, *,
     },
     util::{create_self_signed_certificate, decode_varint, encode_varint, hex32, wei_saturating},
-    waiting::{Pending, Unblocked, Waiting},
+    waiting::{Pending, Released, Unblocked, Waiting},
     wheel::Wheel,
     wither::{CountingWitherFilter, WitherFilter},
 };

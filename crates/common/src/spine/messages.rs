@@ -890,6 +890,10 @@ pub struct Prefill {
     pub wanted_parent: [u8; 32],
 }
 
+/// Sync fetches at most this many slots above its tail, so holders of data
+/// that waits on a fetched block size for it.
+pub const SYNC_FETCH_CEILING: u64 = 128;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
 #[repr(C, u8)]
 pub enum SyncNeed {

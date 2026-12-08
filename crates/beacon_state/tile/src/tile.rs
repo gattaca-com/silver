@@ -948,7 +948,7 @@ impl BeaconStateTile {
                         let forged = r.rejects_body() &&
                             self.pending_envelopes.awaits_verdict(&r.block_root);
                         let verdict = EnvelopeBlocker::Verdict(r.block_root);
-                        let envelope = self.pending_envelopes.unblock(&verdict, producers);
+                        let envelope = self.pending_envelopes.unblock(verdict, producers);
                         if forged {
                             if let Some(envelope) = &envelope {
                                 self.refetch_forged_envelope(r.block_root, envelope, producers);
@@ -961,11 +961,17 @@ impl BeaconStateTile {
                             r.status,
                             |event| producers.produce(event),
                         );
-                        if let Some(envelope) = envelope {
-                            self.on_envelope_verdict(r.block_root, envelope, r.status, producers);
-                        }
-                        if r.status == PayloadValidationStatus::Valid {
-                            self.promote_unknown_root_votes(producers);
+                        match envelope {
+                            Some(envelope) => self.on_envelope_verdict(
+                                r.block_root,
+                                envelope,
+                                r.status,
+                                producers,
+                            ),
+                            None if r.status == PayloadValidationStatus::Valid => {
+                                self.promote_unknown_root_votes(producers)
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -1126,12 +1132,7 @@ impl BeaconStateTile {
     }
 
     fn consume_shared(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
-        adapter.consume(|target: SyncUpdate, producers| {
-            self.on_sync_update(target);
-            if !self.da_required() {
-                self.release_envelopes_awaiting_columns(producers);
-            }
-        });
+        adapter.consume(|target: SyncUpdate, producers| self.on_sync_update(target, producers));
 
         adapter.consume(|m: RpcInbound, producers| self.on_rpc_inbound(m, producers));
 
@@ -1156,7 +1157,7 @@ impl BeaconStateTile {
         adapter.consume(|m: ReplayBlock, producers| self.on_replay(m, producers));
     }
 
-    fn on_sync_update(&mut self, target: SyncUpdate) {
+    fn on_sync_update(&mut self, target: SyncUpdate, producers: &mut Producers) {
         if target.is_syncing() != self.sync_target.is_syncing() {
             silver_log::info!(from = ?self.sync_target, to = ?target, "BeaconState mode transition");
         }
@@ -1166,6 +1167,7 @@ impl BeaconStateTile {
             if dropped > 0 {
                 silver_log::warn!(dropped, "staged blocks dropped: chasing a finalized target");
             }
+            self.release_envelopes_awaiting_columns(producers);
         }
     }
 

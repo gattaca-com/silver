@@ -1,10 +1,11 @@
+pub(super) use silver_common::SYNC_FETCH_CEILING as FETCH_CEILING;
 use silver_common::{DataKind, RPC_COLUMNS_HOLDABLE_BYTES, column_util::data_column_sidecar_len};
 
 use super::BATCH;
 
 pub type Slot = u64;
 
-pub(super) const FETCH_CEILING: u64 = 2 * BATCH;
+const _: () = assert!(FETCH_CEILING == 2 * BATCH, "the window spans two batches");
 
 /// Slots of columns fetched ahead of the tail that fit in the `RpcColumns`
 /// ring without lapping the ones still waiting for their blocks. A Fulu
@@ -40,7 +41,7 @@ pub(super) struct Needs {
     pub(super) data_availability_floor: Slot,
     pub(super) custody: u128,
     pub(super) gloas_fork_slot: Slot,
-    /// Columns are fetched at most this many slots above the tail.
+    /// While columns are owed, nothing is fetched further above the tail.
     pub(super) column_ceiling: Slot,
 }
 
