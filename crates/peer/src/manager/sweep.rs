@@ -261,7 +261,7 @@ impl PeerManager {
         self.gc_banned_ips(now, emit);
         self.gc_banned_peers(now, emit);
         self.maybe_request_discovery(now, emit);
-        self.sweep_stalled_attempts(now);
+        self.sweep_stalled_attempts(now, emit);
         self.expire_dials(now);
         self.manage_peers(
             now,

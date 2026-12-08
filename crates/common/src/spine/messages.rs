@@ -1266,6 +1266,13 @@ pub enum PeerControl {
         p2p: PeerId,
         p2p_connection: PeerConnectionId,
     },
+    /// Reset an outbound RPC stream whose progress timer expired in PM, so the
+    /// remote releases its concurrent-request slot before PM retries.
+    P2pCancelRpc {
+        p2p_connection: PeerConnectionId,
+        application_id: u64,
+        protocol: StreamProtocol,
+    },
     /// Peer-level ban has timed out — counterpart to `Ban`. Network tile
     /// removes the peer from any deny-list / discv5 routing-table eviction
     /// state. Emitted from `tick` when the per-peer ban TTL expires.

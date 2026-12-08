@@ -27,7 +27,7 @@ use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
 use silver_common::{
     CacheFrameRef, ClusterLinkStats, ClusterMsgOut, GossipMsgOut, GossipTraffic, Identify, Keypair,
     P2pConnectionStats, P2pSend, P2pStreamId, PeerConnectionId, PeerId, ProtoIdentify,
-    ProtoIdentifyView, RpcOutbound, RpcRequestOutbound, TCacheRead,
+    ProtoIdentifyView, RpcOutbound, RpcRequestOutbound, StreamProtocol, TCacheRead,
 };
 
 use crate::{
@@ -288,6 +288,19 @@ impl P2p {
         // endpoint events) until the drained reap removes it.
         if let Some(p) = peer_by_connection_mut(&mut self.peers, peer) {
             p.shutdown(now, &mut self.rpc_codec_pool);
+            self.peer_pass.touched = true;
+        }
+    }
+
+    pub fn cancel_rpc(
+        &mut self,
+        peer: PeerConnectionId,
+        application_id: u64,
+        protocol: StreamProtocol,
+    ) {
+        if let Some(p) = peer_by_connection_mut(&mut self.peers, peer) &&
+            p.cancel_rpc(application_id, protocol, &mut self.rpc_codec_pool)
+        {
             self.peer_pass.touched = true;
         }
     }

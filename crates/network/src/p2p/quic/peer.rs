@@ -436,7 +436,10 @@ impl Peer {
                     .open_stream(req.request.protocol())
                     .and_then(|id| self.streams.get_mut(&id))
                 {
-                    Some(stream) => stream,
+                    Some(stream) => {
+                        stream.outbound_app_id = Some(req.application_id);
+                        stream
+                    }
                     None => return SendResult::StreamCreationError,
                 }
             }
@@ -459,6 +462,46 @@ impl Peer {
             return dropped.map_or(SendResult::Ok, |msg| SendResult::Dropped(Some(msg)));
         }
         SendResult::StreamCreationError
+    }
+
+    /// Resets a live outbound RPC stream initiated for `(application_id, protocol)`
+    /// after PM swept the attempt as stalled. Emits no `NetEvent::StreamClosed`:
+    /// PM already released the attempt and its in-flight slot.
+    pub(crate) fn cancel_rpc(
+        &mut self,
+        application_id: u64,
+        protocol: StreamProtocol,
+        rpc_codec_pool: &mut RpcCodecPool,
+    ) -> bool {
+        let Some((&id, _)) = self.streams.iter().find(|(_, s)| {
+            !s.p2p_id.is_incoming() &&
+                s.p2p_id.protocol() == protocol &&
+                s.outbound_app_id == Some(application_id)
+        }) else {
+            return false;
+        };
+        silver_log::debug!(
+            id = ?self.id,
+            ?protocol,
+            application_id,
+            stream = ?id,
+            "resetting stalled outbound rpc stream"
+        );
+        self.dirty = true;
+        let _ = self
+            .connection
+            .send_stream(id)
+            .reset(VarInt::from_u32(STREAM_ERR_CODE_RESPONSE_TIMEOUT));
+        let _ = self
+            .connection
+            .recv_stream(id)
+            .stop(VarInt::from_u32(STREAM_ERR_CODE_RESPONSE_TIMEOUT));
+        if let Some(mut stream) = self.streams.remove(&id) &&
+            let Some(codec) = stream.rpc_codec.take()
+        {
+            rpc_codec_pool.release(codec);
+        }
+        true
     }
 
     pub(crate) fn send_identify(&mut self) -> SendResult {
@@ -610,6 +653,7 @@ impl Peer {
             p2p_id,
             state: Cell::new(stream),
             rpc_codec: None,
+            outbound_app_id: None,
             out_buffer,
             needs_spin: true,
             setup_deadline: None,
@@ -881,6 +925,7 @@ impl Peer {
                         p2p_id,
                         state: Cell::new(StreamState::new_inbound()),
                         rpc_codec: None,
+                        outbound_app_id: None,
                         out_buffer: OutboundBuffer::Unset,
                         needs_spin: true,
                         setup_deadline: None,
@@ -1123,6 +1168,7 @@ struct Stream {
     p2p_id: P2pStreamId,
     state: Cell<StreamState>,
     rpc_codec: Option<Box<RpcCodec>>,
+    outbound_app_id: Option<u64>,
     out_buffer: OutboundBuffer,
     /// Has work no quinn event re-drives: yielded input, or queued
     /// outbound msgs with the write side idle (mid-write parks are
@@ -3680,6 +3726,78 @@ mod tests {
             "responder must close its stream after the final response chunk"
         );
         assert_eq!(client_h.rpc_codec_pool.idle_len(), 1);
+        assert_eq!(server_h.rpc_codec_pool.idle_len(), 1);
+    }
+
+    /// Cancelling a stalled outbound RPC resets the wire stream so the
+    /// responder tears it down, releases the codec, and emits no local
+    /// `StreamClosed` (PM already released the attempt and slot).
+    #[test]
+    fn cancel_rpc_resets_live_outbound_stream_without_stream_closed_event() {
+        use silver_common::{
+            RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound, ssz_view::STATUS_V2_SIZE,
+        };
+
+        let mut client_h = PeerHarness::new();
+        let mut server_h = PeerHarness::new();
+        let now = Instant::now();
+        let mut pair = PeerPair::new();
+
+        let request = RpcOutbound::Request(RpcRequestOutbound {
+            application_id: 42,
+            peer: pair.client_peer.id.connection,
+            request: RpcRequest::StatusV2([1u8; STATUS_V2_SIZE]),
+        });
+        let msg = AcquiredRpcOutbound::from((request, &mut client_h.context.reader));
+        assert!(matches!(pair.client_peer.send_rpc(msg), SendResult::Ok));
+
+        let mut server_got_request = false;
+        for _ in 0..300 {
+            let mut ccb = |_: NetEvent| {};
+            let mut scb = |e: NetEvent| {
+                if matches!(e, NetEvent::RpcInbound(RpcInbound::Request(_))) {
+                    server_got_request = true;
+                }
+            };
+            pair.step(now, &mut client_h, &mut server_h, &mut ccb, &mut scb);
+            if server_got_request {
+                break;
+            }
+        }
+        assert!(server_got_request, "server never received the request");
+        assert_eq!(pair.client_peer.streams.len(), 1);
+        assert_eq!(pair.server_peer.streams.len(), 1);
+
+        assert!(pair.client_peer.cancel_rpc(
+            42,
+            StreamProtocol::StatusV2,
+            &mut client_h.rpc_codec_pool
+        ));
+        assert!(
+            !pair.client_peer.cancel_rpc(42, StreamProtocol::StatusV2, &mut client_h.rpc_codec_pool),
+            "second cancel is a no-op"
+        );
+        assert!(pair.client_peer.streams.is_empty());
+        assert_eq!(client_h.rpc_codec_pool.idle_len(), 1);
+
+        let mut client_closed = false;
+        for _ in 0..100 {
+            let mut ccb = |e: NetEvent| {
+                if matches!(e, NetEvent::StreamClosed { .. }) {
+                    client_closed = true;
+                }
+            };
+            let mut scb = |_: NetEvent| {};
+            pair.step(now, &mut client_h, &mut server_h, &mut ccb, &mut scb);
+            if pair.server_peer.streams.is_empty() {
+                break;
+            }
+        }
+        assert!(!client_closed, "local cancel must not emit StreamClosed");
+        assert!(
+            pair.server_peer.streams.is_empty(),
+            "remote responder must tear down the reset stream"
+        );
         assert_eq!(server_h.rpc_codec_pool.idle_len(), 1);
     }
 }

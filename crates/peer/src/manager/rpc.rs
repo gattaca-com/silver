@@ -1306,6 +1306,14 @@ mod tests {
 
         assert!(mgr.outbound_attempts.is_empty());
         assert_eq!(mgr.drain_finished_requests().next(), Some((id, connection_id(1), false)));
+        assert!(cap.0.iter().any(|c| matches!(
+            c,
+            PeerControl::P2pCancelRpc {
+                p2p_connection,
+                application_id,
+                protocol: StreamProtocol::BeaconBlocksByRoot,
+            } if *p2p_connection == connection_id(1) && *application_id == id
+        )));
     }
 
     /// Setup shared by the backfill-range tests: one identified peer and one
@@ -1447,6 +1455,14 @@ mod tests {
             connection_id(1),
             false
         )]);
+        assert!(cap.0.iter().any(|c| matches!(
+            c,
+            PeerControl::P2pCancelRpc {
+                p2p_connection,
+                application_id,
+                protocol: StreamProtocol::BeaconBlocksByRange,
+            } if *p2p_connection == connection_id(1) && *application_id == id
+        )));
     }
 
     /// PM is the engine's only liveness signal, so a request fanned across

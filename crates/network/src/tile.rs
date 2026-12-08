@@ -153,6 +153,9 @@ impl NetworkTile {
             PeerControl::P2pDisconnect { p2p: _, p2p_connection } => {
                 self.inner.p2p_endpoint.disconnect(p2p_connection, now);
             }
+            PeerControl::P2pCancelRpc { p2p_connection, application_id, protocol } => {
+                self.inner.p2p_endpoint.cancel_rpc(p2p_connection, application_id, protocol);
+            }
             _ => {} // no-ops for this tile
         }
     }

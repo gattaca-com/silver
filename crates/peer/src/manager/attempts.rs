@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use silver_common::{PeerConnectionId, RpcSeverity, StreamProtocol, SyncRequest};
+use silver_common::{PeerConnectionId, PeerControl, RpcSeverity, StreamProtocol, SyncRequest};
 
 use crate::PeerManager;
 
@@ -96,14 +96,19 @@ impl PeerManager {
         self.finish_attempts_where(false, |attempt| attempt.peer_id == peer_id);
     }
 
-    pub(crate) fn sweep_stalled_attempts(&mut self, now: Instant) {
+    pub(crate) fn sweep_stalled_attempts(
+        &mut self,
+        now: Instant,
+        emit: &mut impl FnMut(PeerControl),
+    ) {
         let timeout = Duration::from_millis(self.syncing.inflight_progress_timeout_ms);
         while let Some(pos) = self
             .outbound_attempts
             .iter()
             .position(|attempt| now.saturating_duration_since(attempt.last_progress_at) >= timeout)
         {
-            let (peer_id, protocol) = (
+            let (request_id, peer_id, protocol) = (
+                self.outbound_attempts[pos].request_id,
                 self.outbound_attempts[pos].peer_id,
                 self.outbound_attempts[pos].request.protocol(),
             );
@@ -113,6 +118,11 @@ impl PeerManager {
                 let ord = protocol.ordinal() as usize;
                 peer.outbound_in_flight[ord] = peer.outbound_in_flight[ord].saturating_sub(1);
             }
+            emit(PeerControl::P2pCancelRpc {
+                p2p_connection: peer_id,
+                application_id: request_id,
+                protocol,
+            });
             self.on_rpc_misbehaviour(
                 peer_id,
                 RpcSeverity::HighTolerance,
