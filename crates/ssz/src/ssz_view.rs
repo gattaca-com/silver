@@ -753,6 +753,32 @@ impl SignedBeaconBlockView {
         }
         BodyOffsets::new(Self::body(buf), fork).ok()?.bid()
     }
+
+    /// An empty list means the block has no columns. Unreadable lists return
+    /// None.
+    pub fn blob_kzg_commitments(buf: &[u8], fork: BodyFork) -> Option<&[u8]> {
+        let commitments = match fork {
+            BodyFork::Gloas | BodyFork::Heze => {
+                ExecutionPayloadBidView::blob_kzg_commitments(Self::gloas_bid(buf, fork)?)
+            }
+            BodyFork::Fulu => {
+                if !Self::check_size(buf) {
+                    return None;
+                }
+                let body = Self::body(buf);
+                if body.len() < BEACON_BLOCK_BODY_FIXED ||
+                    (BeaconBlockBodyFuluView::blob_kzg_commitments_offset(body) as usize) <
+                        BEACON_BLOCK_BODY_FIXED
+                {
+                    return None;
+                }
+                BeaconBlockBodyFuluView::blob_kzg_commitments(body)?
+            }
+            BodyFork::FuluBlinded => return None,
+        };
+        fixed_list_ok(commitments, BYTES_PER_KZG_COMMITMENT, MAX_BLOB_COMMITMENTS_PER_BLOCK)
+            .then_some(commitments)
+    }
 }
 
 // -- BeaconBlockBody --------------------------------------------------

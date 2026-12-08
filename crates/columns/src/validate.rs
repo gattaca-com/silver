@@ -4,21 +4,19 @@ use std::{
 };
 
 use flux_profiler::timed;
+use fxhash::FxHashMap;
 use silver_beacon_state_data::{BeaconStateReader, SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
-    GossipDomain, IngestionTime, P2pStreamId, SszCache, TRead, Wheel, column_util as util,
+    GossipDomain, IngestionTime, P2pStreamId, SszCache, TRead, column_util as util,
     ssz_view::{
         BYTES_PER_CELL, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF,
         DATA_COLUMN_SIDECAR_GLOAS_MIN, DataColumnSidecarFuluView, DataColumnSidecarGloasView,
-        ExecutionPayloadBidView, NUMBER_OF_COLUMNS, SidecarLayout, SignedBeaconBlockView,
+        NUMBER_OF_COLUMNS, SidecarLayout,
     },
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
 };
 
 use crate::{BlockRoot, availability::ColumnTracker, sync::SyncStatus};
-
-const COMMITMENT_EPOCHS: usize = 4;
-const MAX_COMMITMENT_ROOTS: usize = 2 * COMMITMENT_EPOCHS * SLOTS_PER_EPOCH as usize;
 
 mod fulu_header;
 mod partial;
@@ -116,11 +114,12 @@ pub(crate) struct ColumnValidator {
     spec: Arc<SpecConfig>,
     ticker: SlotTicker,
     // Gloas sidecars carry no commitments, so column KZG verifies against these.
-    gloas_commitments: Wheel<BlockRoot, GloasBlockCommitments, COMMITMENT_EPOCHS>,
+    gloas_commitments: FxHashMap<BlockRoot, GloasBlockCommitments>,
     // Blocks past validation (imported, or staged on their columns) and the
     // slot each sits at — parent-seen and parent-slot checks beyond the head
     // fork.
-    validated_block_roots: Wheel<BlockRoot, u64, 16>,
+    validated_block_roots: FxHashMap<BlockRoot, u64>,
+    finalized: (u64, BlockRoot),
     partial_parents: partial::PartialParents,
     max_gloas_sidecar_size: usize,
 }
@@ -135,8 +134,9 @@ impl ColumnValidator {
         Self {
             beacon_state,
             ticker,
-            gloas_commitments: Wheel::new(epoch_duration),
-            validated_block_roots: Wheel::new(epoch_duration),
+            gloas_commitments: FxHashMap::default(),
+            validated_block_roots: FxHashMap::default(),
+            finalized: (0, [0; 32]),
             partial_parents: partial::PartialParents::new(epoch_duration * 2),
             max_gloas_sidecar_size: max_gloas_sidecar_size(&spec),
             spec,
@@ -149,8 +149,8 @@ impl ColumnValidator {
     }
 
     pub fn note_validated(&mut self, block_root: BlockRoot, slot: u64) {
-        if !self.validated_block_roots.contains(&block_root) {
-            self.validated_block_roots.insert(block_root, slot);
+        if self.retains(slot, &block_root) {
+            self.validated_block_roots.entry(block_root).or_insert(slot);
         }
     }
 
@@ -162,11 +162,11 @@ impl ColumnValidator {
     }
 
     pub fn is_validated(&self, block_root: &BlockRoot) -> bool {
-        self.validated_block_roots.contains(block_root)
+        self.validated_block_roots.contains_key(block_root)
     }
 
     pub fn gloas_commitments(&self, block_root: &BlockRoot) -> Option<&[u8]> {
-        if !self.validated_block_roots.contains(block_root) {
+        if !self.validated_block_roots.contains_key(block_root) {
             return None;
         }
         self.gloas_commitments.get(block_root).map(|c| c.commitments.as_ref())
@@ -181,25 +181,18 @@ impl ColumnValidator {
         })
     }
 
-    pub fn cache_gloas_commitments(&mut self, block_root: BlockRoot, buffer: &[u8]) {
-        if self.gloas_commitments.contains(&block_root) ||
-            self.gloas_commitments.len() >= MAX_COMMITMENT_ROOTS
-        {
-            return;
-        }
-        let fork = self.spec.body_fork_at_slot(SignedBeaconBlockView::slot(buffer));
-        let Some(commitments) = SignedBeaconBlockView::gloas_bid(buffer, fork)
-            .map(ExecutionPayloadBidView::blob_kzg_commitments)
-        else {
-            return;
-        };
+    pub fn cache_gloas_commitments(
+        &mut self,
+        block_root: BlockRoot,
+        slot: u64,
+        commitments: &[u8],
+    ) {
         if !commitments.is_empty() &&
-            commitments.len().is_multiple_of(BYTES_PER_KZG_COMMITMENT) &&
-            commitments.len() / BYTES_PER_KZG_COMMITMENT <=
-                self.max_blobs_at(SignedBeaconBlockView::slot(buffer))
+            self.retains(slot, &block_root) &&
+            commitments.len() / BYTES_PER_KZG_COMMITMENT <= self.max_blobs_at(slot)
         {
-            self.gloas_commitments.insert(block_root, GloasBlockCommitments {
-                slot: SignedBeaconBlockView::slot(buffer),
+            self.gloas_commitments.entry(block_root).or_insert_with(|| GloasBlockCommitments {
+                slot,
                 commitments: commitments.to_vec().into_boxed_slice(),
             });
         }
@@ -218,8 +211,20 @@ impl ColumnValidator {
 
     pub fn rotate(&mut self, now: Instant) {
         self.partial_parents.prune(now);
-        self.gloas_commitments.maybe_rotate(now);
-        self.validated_block_roots.maybe_rotate(now);
+    }
+
+    fn retains(&self, slot: u64, root: &BlockRoot) -> bool {
+        slot >= self.finalized.0 || root == &self.finalized.1
+    }
+
+    /// The finalized root can predate the epoch boundary after skipped slots.
+    pub fn prune_finalized(&mut self, slot: u64, root: BlockRoot) {
+        if slot <= self.finalized.0 {
+            return;
+        }
+        self.finalized = (slot, root);
+        self.gloas_commitments.retain(|r, b| b.slot >= slot || r == &root);
+        self.validated_block_roots.retain(|r, s| *s >= slot || r == &root);
     }
 
     pub fn validate(
@@ -484,7 +489,7 @@ impl ColumnValidator {
         let Some(block) = self
             .gloas_commitments
             .get(&block_root)
-            .filter(|_| self.validated_block_roots.contains(&block_root))
+            .filter(|_| self.validated_block_roots.contains_key(&block_root))
         else {
             return ColumnOutcome::Buffer { block_root, column_index };
         };

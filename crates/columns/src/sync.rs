@@ -17,6 +17,10 @@ impl SyncStatus {
         self.sync_target.data_availability_floor(self.finalized_slot)
     }
 
+    pub(crate) fn finalized_slot(&self) -> u64 {
+        self.finalized_slot
+    }
+
     pub(crate) fn head_root(&self) -> &B256 {
         &self.head_root
     }

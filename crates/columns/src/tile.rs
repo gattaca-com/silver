@@ -10,7 +10,7 @@ use flux::{
     tile::Tile,
 };
 use flux_profiler::timed;
-use silver_beacon_state_data::{B256, BeaconStateReader, SLOTS_PER_EPOCH, SpecConfig};
+use silver_beacon_state_data::{B256, BeaconStateReader, BodyFork, SLOTS_PER_EPOCH, SpecConfig};
 #[cfg(feature = "ef_tests")]
 use silver_common::TCacheRead;
 use silver_common::{
@@ -24,9 +24,7 @@ use silver_common::{
         RetentionEvent, StoreError,
     },
     column_util::{self as util, KzgScratch},
-    ssz_view::{
-        BYTES_PER_KZG_COMMITMENT, ExecutionPayloadBidView, SignedBeaconBlockView, StatusView,
-    },
+    ssz_view::{BYTES_PER_KZG_COMMITMENT, SignedBeaconBlockView, StatusView},
     ticker::SlotTicker,
 };
 
@@ -175,6 +173,15 @@ impl DataColumnsTile {
         Ok(())
     }
 
+    fn block_columns<'a>(&self, bytes: &'a [u8]) -> Option<(u64, BodyFork, &'a [u8])> {
+        if !SignedBeaconBlockView::check_size(bytes) {
+            return None;
+        }
+        let slot = SignedBeaconBlockView::slot(bytes);
+        let fork = self.spec.body_fork_at_slot(slot);
+        Some((slot, fork, SignedBeaconBlockView::blob_kzg_commitments(bytes, fork)?))
+    }
+
     #[timed]
     fn beacon_block(
         &mut self,
@@ -190,24 +197,15 @@ impl DataColumnsTile {
             }
         };
 
-        debug_assert!(SignedBeaconBlockView::check_size(buffer));
-
-        let slot = SignedBeaconBlockView::slot(buffer);
+        let Some((slot, fork, commitments)) = self.block_columns(buffer) else {
+            silver_log::warn!(?stream_id, "malformed block or commitment list");
+            return None;
+        };
         if slot <= self.sync_state.data_availability_floor() {
             return None;
         }
-
-        let fork = self.spec.body_fork_at_slot(slot);
         let is_gloas = fork.since_gloas();
-        let has_columns = if is_gloas {
-            let Some(bid) = SignedBeaconBlockView::gloas_bid(buffer, fork) else {
-                silver_log::warn!(slot, ?stream_id, "beacon block bid out of bounds");
-                return None;
-            };
-            !ExecutionPayloadBidView::blob_kzg_commitments(bid).is_empty()
-        } else {
-            SignedBeaconBlockView::has_data_columns_fulu(buffer)
-        };
+        let has_columns = !commitments.is_empty();
 
         silver_log::info!(slot, has_columns, "beacon block recv");
 
@@ -754,13 +752,13 @@ impl DataColumnsTile {
     /// would have delivered it.
     pub fn ef_block(&mut self, ssz: TCacheRead, producers: &mut SilverSpineProducers) {
         let block = self.reader.acquire(ssz);
-        if let Ok((buf, _)) = block.buffer() {
-            let slot = SignedBeaconBlockView::slot(buf);
-            let fork = self.spec.body_fork_at_slot(slot);
+        if let Ok((buf, _)) = block.buffer() &&
+            let Some((slot, fork, commitments)) = self.block_columns(buf)
+        {
             let root = block_root(buf, fork);
             self.validator.note_validated(root, slot);
             if fork.since_gloas() {
-                self.validator.cache_gloas_commitments(root, buf);
+                self.validator.cache_gloas_commitments(root, slot, commitments);
             }
         }
         let stream_id =
@@ -863,13 +861,23 @@ impl DataColumnsTile {
 
                 match t_read.buffer() {
                     Ok((buf, _)) => {
-                        let fork = self.spec.body_fork_at_slot(slot);
-                        if !SignedBeaconBlockView::has_data_columns(buf, fork) {
+                        let Some((block_slot, fork, commitments)) = self.block_columns(buf) else {
+                            silver_log::error!(
+                                slot,
+                                "malformed persisted block or commitment list"
+                            );
+                            return latest_status_event;
+                        };
+                        if block_slot != slot {
+                            silver_log::error!(slot, block_slot, "persisted block slot mismatch");
+                            return latest_status_event;
+                        }
+                        if commitments.is_empty() {
                             self.tracker.record_columnless(block_root, slot, producers);
                         }
 
                         if fork.since_gloas() {
-                            self.validator.cache_gloas_commitments(block_root, buf);
+                            self.validator.cache_gloas_commitments(block_root, slot, commitments);
                         } else if self.sync_state.is_synced() &&
                             slot > self.sync_state.data_availability_floor() &&
                             let Some(domain) = self.validator.domain_at(slot)
@@ -1000,6 +1008,10 @@ impl Tile<SilverSpine> for DataColumnsTile {
         adapter.consume(|beacon_event: BeaconStateEvent, producers| {
             if let Some(ssz) = self.handle_beacon_state_event(beacon_event, producers) {
                 self.sync_state.update(ssz);
+                self.validator.prune_finalized(
+                    self.sync_state.finalized_slot(),
+                    *StatusView::finalized_root(&ssz),
+                );
             }
         });
 
@@ -1901,6 +1913,42 @@ mod tests {
         assert_eq!(out.available, 1);
         assert_eq!(out.custody_complete, 1, "the sync window learns the slot is covered");
         assert!(out.missing.is_empty(), "no chase for columns that do not exist");
+
+        // Sync re-fetches it after a reorg dropped the slot's coverage.
+        let persisted = tcache_write(&mut rig.gossip_p, &block_bytes);
+        let again = BeaconStateEvent::PersistBlock {
+            ssz: persisted,
+            source: BlockSource::Rpc,
+            slot: 42,
+            block_root: root,
+        };
+        rig.tile.handle_beacon_state_event(again, &mut rig.conn.producers);
+        let out = rig.drain();
+        assert_eq!(out.custody_complete, 1, "covered again, as no column will say so");
+        assert_eq!(out.available, 0, "availability fires once");
+    }
+
+    #[test]
+    fn inconsistent_persisted_blocks_do_not_announce_custody() {
+        let mut rig = Rig::new(CUSTODY_COLUMNS);
+        // An unreadable list and a slot mismatch are both inconclusive.
+        let mut unreadable = blob_block_bytes(42);
+        unreadable[184 + 392..184 + 396].copy_from_slice(&u32::MAX.to_le_bytes());
+        for (bytes, slot) in [(unreadable, 42), (blob_block_bytes(42), 43)] {
+            let root = [9; 32];
+            let ssz = tcache_write(&mut rig.gossip_p, &bytes);
+            let event = BeaconStateEvent::PersistBlock {
+                ssz,
+                slot,
+                block_root: root,
+                source: BlockSource::Rpc,
+            };
+            rig.tile.handle_beacon_state_event(event, &mut rig.conn.producers);
+            assert!(!rig.tile.validator.is_validated(&root));
+            let out = rig.drain();
+            assert_eq!(out.custody_complete, 0);
+            assert!(out.missing.is_empty());
+        }
     }
 
     /// A known column answers an outstanding chase without trusting the
