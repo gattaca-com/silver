@@ -689,7 +689,7 @@ impl BeaconStateTile {
             return Err(Feedback::reject("sync message validator out of range"));
         }
 
-        let committee = SyncSubcommittee::of(&view, subnet as usize);
+        let committee = SyncSubcommittee::of(&view, slot, subnet as usize);
         let positions = committee.positions(validator as usize, &view.validators);
         if positions.iter().all(|&word| word == 0) {
             return Err(Feedback::reject("sync message validator not in subcommittee"));
@@ -777,7 +777,7 @@ impl BeaconStateTile {
         if aggregator as usize >= count {
             return Feedback::reject("contribution aggregator out of range");
         }
-        let committee = SyncSubcommittee::of(&view, subcommittee as usize);
+        let committee = SyncSubcommittee::of(&view, slot, subcommittee as usize);
         if !committee.contains(aggregator as usize, &view.validators) {
             return Feedback::reject("contribution aggregator not in subcommittee");
         }
@@ -2005,7 +2005,7 @@ impl BeaconStateTile {
                         Self::relay_gossip(&m, Some(parsed.block_root), producers)
                     }
                     Ok(_) => {}
-                    Err(err) => match err.feedback() {
+                    Err(err) => match self.block_gossip_verdict(&m, err.feedback()) {
                         Feedback::Reject { reason, .. } => {
                             self.reject_gossip(&m, data, reason, producers)
                         }
@@ -2034,7 +2034,7 @@ impl BeaconStateTile {
                     self.relay_once_applied(&m, data, feedback, producers);
                 }
                 do_relay = false; // relayed on callback or once applied.
-                feedback
+                self.block_gossip_verdict(&m, feedback)
             }
             GossipTopic::BeaconAttestation(subnet) => self.handle_attestation(data, subnet),
             GossipTopic::BeaconAggregateAndProof => {
@@ -2163,6 +2163,21 @@ impl BeaconStateTile {
                 result: Ok(()),
                 block_root,
             });
+        }
+    }
+
+    /// Gossip validation never runs a block's own transition, so failing it
+    /// is no fault of the peer that delivered the block.
+    fn block_gossip_verdict(&self, m: &NewGossipMsg, feedback: Feedback) -> Feedback {
+        match feedback {
+            Feedback::Reject { block_root: Some(block_root), .. }
+                if m.stream_id != LOCAL_GOSSIP_STREAM_ID &&
+                    self.held.rejected_reason(&block_root) ==
+                        Some(RejectReason::FailedTransition) =>
+            {
+                Feedback::Ignore
+            }
+            feedback => feedback,
         }
     }
 

@@ -468,6 +468,7 @@ pub fn process_block_body(
         let idx = proposer_index as u64;
         return Err(input.invalid(BlockError::ProposerOutOfRange { idx, count }));
     }
+    offsets.check_no_deposits().map_err(|e| input.invalid(e.into()))?;
 
     if let Some(sig_batch) = sig_batch {
         sig_batch.clear();

@@ -37,6 +37,7 @@ impl SubmittedEntry for SubmittedSyncCommitteeMessage {
             usize::try_from(self.validator_index).map_or(0, |validator| {
                 view.longtail.sync_committees().subnets_of(
                     view.slot.slot_number(),
+                    self.slot,
                     validator,
                     &view.validators,
                 )

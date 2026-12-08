@@ -90,11 +90,12 @@ impl SyncCommittees {
         &self.indices
     }
 
-    /// Spec `compute_subnets_for_sync_committee` as a bitmask, for a state at
-    /// `state_slot`.
+    /// Spec `compute_subnets_for_sync_committee` as a bitmask, for a message
+    /// at `slot` checked against a state at `state_slot`.
     pub fn subnets_of(
         &self,
         state_slot: Slot,
+        slot: Slot,
         validator: usize,
         validators: &ValidatorsView<'_>,
     ) -> u8 {
@@ -103,7 +104,7 @@ impl SyncCommittees {
         }
         let seat =
             |subnets: u8, position: usize| subnets | 1 << (position / SYNC_SUBCOMMITTEE_SIZE);
-        if uses_next_sync_committee(state_slot) {
+        if uses_next_sync_committee(state_slot, slot) {
             let pubkey = validators.pubkey(validator);
             (0..SYNC_COMMITTEE_SIZE)
                 .filter(|&position| &self.next.pubkeys[position] == pubkey)
