@@ -18,10 +18,10 @@ use fxhash::{FxHashMap, FxHashSet};
 pub use inbound_rate_limits::InboundLimits;
 use mio::{Poll, net::UdpSocket};
 use quic::SegmentedGossipLimits;
-pub(crate) use quic::{Peer, create_client_config};
 pub use quic::{
     BacklogMarks, SendResult, TolerantCubicConfig, create_endpoint, create_server_config,
 };
+pub(crate) use quic::{Peer, create_client_config};
 use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
 use silver_common::{
     CacheFrameRef, ClusterLinkStats, ClusterMsgOut, GossipMsgOut, GossipTraffic, Identify, Keypair,
@@ -99,6 +99,7 @@ pub enum NetEvent {
     /// A stream was closed or rejected.
     StreamClosed {
         stream: P2pStreamId,
+        application_id: Option<u64>,
     },
     /// A complete inbound RPC chunk has been decoded into a typed
     /// `RpcInbound`. Network tile produces this onto the `rpc_inbound`
@@ -199,6 +200,10 @@ impl P2p {
     ) -> Self {
         assert!(inbound_limits.gossip_bytes_per_second > 0, "gossip byte rate must be positive");
         assert!(inbound_limits.streams_per_second > 0, "inbound stream rate must be positive");
+        assert!(
+            backlog_marks.high > Duration::ZERO && backlog_marks.low <= backlog_marks.high,
+            "backlog high mark must be positive and at least the low mark"
+        );
         Self {
             keypair,
             endpoint,
@@ -768,12 +773,9 @@ mod tests {
             let client_keypair = Keypair::from_secret(&[2; 32]).unwrap();
             let congestion = TolerantCubicConfig::default();
             let server_config = create_server_config(&server_keypair, &congestion).unwrap();
-            let client_config = create_client_config(
-                &client_keypair,
-                Some(server_keypair.peer_id()),
-                &congestion,
-            )
-            .unwrap();
+            let client_config =
+                create_client_config(&client_keypair, Some(server_keypair.peer_id()), &congestion)
+                    .unwrap();
             let endpoint = create_endpoint(Some(Arc::new(server_config))).unwrap();
             let client_socket = ClientSocket::bind("127.0.0.1:0").unwrap();
             client_socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();

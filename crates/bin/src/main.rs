@@ -238,10 +238,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         config.congestion_delay_scale(),
         config.congestion_delay_common(),
     );
-    let backlog_marks = BacklogMarks::new(
-        Duration::from_millis(config.gossip_backlog_high_ms()),
-        Duration::from_millis(config.gossip_backlog_low_ms()),
-    );
+    let backlog_marks =
+        BacklogMarks { high: config.gossip_backlog_high(), low: config.gossip_backlog_low() };
     let server_config = silver_network::create_server_config(&keypair, &congestion)?;
     let p2p_endpoint = P2p::new(
         keypair,

@@ -265,8 +265,11 @@ impl NetworkTile {
                     NetEvent::StreamReady { stream: _ } => {
                         // TODO notifiy new stream?
                     }
-                    NetEvent::StreamClosed { stream } => {
-                        adapter.produce(PeerEvent::P2pStreamClosed { stream_id: stream });
+                    NetEvent::StreamClosed { stream, application_id } => {
+                        adapter.produce(PeerEvent::P2pStreamClosed {
+                            stream_id: stream,
+                            application_id,
+                        });
                     }
                     NetEvent::RpcInbound(rpc_inbound) => {
                         adapter.produce(rpc_inbound);

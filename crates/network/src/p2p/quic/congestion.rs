@@ -25,23 +25,24 @@
 //! for `delay_rounds` round trips in a row scales the window on each after by
 //! the base over the smoothed RTT, the window that would hold the path at its
 //! base delay: jitter spikes a round trip, a queue persists. A fixed step
-//! cannot follow a burst of a few round trips. With the scale off
-//! (`set_delay_scale`) each takes `DELAY_STEP_DOWN` off the window. Under
+//! cannot follow a burst of a few round trips. With `delay_scale` off on
+//! `TolerantCubicConfig`, each takes `DELAY_STEP_DOWN` off the window. Under
 //! `DELAY_CLEAR` of that the window gains `DELAY_STEP_UP`, while it has data to
 //! send or not, and CUBIC grows it as before. Between the two it holds.
 //!
 //! A queue at the node's own uplink delays every connection that sends, and
-//! each would answer for it as for its own path. With `set_delay_common` a
-//! connection's delay over base is taken in two parts: the least such delay
-//! of the connections sending then (`CommonDelay`), and the rest, its own.
-//! Each part is held to a mark of its own and scales the window by itself.
-//! The common part is a queue's length in time, whatever a path's base, so
-//! its mark is one delay, `COMMON_DELAY`. The least of several reads is not
-//! raised by one path's jitter, so `COMMON_ROUNDS` in a row are fewer than a
-//! path's. It is the same to every sending connection, so all scale by it
-//! alike. `DELAY_FLOOR` holds for it on each connection as for a path's own
-//! delay, though the floors of several sum to more than a slow uplink carries
-//! in a round trip: under it a receiver's stall timer closes the connection.
+//! each would answer for it as for its own path. With `delay_common` on
+//! `TolerantCubicConfig`, a connection's delay over base is taken in two parts:
+//! the least such delay of the connections sending then (`CommonDelay`), and
+//! the rest, its own. Each part is held to a mark of its own and scales the
+//! window by itself. The common part is a queue's length in time, whatever a
+//! path's base, so its mark is one delay, `COMMON_DELAY`. The least of several
+//! reads is not raised by one path's jitter, so `COMMON_ROUNDS` in a row are
+//! fewer than a path's. It is the same to every sending connection, so all
+//! scale by it alike. `DELAY_FLOOR` holds for it on each connection as for a
+//! path's own delay, though the floors of several sum to more than a slow
+//! uplink carries in a round trip: under it a receiver's stall timer closes the
+//! connection.
 
 use std::{
     any::Any,
@@ -56,6 +57,7 @@ use quinn_proto::{
     RttEstimator,
     congestion::{Controller, ControllerFactory},
 };
+use silver_common::{DEFAULT_CONGESTION_DELAY_ROUNDS, DEFAULT_CONGESTION_DELAY_SCALE};
 
 /// RFC 9438's multiplicative decrease and scaling constant.
 const BETA_CUBIC: f64 = 0.7;
@@ -194,7 +196,7 @@ impl TolerantCubic {
             held: false,
             over: 0,
             common_over: 0,
-            delay_rounds: config.delay_rounds.max(1),
+            delay_rounds: config.delay_rounds,
             delay_scale: config.delay_scale,
             common: config.common.clone(),
             id,
@@ -427,7 +429,7 @@ pub struct TolerantCubicConfig {
 
 impl Default for TolerantCubicConfig {
     fn default() -> Self {
-        Self::new(3, true, false)
+        Self::new(DEFAULT_CONGESTION_DELAY_ROUNDS, DEFAULT_CONGESTION_DELAY_SCALE, false)
     }
 }
 
@@ -665,7 +667,8 @@ mod tests {
         assert_eq!(cubic.window, 1000 * MTU);
         // Delay scaling reduces the window before the flight crosses LOSS_TOLERANCE.
         cubic.window = 500 * MTU;
-        // Crossing LOSS_TOLERANCE (5% of 1000 * MTU -> target 950 * MTU) must not raise 500 -> 950.
+        // Crossing LOSS_TOLERANCE (5% of 1000 * MTU -> target 950 * MTU) must not raise
+        // 500 -> 950.
         cubic.on_congestion_event(now + RTT / 4, now - RTT / 2, false, 40 * MTU);
         assert_eq!(cubic.window, 500 * MTU);
     }

@@ -485,8 +485,8 @@ impl SyncEngine {
         self.mark_dirty();
     }
 
-    pub fn on_empty_attempt(&mut self, request_id: u64, peer: PeerConnectionId) {
-        self.ctx.root_requests.on_empty_attempt(request_id, peer);
+    pub fn on_empty_attempt(&mut self, request_id: u64, peer: PeerConnectionId, now: Instant) {
+        self.ctx.root_requests.on_empty_attempt(request_id, peer, now);
     }
 
     pub fn on_terminator(

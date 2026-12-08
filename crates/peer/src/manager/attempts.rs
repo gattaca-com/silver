@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use silver_common::{PeerConnectionId, PeerControl, RpcSeverity, Scope, StreamProtocol, SyncRequest};
+use silver_common::{
+    PeerConnectionId, PeerControl, RpcSeverity, Scope, StreamProtocol, SyncRequest,
+};
 
 use crate::PeerManager;
 
@@ -75,26 +77,33 @@ impl PeerManager {
         peer_id: PeerConnectionId,
         protocol: StreamProtocol,
         delivered: bool,
-    ) {
-        if let Some(pos) = self.outbound_attempts.iter().position(|attempt| {
+    ) -> bool {
+        let Some(pos) = self.outbound_attempts.iter().position(|attempt| {
             attempt.request_id == request_id &&
                 attempt.peer_id == peer_id &&
                 attempt.request.protocol() == protocol
-        }) {
-            self.finish_attempt_at(pos, delivered);
-        }
+        }) else {
+            return false;
+        };
+        self.finish_attempt_at(pos, delivered);
+        true
     }
 
     pub(crate) fn fail_attempt_on_stream_close(
         &mut self,
         peer_id: PeerConnectionId,
         protocol: StreamProtocol,
-    ) {
-        if let Some(pos) = self.outbound_attempts.iter().position(|attempt| {
-            attempt.peer_id == peer_id && attempt.request.protocol() == protocol
-        }) {
-            self.finish_attempt_at(pos, false);
-        }
+        application_id: Option<u64>,
+    ) -> bool {
+        let Some(pos) = self.outbound_attempts.iter().position(|attempt| {
+            attempt.peer_id == peer_id &&
+                attempt.request.protocol() == protocol &&
+                application_id.is_none_or(|id| attempt.request_id == id)
+        }) else {
+            return false;
+        };
+        self.finish_attempt_at(pos, false);
+        true
     }
 
     pub(crate) fn fail_attempts_on_disconnect(&mut self, peer_id: PeerConnectionId) {
@@ -118,11 +127,7 @@ impl PeerManager {
                 self.outbound_attempts[pos].request.protocol(),
             );
             self.finish_attempt_at(pos, false);
-
-            if let Some(peer) = self.peers.get_mut(&peer_id) {
-                let ord = protocol.ordinal() as usize;
-                peer.outbound_in_flight[ord] = peer.outbound_in_flight[ord].saturating_sub(1);
-            }
+            self.release_outbound_in_flight(peer_id, protocol);
             emit(PeerControl::P2pCancelRpc {
                 p2p_connection: peer_id,
                 application_id: request_id,
@@ -172,4 +177,20 @@ pub(crate) struct OutboundAttempt {
     pub siblings_clean: bool,
     /// Set once this attempt receives at least one data chunk.
     pub served: bool,
+}
+
+/// Sync protocols whose outbound requests are tracked in `outbound_attempts`.
+/// Their `outbound_in_flight` slot is released only when the matching attempt
+/// is removed, so a late response or stream close cannot steal a later
+/// request's slot after a stall sweep.
+pub(crate) fn is_tracked_sync_protocol(protocol: StreamProtocol) -> bool {
+    matches!(
+        protocol,
+        StreamProtocol::BeaconBlocksByRange |
+            StreamProtocol::BeaconBlocksByRoot |
+            StreamProtocol::DataColumnSidecarsByRange |
+            StreamProtocol::DataColumnSidecarsByRoot |
+            StreamProtocol::ExecutionPayloadEnvelopesByRange |
+            StreamProtocol::ExecutionPayloadEnvelopesByRoot
+    )
 }

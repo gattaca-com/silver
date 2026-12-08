@@ -215,9 +215,7 @@ pub fn keypair_from_seed(seed: u8) -> Keypair {
 /// Construct a silver endpoint (QUIC) with the given role.
 fn quic_endpoint(keypair: &Keypair, is_server: bool) -> Endpoint {
     let server_config = is_server.then(|| {
-        std::sync::Arc::new(
-            create_server_config(keypair, &TolerantCubicConfig::default()).unwrap(),
-        )
+        std::sync::Arc::new(create_server_config(keypair, &TolerantCubicConfig::default()).unwrap())
     });
     // `silver_network::create_endpoint` wraps quinn's Endpoint::new with the
     // right configuration for silver.

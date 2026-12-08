@@ -9,7 +9,10 @@ use silver_common::{
     ssz_view::{MetadataView, StatusView},
 };
 
-use crate::{PeerManager, manager::attempts::OutboundAttempt};
+use crate::{
+    PeerManager,
+    manager::attempts::{OutboundAttempt, is_tracked_sync_protocol},
+};
 
 /// Per-peer cap on outstanding RPC requests per protocol. Bounds load on any
 /// single peer and keeps fan-out useful when many ranges are pending.
@@ -473,17 +476,19 @@ impl PeerManager {
                     _ => {}
                 }
                 if let Some(protocol) = terminal_protocol {
-                    if let Some(peer) = self.peers.get_mut(&stream_id.peer()) {
-                        peer.outbound_in_flight[protocol.ordinal() as usize] =
-                            peer.outbound_in_flight[protocol.ordinal() as usize].saturating_sub(1);
-
-                        silver_log::debug!(
-                            ?stream_id,
-                            "peer in-flight count is now: {}",
-                            peer.outbound_in_flight[protocol.ordinal() as usize]
-                        );
+                    let release = if is_tracked_sync_protocol(protocol) {
+                        self.finish_attempt(
+                            application_id,
+                            stream_id.peer(),
+                            protocol,
+                            completed_ok,
+                        )
+                    } else {
+                        true
+                    };
+                    if release {
+                        self.release_outbound_in_flight(stream_id.peer(), protocol);
                     }
-                    self.finish_attempt(application_id, stream_id.peer(), protocol, completed_ok);
                 }
                 if let Some(protocol) = progress_protocol {
                     self.progress_outbound_attempt(application_id, stream_id.peer(), protocol, now);
@@ -1290,6 +1295,7 @@ mod tests {
                     StreamProtocol::BeaconBlocksByRoot,
                     false,
                 ),
+                application_id: Some(id),
             },
             now,
             &mut |c| cap.0.push(c),
@@ -1405,13 +1411,11 @@ mod tests {
         };
         assert!(mgr.place(request, 1, &[connection_id(1)], now, &mut |c| cap.0.push(c)));
         assert_eq!(mgr.outbound_attempts.last().unwrap().peer_id, connection_id(2));
-        assert!(!mgr.place(
-            request,
-            2,
-            &[connection_id(1), connection_id(2)],
-            now,
-            &mut |c| cap.0.push(c)
-        ));
+        assert!(
+            !mgr.place(request, 2, &[connection_id(1), connection_id(2)], now, &mut |c| cap
+                .0
+                .push(c))
+        );
     }
 
     #[test]
@@ -1620,10 +1624,9 @@ mod tests {
         assert_eq!(mgr.outbound_attempts[0].request_id, theirs);
     }
 
-    /// On a fanned-out column chase where one peer serves columns and another
-    /// completes cleanly with zero chunks, only the empty peer is reported in
-    /// `drain_empty_attempts`, while `drain_finished_requests` still fires once
-    /// when the last attempt ends.
+    /// In a fanned-out column chase, one peer may serve while another returns
+    /// empty. Only the empty peer is reported in `drain_empty_attempts`, while
+    /// `drain_finished_requests` fires once when the last attempt ends.
     #[test]
     fn fanned_out_by_root_reports_empty_attempt_per_peer() {
         let now = Instant::now();
@@ -1662,5 +1665,72 @@ mod tests {
             vec![(id, connection_id(2), true)],
             "aggregate terminator fires once on the last sibling"
         );
+    }
+
+    /// A late response or stream close for a swept attempt must not decrement
+    /// in-flight capacity or fail a newer request on the same peer and
+    /// protocol.
+    #[test]
+    fn late_outcome_after_stall_sweep_leaves_newer_attempt_intact() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let id1 = u64::from(RequestId { kind: DataKind::Block, origin: Origin::Live, seq: 40 });
+        let id2 = u64::from(RequestId { kind: DataKind::Block, origin: Origin::Live, seq: 41 });
+        issue_by_root(&mut mgr, &mut cap, id1, now);
+
+        // Sweep id1 as stalled and immediately place id2 on the same peer.
+        let later = now +
+            Duration::from_millis(mgr.syncing.inflight_progress_timeout_ms) +
+            Duration::from_millis(1);
+        mgr.sweep_stalled_attempts(later, &mut |c| cap.0.push(c));
+        let _ = mgr.drain_finished_requests().count();
+
+        let req2 = SyncRequest {
+            kind: DataKind::Block,
+            origin: Origin::Live,
+            scope: Scope::Root([4; 32]),
+            columns: 0,
+        };
+        assert!(mgr.place(req2, id2, &[], later, &mut |c| cap.0.push(c)));
+        let ord = StreamProtocol::BeaconBlocksByRoot.ordinal() as usize;
+        assert_eq!(mgr.peers[&connection_id(1)].outbound_in_flight[ord], 1);
+
+        // Late Complete for swept id1 must not steal id2's in-flight slot.
+        mgr.on_rpc_inbound(
+            RpcInbound::Response(RpcResponseInbound {
+                application_id: id1,
+                stream_id: P2pStreamId::new(
+                    connection_id(1),
+                    11,
+                    StreamProtocol::BeaconBlocksByRoot,
+                    false,
+                ),
+                response: RpcResponse::Complete,
+            }),
+            later,
+            &mut |c| cap.0.push(c),
+        );
+        assert_eq!(mgr.peers[&connection_id(1)].outbound_in_flight[ord], 1);
+        assert_eq!(mgr.outbound_attempts.len(), 1);
+        assert_eq!(mgr.outbound_attempts[0].request_id, id2);
+
+        // Late P2pStreamClosed for swept id1 must not fail id2 or steal its slot.
+        mgr.handle_event(
+            PeerEvent::P2pStreamClosed {
+                stream_id: P2pStreamId::new(
+                    connection_id(1),
+                    11,
+                    StreamProtocol::BeaconBlocksByRoot,
+                    false,
+                ),
+                application_id: Some(id1),
+            },
+            later,
+            &mut |c| cap.0.push(c),
+        );
+        assert_eq!(mgr.peers[&connection_id(1)].outbound_in_flight[ord], 1);
+        assert_eq!(mgr.outbound_attempts.len(), 1);
+        assert_eq!(mgr.outbound_attempts[0].request_id, id2);
+        assert!(mgr.drain_finished_requests().next().is_none());
     }
 }

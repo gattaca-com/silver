@@ -226,7 +226,7 @@ pub struct PeerManager {
     /// drained by the control tile into the sync engine.
     pub(crate) finished_requests: Vec<(u64, PeerConnectionId, bool)>,
     /// `(request_id, peer)` for each by-root attempt that completed cleanly
-    /// with zero response chunks — drained before `finished_requests`.
+    /// with zero response chunks.
     pub(crate) empty_attempts: Vec<(u64, PeerConnectionId)>,
     /// Reused across column fan-outs.
     column_candidates: Vec<rpc::ColumnCandidate>,
@@ -388,7 +388,7 @@ impl PeerManager {
                 silver_log::debug!(?p2p_peer, ?protocol, rpc_request, "outbound message dropped");
                 self.disconnect_after_failed_goodbye(p2p_peer, protocol, emit);
             }
-            PeerEvent::P2pStreamClosed { stream_id } => {
+            PeerEvent::P2pStreamClosed { stream_id, application_id } => {
                 // Premature close on an outgoing request-response stream —
                 // the peer FIN'd or RST'd before the response terminator
                 // (`Complete`/`Error`) was observed. `MidTolerance`
@@ -409,22 +409,26 @@ impl PeerManager {
                         "stream close misbehaviour"
                     );
                     if !stream_id.is_incoming() {
-                        self.on_rpc_misbehaviour(
-                            stream_id.peer(),
-                            RpcSeverity::MidTolerance,
-                            "premature rpc stream close",
-                        );
-                        // No terminal response will arrive for this stream —
-                        // release the outbound in-flight slot, else each
-                        // abnormal close permanently burns one of the peer's
-                        // `MAX_RPC_PROTOCOL_IN_FLIGHT` slots and the protocol
-                        // goes dark for the connection's lifetime.
-                        if let Some(peer) = self.peers.get_mut(&stream_id.peer()) {
-                            peer.outbound_in_flight[protocol.ordinal() as usize] = peer
-                                .outbound_in_flight[protocol.ordinal() as usize]
-                                .saturating_sub(1);
+                        // Tracked sync protocols release capacity only when the
+                        // matching attempt is still live, so a close racing a
+                        // stall sweep cannot fail or undercount a later request.
+                        let release = if attempts::is_tracked_sync_protocol(protocol) {
+                            self.fail_attempt_on_stream_close(
+                                stream_id.peer(),
+                                protocol,
+                                application_id,
+                            )
+                        } else {
+                            true
+                        };
+                        if release {
+                            self.on_rpc_misbehaviour(
+                                stream_id.peer(),
+                                RpcSeverity::MidTolerance,
+                                "premature rpc stream close",
+                            );
+                            self.release_outbound_in_flight(stream_id.peer(), protocol);
                         }
-                        self.fail_attempt_on_stream_close(stream_id.peer(), protocol);
                     }
                 }
             }

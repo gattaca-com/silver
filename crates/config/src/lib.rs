@@ -14,8 +14,10 @@ pub use peer_score_params::ScoreParams;
 use serde::{Deserialize, Serialize};
 pub use silver_common::cell_store::PartialColumnsMode;
 use silver_common::{
-    ATTESTATION_SUBNETS, DEFAULT_GOSSIP_MAX_BYTES_PER_SECOND, Enr, Error, GossipTopic, Identify,
-    Keypair, MAX_BLOBS_PER_BLOCK, PeerId, SAMPLES_PER_SLOT, SYNC_COMMITTEE_SUBNETS, StreamProtocol,
+    ATTESTATION_SUBNETS, DEFAULT_CONGESTION_DELAY_ROUNDS, DEFAULT_CONGESTION_DELAY_SCALE,
+    DEFAULT_GOSSIP_BACKLOG_HIGH_MS, DEFAULT_GOSSIP_BACKLOG_LOW_MS,
+    DEFAULT_GOSSIP_MAX_BYTES_PER_SECOND, Enr, Error, GossipTopic, Identify, Keypair,
+    MAX_BLOBS_PER_BLOCK, PeerId, SAMPLES_PER_SLOT, SYNC_COMMITTEE_SUBNETS, StreamProtocol,
     rpc_rate_limit::DEFAULT_MAX_INBOUND_STREAMS_PER_SECOND,
 };
 pub use syncing_config::{PendingBounds, SyncingConfig};
@@ -165,11 +167,11 @@ pub struct Config {
     partial_columns: PartialColumnsMode,
     /// Round trips in a row a path's delay must stay over the congestion
     /// controller's threshold before its window steps down.
-    #[serde(default = "default_u32::<3>")]
+    #[serde(default = "default_u32::<DEFAULT_CONGESTION_DELAY_ROUNDS>")]
     congestion_delay_rounds: u32,
     /// Each such round trip after scales the window by the path's base delay
     /// over its smoothed delay. Off: it takes a fixed step off the window.
-    #[serde(default = "default_bool::<true>")]
+    #[serde(default = "default_bool::<DEFAULT_CONGESTION_DELAY_SCALE>")]
     congestion_delay_scale: bool,
     /// Follow each path's own part of the delay, separating the part common
     /// to the node's sending connections.
@@ -177,11 +179,11 @@ pub struct Config {
     congestion_delay_common: bool,
     /// A peer's send queue is behind once its oldest message has waited this
     /// long to be taken by the transport, in milliseconds.
-    #[serde(default = "default_u64::<100>")]
+    #[serde(default = "default_u64::<DEFAULT_GOSSIP_BACKLOG_HIGH_MS>")]
     gossip_backlog_high_ms: u64,
     /// The queue has caught up once no message has waited this long, in
     /// milliseconds. At most the high mark.
-    #[serde(default = "default_u64::<25>")]
+    #[serde(default = "default_u64::<DEFAULT_GOSSIP_BACKLOG_LOW_MS>")]
     gossip_backlog_low_ms: u64,
     #[serde(default)]
     sync_committee_subnets: SyncCommitteeSubnets,
@@ -615,12 +617,12 @@ impl Config {
         self.congestion_delay_common
     }
 
-    pub fn gossip_backlog_high_ms(&self) -> u64 {
-        self.gossip_backlog_high_ms
+    pub fn gossip_backlog_high(&self) -> Duration {
+        Duration::from_millis(self.gossip_backlog_high_ms)
     }
 
-    pub fn gossip_backlog_low_ms(&self) -> u64 {
-        self.gossip_backlog_low_ms
+    pub fn gossip_backlog_low(&self) -> Duration {
+        Duration::from_millis(self.gossip_backlog_low_ms)
     }
 
     pub fn sync_committee_subnets(&self) -> SyncCommitteeSubnets {
@@ -735,10 +737,16 @@ mod tests {
     #[test]
     fn backlog_marks_are_configurable_and_ordered() {
         let mainnet = Config::mainnet().unwrap();
-        assert_eq!((mainnet.gossip_backlog_high_ms(), mainnet.gossip_backlog_low_ms()), (100, 25));
+        assert_eq!(
+            (mainnet.gossip_backlog_high(), mainnet.gossip_backlog_low()),
+            (Duration::from_millis(100), Duration::from_millis(25)),
+        );
         let text = "gossip_backlog_high_ms = 250\ngossip_backlog_low_ms = 50";
         let cfg = Config::from_toml(text, Overrides::default()).unwrap();
-        assert_eq!((cfg.gossip_backlog_high_ms(), cfg.gossip_backlog_low_ms()), (250, 50));
+        assert_eq!(
+            (cfg.gossip_backlog_high(), cfg.gossip_backlog_low()),
+            (Duration::from_millis(250), Duration::from_millis(50)),
+        );
         for text in ["gossip_backlog_high_ms = 0", "gossip_backlog_low_ms = 101"] {
             assert!(Config::from_toml(text, Overrides::default()).is_err(), "{text}");
         }

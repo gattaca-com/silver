@@ -14,6 +14,10 @@ const PARENT_CHASE_BACKOFF: Duration = Duration::from_millis(500);
 /// Held before chasing a freshly-declared live column need.
 const COLUMN_GOSSIP_WAIT_PERIOD: Duration = Duration::from_millis(400);
 
+/// Bound on excluding a peer that answered empty for a root. Expires even if
+/// partial column retries keep placing other columns elsewhere.
+const EMPTY_PEER_COOLDOWN: Duration = Duration::from_secs(12);
+
 const ATTEMPTS_BEFORE_REPORT: u32 = 8;
 
 /// A root's block and its columns are chased independently: either may lap
@@ -30,6 +34,12 @@ struct InFlight {
     served: bool,
 }
 
+#[derive(Clone, Copy)]
+struct EmptyPeer {
+    peer: PeerConnectionId,
+    until: Instant,
+}
+
 struct Need {
     kind: DataKind,
     origin: Origin,
@@ -40,10 +50,9 @@ struct Need {
     attempts: u32,
     /// Active request currently on the wire for this root, if any.
     in_flight: Option<InFlight>,
-    /// Peers that answered cleanly with no data for this root. Cleared once
-    /// an offer finds no remaining peer so later retries can ask again if a
-    /// peer has since imported it.
-    empty_peers: Vec<PeerConnectionId>,
+    /// Peers that answered cleanly with no data for this root. Entries expire
+    /// after `EMPTY_PEER_COOLDOWN` and clear early when no peer remains.
+    empty_peers: Vec<EmptyPeer>,
 }
 
 impl Need {
@@ -120,12 +129,7 @@ pub(super) struct ByRootRequests {
 
 impl ByRootRequests {
     pub(super) fn new(cap: usize) -> Self {
-        Self {
-            needs: FxHashMap::default(),
-            in_flight: FxHashMap::default(),
-            next_due: None,
-            cap,
-        }
+        Self { needs: FxHashMap::default(), in_flight: FxHashMap::default(), next_due: None, cap }
     }
 
     fn insert(&mut self, root: [u8; 32], need: Need) {
@@ -207,9 +211,6 @@ impl ByRootRequests {
     }
 
     pub(super) fn on_msg_served(&mut self, request_id: u64) {
-        if self.in_flight.is_empty() {
-            return;
-        }
         if let Some(key) = self.in_flight.get(&request_id) &&
             let Some(need) = self.needs.get_mut(key) &&
             let Some(in_flight) = &mut need.in_flight
@@ -218,22 +219,25 @@ impl ByRootRequests {
         }
     }
 
-    pub(super) fn on_empty_attempt(&mut self, request_id: u64, peer: PeerConnectionId) {
-        if self.in_flight.is_empty() {
-            return;
-        }
+    pub(super) fn on_empty_attempt(
+        &mut self,
+        request_id: u64,
+        peer: PeerConnectionId,
+        now: Instant,
+    ) {
         if let Some(key) = self.in_flight.get(&request_id) &&
-            let Some(need) = self.needs.get_mut(key) &&
-            !need.empty_peers.contains(&peer)
+            let Some(need) = self.needs.get_mut(key)
         {
-            need.empty_peers.push(peer);
+            let until = now + EMPTY_PEER_COOLDOWN;
+            if let Some(entry) = need.empty_peers.iter_mut().find(|entry| entry.peer == peer) {
+                entry.until = until;
+            } else {
+                need.empty_peers.push(EmptyPeer { peer, until });
+            }
         }
     }
 
     pub(super) fn on_terminator(&mut self, request_id: u64, delivered: bool, now: Instant) {
-        if self.in_flight.is_empty() {
-            return;
-        }
         let Some(key) = self.in_flight.remove(&request_id) else {
             return;
         };
@@ -279,9 +283,9 @@ impl ByRootRequests {
         }
 
         let mut next_due = None;
-        for (&key, need) in self.needs.iter_mut() {
+        for (key, need) in self.needs.iter_mut() {
             if need.due_now(now, &claim_covers) {
-                drive_one(need, key, &mut self.in_flight, next_id, now, emit);
+                drive_one(need, *key, &mut self.in_flight, next_id, now, emit);
             }
             if need.in_flight.is_none() {
                 next_due = Some(next_due.map_or(need.due, |held: Instant| held.min(need.due)));
@@ -336,15 +340,15 @@ fn drive_one(
         need.in_flight = Some(InFlight { request_id, served: false });
         in_flight.insert(request_id, key);
     } else {
-        // Every remaining peer either returned empty or lacked capacity:
-        // clear the exclusion list so the next backoff round can retry peers
-        // that may have since imported the root.
+        // Every remaining peer either answered empty or lacked capacity.
+        // Clear exclusions so the next backoff round can retry them.
         need.empty_peers.clear();
         report_unplaced(need, &key.root);
     }
 }
 
 fn offer(need: &mut Need, root: [u8; 32], next_id: &mut u64, now: Instant) -> (u64, SyncAction) {
+    need.empty_peers.retain(|entry| entry.until > now);
     let request_id = RequestId::next(need.kind, need.origin, next_id);
     need.due = now + need.backoff();
     need.attempts += 1;
@@ -366,14 +370,11 @@ fn offer(need: &mut Need, root: [u8; 32], next_id: &mut u64, now: Instant) -> (u
             "by-root need unanswered; still escalating"
         );
     }
-    (
+    (request_id, SyncAction::Request {
         request_id,
-        SyncAction::Request {
-            request_id,
-            request: need.request(root),
-            exclude: need.empty_peers.clone(),
-        },
-    )
+        request: need.request(root),
+        exclude: need.empty_peers.iter().map(|entry| entry.peer).collect(),
+    })
 }
 
 #[cfg(test)]
@@ -626,7 +627,8 @@ mod tests {
         let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
         want_block(&mut needs, ROOT, 9, now);
 
-        let (rid, _) = capture_one(&mut needs, &mut next_id, now, true).expect("first chase placed");
+        let (rid, _) =
+            capture_one(&mut needs, &mut next_id, now, true).expect("first chase placed");
 
         // Even well past backoff, no duplicate request goes out while in flight.
         now += PARENT_CHASE_BACKOFF * 10;
@@ -651,14 +653,14 @@ mod tests {
         assert!(ex1.is_empty());
 
         // p1 answers Complete with 0 chunks (empty).
-        needs.on_empty_attempt(rid1, p1);
+        needs.on_empty_attempt(rid1, p1, now);
         needs.on_terminator(rid1, true, now);
         let (rid2, ex2) = capture_one(&mut needs, &mut next_id, now, true)
             .expect("retries immediately without backoff");
         assert_eq!(ex2, vec![p1], "p1 excluded");
 
         // p2 also answers empty.
-        needs.on_empty_attempt(rid2, p2);
+        needs.on_empty_attempt(rid2, p2, now);
         needs.on_terminator(rid2, true, now);
         let (_, ex3) =
             capture_one(&mut needs, &mut next_id, now, false).expect("tries remaining peers");
@@ -708,14 +710,21 @@ mod tests {
         // Peer 1 served some columns, peer 2 answered empty, then the aggregate
         // terminator arrived.
         needs.on_msg_served(rid);
-        needs.on_empty_attempt(rid, p_empty);
+        needs.on_empty_attempt(rid, p_empty, now);
         needs.on_terminator(rid, true, now);
 
         // Waits backoff since data was served, then excludes the empty peer.
         assert!(capture_one(&mut needs, &mut next_id, now, true).is_none());
-        let (_, ex2) = capture_one(&mut needs, &mut next_id, now + COLUMN_RETRY, true)
+        let (rid2, ex2) = capture_one(&mut needs, &mut next_id, now + COLUMN_RETRY, true)
             .expect("retries missing columns after backoff");
         assert_eq!(ex2, vec![p_empty], "empty sibling excluded while serving sibling is kept");
+
+        // Even when retries keep placing part of the mask, the empty peer's
+        // exclusion expires after EMPTY_PEER_COOLDOWN so it can be retried.
+        needs.on_terminator(rid2, true, now + COLUMN_RETRY);
+        let (_, ex3) = capture_one(&mut needs, &mut next_id, now + EMPTY_PEER_COOLDOWN, true)
+            .expect("retries once cooldown elapses");
+        assert!(ex3.is_empty(), "empty peer exclusion expires after cooldown");
     }
 
     /// `pending_blocks` keys children by parent root, so several blocks at

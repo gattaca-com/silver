@@ -701,6 +701,8 @@ pub enum PeerEvent {
     },
     P2pStreamClosed {
         stream_id: P2pStreamId,
+        /// Application request ID for an outbound RPC stream, if any.
+        application_id: Option<u64>,
     },
     /// Storage tile finished (or aborted) serving an inbound RPC request;
     /// the PM logs it with peer identity.
