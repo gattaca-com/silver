@@ -1143,6 +1143,13 @@ pub enum P2pSend {
     },
     Identify(PeerConnectionId),
     Rpc(RpcOutbound),
+    /// Reset an outbound RPC stream swept as stalled. Travels on `p2p_send`
+    /// so it cannot overtake the request it cancels.
+    CancelRpc {
+        peer: PeerConnectionId,
+        application_id: u64,
+        protocol: StreamProtocol,
+    },
 }
 
 impl P2pSend {
@@ -1152,6 +1159,7 @@ impl P2pSend {
             P2pSend::SegmentedGossip { peer_id, .. } => *peer_id,
             P2pSend::Identify(peer) => *peer,
             P2pSend::Rpc(rpc_outbound) => rpc_outbound.peer_id(),
+            P2pSend::CancelRpc { peer, .. } => *peer,
         }
     }
 
@@ -1160,6 +1168,7 @@ impl P2pSend {
             P2pSend::Gossip(_) | P2pSend::SegmentedGossip { .. } => StreamProtocol::GossipSub,
             P2pSend::Identify(_) => StreamProtocol::Identity,
             P2pSend::Rpc(rpc_outbound) => rpc_outbound.protocol(),
+            P2pSend::CancelRpc { protocol, .. } => *protocol,
         }
     }
 }
@@ -1267,13 +1276,6 @@ pub enum PeerControl {
     P2pDisconnect {
         p2p: PeerId,
         p2p_connection: PeerConnectionId,
-    },
-    /// Reset an outbound RPC stream whose progress timer expired in PM, so the
-    /// remote releases its concurrent-request slot before PM retries.
-    P2pCancelRpc {
-        p2p_connection: PeerConnectionId,
-        application_id: u64,
-        protocol: StreamProtocol,
     },
     /// Peer-level ban has timed out — counterpart to `Ban`. Network tile
     /// removes the peer from any deny-list / discv5 routing-table eviction

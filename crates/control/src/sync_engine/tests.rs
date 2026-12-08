@@ -767,15 +767,23 @@ fn silence_is_confirmed_by_a_second_peer() {
     let (rid, _, count) = issue_one(&mut e, 200, 0, now);
 
     e.on_terminator(rid, PEER, true, now);
-    let exclude = actions(&mut e, now, true).into_iter().find_map(|a| match a {
-        SyncAction::Request { request_id, exclude, .. } if request_id == rid => Some(exclude),
-        _ => None,
-    });
-    assert_eq!(exclude, Some(vec![PEER]), "re-offered to any peer but the silent one");
+    let (confirm_rid, exclude) = actions(&mut e, now, true)
+        .into_iter()
+        .find_map(|a| match a {
+            SyncAction::Request { request_id, request, exclude }
+                if request.kind == DataKind::Block =>
+            {
+                Some((request_id, exclude))
+            }
+            _ => None,
+        })
+        .expect("re-offered to confirm silence");
+    assert_ne!(confirm_rid, rid, "confirmation uses a fresh request id");
+    assert_eq!(exclude, vec![PEER], "re-offered to any peer but the silent one");
     assert_eq!(tail(&e), 0, "one peer's silence is not emptiness");
 
     peer_status(&mut e, WITNESS, HEAD_ROOT, 200);
-    e.on_terminator(rid, WITNESS, true, now);
+    e.on_terminator(confirm_rid, WITNESS, true, now);
     drive(&mut e, now);
     assert_eq!(tail(&e), count, "a second peer's silence is");
 }
@@ -788,22 +796,30 @@ fn failed_confirmation_keeps_the_first_silence() {
     const FAILING: PeerConnectionId = PeerConnectionId::new(5, 1);
     let mut e = engine();
     let (rid, _, count) = issue_one(&mut e, 200, 0, now);
-    let excluded = |e: &mut SyncEngine| {
+    let reoffer = |e: &mut SyncEngine| {
         actions(e, now, true).into_iter().find_map(|a| match a {
-            SyncAction::Request { request_id, exclude, .. } if request_id == rid => Some(exclude),
+            SyncAction::Request { request_id, request, exclude }
+                if request.kind == DataKind::Block =>
+            {
+                Some((request_id, exclude))
+            }
             _ => None,
         })
     };
 
     e.on_terminator(rid, PEER, true, now);
-    assert_eq!(excluded(&mut e), Some(vec![PEER]));
+    let (confirm_rid, exclude) = reoffer(&mut e).expect("confirming request reoffered");
+    assert_ne!(confirm_rid, rid, "confirming request gets a fresh id");
+    assert_eq!(exclude, vec![PEER]);
 
-    e.on_terminator(rid, FAILING, false, now);
-    assert_eq!(excluded(&mut e), Some(vec![PEER]), "still kept from the silent peer");
+    e.on_terminator(confirm_rid, FAILING, false, now);
+    let (retry_rid, exclude) = reoffer(&mut e).expect("replacement reoffered");
+    assert_ne!(retry_rid, confirm_rid, "replacement gets a fresh id");
+    assert_eq!(exclude, vec![PEER], "still kept from the silent peer");
     assert_eq!(tail(&e), 0);
 
     peer_status(&mut e, WITNESS, HEAD_ROOT, 200);
-    e.on_terminator(rid, WITNESS, true, now);
+    e.on_terminator(retry_rid, WITNESS, true, now);
     drive(&mut e, now);
     assert_eq!(tail(&e), count, "the first silence still counts");
 }
@@ -889,7 +905,9 @@ fn unplaced_request_re_emits_after_backoff() {
 
     // The re-emit lands with a peer, so it stops re-emitting on its own.
     let later = t0 + awaiting_peer_backoff();
-    assert_eq!(drive(&mut e, later), Some((rid, start, count)), "re-emits same request");
+    let (re_rid, re_start, re_count) = drive(&mut e, later).expect("re-emits range");
+    assert_ne!(re_rid, rid, "reoffer assigns a fresh request id");
+    assert_eq!((re_start, re_count), (start, count), "re-emits same range");
     assert!(drive(&mut e, later).is_none(), "placed; stops re-emitting");
 }
 

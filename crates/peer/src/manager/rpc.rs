@@ -454,11 +454,20 @@ impl PeerManager {
                             "rpc error response"
                         );
 
-                        if let Some(severity) = severity_for_error_response(
-                            error,
-                            stream_id.protocol(),
-                            self.owed_the_request(stream_id.peer(), application_id),
-                        ) {
+                        let protocol = stream_id.protocol();
+                        let stale_tracked = is_tracked_sync_protocol(protocol) &&
+                            !self.has_outbound_attempt(
+                                application_id,
+                                stream_id.peer(),
+                                protocol,
+                            );
+                        if !stale_tracked &&
+                            let Some(severity) = severity_for_error_response(
+                                error,
+                                protocol,
+                                self.owed_the_request(stream_id.peer(), application_id),
+                            )
+                        {
                             self.handle_event(
                                 PeerEvent::RpcMisbehaviour {
                                     p2p_peer: stream_id.peer(),
@@ -1326,11 +1335,11 @@ mod tests {
         assert_eq!(mgr.drain_finished_requests().next(), Some((id, connection_id(1), false)));
         assert!(cap.0.iter().any(|c| matches!(
             c,
-            PeerControl::P2pCancelRpc {
-                p2p_connection,
+            PeerControl::P2pSend(P2pSend::CancelRpc {
+                peer,
                 application_id,
                 protocol: StreamProtocol::BeaconBlocksByRoot,
-            } if *p2p_connection == connection_id(1) && *application_id == id
+            }) if *peer == connection_id(1) && *application_id == id
         )));
     }
 
@@ -1504,11 +1513,11 @@ mod tests {
         )]);
         assert!(cap.0.iter().any(|c| matches!(
             c,
-            PeerControl::P2pCancelRpc {
-                p2p_connection,
+            PeerControl::P2pSend(P2pSend::CancelRpc {
+                peer,
                 application_id,
                 protocol: StreamProtocol::BeaconBlocksByRange,
-            } if *p2p_connection == connection_id(1) && *application_id == id
+            }) if *peer == connection_id(1) && *application_id == id
         )));
     }
 
@@ -1667,9 +1676,8 @@ mod tests {
         );
     }
 
-    /// A late response or stream close for a swept attempt must not decrement
-    /// in-flight capacity or fail a newer request on the same peer and
-    /// protocol.
+    /// A late outcome for a swept attempt leaves newer requests intact.
+    /// In-flight capacity, tracked attempts, and peer score stay unchanged.
     #[test]
     fn late_outcome_after_stall_sweep_leaves_newer_attempt_intact() {
         let now = Instant::now();
@@ -1714,6 +1722,29 @@ mod tests {
         assert_eq!(mgr.outbound_attempts.len(), 1);
         assert_eq!(mgr.outbound_attempts[0].request_id, id2);
 
+        // Late ResourceUnavailable for swept id1 must not ban the peer.
+        let score_before = mgr.score(connection_id(1));
+        mgr.on_rpc_inbound(
+            RpcInbound::Response(RpcResponseInbound {
+                application_id: id1,
+                stream_id: P2pStreamId::new(
+                    connection_id(1),
+                    11,
+                    StreamProtocol::BeaconBlocksByRoot,
+                    false,
+                ),
+                response: RpcResponse::Error {
+                    error: RPC_ERR_RESOURCE_UNAVAILABLE,
+                    msg: [0; 256],
+                    len: 0,
+                },
+            }),
+            later,
+            &mut |c| cap.0.push(c),
+        );
+        assert_eq!(mgr.score(connection_id(1)), score_before, "stale error not scored");
+        assert_eq!(mgr.peers[&connection_id(1)].outbound_in_flight[ord], 1);
+
         // Late P2pStreamClosed for swept id1 must not fail id2 or steal its slot.
         mgr.handle_event(
             PeerEvent::P2pStreamClosed {
@@ -1732,5 +1763,45 @@ mod tests {
         assert_eq!(mgr.outbound_attempts.len(), 1);
         assert_eq!(mgr.outbound_attempts[0].request_id, id2);
         assert!(mgr.drain_finished_requests().next().is_none());
+    }
+
+    /// A dropped sync request finishes its tracked attempt immediately.
+    /// The stall sweep then has nothing left to double-release or penalize.
+    #[test]
+    fn dropped_sync_request_finishes_attempt_and_skips_stall_sweep() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let id = u64::from(RequestId { kind: DataKind::Block, origin: Origin::Backfill, seq: 50 });
+        issue_backfill_range(&mut mgr, &mut cap, id, 0, 8, now);
+        let ord = StreamProtocol::BeaconBlocksByRange.ordinal() as usize;
+        assert_eq!(mgr.peers[&connection_id(1)].outbound_in_flight[ord], 1);
+
+        mgr.handle_event(
+            PeerEvent::P2pOutboundMessageDropped {
+                p2p_peer: connection_id(1),
+                protocol: StreamProtocol::BeaconBlocksByRange,
+                msg: P2pSend::Rpc(RpcOutbound::Request(RpcRequestOutbound {
+                    application_id: id,
+                    peer: connection_id(1),
+                    request: RpcRequest::blocks_by_range(0, 8),
+                })),
+            },
+            now,
+            &mut |c| cap.0.push(c),
+        );
+        assert_eq!(mgr.peers[&connection_id(1)].outbound_in_flight[ord], 0);
+        assert!(mgr.outbound_attempts.is_empty());
+        assert_eq!(mgr.drain_finished_requests().collect::<Vec<_>>(), vec![(
+            id,
+            connection_id(1),
+            false
+        )]);
+
+        let later = now +
+            Duration::from_millis(mgr.syncing.inflight_progress_timeout_ms) +
+            Duration::from_millis(1);
+        cap.0.clear();
+        mgr.sweep_stalled_attempts(later, &mut |c| cap.0.push(c));
+        assert!(cap.0.is_empty(), "no cancel or penalty after drop");
     }
 }

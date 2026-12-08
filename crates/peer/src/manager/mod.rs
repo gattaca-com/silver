@@ -381,10 +381,19 @@ impl PeerManager {
                 // Rejections and queue evictions release request capacity here.
                 // Drops alone aren't peer misbehaviour: squared P7 penalties
                 // would graylist the mesh during a local uplink stall.
-                let rpc_request = matches!(msg, P2pSend::Rpc(RpcOutbound::Request(_)));
-                if rpc_request {
-                    self.release_outbound_in_flight(p2p_peer, protocol);
-                }
+                let rpc_request = if let P2pSend::Rpc(RpcOutbound::Request(ref req)) = msg {
+                    let release = if attempts::is_tracked_sync_protocol(protocol) {
+                        self.finish_attempt(req.application_id, p2p_peer, protocol, false)
+                    } else {
+                        true
+                    };
+                    if release {
+                        self.release_outbound_in_flight(p2p_peer, protocol);
+                    }
+                    true
+                } else {
+                    false
+                };
                 silver_log::debug!(?p2p_peer, ?protocol, rpc_request, "outbound message dropped");
                 self.disconnect_after_failed_goodbye(p2p_peer, protocol, emit);
             }
@@ -409,15 +418,13 @@ impl PeerManager {
                         "stream close misbehaviour"
                     );
                     if !stream_id.is_incoming() {
-                        // Tracked sync protocols release capacity only when the
-                        // matching attempt is still live, so a close racing a
-                        // stall sweep cannot fail or undercount a later request.
+                        // Tracked sync protocols release capacity only for a
+                        // live attempt. A late close cannot fail or undercount
+                        // a later request.
                         let release = if attempts::is_tracked_sync_protocol(protocol) {
-                            self.fail_attempt_on_stream_close(
-                                stream_id.peer(),
-                                protocol,
-                                application_id,
-                            )
+                            application_id.is_some_and(|id| {
+                                self.finish_attempt(id, stream_id.peer(), protocol, false)
+                            })
                         } else {
                             true
                         };

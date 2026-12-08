@@ -34,7 +34,6 @@ struct InFlight {
     served: bool,
 }
 
-#[derive(Clone, Copy)]
 struct EmptyPeer {
     peer: PeerConnectionId,
     until: Instant,
@@ -228,12 +227,8 @@ impl ByRootRequests {
         if let Some(key) = self.in_flight.get(&request_id) &&
             let Some(need) = self.needs.get_mut(key)
         {
-            let until = now + EMPTY_PEER_COOLDOWN;
-            if let Some(entry) = need.empty_peers.iter_mut().find(|entry| entry.peer == peer) {
-                entry.until = until;
-            } else {
-                need.empty_peers.push(EmptyPeer { peer, until });
-            }
+            need.empty_peers.retain(|entry| entry.peer != peer);
+            need.empty_peers.push(EmptyPeer { peer, until: now + EMPTY_PEER_COOLDOWN });
         }
     }
 

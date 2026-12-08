@@ -743,11 +743,12 @@ impl Peer {
         // ACKed send-buffer owners synchronously. Inspect and advance the
         // wheel now, before a queued Writable event can create another lease.
         if self.check_outbound_delivery_timeout(now, rpc_codec_pool) {
+            self.watch_gossip_backlog(now, on_event);
             return;
         }
 
         let mut writable: ArrayVec<StreamId, 64> = ArrayVec::new();
-        let mut gossip_writable = false;
+        let mut gossip_ready = false;
         while let Some(event) = self.connection.poll() {
             match event {
                 quinn_proto::Event::Connected => {
@@ -818,18 +819,26 @@ impl Peer {
                     self.clear_streams(rpc_codec_pool);
                 }
                 quinn_proto::Event::Stream(quinn_proto::StreamEvent::Writable { id }) => {
-                    // Collect every blocked stream before writing: quinn pops
+                    // Collect blocked streams before writing. Quinn pops
                     // `connection_blocked` LIFO, so spinning inline lets gossip
-                    // consume the freed window and starve waiting RPC streams.
+                    // starve waiting RPC streams.
                     if let Some(stream) = self.streams.get_mut(&id) {
                         stream.last_activity = now;
                         if self.outbound_gossip == Some(id) {
-                            gossip_writable = true;
+                            gossip_ready = true;
                         } else if writable.is_full() {
                             stream.needs_spin = true;
                         } else {
                             writable.push(id);
                         }
+                    }
+                }
+                quinn_proto::Event::Stream(quinn_proto::StreamEvent::Readable { id })
+                    if self.outbound_gossip == Some(id) =>
+                {
+                    if let Some(stream) = self.streams.get_mut(&id) {
+                        stream.last_activity = now;
+                        gossip_ready = true;
                     }
                 }
                 quinn_proto::Event::Stream(stream_event) => {
@@ -839,12 +848,12 @@ impl Peer {
             }
         }
 
-        // Spin waiting non-gossip streams before letting a newly-writable
-        // outbound gossip stream refill the shared send window.
-        for id in writable {
+        // Spin waiting non-gossip streams before letting outbound gossip
+        // refill the shared send window.
+        for &id in &writable {
             self.spin_stream(id, now, context, rpc_codec_pool, on_event);
         }
-        if gossip_writable &&
+        if gossip_ready &&
             let Some(id) = self.outbound_gossip &&
             let Some(stream) = self.streams.get_mut(&id)
         {
@@ -878,7 +887,7 @@ impl Peer {
             self.disconnect_on_gossip_failure(now, rpc_codec_pool);
         }
 
-        if gossip_writable && let Some(id) = self.outbound_gossip {
+        if gossip_ready && let Some(id) = self.outbound_gossip {
             self.spin_stream(id, now, context, rpc_codec_pool, on_event);
         }
 
@@ -1011,8 +1020,7 @@ impl Peer {
                     silver_log::debug!(?p2p_id, "stream open");
                 }
             }
-            quinn_proto::StreamEvent::Readable { id } |
-            quinn_proto::StreamEvent::Writable { id } => {
+            quinn_proto::StreamEvent::Readable { id } => {
                 if let Some(stream) = self.streams.get_mut(&id) {
                     stream.last_activity = now;
                 }
@@ -1071,6 +1079,7 @@ impl Peer {
                     }
                 }
             }
+            quinn_proto::StreamEvent::Writable { .. } |
             quinn_proto::StreamEvent::Available { dir: _ } => {}
         }
     }
@@ -3920,20 +3929,15 @@ mod tests {
         assert_eq!(server_h.rpc_codec_pool.idle_len(), 1);
     }
 
-    /// A parked gossip queue arms `wake_at` for its high mark and reports the
-    /// low crossing on the same pass that drains it.
-    #[test]
-    fn gossip_backlog_arms_high_mark_wake_and_reports_drain_in_same_pass() {
-        let mut client_h = PeerHarness::new();
-        let mut server_h = PeerHarness::new();
-        let t0 = Instant::now();
-        let mut pair = PeerPair::new();
-        pair.client_peer.gossip_backlog = Backlog::new(BacklogMarks {
-            high: Duration::from_millis(50),
-            low: Duration::from_millis(10),
-        });
-
-        // Open and negotiate the gossip stream first so the next send writes directly.
+    /// Warm up the client's outbound gossip stream and queue 4 KiB frames until
+    /// the send window fills and messages park in the gossip queue.
+    fn fill_outbound_gossip(
+        pair: &mut PeerPair,
+        client_h: &mut PeerHarness,
+        server_h: &mut PeerHarness,
+        t0: Instant,
+        fill_byte: u8,
+    ) -> silver_common::TCacheRead {
         let sid = P2pStreamId::new(
             pair.client_peer.id.connection,
             0,
@@ -3941,116 +3945,9 @@ mod tests {
             false,
         );
         client_h.send_gossip(sid, b"warm", &mut pair.client_peer);
-        wait_for(&mut pair, &mut client_h, &mut server_h, 200, |_, s| !s.received.is_empty());
+        wait_for(pair, client_h, server_h, 200, |_, s| !s.received.is_empty());
 
-        // Fill past the transport send window without shuttling datagrams to
-        // the server so messages remain parked in the outbound gossip queue.
-        let payload = vec![0xAB; 4096];
-        let mut prefix = [0u8; 10];
-        let prefix_len = silver_common::encode_varint(payload.len() as u64, &mut prefix).unwrap();
-        let mut res =
-            client_h.gossip_out_producer.reserve(prefix_len + payload.len(), true).unwrap();
-        res.write_all(&prefix[..prefix_len]).unwrap();
-        res.write_all(&payload).unwrap();
-        let frame_ref = res.read();
-
-        let mut ep_cb = |h, e| pair.client_ep.handle_event(h, e);
-        let mut events = Vec::new();
-        for _ in 0..80 {
-            let read = client_h.context.reader.acquire(frame_ref);
-            pair.client_peer.send_gossip(
-                read,
-                GossipTraffic::CONTROL,
-                &mut client_h.rpc_codec_pool,
-                t0,
-            );
-            pair.client_peer.spin(
-                t0,
-                &mut ep_cb,
-                &mut client_h.context,
-                &mut |e| events.push(e),
-                &FxHashSet::default(),
-                &mut client_h.rpc_codec_pool,
-            );
-            if pair.client_peer.gossip_backlog_deadline().is_some() {
-                break;
-            }
-        }
-        pair.client_peer.settle(false);
-        assert!(
-            pair.client_peer.gossip_backlog_deadline().is_some(),
-            "parked gossip queue must schedule a high-mark wake"
-        );
-        let expected_high = pair.client_peer.gossip_backlog_deadline().unwrap();
-        assert!(
-            pair.client_peer.wake_at().is_some_and(|w| w <= expected_high),
-            "settle must include the high-mark deadline in wake_at"
-        );
-
-        // Waking at the high mark emits high=true without needing an ACK.
-        events.clear();
-        pair.client_peer.spin(
-            expected_high,
-            &mut ep_cb,
-            &mut client_h.context,
-            &mut |e| events.push(e),
-            &FxHashSet::default(),
-            &mut client_h.rpc_codec_pool,
-        );
-        assert!(
-            events.iter().any(|e| matches!(e, NetEvent::GossipBacklog { high: true, .. })),
-            "high crossing must fire on the scheduled wake"
-        );
-        assert!(
-            pair.client_peer.gossip_backlog_deadline().is_none(),
-            "no high-mark wake while already above the mark"
-        );
-
-        // Shuttling datagrams so ACKs open the send window drains the queue
-        // and emits high=false on the exact pass that finishes writing it.
-        let drain_at = expected_high + Duration::from_millis(20);
-        let mut saw_low = false;
-        let queue_empty = |peer: &Peer| peer.gossip_queue().is_none_or(|q| q.oldest().is_none());
-        for _ in 0..200 {
-            let mut ccb = |e: NetEvent| {
-                if matches!(e, NetEvent::GossipBacklog { high: false, .. }) {
-                    saw_low = true;
-                }
-            };
-            let mut scb = |_: NetEvent| {};
-            pair.step(drain_at, &mut client_h, &mut server_h, &mut ccb, &mut scb);
-            server_h.drain_inbound();
-            if queue_empty(&pair.client_peer) {
-                assert!(saw_low, "low crossing must fire on the same pass that drains the queue");
-                break;
-            }
-        }
-        assert!(saw_low, "low crossing must fire once the queue drains");
-    }
-
-    /// Stopping the outbound gossip stream while the backlog is above its high
-    /// mark clears the backlog in the same pass instead of leaving it stuck.
-    #[test]
-    fn stopping_gossip_stream_clears_active_backlog() {
-        let mut client_h = PeerHarness::new();
-        let mut server_h = PeerHarness::new();
-        let t0 = Instant::now();
-        let mut pair = PeerPair::new();
-        pair.client_peer.gossip_backlog = Backlog::new(BacklogMarks {
-            high: Duration::from_millis(50),
-            low: Duration::from_millis(10),
-        });
-
-        let sid = P2pStreamId::new(
-            pair.client_peer.id.connection,
-            0,
-            StreamProtocol::GossipSubV13,
-            false,
-        );
-        client_h.send_gossip(sid, b"warm", &mut pair.client_peer);
-        wait_for(&mut pair, &mut client_h, &mut server_h, 200, |_, s| !s.received.is_empty());
-
-        let payload = vec![0xCD; 4096];
+        let payload = vec![fill_byte; 4096];
         let mut prefix = [0u8; 10];
         let prefix_len = silver_common::encode_varint(payload.len() as u64, &mut prefix).unwrap();
         let mut res =
@@ -4080,7 +3977,93 @@ mod tests {
                 break;
             }
         }
+        frame_ref
+    }
+
+    /// A parked gossip queue arms `wake_at` for its high mark and reports the
+    /// low crossing on the same pass that drains it.
+    #[test]
+    fn gossip_backlog_arms_high_mark_wake_and_reports_drain_in_same_pass() {
+        let mut client_h = PeerHarness::new();
+        let mut server_h = PeerHarness::new();
+        let t0 = Instant::now();
+        let mut pair = PeerPair::new();
+        pair.client_peer.gossip_backlog = Backlog::new(BacklogMarks {
+            high: Duration::from_millis(50),
+            low: Duration::from_millis(10),
+        });
+
+        let _ = fill_outbound_gossip(&mut pair, &mut client_h, &mut server_h, t0, 0xAB);
+        pair.client_peer.settle(false);
+        assert!(
+            pair.client_peer.gossip_backlog_deadline().is_some(),
+            "parked gossip queue must schedule a high-mark wake"
+        );
+        let expected_high = pair.client_peer.gossip_backlog_deadline().unwrap();
+        assert!(
+            pair.client_peer.wake_at().is_some_and(|w| w <= expected_high),
+            "settle must include the high-mark deadline in wake_at"
+        );
+
+        // Waking at the high mark emits high=true without needing an ACK.
+        let mut ep_cb = |h, e| pair.client_ep.handle_event(h, e);
+        let mut saw_high = false;
+        pair.client_peer.spin(
+            expected_high,
+            &mut ep_cb,
+            &mut client_h.context,
+            &mut |e| {
+                if matches!(e, NetEvent::GossipBacklog { high: true, .. }) {
+                    saw_high = true;
+                }
+            },
+            &FxHashSet::default(),
+            &mut client_h.rpc_codec_pool,
+        );
+        assert!(saw_high, "high crossing must fire on the scheduled wake");
+        assert!(
+            pair.client_peer.gossip_backlog_deadline().is_none(),
+            "no high-mark wake while already above the mark"
+        );
+
+        // Shuttling datagrams opens the send window and drains the queue.
+        // The low crossing fires on that same pass.
+        let drain_at = expected_high + Duration::from_millis(20);
+        let mut saw_low = false;
+        let queue_empty = |peer: &Peer| peer.gossip_queue().is_none_or(|q| q.oldest().is_none());
+        for _ in 0..200 {
+            let mut ccb = |e: NetEvent| {
+                if matches!(e, NetEvent::GossipBacklog { high: false, .. }) {
+                    saw_low = true;
+                }
+            };
+            let mut scb = |_: NetEvent| {};
+            pair.step(drain_at, &mut client_h, &mut server_h, &mut ccb, &mut scb);
+            server_h.drain_inbound();
+            if queue_empty(&pair.client_peer) {
+                assert!(saw_low, "low crossing must fire on the same pass that drains the queue");
+                break;
+            }
+        }
+        assert!(saw_low, "low crossing must fire once the queue drains");
+    }
+
+    /// Stopping the outbound gossip stream while the backlog is above its high
+    /// mark clears the backlog in the same pass.
+    #[test]
+    fn stopping_gossip_stream_clears_active_backlog() {
+        let mut client_h = PeerHarness::new();
+        let mut server_h = PeerHarness::new();
+        let t0 = Instant::now();
+        let mut pair = PeerPair::new();
+        pair.client_peer.gossip_backlog = Backlog::new(BacklogMarks {
+            high: Duration::from_millis(50),
+            low: Duration::from_millis(10),
+        });
+
+        let _ = fill_outbound_gossip(&mut pair, &mut client_h, &mut server_h, t0, 0xCD);
         let high_at = pair.client_peer.gossip_backlog_deadline().expect("queued gossip");
+        let mut ep_cb = |h, e| pair.client_ep.handle_event(h, e);
         let mut saw_high = false;
         pair.client_peer.spin(
             high_at,
@@ -4130,52 +4113,12 @@ mod tests {
         let t0 = Instant::now();
         let mut pair = PeerPair::new();
 
-        // Warm up the outbound gossip stream first.
-        let sid = P2pStreamId::new(
-            pair.client_peer.id.connection,
-            0,
-            StreamProtocol::GossipSubV13,
-            false,
-        );
-        client_h.send_gossip(sid, b"warm", &mut pair.client_peer);
-        wait_for(&mut pair, &mut client_h, &mut server_h, 200, |_, s| !s.received.is_empty());
-
-        let payload = vec![0xEF; 4096];
-        let mut prefix = [0u8; 10];
-        let prefix_len = silver_common::encode_varint(payload.len() as u64, &mut prefix).unwrap();
-        let mut res =
-            client_h.gossip_out_producer.reserve(prefix_len + payload.len(), true).unwrap();
-        res.write_all(&prefix[..prefix_len]).unwrap();
-        res.write_all(&payload).unwrap();
-        let frame_ref = res.read();
-
-        // Fill the send window with gossip so the gossip stream parks on
-        // connection-level write credit.
-        let mut ep_cb = |h, e| pair.client_ep.handle_event(h, e);
-        for _ in 0..80 {
-            let read = client_h.context.reader.acquire(frame_ref);
-            pair.client_peer.send_gossip(
-                read,
-                GossipTraffic::CONTROL,
-                &mut client_h.rpc_codec_pool,
-                t0,
-            );
-            pair.client_peer.spin(
-                t0,
-                &mut ep_cb,
-                &mut client_h.context,
-                &mut |_| {},
-                &FxHashSet::default(),
-                &mut client_h.rpc_codec_pool,
-            );
-            if pair.client_peer.gossip_backlog_deadline().is_some() {
-                break;
-            }
-        }
+        let frame_ref = fill_outbound_gossip(&mut pair, &mut client_h, &mut server_h, t0, 0xEF);
         assert!(pair.client_peer.gossip_backlog_deadline().is_some(), "gossip must be backlogged");
 
-        // Queue an outbound RPC while the send window is full, then push one
-        // more gossip write so gossip sits on top of quinn's LIFO blocked list.
+        // Queue an outbound RPC while the send window is full. Gossip stays on
+        // top of quinn's LIFO blocked list.
+        let mut ep_cb = |h, e| pair.client_ep.handle_event(h, e);
         let request = RpcOutbound::Request(RpcRequestOutbound {
             application_id: 77,
             peer: pair.client_peer.id.connection,

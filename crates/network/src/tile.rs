@@ -153,9 +153,6 @@ impl NetworkTile {
             PeerControl::P2pDisconnect { p2p: _, p2p_connection } => {
                 self.inner.p2p_endpoint.disconnect(p2p_connection, now);
             }
-            PeerControl::P2pCancelRpc { p2p_connection, application_id, protocol } => {
-                self.inner.p2p_endpoint.cancel_rpc(p2p_connection, application_id, protocol);
-            }
             _ => {} // no-ops for this tile
         }
     }
@@ -361,7 +358,11 @@ impl NetworkTile {
                     P2pSend::Rpc(rpc_outbound) => {
                         rpcs += 1;
                         self.inner.enqueue_rpc_out(rpc_outbound)
-                    },
+                    }
+                    P2pSend::CancelRpc { peer, application_id, protocol } => {
+                        self.inner.p2p_endpoint.cancel_rpc(peer, application_id, protocol);
+                        SendResult::Ok
+                    }
                 };
                 let dropped = match result {
                     SendResult::Ok => None,

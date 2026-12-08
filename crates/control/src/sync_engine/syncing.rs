@@ -114,7 +114,7 @@ impl Syncing {
         now: Instant,
         emit: &mut impl FnMut(SyncAction) -> bool,
     ) -> bool {
-        self.ranges.reoffer_unplaced(now, emit);
+        self.ranges.reoffer_unplaced(&mut ctx.next_request_id, now, emit);
         self.advance_tail(ctx, window, now);
         self.ranges.retire_overtaken(window.tail());
         let abandoned = self.report_stalled_tail(ctx, window, now, emit);

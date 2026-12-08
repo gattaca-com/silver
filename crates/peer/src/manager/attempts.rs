@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use silver_common::{
-    PeerConnectionId, PeerControl, RpcSeverity, Scope, StreamProtocol, SyncRequest,
+    P2pSend, PeerConnectionId, PeerControl, RpcSeverity, Scope, StreamProtocol, SyncRequest,
 };
 
 use crate::PeerManager;
@@ -71,6 +71,19 @@ impl PeerManager {
         }
     }
 
+    pub(crate) fn has_outbound_attempt(
+        &self,
+        request_id: u64,
+        peer_id: PeerConnectionId,
+        protocol: StreamProtocol,
+    ) -> bool {
+        self.outbound_attempts.iter().any(|attempt| {
+            attempt.request_id == request_id &&
+                attempt.peer_id == peer_id &&
+                attempt.request.protocol() == protocol
+        })
+    }
+
     pub(crate) fn finish_attempt(
         &mut self,
         request_id: u64,
@@ -86,23 +99,6 @@ impl PeerManager {
             return false;
         };
         self.finish_attempt_at(pos, delivered);
-        true
-    }
-
-    pub(crate) fn fail_attempt_on_stream_close(
-        &mut self,
-        peer_id: PeerConnectionId,
-        protocol: StreamProtocol,
-        application_id: Option<u64>,
-    ) -> bool {
-        let Some(pos) = self.outbound_attempts.iter().position(|attempt| {
-            attempt.peer_id == peer_id &&
-                attempt.request.protocol() == protocol &&
-                application_id.is_none_or(|id| attempt.request_id == id)
-        }) else {
-            return false;
-        };
-        self.finish_attempt_at(pos, false);
         true
     }
 
@@ -128,11 +124,11 @@ impl PeerManager {
             );
             self.finish_attempt_at(pos, false);
             self.release_outbound_in_flight(peer_id, protocol);
-            emit(PeerControl::P2pCancelRpc {
-                p2p_connection: peer_id,
+            emit(PeerControl::P2pSend(P2pSend::CancelRpc {
+                peer: peer_id,
                 application_id: request_id,
                 protocol,
-            });
+            }));
             self.on_rpc_misbehaviour(
                 peer_id,
                 RpcSeverity::HighTolerance,
@@ -141,11 +137,6 @@ impl PeerManager {
         }
     }
 
-    /// An admitted request never reached the wire:
-    /// no response terminator or stream close will ever fire for it, so the
-    /// in-flight slot must be released here or it leaks until disconnect
-    /// (2 leaks brick the peer for that protocol —
-    /// `MAX_RPC_PROTOCOL_IN_FLIGHT`).
     pub(super) fn release_outbound_in_flight(
         &mut self,
         conn: PeerConnectionId,
@@ -158,7 +149,7 @@ impl PeerManager {
                 ?conn,
                 ?protocol,
                 in_flight = peer.outbound_in_flight[ord],
-                "released in-flight slot for failed send"
+                "released outbound in-flight slot"
             );
         }
     }
@@ -179,18 +170,7 @@ pub(crate) struct OutboundAttempt {
     pub served: bool,
 }
 
-/// Sync protocols whose outbound requests are tracked in `outbound_attempts`.
-/// Their `outbound_in_flight` slot is released only when the matching attempt
-/// is removed, so a late response or stream close cannot steal a later
-/// request's slot after a stall sweep.
+/// Sync protocols tracked in `outbound_attempts`.
 pub(crate) fn is_tracked_sync_protocol(protocol: StreamProtocol) -> bool {
-    matches!(
-        protocol,
-        StreamProtocol::BeaconBlocksByRange |
-            StreamProtocol::BeaconBlocksByRoot |
-            StreamProtocol::DataColumnSidecarsByRange |
-            StreamProtocol::DataColumnSidecarsByRoot |
-            StreamProtocol::ExecutionPayloadEnvelopesByRange |
-            StreamProtocol::ExecutionPayloadEnvelopesByRoot
-    )
+    protocol.has_multipart_response()
 }

@@ -134,7 +134,7 @@ impl Backfill {
         let Some(prefill) = self.prefill else { return };
         let end = prefill.start.saturating_add(PREFILL_SLOTS - 1);
         let needs = Self::needs(custody);
-        self.ranges.reoffer_unplaced(now, emit);
+        self.ranges.reoffer_unplaced(next_id, now, emit);
         self.window.advance_tail(end, needs);
         if self.window.tail() >= end {
             // Storage moves on once the range is on disk. Standing still
