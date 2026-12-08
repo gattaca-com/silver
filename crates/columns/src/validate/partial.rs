@@ -1,11 +1,10 @@
 use std::time::{Duration, Instant};
 
 use fxhash::FxHashMap;
-use silver_beacon_state_data::{B256, StateReadView};
+use silver_beacon_state_data::StateReadView;
 use silver_common::{
     ForkName, GossipDomain, SLOTS_PER_EPOCH,
     cell_store::{CommitmentContext, ContextData},
-    merkle::{merkleize, uint64_chunk},
     ssz_view::{BYTES_PER_KZG_COMMITMENT, partial_column::PartialDataColumnHeaderView},
 };
 
@@ -17,41 +16,31 @@ use crate::{
     BlockRoot, availability::ColumnTracker, sync::SyncStatus, validate::fulu_header::HeaderState,
 };
 
+/// Rejected parents, until they expire.
 pub(super) struct PartialParents {
-    entries: FxHashMap<BlockRoot, ParentInfo>,
+    expiries: FxHashMap<BlockRoot, Instant>,
     next_prune: Instant,
     retention: Duration,
-}
-
-struct ParentInfo {
-    state_root: Option<BlockRoot>,
-    expires: Instant,
 }
 
 impl PartialParents {
     pub(super) fn new(retention: Duration) -> Self {
         Self {
-            entries: FxHashMap::with_capacity_and_hasher(256, Default::default()),
+            expiries: FxHashMap::with_capacity_and_hasher(256, Default::default()),
             next_prune: Instant::now(),
             retention,
         }
     }
 
-    pub(super) fn remember(&mut self, root: BlockRoot, state_root: Option<BlockRoot>) {
-        if state_root.is_some() &&
-            self.entries.get(&root).is_some_and(|info| info.state_root.is_none())
-        {
-            return;
-        }
-        if self.entries.len() < 256 || self.entries.contains_key(&root) {
-            self.entries
-                .insert(root, ParentInfo { state_root, expires: Instant::now() + self.retention });
+    pub(super) fn remember(&mut self, root: BlockRoot) {
+        if self.expiries.len() < 256 || self.expiries.contains_key(&root) {
+            self.expiries.insert(root, Instant::now() + self.retention);
         }
     }
 
     pub(super) fn prune(&mut self, now: Instant) {
         if now >= self.next_prune {
-            self.entries.retain(|_, info| now < info.expires);
+            self.expiries.retain(|_, expires| now < *expires);
             self.next_prune = now + Duration::from_secs(1);
         }
     }
@@ -116,12 +105,12 @@ impl ColumnValidator {
         if slot <= sync.data_availability_floor() || self.is_future(slot, sync) {
             return HeaderOutcome::Ignore;
         }
-        if self.partial_parents.entries.get(parent).is_some_and(|info| info.state_root.is_none()) {
+        if self.partial_parents.expiries.contains_key(parent) {
             return HeaderOutcome::Reject;
         }
 
         let Some((state, parent_slot, expected_domain)) =
-            self.beacon_state.read(|view| self.state_validate(parent, slot, &header, view))
+            self.beacon_state.read(|view| self.state_validate(slot, &header, view))
         else {
             return HeaderOutcome::Ignore
         };
@@ -168,45 +157,13 @@ impl ColumnValidator {
 
     fn state_validate(
         &self,
-        parent: &B256,
         slot: u64,
         header: &FuluHeader<'_>,
         view: StateReadView<'_>,
     ) -> (HeaderState, Option<u64>, GossipDomain) {
         let mut state = header.read_state(&view);
-        let state_slot = view.slot.slot_number();
-        let latest = view.slot.state().latest_block_header;
-        // A post-block snapshot leaves state_root zero until the next slot.
-        // Only a positively validated block may supply the missing root.
-        let state_root = if latest.state_root != [0; 32] {
-            Some(latest.state_root)
-        } else {
-            self.partial_parents
-                .entries
-                .get(parent)
-                .filter(|_| self.validated_block_roots.contains(parent))
-                .and_then(|info| info.state_root)
-        };
-        let is_head = state_root.is_some_and(|state_root| {
-            *parent ==
-                merkleize(&[
-                    uint64_chunk(latest.slot),
-                    uint64_chunk(latest.proposer_index),
-                    latest.parent_root,
-                    state_root,
-                    latest.body_root,
-                ])
-        });
-        let parent_slot = if is_head {
-            Some(latest.slot)
-        } else {
-            view.block_roots.slot_of(parent, state_slot.saturating_sub(1))
-        };
-        if parent_slot
-            .is_none_or(|parent_slot| slot / SLOTS_PER_EPOCH > parent_slot / SLOTS_PER_EPOCH + 1)
-        {
-            state.proposer = ProposerCheck::Unresolvable;
-        }
+        let parent_slot = header.snapshot_parent_slot(&view);
+        state.confine_proposer_to_shared_history(slot, || parent_slot);
         let domain = GossipDomain::new(
             self.spec.fork_digest_at(slot / SLOTS_PER_EPOCH, &view.imm.genesis_validators_root),
             self.spec.fork_at_slot(slot),

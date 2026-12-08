@@ -759,7 +759,6 @@ impl DataColumnsTile {
             let fork = self.spec.body_fork_at_slot(slot);
             let root = block_root(buf, fork);
             self.validator.note_validated(root, slot);
-            self.validator.cache_parent_state_root(root, buf);
             if fork.since_gloas() {
                 self.validator.cache_gloas_commitments(root, buf);
             }
@@ -865,7 +864,6 @@ impl DataColumnsTile {
                 match t_read.buffer() {
                     Ok((buf, _)) => {
                         let fork = self.spec.body_fork_at_slot(slot);
-                        self.validator.cache_parent_state_root(block_root, buf);
                         if !SignedBeaconBlockView::has_data_columns(buf, fork) {
                             self.tracker.record_columnless(block_root, slot, producers);
                         }
@@ -1456,9 +1454,17 @@ mod tests {
     }
 
     fn reader_over(state_ssz: &[u8]) -> BeaconStateReader {
+        reader_with_head(state_ssz, [0; 32])
+    }
+
+    /// The state alone cannot give its latest block's root: the beacon state
+    /// tile sets it on import.
+    fn reader_with_head(state_ssz: &[u8], head_root: B256) -> BeaconStateReader {
         let state = BeaconState::from_checkpoint(state_ssz, &fulu_from_genesis(), &[]).unwrap();
         let mut owner = BeaconStateOwner::new(state);
-        let anchor = owner.roll_fresh();
+        let mut writer = owner.fresh_fork_writer();
+        writer.view.slot.state_mut().latest_block_root = head_root;
+        let anchor = writer.commit();
         owner.publish_state_id(anchor);
         owner.reader()
     }
