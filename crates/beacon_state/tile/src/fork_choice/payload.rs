@@ -37,7 +37,7 @@ impl ForkChoice {
 
     /// The nearest ancestor whose payload this node builds on. An EMPTY edge
     /// skips its parent's payload, so the search continues from the parent.
-    pub(super) fn payload_parent(&self, idx: usize) -> Option<usize> {
+    pub fn payload_parent(&self, idx: usize) -> Option<usize> {
         let mut child = &self.nodes[idx];
         while child.parent_ix != NULL {
             if child.payload.parent_status == PayloadStatus::Full {

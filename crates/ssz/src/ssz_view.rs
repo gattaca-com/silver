@@ -2971,6 +2971,12 @@ impl ExecutionPayloadView {
         Self::bounded(buf, Self::transactions_offset(buf), Self::withdrawals_offset(buf))
     }
 
+    /// Read from the offset table, so only for a canonical payload.
+    pub fn transaction_count(buf: &[u8]) -> usize {
+        let transactions = Self::transactions(buf);
+        if transactions.len() < 4 { 0 } else { u32_le(transactions, 0) as usize / 4 }
+    }
+
     pub fn withdrawals(buf: &[u8]) -> &[u8] {
         Self::bounded(buf, Self::withdrawals_offset(buf), buf.len() as u32)
     }

@@ -52,12 +52,17 @@ use crate::{
     },
     merkle, ssz_hash,
     stf::{
-        self, decode_bid, is_gas_limit_target_compatible, verify_execution_payload_bid_signature,
+        self, decode_bid, is_gas_limit_target_compatible, max_gas_limit_after,
+        verify_execution_payload_bid_signature,
     },
     validate,
 };
 
 pub(super) const VOTE_BATCH_CAP: usize = 1024;
+
+/// Spec config: a lower bound on any transaction's gas, so a gas limit
+/// bounds a payload's transaction count.
+const MIN_TRANSACTION_GAS: u64 = 4096;
 
 pub(super) struct PreparedAttestation {
     buf: [u8; SINGLE_ATT_SIZE],
@@ -876,6 +881,9 @@ impl BeaconStateTile {
         if !current_or_next {
             return Feedback::Ignore;
         }
+        if self.ticker.is_before_payload_attestation_due(bid.slot.saturating_sub(1)) {
+            return Feedback::Ignore;
+        }
         // In-protocol bids pay only through `value`; the pool also ranks
         // out-of-protocol bids, so this belongs to gossip, not the pool.
         if bid.execution_payment != 0 {
@@ -1024,19 +1032,10 @@ impl BeaconStateTile {
         let Some(owner_idx) = self.fork_choice.payload_owner(idx, &bid.parent_block_hash) else {
             return Err(Feedback::Ignore);
         };
-        let owner = self.fork_choice.node(owner_idx);
-        if !owner.payload.verified {
+        if !self.fork_choice.node(owner_idx).payload.verified {
             return Err(Feedback::Ignore);
         }
-        // Envelope verification pins a payload's gas limit to its block's
-        // committed bid; pre-Gloas the block carries the payload itself.
-        let owner_state = self.state.read_view(owner.state_id);
-        let owner_slot = owner_state.slot.state();
-        let parent_gas_limit = if owner.payload.is_gloas {
-            owner_slot.latest_execution_payload_bid.gas_limit
-        } else {
-            owner_slot.latest_execution_payload_header.gas_limit
-        };
+        let parent_gas_limit = self.payload_gas_limit(owner_idx);
         if !is_gas_limit_target_compatible(parent_gas_limit, bid.gas_limit, prefs.target_gas_limit)
         {
             return Err(Feedback::Ignore);
@@ -1050,6 +1049,30 @@ impl BeaconStateTile {
             return Err(Feedback::reject("bid prev_randao mismatch"));
         }
         Ok(full)
+    }
+
+    fn payload_gas_limit(&self, owner_idx: usize) -> u64 {
+        let owner = self.fork_choice.node(owner_idx);
+        let owner_slot = self.state.read_view(owner.state_id).slot.state();
+        // Envelope verification pins a payload's gas limit to its block's
+        // committed bid; pre-Gloas the block carries the payload itself.
+        if owner.payload.is_gloas {
+            owner_slot.latest_execution_payload_bid.gas_limit
+        } else {
+            owner_slot.latest_execution_payload_header.gas_limit
+        }
+    }
+
+    /// Spec `get_max_payload_gas_limit`. A parent payload not yet held bounds
+    /// nothing, so the block's own bid does.
+    fn max_payload_gas_limit(&self, idx: usize, bid_gas_limit: u64) -> u64 {
+        let parent_payload = self
+            .fork_choice
+            .payload_parent(idx)
+            .filter(|&owner_idx| self.fork_choice.node(owner_idx).payload.verified);
+        parent_payload.map_or(bid_gas_limit, |owner_idx| {
+            max_gas_limit_after(self.payload_gas_limit(owner_idx))
+        })
     }
 
     /// Spec `is_bid_compatible_with_head`.
@@ -1377,6 +1400,18 @@ impl BeaconStateTile {
         let rv = self.state.read_view(state_id);
         if let Err(e) = stf::verify_execution_payload_envelope(&rv, &self.spec, ssz) {
             silver_log::info!(error = %e, "execution_payload_envelope rejected");
+            return EnvelopeCheck::Reject;
+        }
+        let payload = Envelope::payload(SignedPayload::message(ssz));
+        let transactions = ExecutionPayloadView::transaction_count(payload) as u64;
+        let bid_gas_limit = rv.slot.state().latest_execution_payload_bid.gas_limit;
+        let max_transactions = self.max_payload_gas_limit(idx, bid_gas_limit) / MIN_TRANSACTION_GAS;
+        if transactions > max_transactions {
+            silver_log::info!(
+                transactions,
+                max_transactions,
+                "execution_payload_envelope rejected: too many transactions"
+            );
             return EnvelopeCheck::Reject;
         }
         EnvelopeCheck::Ready { block_root, state_id }

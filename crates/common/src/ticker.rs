@@ -229,6 +229,13 @@ impl SlotTicker {
         ms / self.slot_ms == slot && ms % self.slot_ms < self.offset(Phase::StateAdvance, slot)
     }
 
+    /// Spec: now precedes `get_payload_attestation_due_ms()` into `slot`.
+    pub fn is_before_payload_attestation_due(&self, slot: Slot) -> bool {
+        let due_ms = slot.saturating_mul(self.slot_ms) +
+            slot_component_ms(self.slot_ms, PAYLOAD_ATTESTATION_DUE_BPS);
+        self.millis_since_genesis() < due_ms
+    }
+
     pub fn is_before_attesting_interval(&self, is_gloas: bool) -> bool {
         let due_ms = slot_component_ms(self.slot_ms, attestation_due_bps(is_gloas));
         self.millis_since_genesis() % self.slot_ms < due_ms
