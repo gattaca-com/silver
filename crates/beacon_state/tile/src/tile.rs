@@ -1332,6 +1332,11 @@ impl BeaconStateTile {
         self.ef_replace_state(block_root, new);
     }
 
+    pub fn ef_set_block_timely(&mut self, block_root: &B256, timely: bool) {
+        let idx = self.fork_choice.find_node_idx(block_root).expect("block in fork choice");
+        self.fork_choice.nodes[idx].timely = timely;
+    }
+
     fn ef_state_of(&self, block_root: &B256) -> StateId {
         let idx = self.fork_choice.find_node_idx(block_root).expect("block in fork choice");
         self.fork_choice.node(idx).state_id

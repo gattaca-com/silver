@@ -44,6 +44,7 @@ pub struct ForkChoiceNode {
     pub checkpoints: NodeCheckpoints,
     pub payload: PayloadAxis,
     pub(super) ptc: PtcVotes,
+    pub timely: bool,
 }
 
 impl ForkChoiceNode {

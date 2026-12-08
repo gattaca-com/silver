@@ -70,6 +70,7 @@ fn block(
         parent_payload_status: PayloadStatus::Full,
         payload_verified: true,
         is_gloas: false,
+        timely: true,
     }
 }
 

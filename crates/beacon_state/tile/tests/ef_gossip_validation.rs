@@ -82,6 +82,9 @@ struct SetupBlock {
     payload: Option<String>,
     #[serde(default)]
     payload_status: Option<String>,
+    /// Received after its slot's attestation deadline; timely otherwise.
+    #[serde(default)]
+    late: bool,
 }
 
 #[derive(Deserialize)]
@@ -258,7 +261,7 @@ fn import_setup(
     slot_ms: u64,
 ) -> Result<(), &'static str> {
     let anchor_root = tile.ef_fork_choice().find_head();
-    let mut last_root = anchor_root;
+    let mut imported = Vec::new();
     for (i, setup) in meta.blocks.iter().enumerate() {
         let ssz = case_file(dir, &setup.block);
         let root = if i == 0 {
@@ -269,18 +272,13 @@ fn import_setup(
             let root = block_root(&ssz, is_gloas);
             tile.ef_tick(base_time_ms.max(SignedBeaconBlockView::slot(&ssz) * slot_ms));
             assert!(tile.ef_apply_block(&ssz).is_some(), "setup block {} rejected", setup.block);
+            tile.ef_set_block_timely(&root, !setup.late);
             root
         };
-        last_root = root;
-        // Bid cases put setup envelopes in the store, not the gossip-seen set;
-        // the tile keeps one set. The head's stays unreceived, and one a later
-        // setup block builds on cannot also be sent as an unseen message.
+        imported.push(root);
+        // Bid cases leave the head's setup envelope unreceived.
         if let Some(payload) = &setup.payload {
             let unseen_head = meta.topic == "execution_payload_bid" && i + 1 == meta.blocks.len();
-            let sent_later = meta.messages.iter().any(|m| m.message.trim() == payload.trim());
-            if sent_later && !unseen_head {
-                return Err("setup payload needed by a later block is also a case message");
-            }
             if !unseen_head {
                 let received = tile.ef_receive_execution_payload(&case_file(dir, payload));
                 assert!(received, "setup payload {payload} not accepted for {}", setup.block);
@@ -309,13 +307,22 @@ fn import_setup(
         if tile.ef_fork_choice().finalized_checkpoint().root != root {
             return Err("finalized root is not a block in the store");
         }
-        // `activate_builders` also finalizes the last block's post-state.
+        // `activate_builders` also finalizes the post-states builder
+        // activation reads, the head's parent's included.
         if meta.topic == "execution_payload_bid" {
-            tile.ef_set_state_finalized_checkpoint(&last_root, cp);
+            for root in &imported {
+                tile.ef_set_state_finalized_checkpoint(root, cp);
+            }
         }
     }
     tile.ef_tick(base_time_ms);
     Ok(())
+}
+
+fn received_in_setup(meta: &Meta, message: &str) -> bool {
+    let unseen_head = meta.topic == "execution_payload_bid";
+    let setup = &meta.blocks[..meta.blocks.len().saturating_sub(usize::from(unseen_head))];
+    setup.iter().any(|b| b.payload.as_deref().is_some_and(|p| p.trim() == message.trim()))
 }
 
 fn case_path(dir: &Path, stem: &str) -> PathBuf {
@@ -403,7 +410,13 @@ fn run_case(dir: &Path, is_gloas: bool) -> Result<Vec<String>, &'static str> {
                 rig.sidecar(&bytes, msg.subnet_id)
             }
             None => {
-                outcome(&dispatch(&mut tile, message_topic(&meta.topic, &msg.message), msg, &bytes))
+                let topic = message_topic(&meta.topic, &msg.message);
+                match dispatch(&mut tile, topic, msg, &bytes) {
+                    // The spec keeps setup envelopes in the store, apart from
+                    // its gossip-seen set; the tile keeps one set.
+                    Feedback::AlreadySeen if received_in_setup(&meta, &msg.message) => "valid",
+                    feedback => outcome(&feedback),
+                }
             }
         };
         if got != msg.expected {

@@ -86,6 +86,7 @@ pub struct BlockImport {
     pub parent_payload_status: PayloadStatus,
     pub payload_verified: bool,
     pub is_gloas: bool,
+    pub timely: bool,
 }
 
 impl ForkChoice {
@@ -131,6 +132,7 @@ impl ForkChoice {
                 is_gloas: anchor_is_gloas,
             },
             ptc: PtcVotes::default(),
+            timely: true,
         });
         lookup.insert(finalized_block_root, 0);
 
@@ -193,6 +195,7 @@ impl ForkChoice {
                 is_gloas: b.is_gloas,
             },
             ptc: PtcVotes::default(),
+            timely: b.timely,
         });
         self.lookup.insert(b.block_root, node_idx);
         self.compute_pulled_up_tip(b.slot, b.unrealized_justified, b.unrealized_finalized);
