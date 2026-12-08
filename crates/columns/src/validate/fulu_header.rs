@@ -31,6 +31,24 @@ impl HeaderState {
     pub(super) fn finalized_slot(&self) -> u64 {
         self.finalized.epoch.saturating_mul(SLOTS_PER_EPOCH)
     }
+
+    /// Epoch E's proposers follow the chain's blocks before epoch E - 1, so
+    /// the snapshot's lookahead holds for a branch sharing those: every branch
+    /// once E - 1 is finalized, else one whose parent is on the snapshot's
+    /// chain at most an epoch back.
+    pub(super) fn confine_proposer_to_shared_history(
+        &mut self,
+        slot: u64,
+        snapshot_parent_slot: impl FnOnce() -> Option<u64>,
+    ) {
+        let epoch = slot / SLOTS_PER_EPOCH;
+        let shared = epoch <= self.finalized.epoch + 1 ||
+            snapshot_parent_slot()
+                .is_some_and(|parent_slot| epoch <= parent_slot / SLOTS_PER_EPOCH + 1);
+        if !shared {
+            self.proposer = ProposerCheck::Unresolvable;
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,6 +68,16 @@ impl<'a> FuluHeader<'a> {
             body_root: BeaconBlockHeaderView::body_root(header),
             signature,
         }
+    }
+
+    /// A scan of up to `SLOTS_PER_HISTORICAL_ROOT` roots unless the parent is
+    /// the snapshot's head.
+    pub(super) fn snapshot_parent_slot(&self, view: &StateReadView<'_>) -> Option<u64> {
+        let head = view.slot.state();
+        if *self.parent_root == head.latest_block_root {
+            return Some(head.latest_block_header.slot);
+        }
+        view.block_roots.slot_of(self.parent_root, view.slot.slot_number().saturating_sub(1))
     }
 
     pub(super) fn read_state(&self, view: &StateReadView<'_>) -> HeaderState {

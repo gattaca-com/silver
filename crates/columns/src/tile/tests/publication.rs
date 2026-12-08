@@ -323,19 +323,22 @@ fn fulu_sidecar_signature_uses_its_slot_fork_not_the_head_fork() {
 
 /// The snapshot's lookahead judges a sidecar's proposer only on its own
 /// branch. Under fork churn on kurtosis, sidecars of another branch were
-/// rejected and honest peers scored Fatal.
+/// rejected and honest peers scored Fatal. Branches share epochs 0 and 1 from
+/// genesis, so the sidecar is two epochs on.
 #[test]
 fn fulu_proposer_mismatch_is_rejected_only_on_our_branch() {
-    const SLOT: u64 = 7;
+    const SLOT: u64 = 2 * SLOTS_PER_EPOCH + 7;
     const PROPOSER_AT: usize = 4 + 96 + 8;
     let blob = BlockBlob::counting();
     for (on_our_branch, penalties) in [(true, 1), (false, 0)] {
         // Distinct from the empty test state's zero `block_roots`.
         let parent = [0xab; 32];
-        let mut owner = BeaconStateOwner::empty_test(0);
+        let mut owner = BeaconStateOwner::empty_test(SLOT - 1);
         let mut writer = owner.fresh_fork_writer();
         if on_our_branch {
-            writer.view.slot.state_mut().latest_block_root = parent;
+            let head = writer.view.slot.state_mut();
+            head.latest_block_root = parent;
+            head.latest_block_header.slot = SLOT - 1;
         }
         let anchor = writer.commit();
         owner.publish_state_id(anchor);

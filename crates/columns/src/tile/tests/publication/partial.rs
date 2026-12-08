@@ -234,7 +234,27 @@ fn fulu_headers_use_snapshot_ancestry_and_validate_signature_and_inclusion() {
     const CASE: &str =
         "networking/gossip_data_column_sidecar/pyspec_tests/gossip_data_column_sidecar__valid";
     let Some((sidecar, state)) = ef_sidecar(CASE) else { return };
-    let reader = reader_over(&state);
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../beacon_state/tile/consensus-spec-tests/tests")
+        .join(silver_preset::PRESET_BASE)
+        .join("fulu")
+        .join(CASE);
+    let blocks: Vec<_> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("block_"))
+        .map(|path| {
+            snap::raw::Decoder::new().decompress_vec(&std::fs::read(path).unwrap()).unwrap()
+        })
+        .collect();
+    let parent_root = *DataColumnSidecarFuluView::parent_root(&sidecar);
+    let parent = blocks.iter().find(|bytes| block_root_fulu(bytes) == parent_root).unwrap();
+    let reader = reader_with_head(&state, parent_root);
+    assert_eq!(
+        reader.read(|view| view.slot.state().latest_block_header.slot),
+        Some(SignedBeaconBlockView::slot(parent)),
+        "the case's state is its sidecar's parent's post-state"
+    );
     let index = DataColumnSidecarFuluView::index(&sidecar);
     let slot = DataColumnSidecarFuluView::slot(&sidecar);
     let root = util::block_root_from_sidecar(&sidecar);
@@ -251,20 +271,10 @@ fn fulu_headers_use_snapshot_ancestry_and_validate_signature_and_inclusion() {
     let mut header = vec![0; data.encoded_len()];
     data.write(&mut header);
     let domain = rig.tile.validator.domain_at(slot).unwrap();
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../beacon_state/tile/consensus-spec-tests/tests")
-        .join(silver_preset::PRESET_BASE)
-        .join("fulu")
-        .join(CASE);
-    for entry in std::fs::read_dir(directory).unwrap() {
-        let path = entry.unwrap().path();
-        if path.file_name().unwrap().to_string_lossy().starts_with("block_") {
-            let bytes =
-                snap::raw::Decoder::new().decompress_vec(&std::fs::read(path).unwrap()).unwrap();
-            let parent = block_root_fulu(&bytes);
-            rig.tile.validator.cache_parent_state_root(parent, &bytes);
-            rig.tile.validator.note_validated(parent, SignedBeaconBlockView::slot(&bytes));
-        }
+    for bytes in &blocks {
+        rig.tile
+            .validator
+            .note_validated(block_root_fulu(bytes), SignedBeaconBlockView::slot(bytes));
     }
     rig.follow([0xab; 32]); // A status event from another head cannot change the snapshot's ancestry.
     let verify = |rig: &mut Rig, bytes: &[u8], root| {

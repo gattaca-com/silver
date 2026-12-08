@@ -158,11 +158,7 @@ impl ColumnValidator {
     pub fn note_rejected(&mut self, block_root: &BlockRoot) {
         self.validated_block_roots.remove(block_root);
         self.gloas_commitments.remove(block_root);
-        self.partial_parents.remember(*block_root, None);
-    }
-
-    pub fn cache_parent_state_root(&mut self, block_root: BlockRoot, buffer: &[u8]) {
-        self.partial_parents.remember(block_root, Some(*SignedBeaconBlockView::state_root(buffer)));
+        self.partial_parents.remember(*block_root);
     }
 
     pub fn is_validated(&self, block_root: &BlockRoot) -> bool {
@@ -326,15 +322,7 @@ impl ColumnValidator {
         // notional read lock too long otherwise).
         let validated_parent_slot = self.validated_block_roots.get(parent_root).copied();
         let checks = self.beacon_state.read(|v| {
-            // A scan of up to `SLOTS_PER_HISTORICAL_ROOT` roots on a miss.
-            let snapshot_parent_slot = || {
-                let head = v.slot.state();
-                if *parent_root == head.latest_block_root {
-                    Some(head.latest_block_header.slot)
-                } else {
-                    v.block_roots.slot_of(parent_root, v.slot.slot_number())
-                }
-            };
+            let snapshot_parent_slot = || header.snapshot_parent_slot(&v);
             let parent = match validated_parent_slot {
                 Some(parent_slot) => ParentCheck::extending(slot, parent_slot),
                 None if parent_root == sync_state.head_root() => {
@@ -346,17 +334,10 @@ impl ColumnValidator {
                 },
             };
             let mut state = header.read_state(&v);
-            // Epoch E's proposers follow the chain to the end of E - 2, so the
-            // snapshot's lookahead vouches for a sidecar only on its own
-            // branch, at most one epoch past the parent. An unseen parent keeps
-            // the mismatch: the snapshot's lookahead is its only stand-in.
-            if state.proposer == ProposerCheck::Mismatch &&
-                parent != ParentCheck::Unseen &&
-                !snapshot_parent_slot().is_some_and(|parent_slot| {
-                    slot / SLOTS_PER_EPOCH <= parent_slot / SLOTS_PER_EPOCH + 1
-                })
-            {
-                state.proposer = ProposerCheck::Unresolvable;
+            // An unseen parent keeps the mismatch: the snapshot's lookahead is
+            // its only stand-in.
+            if parent != ParentCheck::Unseen {
+                state.confine_proposer_to_shared_history(slot, snapshot_parent_slot);
             }
             (state, parent)
         });
