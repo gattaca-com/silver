@@ -182,8 +182,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let custody_group_count = custody_group_count.max(config.custody_group_count());
     let mut local_enr = config.enr(&keypair, enr_fork_id, custody_group_count)?;
 
-    silver_log::info!(enr = local_enr.to_base64(), "local ENR on startup");
-
     let spec = Arc::new(chain_config.spec.clone());
     let ticker = SlotTicker::new(genesis.unix_secs, &spec, chain_config.playload_lookahead());
 
@@ -194,19 +192,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     let boot_epoch = boot_wall_slot / SLOTS_PER_EPOCH;
     let attnet_count = config.attestation_subnet_count();
     let subnets = local_enr.node_id().attestation_subnets(boot_epoch, attnet_count);
-    local_enr.set_attnets(subnets, keypair.secret_key())?;
     let mut gossip_topics = config.gossip_topics()?;
-    let mut long_lived_attnets = u64::from_le_bytes(subnets);
+    let mut configured_attnets = 0;
     let mut long_lived_syncnets = config.sync_committee_subnets().long_lived();
     // Configured subnet topics subscribe at boot, so duties never leave them.
     for topic in &gossip_topics {
         match *topic {
-            GossipTopic::BeaconAttestation(subnet) => long_lived_attnets |= 1 << subnet,
+            GossipTopic::BeaconAttestation(subnet) => configured_attnets |= 1 << subnet,
             GossipTopic::SyncCommittee(subnet) => long_lived_syncnets |= 1 << subnet,
             _ => {}
         }
     }
+    let long_lived_attnets = u64::from_le_bytes(subnets) | configured_attnets;
+    local_enr.set_attnets(long_lived_attnets.to_le_bytes(), keypair.secret_key())?;
     local_enr.set_syncnets(long_lived_syncnets, keypair.secret_key())?;
+    silver_log::info!(enr = local_enr.to_base64(), "local ENR on startup");
 
     // Cluster configuration
     let data_dir = Path::new(&chain_config.data_dir);
@@ -333,6 +333,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         long_lived_attnets,
         long_lived_syncnets,
     )?;
+    control_tile.set_attestation_subnet_assignment(
+        local_enr.node_id(),
+        attnet_count,
+        configured_attnets,
+    );
     control_tile = control_tile
         .with_io_worker_cores(io_worker_cores)
         .with_data_columns_cache(

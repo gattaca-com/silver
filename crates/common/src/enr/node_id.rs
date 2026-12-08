@@ -111,7 +111,9 @@ impl NodeId {
         let prefix = (self.raw[0] >> 2) as u64;
         // node_id % EPOCHS_PER_SUBNET_SUBSCRIPTION (raw is big-endian).
         let node_offset = self.raw[31] as u64;
-        let period = (epoch + node_offset) / EPOCHS_PER_SUBNET_SUBSCRIPTION;
+        let period = epoch / EPOCHS_PER_SUBNET_SUBSCRIPTION +
+            (epoch % EPOCHS_PER_SUBNET_SUBSCRIPTION + node_offset) /
+                EPOCHS_PER_SUBNET_SUBSCRIPTION;
         let seed = sha256::Hash::hash(&period.to_le_bytes());
         let shuffled =
             compute_shuffled_index(prefix, ATTESTATION_SUBNET_COUNT, seed.as_byte_array());
@@ -405,6 +407,7 @@ mod tests {
     fn attestation_subnets_stable_within_period_rotate_across() {
         let id = NodeId::new(&[7u8; 32]);
         let node_offset = 7u64; // raw[31]
+        assert_eq!(id.attestation_subnets(u64::MAX, 2), id.attestation_subnets(u64::MAX - 1, 2));
         // First epoch of the period containing epoch 10_000.
         let period_start = (10_000 + node_offset) / EPOCHS_PER_SUBNET_SUBSCRIPTION *
             EPOCHS_PER_SUBNET_SUBSCRIPTION -

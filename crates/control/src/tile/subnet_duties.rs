@@ -60,11 +60,23 @@ impl SubnetChanges {
 
 impl SubnetDuties {
     pub(super) fn new(long_lived: Subnets) -> Self {
-        Self { long_lived, ..Self::default() }
+        Self { long_lived, joined: long_lived, ..Self::default() }
     }
 
     pub(super) fn long_lived(&self) -> Subnets {
         self.long_lived
+    }
+
+    pub(super) fn set_long_lived_attnets(&mut self, attnets: u64, pending: bool) -> bool {
+        if self.long_lived.attnets == attnets {
+            return false;
+        }
+        self.long_lived.attnets = attnets;
+        if pending {
+            self.joined.attnets = attnets;
+        }
+        self.evaluated_at = None;
+        true
     }
 
     pub(super) fn set_rejoin_wait(&mut self, wait: Duration, slot_duration: Duration) {
@@ -121,16 +133,16 @@ impl SubnetDuties {
 
     fn subnets_to_join(&self, wall_slot: u64) -> Subnets {
         let due = self.subnets_due(wall_slot, 0, |duty| duty.aggregating);
-        // Leaving a subnet due again this soon would rejoin inside the peers' prune
-        // backoff.
+        // Leaving a subnet due again this soon would rejoin inside the peers'
+        // prune backoff.
         let due_before_rejoin =
             self.subnets_due(wall_slot, self.rejoin_guard_slots, |duty| duty.aggregating);
-        let attnets = (due | self.joined.attnets & due_before_rejoin) & !self.long_lived.attnets;
+        let attnets = due | self.joined.attnets & due_before_rejoin | self.long_lived.attnets;
         let wall_epoch = wall_slot / SLOTS_PER_EPOCH;
         let syncnets = (0..SYNC_COMMITTEE_SUBNETS)
             .filter(|&subnet| self.sync_epochs[subnet].contains(&wall_epoch))
-            .fold(0, |mask, subnet| mask | 1 << subnet) &
-            !self.long_lived.syncnets;
+            .fold(0, |mask, subnet| mask | 1 << subnet) |
+            self.long_lived.syncnets;
         Subnets { attnets, syncnets }
     }
 
@@ -187,6 +199,15 @@ mod tests {
     fn sync_changes(join: u8, leave: u8) -> Option<SubnetChanges> {
         let syncnets = |syncnets| Subnets { attnets: 0, syncnets };
         Some(SubnetChanges { join: syncnets(join), leave: syncnets(leave), attesting: 0 })
+    }
+
+    #[test]
+    fn rotation_keeps_duty_subnets_and_leaves_an_expired_assignment() {
+        let mut duties = SubnetDuties::new(Subnets { attnets: mask(&[1, 2]), syncnets: 0 });
+        duties.add(aggregating(100, &[1]), 100);
+        duties.set_long_lived_attnets(mask(&[3]), false);
+        assert_eq!(duties.advance(100), changes(&[3], &[2], &[1]));
+        assert_eq!(duties.advance(102), changes(&[], &[1], &[]));
     }
 
     #[test]
