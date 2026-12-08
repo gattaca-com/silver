@@ -219,7 +219,6 @@ export function decode(buf) {
         txDatagrams: r.u64(),
         streams: r.u64(),
         cwnd: r.u64(),
-        sendWindow: r.u64(),
       }));
       break;
     case Kind.PeerScores:

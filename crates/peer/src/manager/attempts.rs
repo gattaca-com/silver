@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use silver_common::{PeerConnectionId, PeerControl, RpcSeverity, StreamProtocol, SyncRequest};
+use silver_common::{PeerConnectionId, PeerControl, RpcSeverity, Scope, StreamProtocol, SyncRequest};
 
 use crate::PeerManager;
 
@@ -27,11 +27,15 @@ impl PeerManager {
                 attempt.request.protocol() == protocol
         }) {
             attempt.last_progress_at = now;
+            attempt.served = true;
         }
     }
 
     fn finish_attempt_at(&mut self, pos: usize, delivered: bool) {
         let attempt = self.outbound_attempts.swap_remove(pos);
+        if delivered && !attempt.served && matches!(attempt.request.scope, Scope::Root(_)) {
+            self.empty_attempts.push((attempt.request_id, attempt.peer_id));
+        }
         let clean = delivered && attempt.siblings_clean;
 
         let mut last = true;
@@ -46,6 +50,7 @@ impl PeerManager {
             peer_id = ?attempt.peer_id,
             protocol = ?attempt.request.protocol(),
             delivered,
+            served = attempt.served,
             last,
             "outbound attempt finished"
         );
@@ -165,4 +170,6 @@ pub(crate) struct OutboundAttempt {
     /// Cleared when any attempt under this `request_id` ends badly, so
     /// whichever attempt finishes last reports the outcome for all of them.
     pub siblings_clean: bool,
+    /// Set once this attempt receives at least one data chunk.
+    pub served: bool,
 }

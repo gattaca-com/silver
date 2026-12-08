@@ -80,6 +80,10 @@ impl PeerManager {
         self.finished_requests.drain(..)
     }
 
+    pub fn drain_empty_attempts(&mut self) -> std::vec::Drain<'_, (u64, PeerConnectionId)> {
+        self.empty_attempts.drain(..)
+    }
+
     pub fn our_fork_digest(&self) -> Option<[u8; 4]> {
         self.our_fork_digest
     }

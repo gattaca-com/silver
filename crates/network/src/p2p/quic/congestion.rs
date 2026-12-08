@@ -47,14 +47,14 @@ use std::{
     any::Any,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use quinn_proto::{
     RttEstimator,
-    congestion::{Controller, ControllerFactory, ControllerMetrics},
+    congestion::{Controller, ControllerFactory},
 };
 
 /// RFC 9438's multiplicative decrease and scaling constant.
@@ -77,31 +77,6 @@ const DELAY_STEP_UP: u64 = 1 << 10;
 /// Delay takes the window no lower than this. Under it a sender on a slow
 /// path falls short of the rate a receiver demands of a gossip body.
 const DELAY_FLOOR: u64 = 64 << 10;
-/// Round trips in a row over the threshold before the window steps down. Set
-/// once at start, read by each controller as it is built.
-static DELAY_ROUNDS: AtomicU32 = AtomicU32::new(3);
-
-pub fn set_delay_rounds(rounds: u32) {
-    DELAY_ROUNDS.store(rounds.max(1), Ordering::Relaxed);
-}
-
-/// A round trip over the threshold scales the window by the base over the
-/// smoothed RTT; off, it takes `DELAY_STEP_DOWN` off it. Set once at start,
-/// read by each controller as it is built.
-static DELAY_SCALE: AtomicBool = AtomicBool::new(true);
-
-pub fn set_delay_scale(scale: bool) {
-    DELAY_SCALE.store(scale, Ordering::Relaxed);
-}
-
-/// A connection follows its own part of the delay, not the part common to the
-/// node's sending connections. Set once at start, read by each controller as
-/// it is built.
-static DELAY_COMMON: AtomicBool = AtomicBool::new(false);
-
-pub fn set_delay_common(common: bool) {
-    DELAY_COMMON.store(common, Ordering::Relaxed);
-}
 
 /// The common part of the delay past this is a queue at the node's uplink.
 const COMMON_DELAY: Duration = Duration::from_millis(20);
@@ -110,25 +85,28 @@ const COMMON_ROUNDS: u32 = 2;
 /// The connections read against each other. One past these shares a slot, and
 /// its read replaces the other's.
 const COMMON_SLOTS: usize = 128;
-/// The node's connections.
-static NODE_DELAY: CommonDelay = CommonDelay::new();
-static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
 /// The delay over base each sending connection last read. The least of them is
 /// carried by all: a queue at the node's uplink, not on a path.
 #[derive(Debug)]
 struct CommonDelay {
     epoch: OnceLock<Instant>,
+    next_id: AtomicUsize,
     /// A read in microseconds, and until when it stands, from `epoch`.
     slots: [(AtomicU64, AtomicU64); COMMON_SLOTS],
 }
 
 impl CommonDelay {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             epoch: OnceLock::new(),
+            next_id: AtomicUsize::new(0),
             slots: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; COMMON_SLOTS],
         }
+    }
+
+    fn alloc_id(&self) -> usize {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Records `excess` of connection `id`, to stand for two of its round
@@ -190,16 +168,18 @@ pub(super) struct TolerantCubic {
     delay_rounds: u32,
     /// As `over`, of the part of the delay common to the node's connections.
     common_over: u32,
-    /// `DELAY_SCALE`.
+    /// Scale by base over smoothed RTT when true; subtract `DELAY_STEP_DOWN`
+    /// when false.
     delay_scale: bool,
-    /// `DELAY_COMMON`: the connections this one's delay is read against, and
-    /// its slot among them.
-    common: Option<&'static CommonDelay>,
+    /// Shared per-node uplink delay table when `delay_common` is enabled, and
+    /// this connection's slot among its peers.
+    common: Option<Arc<CommonDelay>>,
     id: usize,
 }
 
 impl TolerantCubic {
-    fn new(mtu: u16) -> Self {
+    fn new(mtu: u16, config: &TolerantCubicConfig) -> Self {
+        let id = config.common.as_ref().map_or(0, |common| common.alloc_id());
         Self {
             window: INITIAL_WINDOW,
             ssthresh: u64::MAX,
@@ -214,10 +194,10 @@ impl TolerantCubic {
             held: false,
             over: 0,
             common_over: 0,
-            delay_rounds: DELAY_ROUNDS.load(Ordering::Relaxed),
-            delay_scale: DELAY_SCALE.load(Ordering::Relaxed),
-            common: DELAY_COMMON.load(Ordering::Relaxed).then_some(&NODE_DELAY),
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            delay_rounds: config.delay_rounds.max(1),
+            delay_scale: config.delay_scale,
+            common: config.common.clone(),
+            id,
         }
     }
 
@@ -270,13 +250,24 @@ impl TolerantCubic {
 
     /// Once a round trip: down over the threshold, by the delay's share or a
     /// step, a step up under the clear mark, nothing between.
-    fn follow_delay(&mut self, now: Instant, srtt: Duration) {
+    fn follow_delay(&mut self, now: Instant, srtt: Duration, min_rtt: Duration) {
+        if self.base_rtt.is_some_and(|base| base < min_rtt) {
+            // Quinn calls `on_ack` before its first `rtt.update`, so `base_rtt`
+            // can trap the unmeasured 333 ms initial estimate. A real smoothed
+            // RTT is always >= `min_rtt`, so a smaller `base_rtt` is stale.
+            self.base_rtt = Some(srtt);
+            self.delay_checked = Some(now);
+            self.held = false;
+            self.over = 0;
+            self.common_over = 0;
+            return;
+        }
         if self.delay_checked.is_some_and(|at| now < at + srtt) {
             return;
         }
         self.delay_checked = Some(now);
         let base = *self.base_rtt.insert(self.base_rtt.map_or(srtt, |base| base.min(srtt)));
-        let queue = match self.common {
+        let queue = match &self.common {
             Some(common) => common.read(self.id, now, srtt - base, srtt),
             None => Duration::ZERO,
         };
@@ -341,7 +332,7 @@ impl Controller for TolerantCubic {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
-        self.follow_delay(now, rtt.get());
+        self.follow_delay(now, rtt.get(), rtt.min());
         if !self.held {
             self.grow(now, sent, bytes, app_limited, rtt.get());
         }
@@ -372,7 +363,7 @@ impl Controller for TolerantCubic {
             }
             return;
         }
-        let window = self.window;
+        let (window, min_window) = (self.window, self.minimum_window());
         let flight = match &mut self.flight {
             Some(flight) if sent <= flight.opened => flight,
             flight => flight.insert(Flight { opened: now, window, lost: 0, cut: false }),
@@ -386,13 +377,17 @@ impl Controller for TolerantCubic {
         let share = flight.lost as f64 / flight.window as f64;
         let factor = (1.0 - share).max(BETA_CUBIC);
         let (from, opened, first) = (flight.window, flight.opened, !flight.cut);
+        let target = ((from as f64 * factor) as u64).max(min_window);
+        if target >= window {
+            return;
+        }
         flight.cut = true;
         if first {
             self.cut(opened.max(now), from, factor);
-        } else if ((from as f64 * factor) as u64).max(self.minimum_window()) < self.window {
+        } else {
             // The same flight has lost more: the epoch stands, the window and
             // its K follow.
-            self.window = ((from as f64 * factor) as u64).max(self.minimum_window());
+            self.window = target;
             self.ssthresh = self.window;
             self.k = ((self.w_max - self.window as f64).max(0.0) / self.mtu as f64 / C).cbrt();
         }
@@ -405,13 +400,6 @@ impl Controller for TolerantCubic {
 
     fn window(&self) -> u64 {
         self.window
-    }
-
-    fn metrics(&self) -> ControllerMetrics {
-        let mut metrics = ControllerMetrics::default();
-        metrics.congestion_window = self.window;
-        metrics.ssthresh = Some(self.ssthresh);
-        metrics
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
@@ -427,11 +415,35 @@ impl Controller for TolerantCubic {
     }
 }
 
-pub(super) struct TolerantCubicConfig;
+/// Per-endpoint settings for `TolerantCubic`. Cloned across one endpoint's
+/// server and client configs so inbound and outbound connections share one
+/// `CommonDelay` table when `delay_common` is enabled.
+#[derive(Debug, Clone)]
+pub struct TolerantCubicConfig {
+    delay_rounds: u32,
+    delay_scale: bool,
+    common: Option<Arc<CommonDelay>>,
+}
+
+impl Default for TolerantCubicConfig {
+    fn default() -> Self {
+        Self::new(3, true, false)
+    }
+}
+
+impl TolerantCubicConfig {
+    pub fn new(delay_rounds: u32, delay_scale: bool, delay_common: bool) -> Self {
+        Self {
+            delay_rounds: delay_rounds.max(1),
+            delay_scale,
+            common: delay_common.then(|| Arc::new(CommonDelay::new())),
+        }
+    }
+}
 
 impl ControllerFactory for TolerantCubicConfig {
     fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn Controller> {
-        Box::new(TolerantCubic::new(current_mtu))
+        Box::new(TolerantCubic::new(current_mtu, &self))
     }
 }
 
@@ -444,8 +456,12 @@ mod tests {
 
     /// A controller in congestion avoidance at `window`, and the time.
     fn at(window: u64) -> (TolerantCubic, Instant) {
+        at_with(window, &TolerantCubicConfig::default())
+    }
+
+    fn at_with(window: u64, config: &TolerantCubicConfig) -> (TolerantCubic, Instant) {
         let now = Instant::now();
-        let mut cubic = TolerantCubic::new(MTU as u16);
+        let mut cubic = TolerantCubic::new(MTU as u16, config);
         (cubic.window, cubic.ssthresh) = (window, window);
         (cubic, now)
     }
@@ -526,25 +542,24 @@ mod tests {
 
     #[test]
     fn a_delayed_path_steps_down_once_a_round_trip() {
-        let (mut cubic, now) = at(200 * MTU);
-        (cubic.delay_rounds, cubic.delay_scale) = (1, false);
-        cubic.follow_delay(now, RTT);
+        let (mut cubic, now) = at_with(200 * MTU, &TolerantCubicConfig::new(1, false, false));
+        cubic.follow_delay(now, RTT, RTT);
         assert!(!cubic.held);
         assert_eq!(cubic.window, 200 * MTU + DELAY_STEP_UP);
         let (window, srtt) = (cubic.window, RTT * 3 / 2);
         let t = now + srtt;
-        cubic.follow_delay(t, srtt);
+        cubic.follow_delay(t, srtt, RTT);
         assert!(cubic.held);
         assert_eq!(cubic.window, window - DELAY_STEP_DOWN);
         assert_eq!(cubic.ssthresh, cubic.window);
         // Within the same round trip nothing moves.
-        cubic.follow_delay(t + srtt / 2, srtt);
+        cubic.follow_delay(t + srtt / 2, srtt, RTT);
         assert_eq!(cubic.window, window - DELAY_STEP_DOWN);
         // Held down, not under the floor.
         let mut t = t;
         for _ in 0..1000 {
             t += srtt;
-            cubic.follow_delay(t, srtt);
+            cubic.follow_delay(t, srtt, RTT);
         }
         assert_eq!(cubic.window, DELAY_FLOOR);
     }
@@ -554,59 +569,57 @@ mod tests {
     /// clear round trip then steps it up as before.
     #[test]
     fn a_delayed_path_scales_down_by_its_delay() {
-        let (mut cubic, now) = at(200 * MTU);
-        (cubic.delay_rounds, cubic.delay_scale) = (1, true);
-        cubic.follow_delay(now, RTT);
+        let (mut cubic, now) = at_with(200 * MTU, &TolerantCubicConfig::new(1, true, false));
+        cubic.follow_delay(now, RTT, RTT);
         let (window, srtt) = (cubic.window, RTT * 3 / 2);
         let t = now + srtt;
-        cubic.follow_delay(t, srtt);
+        cubic.follow_delay(t, srtt, RTT);
         assert_eq!(cubic.window, window * 2 / 3);
         assert_eq!(cubic.ssthresh, cubic.window);
         // Within the same round trip nothing moves.
-        cubic.follow_delay(t + srtt / 2, srtt);
+        cubic.follow_delay(t + srtt / 2, srtt, RTT);
         assert_eq!(cubic.window, window * 2 / 3);
-        cubic.follow_delay(t + srtt, srtt);
+        cubic.follow_delay(t + srtt, srtt, RTT);
         assert_eq!(cubic.window, window * 2 / 3 * 2 / 3);
         let mut t = t + srtt;
         for _ in 0..20 {
             t += srtt;
-            cubic.follow_delay(t, srtt);
+            cubic.follow_delay(t, srtt, RTT);
         }
         assert_eq!(cubic.window, DELAY_FLOOR);
-        cubic.follow_delay(t + RTT, RTT);
+        cubic.follow_delay(t + RTT, RTT, RTT);
         assert_eq!(cubic.window, DELAY_FLOOR + DELAY_STEP_UP);
     }
 
     #[test]
     fn only_a_persistent_delay_steps_down() {
-        let (mut cubic, now) = at(200 * MTU);
-        (cubic.delay_rounds, cubic.delay_scale) = (3, false);
-        cubic.follow_delay(now, RTT);
+        let (mut cubic, now) = at_with(200 * MTU, &TolerantCubicConfig::new(3, false, false));
+        cubic.follow_delay(now, RTT, RTT);
         let (window, srtt) = (cubic.window, RTT * 3 / 2);
         let mut t = now;
         // Two over, one clear, two over: no step, but no growth while over.
         for over in [true, true, false, true, true] {
             t += srtt;
-            cubic.follow_delay(t, if over { srtt } else { RTT });
+            cubic.follow_delay(t, if over { srtt } else { RTT }, RTT);
         }
         assert!(cubic.held);
         assert_eq!(cubic.window, window + DELAY_STEP_UP);
         // A third in a row steps down, and each after it.
         t += srtt;
-        cubic.follow_delay(t, srtt);
+        cubic.follow_delay(t, srtt, RTT);
         assert_eq!(cubic.window, window + DELAY_STEP_UP - DELAY_STEP_DOWN);
         t += srtt;
-        cubic.follow_delay(t, srtt);
+        cubic.follow_delay(t, srtt, RTT);
         assert_eq!(cubic.window, window + DELAY_STEP_UP - 2 * DELAY_STEP_DOWN);
     }
 
     #[test]
     fn between_the_marks_the_window_holds() {
         let (mut cubic, now) = at(200 * MTU);
-        cubic.follow_delay(now, RTT);
+        cubic.follow_delay(now, RTT, RTT);
         let window = cubic.window;
         // Over the clear mark, under the threshold.
-        cubic.follow_delay(now + RTT * 2, RTT * 6 / 5);
+        cubic.follow_delay(now + RTT * 2, RTT * 6 / 5, RTT);
         assert!(cubic.held);
         assert_eq!(cubic.window, window);
     }
@@ -614,21 +627,56 @@ mod tests {
     #[test]
     fn the_base_is_the_least_smoothed_rtt() {
         let (mut cubic, now) = at(200 * MTU);
-        cubic.follow_delay(now, RTT * 2);
+        cubic.follow_delay(now, RTT * 2, RTT);
         assert_eq!(cubic.base_rtt, Some(RTT * 2));
-        cubic.follow_delay(now + RTT * 2, RTT);
+        cubic.follow_delay(now + RTT * 2, RTT, RTT);
         assert_eq!(cubic.base_rtt, Some(RTT));
+    }
+
+    /// Quinn invokes `on_ack` before its first `rtt.update`, so the initial
+    /// 333 ms estimate can be seen first. Once a real larger RTT is measured,
+    /// `min_rtt` rises above that stale baseline and resets it.
+    #[test]
+    fn first_measured_rtt_replaces_initial_estimate() {
+        let (mut cubic, now) = at_with(200 * MTU, &TolerantCubicConfig::new(1, true, false));
+        let initial = Duration::from_millis(333);
+        let measured = Duration::from_millis(500);
+        cubic.follow_delay(now, initial, initial);
+        assert_eq!(cubic.base_rtt, Some(initial));
+
+        let t1 = now + Duration::from_millis(50);
+        cubic.follow_delay(t1, measured, measured);
+        assert_eq!(cubic.base_rtt, Some(measured));
+        assert!(!cubic.held);
+
+        let window = cubic.window;
+        cubic.follow_delay(t1 + measured, measured, measured);
+        assert!(!cubic.held);
+        assert_eq!(cubic.window, window + DELAY_STEP_UP);
+    }
+
+    /// If delay scaling lowers the window below a flight's loss-scaled target,
+    /// the flight's first loss cut must not raise the window back up.
+    #[test]
+    fn first_loss_cut_never_raises_a_delay_lowered_window() {
+        let (mut cubic, now) = at(1000 * MTU);
+        // Open a flight at 1000 * MTU with a small tolerated loss.
+        cubic.on_congestion_event(now, now - RTT, false, 10 * MTU);
+        assert_eq!(cubic.window, 1000 * MTU);
+        // Delay scaling reduces the window before the flight crosses LOSS_TOLERANCE.
+        cubic.window = 500 * MTU;
+        // Crossing LOSS_TOLERANCE (5% of 1000 * MTU -> target 950 * MTU) must not raise 500 -> 950.
+        cubic.on_congestion_event(now + RTT / 4, now - RTT / 2, false, 40 * MTU);
+        assert_eq!(cubic.window, 500 * MTU);
     }
 
     /// Two connections of one node at `window`, their base read, and the time.
     fn pair(window: u64, rounds: u32) -> ([TolerantCubic; 2], Instant) {
-        let common: &'static CommonDelay = Box::leak(Box::new(CommonDelay::new()));
+        let config = TolerantCubicConfig::new(rounds, true, true);
         let now = Instant::now();
-        let pair = [0, 1].map(|id| {
-            let (mut cubic, _) = at(window);
-            (cubic.delay_rounds, cubic.delay_scale) = (rounds, true);
-            (cubic.common, cubic.id) = (Some(common), id);
-            cubic.follow_delay(now, RTT);
+        let pair = [0, 1].map(|_| {
+            let (mut cubic, _) = at_with(window, &config);
+            cubic.follow_delay(now, RTT, RTT);
             cubic
         });
         (pair, now)
@@ -643,8 +691,8 @@ mod tests {
         let mut t = now;
         for _ in 0..4 {
             t += RTT * 7 / 5;
-            b.follow_delay(t, RTT * 6 / 5);
-            a.follow_delay(t, RTT * 7 / 5);
+            b.follow_delay(t, RTT * 6 / 5, RTT);
+            a.follow_delay(t, RTT * 7 / 5, RTT);
         }
         assert_eq!(a.window, window);
     }
@@ -660,14 +708,14 @@ mod tests {
         let mut t = now;
         for _ in 0..2 {
             t += srtt;
-            a.follow_delay(t, srtt);
-            b.follow_delay(t, srtt);
+            a.follow_delay(t, srtt, RTT);
+            b.follow_delay(t, srtt, RTT);
         }
         assert_eq!((a.window, b.window), (window, window * 2 / 3));
         for _ in 0..20 {
             t += srtt;
-            a.follow_delay(t, srtt);
-            b.follow_delay(t, srtt);
+            a.follow_delay(t, srtt, RTT);
+            b.follow_delay(t, srtt, RTT);
         }
         assert_eq!((a.window, b.window), (DELAY_FLOOR, DELAY_FLOOR));
     }
@@ -682,8 +730,8 @@ mod tests {
         let mut t = now;
         for _ in 0..COMMON_ROUNDS + 1 {
             t += srtt;
-            a.follow_delay(t, srtt);
-            b.follow_delay(t, srtt);
+            a.follow_delay(t, srtt, RTT);
+            b.follow_delay(t, srtt, RTT);
         }
         assert!(a.window < window && b.window < window);
     }
@@ -693,8 +741,8 @@ mod tests {
     fn a_connection_follows_its_own_part_of_the_delay() {
         let ([mut a, mut b], now) = pair(200 * MTU, 1);
         let window = a.window;
-        b.follow_delay(now + RTT * 6 / 5, RTT * 6 / 5);
-        a.follow_delay(now + RTT * 17 / 10, RTT * 17 / 10);
+        b.follow_delay(now + RTT * 6 / 5, RTT * 6 / 5, RTT);
+        a.follow_delay(now + RTT * 17 / 10, RTT * 17 / 10, RTT);
         assert_eq!(a.window, window * 2 / 3);
     }
 
@@ -704,12 +752,12 @@ mod tests {
     fn alone_a_connection_follows_all_of_its_delay() {
         let ([mut a, mut b], now) = pair(200 * MTU, 2);
         let (window, srtt) = (a.window, RTT * 7 / 5);
-        b.follow_delay(now + RTT * 6 / 5, RTT * 6 / 5);
-        a.follow_delay(now + srtt, srtt);
-        a.follow_delay(now + srtt * 2, srtt);
+        b.follow_delay(now + RTT * 6 / 5, RTT * 6 / 5, RTT);
+        a.follow_delay(now + srtt, srtt, RTT);
+        a.follow_delay(now + srtt * 2, srtt, RTT);
         assert_eq!(a.window, window);
         for round in 3..7 {
-            a.follow_delay(now + srtt * round, srtt);
+            a.follow_delay(now + srtt * round, srtt, RTT);
         }
         assert!(a.window < window);
     }

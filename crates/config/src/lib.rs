@@ -173,7 +173,7 @@ pub struct Config {
     congestion_delay_scale: bool,
     /// Follow each path's own part of the delay, separating the part common
     /// to the node's sending connections.
-    #[serde(default = "default_bool::<false>")]
+    #[serde(default)]
     congestion_delay_common: bool,
     /// A peer's send queue is behind once its oldest message has waited this
     /// long to be taken by the transport, in milliseconds.
@@ -615,9 +615,12 @@ impl Config {
         self.congestion_delay_common
     }
 
-    /// The high and low marks of a peer's send queue, in milliseconds.
-    pub fn gossip_backlog_waits_ms(&self) -> (u64, u64) {
-        (self.gossip_backlog_high_ms, self.gossip_backlog_low_ms)
+    pub fn gossip_backlog_high_ms(&self) -> u64 {
+        self.gossip_backlog_high_ms
+    }
+
+    pub fn gossip_backlog_low_ms(&self) -> u64 {
+        self.gossip_backlog_low_ms
     }
 
     pub fn sync_committee_subnets(&self) -> SyncCommitteeSubnets {
@@ -731,10 +734,11 @@ mod tests {
 
     #[test]
     fn backlog_marks_are_configurable_and_ordered() {
-        assert_eq!(Config::mainnet().unwrap().gossip_backlog_waits_ms(), (100, 25));
+        let mainnet = Config::mainnet().unwrap();
+        assert_eq!((mainnet.gossip_backlog_high_ms(), mainnet.gossip_backlog_low_ms()), (100, 25));
         let text = "gossip_backlog_high_ms = 250\ngossip_backlog_low_ms = 50";
         let cfg = Config::from_toml(text, Overrides::default()).unwrap();
-        assert_eq!(cfg.gossip_backlog_waits_ms(), (250, 50));
+        assert_eq!((cfg.gossip_backlog_high_ms(), cfg.gossip_backlog_low_ms()), (250, 50));
         for text in ["gossip_backlog_high_ms = 0", "gossip_backlog_low_ms = 101"] {
             assert!(Config::from_toml(text, Overrides::default()).is_err(), "{text}");
         }

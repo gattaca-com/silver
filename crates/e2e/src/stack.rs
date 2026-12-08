@@ -23,7 +23,8 @@ use silver_control::{Controller, sync_engine::SyncEngine};
 use silver_discovery::DiscV5;
 use silver_gossip::GossipHandler;
 use silver_network::{
-    Context, InboundLimits, NetworkTile, P2p, create_endpoint, create_server_config,
+    BacklogMarks, Context, InboundLimits, NetworkTile, P2p, TolerantCubicConfig, create_endpoint,
+    create_server_config,
 };
 use silver_peer::PeerManager;
 
@@ -213,8 +214,11 @@ pub fn keypair_from_seed(seed: u8) -> Keypair {
 
 /// Construct a silver endpoint (QUIC) with the given role.
 fn quic_endpoint(keypair: &Keypair, is_server: bool) -> Endpoint {
-    let server_config =
-        is_server.then(|| std::sync::Arc::new(create_server_config(keypair).unwrap()));
+    let server_config = is_server.then(|| {
+        std::sync::Arc::new(
+            create_server_config(keypair, &TolerantCubicConfig::default()).unwrap(),
+        )
+    });
     // `silver_network::create_endpoint` wraps quinn's Endpoint::new with the
     // right configuration for silver.
     create_endpoint(server_config).expect("create_endpoint")
@@ -300,7 +304,15 @@ impl PublisherStack {
         );
 
         let endpoint = quic_endpoint(&keypair, /* is_server= */ true);
-        let p2p = P2p::new(keypair, endpoint, 1024, Default::default(), InboundLimits::default());
+        let p2p = P2p::new(
+            keypair,
+            endpoint,
+            1024,
+            Default::default(),
+            InboundLimits::default(),
+            TolerantCubicConfig::default(),
+            BacklogMarks::default(),
+        );
         let mut network = NetworkTile::new(disc_addr, discovery, addr, p2p, context)
             .map_err(std::io::Error::other)?;
         network.open_tcaches().map_err(std::io::Error::other)?;
@@ -450,7 +462,15 @@ impl EchoStack {
         );
 
         let endpoint = quic_endpoint(&keypair, /* is_server= */ true);
-        let p2p = P2p::new(keypair, endpoint, 1024, Default::default(), InboundLimits::default());
+        let p2p = P2p::new(
+            keypair,
+            endpoint,
+            1024,
+            Default::default(),
+            InboundLimits::default(),
+            TolerantCubicConfig::default(),
+            BacklogMarks::default(),
+        );
         let mut network = NetworkTile::new(disc_addr, discovery, addr, p2p, context)
             .map_err(std::io::Error::other)?;
         network.open_tcaches().map_err(std::io::Error::other)?;

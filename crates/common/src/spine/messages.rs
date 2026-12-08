@@ -2036,8 +2036,6 @@ pub struct P2pConnectionStats {
     pub tx_datagrams: u64,
     /// Congestion window, bytes.
     pub cwnd: u64,
-    /// Bound on the bytes the transport buffers for the peer.
-    pub send_window: u64,
     /// Live stream states on the connection. Climbing toward the remote's
     /// MAX_STREAMS limit precedes "cannot create stream" bursts.
     pub streams: u64,

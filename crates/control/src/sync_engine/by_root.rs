@@ -111,13 +111,21 @@ pub(super) struct OldestNeed {
 
 pub(super) struct ByRootRequests {
     needs: FxHashMap<NeedKey, Need>,
+    /// Active `request_id -> NeedKey` index for O(1) progress, empty-attempt,
+    /// and terminator dispatch.
+    in_flight: FxHashMap<u64, NeedKey>,
     next_due: Option<Instant>,
     cap: usize,
 }
 
 impl ByRootRequests {
     pub(super) fn new(cap: usize) -> Self {
-        Self { needs: FxHashMap::default(), next_due: None, cap }
+        Self {
+            needs: FxHashMap::default(),
+            in_flight: FxHashMap::default(),
+            next_due: None,
+            cap,
+        }
     }
 
     fn insert(&mut self, root: [u8; 32], need: Need) {
@@ -166,6 +174,9 @@ impl ByRootRequests {
 
     pub(super) fn retire(&mut self, root: &[u8; 32], kind: DataKind) {
         if let Some(need) = self.needs.remove(&NeedKey { root: *root, kind }) {
+            if let Some(in_flight) = need.in_flight {
+                self.in_flight.remove(&in_flight.request_id);
+            }
             silver_log::debug!(
                 root = hex32(root),
                 kind = ?need.kind,
@@ -185,51 +196,55 @@ impl ByRootRequests {
     }
 
     pub(super) fn prune_settled(&mut self, finalized_slot: Slot, data_availability_floor: Slot) {
-        self.needs.retain(|_, need| !need.irrelevant_at(finalized_slot, data_availability_floor));
+        self.needs.retain(|_, need| {
+            let keep = !need.irrelevant_at(finalized_slot, data_availability_floor);
+            if !keep && let Some(in_flight) = need.in_flight {
+                self.in_flight.remove(&in_flight.request_id);
+            }
+            keep
+        });
         ControlCounters::RootNeedsTracked.set(self.needs.len() as u64);
     }
 
     pub(super) fn on_msg_served(&mut self, request_id: u64) {
-        for need in self.needs.values_mut() {
-            if let Some(in_flight) = &mut need.in_flight &&
-                in_flight.request_id == request_id
-            {
-                in_flight.served = true;
-                return;
-            }
-        }
-    }
-
-    pub(super) fn on_terminator(
-        &mut self,
-        request_id: u64,
-        peer: PeerConnectionId,
-        delivered: bool,
-        now: Instant,
-    ) {
-        for need in self.needs.values_mut() {
-            let Some(in_flight) = need.in_flight else { continue };
-            if in_flight.request_id != request_id {
-                continue;
-            }
-            need.in_flight = None;
-            if delivered && !in_flight.served {
-                if !need.empty_peers.contains(&peer) {
-                    need.empty_peers.push(peer);
-                }
-                need.due = now;
-            } else {
-                need.due = now + need.backoff();
-            }
-            self.next_due = Some(self.next_due.map_or(need.due, |held| held.min(need.due)));
+        if self.in_flight.is_empty() {
             return;
         }
+        if let Some(key) = self.in_flight.get(&request_id) &&
+            let Some(need) = self.needs.get_mut(key) &&
+            let Some(in_flight) = &mut need.in_flight
+        {
+            in_flight.served = true;
+        }
     }
 
-    pub(super) fn on_peer_disconnected(&mut self, peer: PeerConnectionId) {
-        for need in self.needs.values_mut() {
-            need.empty_peers.retain(|&p| p != peer);
+    pub(super) fn on_empty_attempt(&mut self, request_id: u64, peer: PeerConnectionId) {
+        if self.in_flight.is_empty() {
+            return;
         }
+        if let Some(key) = self.in_flight.get(&request_id) &&
+            let Some(need) = self.needs.get_mut(key) &&
+            !need.empty_peers.contains(&peer)
+        {
+            need.empty_peers.push(peer);
+        }
+    }
+
+    pub(super) fn on_terminator(&mut self, request_id: u64, delivered: bool, now: Instant) {
+        if self.in_flight.is_empty() {
+            return;
+        }
+        let Some(key) = self.in_flight.remove(&request_id) else {
+            return;
+        };
+        let Some(need) = self.needs.get_mut(&key) else {
+            return;
+        };
+        let Some(in_flight) = need.in_flight.take() else {
+            return;
+        };
+        need.due = if delivered && !in_flight.served { now } else { now + need.backoff() };
+        self.next_due = Some(self.next_due.map_or(need.due, |held| held.min(need.due)));
     }
 
     /// What the stall report reads: how many roots are outstanding, and the one
@@ -260,13 +275,13 @@ impl ByRootRequests {
         if let Some(key) = self.oldest_slot_due(now, &claim_covers) &&
             let Some(need) = self.needs.get_mut(&key)
         {
-            drive_one(need, key.root, next_id, now, emit);
+            drive_one(need, key, &mut self.in_flight, next_id, now, emit);
         }
 
         let mut next_due = None;
-        for (key, need) in self.needs.iter_mut() {
+        for (&key, need) in self.needs.iter_mut() {
             if need.due_now(now, &claim_covers) {
-                drive_one(need, key.root, next_id, now, emit);
+                drive_one(need, key, &mut self.in_flight, next_id, now, emit);
             }
             if need.in_flight.is_none() {
                 next_due = Some(next_due.map_or(need.due, |held: Instant| held.min(need.due)));
@@ -296,8 +311,8 @@ fn count_chase(kind: DataKind) {
 
 /// A chase nobody would carry, said once: the retry cadence would otherwise
 /// repeat it every backoff for as long as no peer can serve the root.
-fn report_unplaced(placed: bool, need: &Need, root: &[u8; 32]) {
-    if !placed && need.attempts == 1 {
+fn report_unplaced(need: &Need, root: &[u8; 32]) {
+    if need.attempts == 1 {
         silver_log::debug!(
             root = hex32(root),
             kind = ?need.kind,
@@ -309,22 +324,23 @@ fn report_unplaced(placed: bool, need: &Need, root: &[u8; 32]) {
 
 fn drive_one(
     need: &mut Need,
-    root: [u8; 32],
+    key: NeedKey,
+    in_flight: &mut FxHashMap<u64, NeedKey>,
     next_id: &mut u64,
     now: Instant,
     emit: &mut impl FnMut(SyncAction) -> bool,
 ) {
     count_chase(need.kind);
-    let (request_id, action) = offer(need, root, next_id, now);
-    let placed = emit(action);
-    if placed {
+    let (request_id, action) = offer(need, key.root, next_id, now);
+    if emit(action) {
         need.in_flight = Some(InFlight { request_id, served: false });
+        in_flight.insert(request_id, key);
     } else {
         // Every remaining peer either returned empty or lacked capacity:
         // clear the exclusion list so the next backoff round can retry peers
         // that may have since imported the root.
         need.empty_peers.clear();
-        report_unplaced(placed, need, &root);
+        report_unplaced(need, &key.root);
     }
 }
 
@@ -402,6 +418,22 @@ mod tests {
             placed
         });
         out
+    }
+
+    fn capture_one(
+        needs: &mut ByRootRequests,
+        next_id: &mut u64,
+        at: Instant,
+        placed: bool,
+    ) -> Option<(u64, Vec<PeerConnectionId>)> {
+        let mut got = None;
+        needs.drive(next_id, at, |_| false, &mut |a| {
+            if let SyncAction::Request { request_id, exclude, .. } = a {
+                got = Some((request_id, exclude));
+            }
+            placed
+        });
+        got
     }
 
     fn want_columns(needs: &mut ByRootRequests, now: Instant, origin: Origin) {
@@ -582,15 +614,8 @@ mod tests {
         want_block(&mut needs, ROOT, 9, now);
 
         for _ in 0..ATTEMPTS_BEFORE_REPORT * 3 {
-            let mut issued = None;
-            needs.drive(&mut next_id, now, |_| false, &mut |a| {
-                if let SyncAction::Request { request_id, .. } = a {
-                    issued = Some(request_id);
-                }
-                true
-            });
-            let rid = issued.expect("still asking");
-            needs.on_terminator(rid, PeerConnectionId::new(1, 0), false, now);
+            let (rid, _) = capture_one(&mut needs, &mut next_id, now, true).expect("still asking");
+            needs.on_terminator(rid, false, now);
             now += PARENT_CHASE_BACKOFF;
         }
     }
@@ -601,21 +626,14 @@ mod tests {
         let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
         want_block(&mut needs, ROOT, 9, now);
 
-        let mut rid = None;
-        needs.drive(&mut next_id, now, |_| false, &mut |a| {
-            if let SyncAction::Request { request_id, .. } = a {
-                rid = Some(request_id);
-            }
-            true
-        });
-        let rid = rid.expect("first chase placed");
+        let (rid, _) = capture_one(&mut needs, &mut next_id, now, true).expect("first chase placed");
 
         // Even well past backoff, no duplicate request goes out while in flight.
         now += PARENT_CHASE_BACKOFF * 10;
         assert!(drive(&mut needs, &mut next_id, now, true).is_empty());
 
         // Once terminated unsuccessfully, it retries after backoff.
-        needs.on_terminator(rid, PeerConnectionId::new(1, 0), false, now);
+        needs.on_terminator(rid, false, now);
         assert!(drive(&mut needs, &mut next_id, now, true).is_empty(), "waits backoff on failure");
         now += PARENT_CHASE_BACKOFF;
         assert_eq!(drive(&mut needs, &mut next_id, now, true).len(), 1, "re-offered after backoff");
@@ -629,67 +647,75 @@ mod tests {
         let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
         want_block(&mut needs, ROOT, 9, now);
 
-        let mut capture = |needs: &mut ByRootRequests, at: Instant, placed: bool| {
-            let mut got = None;
-            needs.drive(&mut next_id, at, |_| false, &mut |a| {
-                if let SyncAction::Request { request_id, exclude, .. } = a {
-                    got = Some((request_id, exclude));
-                }
-                placed
-            });
-            got
-        };
-
-        let (rid1, ex1) = capture(&mut needs, now, true).expect("first attempt");
+        let (rid1, ex1) = capture_one(&mut needs, &mut next_id, now, true).expect("first attempt");
         assert!(ex1.is_empty());
 
         // p1 answers Complete with 0 chunks (empty).
-        needs.on_terminator(rid1, p1, true, now);
-        let (rid2, ex2) =
-            capture(&mut needs, now, true).expect("retries immediately without backoff");
+        needs.on_empty_attempt(rid1, p1);
+        needs.on_terminator(rid1, true, now);
+        let (rid2, ex2) = capture_one(&mut needs, &mut next_id, now, true)
+            .expect("retries immediately without backoff");
         assert_eq!(ex2, vec![p1], "p1 excluded");
 
         // p2 also answers empty.
-        needs.on_terminator(rid2, p2, true, now);
-        let (_, ex3) = capture(&mut needs, now, false).expect("tries remaining peers");
+        needs.on_empty_attempt(rid2, p2);
+        needs.on_terminator(rid2, true, now);
+        let (_, ex3) =
+            capture_one(&mut needs, &mut next_id, now, false).expect("tries remaining peers");
         assert_eq!(ex3, vec![p1, p2], "both p1 and p2 excluded");
 
         // Nobody left -> exclusions cleared so the next backoff round can retry.
-        assert!(capture(&mut needs, now, true).is_none(), "waits backoff before next round");
-        let (_, ex4) =
-            capture(&mut needs, now + PARENT_CHASE_BACKOFF, true).expect("fresh round after backoff");
+        assert!(
+            capture_one(&mut needs, &mut next_id, now, true).is_none(),
+            "waits backoff before next round"
+        );
+        let (_, ex4) = capture_one(&mut needs, &mut next_id, now + PARENT_CHASE_BACKOFF, true)
+            .expect("fresh round after backoff");
         assert!(ex4.is_empty(), "exclusions reset once all peers were exhausted");
     }
 
     #[test]
     fn served_terminator_does_not_exclude_peer() {
         let now = Instant::now();
-        let p1 = PeerConnectionId::new(1, 0);
         let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
         want_block(&mut needs, ROOT, 9, now);
 
-        let mut rid = None;
-        needs.drive(&mut next_id, now, |_| false, &mut |a| {
-            if let SyncAction::Request { request_id, .. } = a {
-                rid = Some(request_id);
-            }
-            true
-        });
-        let rid = rid.unwrap();
+        let (rid, _) = capture_one(&mut needs, &mut next_id, now, true).unwrap();
 
         needs.on_msg_served(rid);
-        needs.on_terminator(rid, p1, true, now);
+        needs.on_terminator(rid, true, now);
 
-        // Waits backoff (giving the tile time to retire it) and does not exclude p1.
+        // Waits backoff (giving the tile time to retire it) and excludes nobody.
         assert!(drive(&mut needs, &mut next_id, now, true).is_empty());
-        let mut ex = None;
-        needs.drive(&mut next_id, now + PARENT_CHASE_BACKOFF, |_| false, &mut |a| {
-            if let SyncAction::Request { exclude, .. } = a {
-                ex = Some(exclude);
-            }
-            true
-        });
-        assert_eq!(ex, Some(vec![]));
+        let (_, ex) = capture_one(&mut needs, &mut next_id, now + PARENT_CHASE_BACKOFF, true)
+            .expect("retries after backoff");
+        assert!(ex.is_empty());
+    }
+
+    /// A fanned-out column chase can have one peer serve its columns while a
+    /// sibling answers cleanly with nothing. The empty sibling must still be
+    /// excluded on the next chase for the remaining columns.
+    #[test]
+    fn partial_fanout_excludes_only_empty_peer_on_next_chase() {
+        let now = Instant::now();
+        let p_empty = PeerConnectionId::new(2, 0);
+        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
+        want_columns(&mut needs, now, Origin::Live);
+
+        let (rid, ex1) = capture_one(&mut needs, &mut next_id, now, true).expect("first chase");
+        assert!(ex1.is_empty());
+
+        // Peer 1 served some columns, peer 2 answered empty, then the aggregate
+        // terminator arrived.
+        needs.on_msg_served(rid);
+        needs.on_empty_attempt(rid, p_empty);
+        needs.on_terminator(rid, true, now);
+
+        // Waits backoff since data was served, then excludes the empty peer.
+        assert!(capture_one(&mut needs, &mut next_id, now, true).is_none());
+        let (_, ex2) = capture_one(&mut needs, &mut next_id, now + COLUMN_RETRY, true)
+            .expect("retries missing columns after backoff");
+        assert_eq!(ex2, vec![p_empty], "empty sibling excluded while serving sibling is kept");
     }
 
     /// `pending_blocks` keys children by parent root, so several blocks at

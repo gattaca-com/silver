@@ -1,7 +1,6 @@
 use std::{
     cell::Cell,
     hash::BuildHasherDefault,
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -69,33 +68,51 @@ fn send_window(cwnd: u64) -> u64 {
     cwnd + SEND_WINDOW_CUSHION.min(cwnd / 2)
 }
 
-/// A peer's gossip is behind once its oldest message has waited the high mark
-/// to be taken by the transport, and is no longer once none has waited the
-/// low mark. The marks are in time, not bytes: a large message a fast path
-/// takes at once is no backlog, and a small one a slow path does not take is.
-/// In milliseconds, high then low. Set once at start, read by each peer as it
-/// is made.
-static BACKLOG_WAITS_MS: [AtomicU64; 2] = [AtomicU64::new(100), AtomicU64::new(25)];
+/// High and low wait marks for a peer's outbound gossip queue.
+///
+/// A peer's gossip is behind once its oldest message has waited `high` to be
+/// taken by the transport. It catches up once none has waited `low`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BacklogMarks {
+    pub high: Duration,
+    pub low: Duration,
+}
 
-/// Sets the marks. The low one is at most the high.
-pub fn set_backlog_waits(high_ms: u64, low_ms: u64) {
-    BACKLOG_WAITS_MS[0].store(high_ms, Ordering::Relaxed);
-    BACKLOG_WAITS_MS[1].store(low_ms.min(high_ms), Ordering::Relaxed);
+impl Default for BacklogMarks {
+    fn default() -> Self {
+        Self { high: Duration::from_millis(100), low: Duration::from_millis(25) }
+    }
+}
+
+impl BacklogMarks {
+    /// Builds marks with `low` clamped to at most `high`.
+    pub fn new(high: Duration, low: Duration) -> Self {
+        Self { high, low: low.min(high) }
+    }
+}
+
+struct BacklogActive {
+    since: Instant,
+    peak_bytes: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BacklogCrossing {
+    high: bool,
+    bytes: usize,
+    drain: Duration,
 }
 
 /// A peer's gossip queue against its marks.
 struct Backlog {
-    /// Set from the high mark's crossing to the low mark's: when, and the
-    /// most bytes queued since.
-    above: Option<(Instant, usize)>,
-    high: Duration,
-    low: Duration,
+    /// Set from the high mark's crossing to the low mark's.
+    above: Option<BacklogActive>,
+    marks: BacklogMarks,
 }
 
 impl Backlog {
-    fn new() -> Self {
-        let mark = |i: usize| Duration::from_millis(BACKLOG_WAITS_MS[i].load(Ordering::Relaxed));
-        Self { above: None, high: mark(0), low: mark(1) }
+    fn new(marks: BacklogMarks) -> Self {
+        Self { above: None, marks }
     }
 
     /// The queue's oldest message has waited `wait`, `None` with nothing
@@ -107,19 +124,23 @@ impl Backlog {
         now: Instant,
         wait: Option<Duration>,
         bytes: usize,
-    ) -> Option<(bool, usize, Duration)> {
+    ) -> Option<BacklogCrossing> {
         match &mut self.above {
-            None if wait.is_some_and(|wait| wait >= self.high) => {
-                self.above = Some((now, bytes));
-                Some((true, bytes, Duration::ZERO))
+            None if wait.is_some_and(|wait| wait >= self.marks.high) => {
+                self.above = Some(BacklogActive { since: now, peak_bytes: bytes });
+                Some(BacklogCrossing { high: true, bytes, drain: Duration::ZERO })
             }
-            Some((since, peak)) if wait.is_none_or(|wait| wait < self.low) => {
-                let crossing = (false, *peak, now.saturating_duration_since(*since));
+            Some(active) if wait.is_none_or(|wait| wait < self.marks.low) => {
+                let crossing = BacklogCrossing {
+                    high: false,
+                    bytes: active.peak_bytes,
+                    drain: now.saturating_duration_since(active.since),
+                };
                 self.above = None;
                 Some(crossing)
             }
-            Some((_, peak)) => {
-                *peak = (*peak).max(bytes);
+            Some(active) => {
+                active.peak_bytes = active.peak_bytes.max(bytes);
                 None
             }
             None => None,
@@ -178,6 +199,7 @@ impl Peer {
         generation: u32,
         peer_id: PeerId,
         inbound_limits: InboundLimits,
+        backlog_marks: BacklogMarks,
     ) -> Self {
         let now = Instant::now();
         let inbound = connection.side() == Side::Server;
@@ -194,7 +216,7 @@ impl Peer {
             outbound_gossip: None,
             cluster_stream: None,
             cluster_overwrites: 0,
-            gossip_backlog: Backlog::new(),
+            gossip_backlog: Backlog::new(backlog_marks),
             created_at: now,
             handshake_completed: false,
             awaiting_inbound_handshake: inbound,
@@ -261,6 +283,19 @@ impl Peer {
         }
     }
 
+    /// Earliest instant the oldest queued gossip message reaches the backlog
+    /// high mark while not already above it.
+    fn gossip_backlog_deadline(&self) -> Option<Instant> {
+        if self.gossip_backlog.above.is_some() {
+            return None;
+        }
+        let stream = self.outbound_gossip.and_then(|id| self.streams.get(&id))?;
+        let OutboundBuffer::Gossip(queue) = &stream.out_buffer else {
+            return None;
+        };
+        queue.oldest().map(|at| at + self.gossip_backlog.marks.high)
+    }
+
     /// Quiesce after a full transmit+spin+transmit cycle: stay dirty while
     /// any stream has non-event work or the socket cut off transmits, and
     /// re-arm the wake deadline. `poll_timeout` must be read here, after the
@@ -272,6 +307,7 @@ impl Peer {
             self.next_deadline,
             self.pending_shutdown.map(|(_, at)| at),
             self.outbound_lease_wheel.deadline(),
+            self.gossip_backlog_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -292,7 +328,7 @@ impl Peer {
             return SendResult::ConnectionClosing;
         }
         let msg = OutboundGossip::Contiguous(self.outbound_lease_wheel.leased(msg, now), traffic);
-        self.queue_gossip(msg)
+        self.queue_gossip(msg, now)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -320,7 +356,7 @@ impl Peer {
             return SendResult::Dropped(None);
         };
         acquired.partial_cells = partial_cells;
-        self.queue_gossip(OutboundGossip::Segmented(acquired, traffic))
+        self.queue_gossip(OutboundGossip::Segmented(acquired, traffic), now)
     }
 
     /// Reports the gossip queue's crossings of its marks.
@@ -331,20 +367,26 @@ impl Peer {
         };
         let (bytes, wait) =
             (queue.bytes, queue.oldest().map(|at| now.saturating_duration_since(at)));
-        let Some((high, bytes, drain)) = self.gossip_backlog.step(now, wait, bytes) else {
+        let Some(crossing) = self.gossip_backlog.step(now, wait, bytes) else {
             return;
         };
-        silver_log::debug!(target: "path_stats", addr = %self.id.addr, high, bytes, "backlog");
+        silver_log::debug!(
+            target: "path_stats",
+            addr = %self.id.addr,
+            high = crossing.high,
+            bytes = crossing.bytes,
+            "backlog"
+        );
         on_event(crate::NetEvent::GossipBacklog {
             p2p_peer: self.id.connection,
-            high,
-            bytes: bytes as u32,
+            high: crossing.high,
+            bytes: crossing.bytes as u32,
             wait_ms: wait.map_or(0, |wait| wait.as_millis() as u32),
-            drain_ms: drain.as_millis() as u32,
+            drain_ms: crossing.drain.as_millis() as u32,
         });
     }
 
-    fn queue_gossip(&mut self, msg: OutboundGossip) -> SendResult<OutboundGossip> {
+    fn queue_gossip(&mut self, msg: OutboundGossip, now: Instant) -> SendResult<OutboundGossip> {
         self.dirty = true;
         let stream_id = match self.outbound_gossip {
             Some(id) => id,
@@ -359,7 +401,7 @@ impl Peer {
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             if let OutboundBuffer::Gossip(buffer) = &mut stream.out_buffer {
                 let len = msg.wire_len();
-                let dropped = buffer.add_sized(msg, len, Instant::now());
+                let dropped = buffer.add_sized(msg, len, now);
                 stream.needs_spin = true;
                 return dropped.map_or(SendResult::Ok, |msg| SendResult::Dropped(Some(msg)));
             }
@@ -464,9 +506,8 @@ impl Peer {
         SendResult::StreamCreationError
     }
 
-    /// Resets a live outbound RPC stream initiated for `(application_id, protocol)`
-    /// after PM swept the attempt as stalled. Emits no `NetEvent::StreamClosed`:
-    /// PM already released the attempt and its in-flight slot.
+    /// Resets a live outbound RPC stream initiated for `(application_id, protocol)`.
+    /// Emits no `NetEvent::StreamClosed`: the caller already abandoned the request.
     pub(crate) fn cancel_rpc(
         &mut self,
         application_id: u64,
@@ -496,11 +537,7 @@ impl Peer {
             .connection
             .recv_stream(id)
             .stop(VarInt::from_u32(STREAM_ERR_CODE_RESPONSE_TIMEOUT));
-        if let Some(mut stream) = self.streams.remove(&id) &&
-            let Some(codec) = stream.rpc_codec.take()
-        {
-            rpc_codec_pool.release(codec);
-        }
+        self.remove_stream(id, rpc_codec_pool);
         true
     }
 
@@ -606,7 +643,6 @@ impl Peer {
                 rx_datagrams: stats.udp_rx.datagrams,
                 tx_datagrams: stats.udp_tx.datagrams,
                 cwnd,
-                send_window: send_window(cwnd),
                 streams: self.streams.len() as u64,
                 inbound: self.connection.side() == Side::Server,
             }
@@ -834,6 +870,10 @@ impl Peer {
                 self.disconnect_on_gossip_failure(now, rpc_codec_pool);
             }
         }
+
+        // Re-check after stream writes so a queue drained in this pass reports
+        // its low crossing promptly instead of waiting for the next peer wake.
+        self.watch_gossip_backlog(now, on_event);
     }
 
     /// Spin one stream and re-arm its bookkeeping: the `needs_spin` flag
@@ -1617,29 +1657,41 @@ mod backlog_tests {
     fn a_backlog_is_a_wait_not_a_size() {
         let start = Instant::now();
         let ms = Duration::from_millis;
-        let (high, low) = (ms(100), ms(25));
-        let mut backlog = Backlog { above: None, high, low };
+        let marks = BacklogMarks::new(ms(100), ms(25));
+        let mut backlog = Backlog::new(marks);
         // Much queued and taken at once: none.
         assert_eq!(backlog.step(start, Some(ms(5)), 10 << 20), None);
         assert_eq!(backlog.step(start, None, 0), None);
         // Little queued and not taken: one, reported once.
-        assert_eq!(backlog.step(start, Some(high), 900), Some((true, 900, ms(0))));
+        assert_eq!(
+            backlog.step(start, Some(marks.high), 900),
+            Some(BacklogCrossing { high: true, bytes: 900, drain: ms(0) })
+        );
         assert_eq!(backlog.step(start + ms(50), Some(ms(150)), 5000), None);
-        assert_eq!(backlog.step(start + ms(60), Some(low), 300), None);
+        assert_eq!(backlog.step(start + ms(60), Some(marks.low), 300), None);
         // Over when nothing has waited long: with the most queued meanwhile.
         let low_crossing = backlog.step(start + ms(70), Some(ms(1)), 100);
-        assert_eq!(low_crossing, Some((false, 5000, ms(70))));
+        assert_eq!(low_crossing, Some(BacklogCrossing { high: false, bytes: 5000, drain: ms(70) }));
         assert_eq!(backlog.step(start + ms(80), None, 0), None);
         // An empty queue ends one too.
         assert!(backlog.step(start + ms(500), Some(ms(400)), 1).is_some());
-        assert_eq!(backlog.step(start + ms(900), None, 0), Some((false, 1, ms(400))));
+        assert_eq!(
+            backlog.step(start + ms(900), None, 0),
+            Some(BacklogCrossing { high: false, bytes: 1, drain: ms(400) })
+        );
 
         // The marks are the queue's own: a wait under a higher mark is none.
-        let mut backlog = Backlog { above: None, high: ms(300), low: ms(10) };
+        let mut backlog = Backlog::new(BacklogMarks::new(ms(300), ms(10)));
         assert_eq!(backlog.step(start, Some(ms(299)), 900), None);
-        assert_eq!(backlog.step(start, Some(ms(300)), 900), Some((true, 900, ms(0))));
+        assert_eq!(
+            backlog.step(start, Some(ms(300)), 900),
+            Some(BacklogCrossing { high: true, bytes: 900, drain: ms(0) })
+        );
         assert_eq!(backlog.step(start + ms(5), Some(ms(10)), 900), None);
-        assert_eq!(backlog.step(start + ms(9), Some(ms(9)), 0), Some((false, 900, ms(9))));
+        assert_eq!(
+            backlog.step(start + ms(9), Some(ms(9)), 0),
+            Some(BacklogCrossing { high: false, bytes: 900, drain: ms(9) })
+        );
     }
 }
 
@@ -1933,6 +1985,8 @@ mod tests {
                 16,
                 FxHashMap::default(),
                 InboundLimits::default(),
+                super::super::TolerantCubicConfig::default(),
+                BacklogMarks::default(),
             );
             endpoint.peers.insert(self.client_peer.handle, self.client_peer);
             endpoint
@@ -1945,8 +1999,10 @@ mod tests {
 
             let server_kp = Keypair::from_secret(&[1u8; 32]).unwrap();
             let client_kp = Keypair::from_secret(&[2u8; 32]).unwrap();
+            let congestion = super::super::TolerantCubicConfig::default();
 
-            let server_config = super::super::create_server_config(&server_kp).unwrap();
+            let server_config =
+                super::super::create_server_config(&server_kp, &congestion).unwrap();
             let mut server_ep = Endpoint::new(
                 Arc::new(EndpointConfig::default()),
                 Some(Arc::new(server_config)),
@@ -1957,8 +2013,12 @@ mod tests {
             let mut client_ep =
                 Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
 
-            let client_config =
-                super::super::create_client_config(&client_kp, Some(server_kp.peer_id())).unwrap();
+            let client_config = super::super::create_client_config(
+                &client_kp,
+                Some(server_kp.peer_id()),
+                &congestion,
+            )
+            .unwrap();
             let (client_handle, client_conn) =
                 client_ep.connect(now, client_config, server_addr, "x").unwrap();
             let mut client_peer = Peer::new(
@@ -1967,6 +2027,7 @@ mod tests {
                 0,
                 PeerId::default(),
                 InboundLimits::default(),
+                BacklogMarks::default(),
             );
 
             let mut buf = Vec::new();
@@ -1989,6 +2050,7 @@ mod tests {
                                 0,
                                 PeerId::default(),
                                 InboundLimits::default(),
+                                BacklogMarks::default(),
                             ));
                         }
                         DatagramEvent::ConnectionEvent(_, ce) => {
@@ -2447,6 +2509,8 @@ mod tests {
                 16,
                 FxHashMap::default(),
                 InboundLimits::default(),
+                super::super::TolerantCubicConfig::default(),
+                BacklogMarks::default(),
             );
             p2p.peers.insert(handle, client_peer);
             if local_close {
@@ -2484,8 +2548,15 @@ mod tests {
 
         let PeerPair { client_ep, client_peer, .. } = pair;
         let client_keypair = Keypair::from_secret(&[2; 32]).unwrap();
-        let mut p2p =
-            P2p::new(client_keypair, client_ep, 16, FxHashMap::default(), InboundLimits::default());
+        let mut p2p = P2p::new(
+            client_keypair,
+            client_ep,
+            16,
+            FxHashMap::default(),
+            InboundLimits::default(),
+            super::super::TolerantCubicConfig::default(),
+            BacklogMarks::default(),
+        );
         p2p.peers.insert(handle, client_peer);
         assert_eq!(context.raft_id(PeerConnectionId::new(handle.0, 0)), None);
 
@@ -3731,7 +3802,7 @@ mod tests {
 
     /// Cancelling a stalled outbound RPC resets the wire stream so the
     /// responder tears it down, releases the codec, and emits no local
-    /// `StreamClosed` (PM already released the attempt and slot).
+    /// `StreamClosed`.
     #[test]
     fn cancel_rpc_resets_live_outbound_stream_without_stream_closed_event() {
         use silver_common::{
@@ -3799,5 +3870,118 @@ mod tests {
             "remote responder must tear down the reset stream"
         );
         assert_eq!(server_h.rpc_codec_pool.idle_len(), 1);
+    }
+
+    /// A parked gossip queue arms `wake_at` for its high mark and reports the
+    /// low crossing on the same pass that drains it.
+    #[test]
+    fn gossip_backlog_arms_high_mark_wake_and_reports_drain_in_same_pass() {
+        let mut client_h = PeerHarness::new();
+        let mut server_h = PeerHarness::new();
+        let t0 = Instant::now();
+        let mut pair = PeerPair::new();
+        pair.client_peer.gossip_backlog =
+            Backlog::new(BacklogMarks::new(Duration::from_millis(50), Duration::from_millis(10)));
+
+        // Open and negotiate the gossip stream first so the next send writes directly.
+        let sid = P2pStreamId::new(
+            pair.client_peer.id.connection,
+            0,
+            StreamProtocol::GossipSubV13,
+            false,
+        );
+        client_h.send_gossip(sid, b"warm", &mut pair.client_peer);
+        wait_for(&mut pair, &mut client_h, &mut server_h, 200, |_, s| !s.received.is_empty());
+
+        // Fill past the transport send window without shuttling datagrams to
+        // the server so messages remain parked in the outbound gossip queue.
+        let payload = vec![0xAB; 4096];
+        let mut prefix = [0u8; 10];
+        let prefix_len = silver_common::encode_varint(payload.len() as u64, &mut prefix).unwrap();
+        let mut res =
+            client_h.gossip_out_producer.reserve(prefix_len + payload.len(), true).unwrap();
+        res.write_all(&prefix[..prefix_len]).unwrap();
+        res.write_all(&payload).unwrap();
+        let frame_ref = res.read();
+
+        let mut ep_cb = |h, e| pair.client_ep.handle_event(h, e);
+        let mut events = Vec::new();
+        for _ in 0..80 {
+            let read = client_h.context.reader.acquire(frame_ref);
+            pair.client_peer.send_gossip(
+                read,
+                GossipTraffic::CONTROL,
+                &mut client_h.rpc_codec_pool,
+                t0,
+            );
+            pair.client_peer.spin(
+                t0,
+                &mut ep_cb,
+                &mut client_h.context,
+                &mut |e| events.push(e),
+                &FxHashSet::default(),
+                &mut client_h.rpc_codec_pool,
+            );
+            if pair.client_peer.gossip_backlog_deadline().is_some() {
+                break;
+            }
+        }
+        pair.client_peer.settle(false);
+        assert!(
+            pair.client_peer.gossip_backlog_deadline().is_some(),
+            "parked gossip queue must schedule a high-mark wake"
+        );
+        let expected_high = pair.client_peer.gossip_backlog_deadline().unwrap();
+        assert!(
+            pair.client_peer.wake_at().is_some_and(|w| w <= expected_high),
+            "settle must include the high-mark deadline in wake_at"
+        );
+
+        // Waking at the high mark emits high=true without needing an ACK.
+        events.clear();
+        pair.client_peer.spin(
+            expected_high,
+            &mut ep_cb,
+            &mut client_h.context,
+            &mut |e| events.push(e),
+            &FxHashSet::default(),
+            &mut client_h.rpc_codec_pool,
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, NetEvent::GossipBacklog { high: true, .. })),
+            "high crossing must fire on the scheduled wake"
+        );
+        assert!(
+            pair.client_peer.gossip_backlog_deadline().is_none(),
+            "no high-mark wake while already above the mark"
+        );
+
+        // Shuttling datagrams so ACKs open the send window drains the queue
+        // and emits high=false on the exact pass that finishes writing it.
+        let drain_at = expected_high + Duration::from_millis(20);
+        let mut saw_low = false;
+        let queue_empty = |peer: &Peer| {
+            peer.outbound_gossip
+                .and_then(|id| peer.streams.get(&id))
+                .is_none_or(|stream| match &stream.out_buffer {
+                    OutboundBuffer::Gossip(queue) => queue.oldest().is_none(),
+                    _ => true,
+                })
+        };
+        for _ in 0..200 {
+            let mut ccb = |e: NetEvent| {
+                if matches!(e, NetEvent::GossipBacklog { high: false, .. }) {
+                    saw_low = true;
+                }
+            };
+            let mut scb = |_: NetEvent| {};
+            pair.step(drain_at, &mut client_h, &mut server_h, &mut ccb, &mut scb);
+            server_h.drain_inbound();
+            if queue_empty(&pair.client_peer) {
+                assert!(saw_low, "low crossing must fire on the same pass that drains the queue");
+                break;
+            }
+        }
+        assert!(saw_low, "low crossing must fire once the queue drains");
     }
 }

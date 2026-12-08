@@ -37,9 +37,8 @@ pub struct SyncingConfig {
     /// it, and at least one peer.
     #[serde(default = "default_u64::<8>")]
     pub target_backing_divisor: u64,
-    /// Aligned with the network layer's `READ_RESPONSE_TIMEOUT` /
-    /// `STREAM_SETUP_TIMEOUT` (10 s) so high-RTT responses are not swept
-    /// prematurely.
+    /// Matches the 10 s RPC response budget so high-RTT responses are not
+    /// swept prematurely.
     #[serde(default = "default_u64::<10_000>")]
     pub inflight_progress_timeout_ms: u64,
     /// Beacon-state pending-block buffer bounds.

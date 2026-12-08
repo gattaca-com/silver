@@ -544,6 +544,7 @@ impl PeerManager {
             request,
             last_progress_at: now,
             siblings_clean: true,
+            served: false,
         });
         true
     }
@@ -1058,6 +1059,7 @@ mod tests {
                 request: column_root([seq as u8; 32]),
                 last_progress_at: now,
                 siblings_clean: true,
+                served: false,
             });
         }
 
@@ -1085,6 +1087,7 @@ mod tests {
             request: column_root(ROOT),
             last_progress_at: now,
             siblings_clean: true,
+            served: false,
         });
 
         let second = u64::from(RequestId { kind: DataKind::Columns, origin: Origin::Live, seq: 2 });
@@ -1524,6 +1527,7 @@ mod tests {
                 request,
                 last_progress_at: now,
                 siblings_clean: true,
+                served: false,
             });
         }
 
@@ -1561,6 +1565,7 @@ mod tests {
                 request,
                 last_progress_at: now,
                 siblings_clean: true,
+                served: false,
             });
         }
 
@@ -1602,6 +1607,7 @@ mod tests {
                 },
                 last_progress_at: now,
                 siblings_clean: true,
+                served: false,
             });
         }
 
@@ -1612,5 +1618,49 @@ mod tests {
         assert_eq!(reported, vec![mine[0], mine[1]], "both of the peer's requests, and only those");
         assert_eq!(mgr.outbound_attempts.len(), 1, "the other peer's attempt is untouched");
         assert_eq!(mgr.outbound_attempts[0].request_id, theirs);
+    }
+
+    /// On a fanned-out column chase where one peer serves columns and another
+    /// completes cleanly with zero chunks, only the empty peer is reported in
+    /// `drain_empty_attempts`, while `drain_finished_requests` still fires once
+    /// when the last attempt ends.
+    #[test]
+    fn fanned_out_by_root_reports_empty_attempt_per_peer() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let id = u64::from(RequestId { kind: DataKind::Columns, origin: Origin::Live, seq: 30 });
+        let request = column_root([0x55; 32]);
+        let protocol = request.protocol();
+
+        for peer in 1..=2usize {
+            connect(&mut mgr, &mut cap, connection_id(peer), peer as u8, now);
+            mgr.track_outbound_attempt(OutboundAttempt {
+                request_id: id,
+                peer_id: connection_id(peer),
+                request,
+                last_progress_at: now,
+                siblings_clean: true,
+                served: false,
+            });
+        }
+
+        // Peer 1 serves a column chunk, then completes.
+        mgr.progress_outbound_attempt(id, connection_id(1), protocol, now);
+        mgr.finish_attempt(id, connection_id(1), protocol, true);
+        assert!(mgr.drain_empty_attempts().next().is_none(), "peer 1 served data");
+        assert!(mgr.drain_finished_requests().next().is_none(), "peer 2 still in flight");
+
+        // Peer 2 completes cleanly with no chunks.
+        mgr.finish_attempt(id, connection_id(2), protocol, true);
+        assert_eq!(
+            mgr.drain_empty_attempts().collect::<Vec<_>>(),
+            vec![(id, connection_id(2))],
+            "only peer 2 answered empty"
+        );
+        assert_eq!(
+            mgr.drain_finished_requests().collect::<Vec<_>>(),
+            vec![(id, connection_id(2), true)],
+            "aggregate terminator fires once on the last sibling"
+        );
     }
 }

@@ -20,8 +20,7 @@ use mio::{Poll, net::UdpSocket};
 use quic::SegmentedGossipLimits;
 pub(crate) use quic::{Peer, create_client_config};
 pub use quic::{
-    SendResult, create_endpoint, create_server_config, set_backlog_waits, set_delay_common,
-    set_delay_rounds, set_delay_scale,
+    BacklogMarks, SendResult, TolerantCubicConfig, create_endpoint, create_server_config,
 };
 use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
 use silver_common::{
@@ -148,6 +147,8 @@ pub struct P2p {
     peer_count: u32,
     admission: InboundAdmission,
     inbound_limits: InboundLimits,
+    congestion: TolerantCubicConfig,
+    backlog_marks: BacklogMarks,
     /// The ingress eviction the peers were told of, for one pass.
     announced_eviction: Option<u64>,
     peer_pass: PeerPass,
@@ -193,6 +194,8 @@ impl P2p {
         max_connections: usize,
         trusted_peer_ips: FxHashMap<PeerId, IpAddr>,
         inbound_limits: InboundLimits,
+        congestion: TolerantCubicConfig,
+        backlog_marks: BacklogMarks,
     ) -> Self {
         assert!(inbound_limits.gossip_bytes_per_second > 0, "gossip byte rate must be positive");
         assert!(inbound_limits.streams_per_second > 0, "inbound stream rate must be positive");
@@ -209,6 +212,8 @@ impl P2p {
             peer_count: 0,
             admission: InboundAdmission::new(max_connections, trusted_peer_ips),
             inbound_limits,
+            congestion,
+            backlog_marks,
             announced_eviction: None,
             peer_pass: PeerPass { touched: true, dirty: false, next_wake: None },
         }
@@ -270,11 +275,18 @@ impl P2p {
         addr: SocketAddr,
         now: Instant,
     ) -> Result<(), Error> {
-        let client_config = create_client_config(&self.keypair, Some(peer_id))?;
+        let client_config = create_client_config(&self.keypair, Some(peer_id), &self.congestion)?;
         let (handle, connection) =
             self.endpoint.connect(now, client_config, addr, "x").map_err(Error::other)?;
 
-        let peer = Peer::new(handle, connection, self.peer_count, peer_id, self.inbound_limits);
+        let peer = Peer::new(
+            handle,
+            connection,
+            self.peer_count,
+            peer_id,
+            self.inbound_limits,
+            self.backlog_marks,
+        );
         self.peer_count = self.peer_count.wrapping_add(1);
         self.peers.insert(handle, peer);
         self.peer_pass.touched = true;
@@ -425,6 +437,7 @@ impl P2p {
                         self.peer_count,
                         PeerId::default(),
                         self.inbound_limits,
+                        self.backlog_marks,
                     );
                     self.peer_count = self.peer_count.wrapping_add(1);
                     self.peers.insert(handle, peer);
@@ -753,9 +766,14 @@ mod tests {
         fn new(max_connections: usize, trusted_peer_ips: FxHashMap<PeerId, IpAddr>) -> Self {
             let server_keypair = Keypair::from_secret(&[1; 32]).unwrap();
             let client_keypair = Keypair::from_secret(&[2; 32]).unwrap();
-            let server_config = create_server_config(&server_keypair).unwrap();
-            let client_config =
-                create_client_config(&client_keypair, Some(server_keypair.peer_id())).unwrap();
+            let congestion = TolerantCubicConfig::default();
+            let server_config = create_server_config(&server_keypair, &congestion).unwrap();
+            let client_config = create_client_config(
+                &client_keypair,
+                Some(server_keypair.peer_id()),
+                &congestion,
+            )
+            .unwrap();
             let endpoint = create_endpoint(Some(Arc::new(server_config))).unwrap();
             let client_socket = ClientSocket::bind("127.0.0.1:0").unwrap();
             client_socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
@@ -767,6 +785,8 @@ mod tests {
                     max_connections,
                     trusted_peer_ips,
                     InboundLimits::default(),
+                    congestion,
+                    BacklogMarks::default(),
                 ),
                 server_socket: UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap(),
                 client_endpoint: Endpoint::new(

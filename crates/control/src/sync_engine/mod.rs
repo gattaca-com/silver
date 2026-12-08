@@ -451,7 +451,6 @@ impl SyncEngine {
     }
 
     fn on_peer_disconnected(&mut self, peer: PeerConnectionId) {
-        self.ctx.root_requests.on_peer_disconnected(peer);
         self.dirty |= self.ctx.peers.remove(peer);
     }
 
@@ -486,6 +485,10 @@ impl SyncEngine {
         self.mark_dirty();
     }
 
+    pub fn on_empty_attempt(&mut self, request_id: u64, peer: PeerConnectionId) {
+        self.ctx.root_requests.on_empty_attempt(request_id, peer);
+    }
+
     pub fn on_terminator(
         &mut self,
         request_id: u64,
@@ -493,7 +496,7 @@ impl SyncEngine {
         delivered: bool,
         now: Instant,
     ) {
-        self.ctx.root_requests.on_terminator(request_id, peer, delivered, now);
+        self.ctx.root_requests.on_terminator(request_id, delivered, now);
         self.ctx.backfill.on_terminator(
             &self.ctx.peers,
             &mut self.ctx.root_requests,

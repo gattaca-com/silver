@@ -225,6 +225,9 @@ pub struct PeerManager {
     /// `(request_id, peer, delivered)` per *logical* request that has ended —
     /// drained by the control tile into the sync engine.
     pub(crate) finished_requests: Vec<(u64, PeerConnectionId, bool)>,
+    /// `(request_id, peer)` for each by-root attempt that completed cleanly
+    /// with zero response chunks — drained before `finished_requests`.
+    pub(crate) empty_attempts: Vec<(u64, PeerConnectionId)>,
     /// Reused across column fan-outs.
     column_candidates: Vec<rpc::ColumnCandidate>,
     sweep_work: sweep::SweepWork,
@@ -309,6 +312,7 @@ impl PeerManager {
             local_head_imported_slot: 0,
             outbound_attempts: Vec::with_capacity(PEERS_CAP),
             finished_requests: Vec::with_capacity(PEERS_CAP),
+            empty_attempts: Vec::with_capacity(PEERS_CAP),
             column_candidates: Vec::with_capacity(PEERS_CAP),
             sweep_work: sweep::SweepWork::default(),
         }

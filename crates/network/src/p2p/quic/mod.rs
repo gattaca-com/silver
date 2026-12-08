@@ -14,13 +14,13 @@ mod leased;
 mod peer;
 mod stream;
 
-pub use congestion::{set_delay_common, set_delay_rounds, set_delay_scale};
+pub use congestion::TolerantCubicConfig;
 pub(crate) use gossip_frame::{OutboundGossip, SegmentedGossipLimits, SegmentedWriter};
 pub(crate) use leased::Leased;
 #[cfg(test)]
 pub(crate) use leased::OutboundLeaseWheel;
+pub use peer::BacklogMarks;
 pub(crate) use peer::Peer;
-pub use peer::set_backlog_waits;
 pub(crate) use stream::StreamWriter;
 
 /// Create an endpoint that uses a self-signed server certificate.
@@ -35,7 +35,7 @@ pub fn create_endpoint(server_config: Option<Arc<ServerConfig>>) -> Result<Endpo
 /// our 17s app ping and libp2p's typical 15s keep-alive are slower.
 /// 30s idle matches the libp2p ecosystem; the transport-level keep-alive
 /// makes quiet connections self-sustaining.
-fn transport_config() -> Arc<quinn_proto::TransportConfig> {
+fn transport_config(congestion: &TolerantCubicConfig) -> Arc<quinn_proto::TransportConfig> {
     let mut tc = quinn_proto::TransportConfig::default();
     tc.max_idle_timeout(Some(quinn_proto::IdleTimeout::try_from(IDLE_TIMEOUT).unwrap()));
     tc.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
@@ -47,7 +47,7 @@ fn transport_config() -> Arc<quinn_proto::TransportConfig> {
     tc.datagram_receive_buffer_size(None);
     tc.packet_threshold(REORDER_PACKET_THRESHOLD);
     tc.time_threshold(REORDER_TIME_THRESHOLD);
-    tc.congestion_controller_factory(Arc::new(congestion::TolerantCubicConfig));
+    tc.congestion_controller_factory(Arc::new(congestion.clone()));
 
     let mut ack_config = AckFrequencyConfig::default();
     ack_config.ack_eliciting_threshold(VarInt::from_u32(16));
@@ -75,21 +75,25 @@ const CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(16 * 1024 * 1024);
 pub fn create_client_config(
     keypair: &Keypair,
     remote_peer_id: Option<PeerId>,
+    congestion: &TolerantCubicConfig,
 ) -> Result<ClientConfig, Error> {
     let rustls_cfg = tls::make_client_config(keypair, remote_peer_id).map_err(Error::other)?;
     let mut config =
         ClientConfig::new(Arc::new(QuicClientConfig::try_from(rustls_cfg).map_err(Error::other)?));
-    config.transport_config(transport_config());
+    config.transport_config(transport_config(congestion));
     Ok(config)
 }
 
 /// QUIC server config with libp2p TLS authentication.
-pub fn create_server_config(keypair: &Keypair) -> Result<ServerConfig, Error> {
+pub fn create_server_config(
+    keypair: &Keypair,
+    congestion: &TolerantCubicConfig,
+) -> Result<ServerConfig, Error> {
     let rustls_cfg = tls::make_server_config(keypair).map_err(Error::other)?;
     let mut config = ServerConfig::with_crypto(Arc::new(
         QuicServerConfig::try_from(rustls_cfg).map_err(Error::other)?,
     ));
-    config.transport_config(transport_config());
+    config.transport_config(transport_config(congestion));
     Ok(config)
 }
 

@@ -18,7 +18,7 @@ const FIXED_ENTRY_LEN: usize = 40;
 const FIXED_ENTRIES_PER_DATAGRAM: usize = (PAYLOAD_MAX - ALIGNED_PREFIX) / FIXED_ENTRY_LEN;
 const NAME_MAX: usize = u8::MAX as usize;
 const PEER_LEN: usize = 48;
-const PEER_P2P_LEN: usize = PEER_LEN + 8 + 24 + 10 * 8;
+const PEER_P2P_LEN: usize = PEER_LEN + 8 + 24 + 9 * 8;
 const PEER_SCORES_LEN: usize = PEER_LEN + 8 + USER_AGENT_MAX + 8 + 9 * 8;
 const PEER_TOPIC_LEN: usize = PEER_LEN + 8 + 3 * 8 + 4 * 8;
 const STAGE_LEN: usize = 32 + 3 * 8 + 8;
@@ -98,7 +98,6 @@ impl Encoder {
                 p.tx_datagrams,
                 p.streams,
                 p.cwnd,
-                p.send_window,
             ]);
         });
     }
@@ -878,7 +877,6 @@ mod tests {
             tx_datagrams: 7,
             streams: 8,
             cwnd: 9,
-            send_window: 10,
         };
         let v6 = PeerP2p { addr: "[2001:db8::1]:13000".parse().unwrap(), inbound: false, ..v4 };
         let agent = "Lighthouse/v7.0.0-".repeat(8);
@@ -933,8 +931,8 @@ mod tests {
                 _ => panic!("family {family}"),
             };
             assert_eq!((addr, inbound), (want.addr, want.inbound));
-            let rest: Vec<_> = (0..10).map(|_| r.u64()).collect();
-            assert_eq!(rest, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            let rest: Vec<_> = (0..9).map(|_| r.u64()).collect();
+            assert_eq!(rest, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
         }
         r.done();
 

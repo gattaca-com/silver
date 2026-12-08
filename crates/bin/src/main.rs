@@ -31,7 +31,9 @@ use silver_control::{Controller, sync_engine::SyncEngine};
 use silver_discovery::{DiscV5, Discovery};
 use silver_gossip::GossipHandler;
 use silver_httpcore::Bind;
-use silver_network::{ClusterNodes, Context, InboundLimits, NetworkTile, P2p};
+use silver_network::{
+    BacklogMarks, ClusterNodes, Context, InboundLimits, NetworkTile, P2p, TolerantCubicConfig,
+};
 use silver_peer::PeerManager;
 use silver_storage::tile::StorageTile;
 
@@ -231,12 +233,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
         .collect();
 
-    silver_network::set_delay_rounds(config.congestion_delay_rounds());
-    silver_network::set_delay_scale(config.congestion_delay_scale());
-    silver_network::set_delay_common(config.congestion_delay_common());
-    let (backlog_high_ms, backlog_low_ms) = config.gossip_backlog_waits_ms();
-    silver_network::set_backlog_waits(backlog_high_ms, backlog_low_ms);
-    let server_config = silver_network::create_server_config(&keypair)?;
+    let congestion = TolerantCubicConfig::new(
+        config.congestion_delay_rounds(),
+        config.congestion_delay_scale(),
+        config.congestion_delay_common(),
+    );
+    let backlog_marks = BacklogMarks::new(
+        Duration::from_millis(config.gossip_backlog_high_ms()),
+        Duration::from_millis(config.gossip_backlog_low_ms()),
+    );
+    let server_config = silver_network::create_server_config(&keypair, &congestion)?;
     let p2p_endpoint = P2p::new(
         keypair,
         Endpoint::new(
@@ -251,6 +257,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             gossip_bytes_per_second: config.gossip_max_bytes_per_second(),
             streams_per_second: config.max_inbound_streams_per_second(),
         },
+        congestion,
+        backlog_marks,
     );
     let identify = config.identify(&keypair)?;
 

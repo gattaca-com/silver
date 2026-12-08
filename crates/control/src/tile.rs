@@ -864,6 +864,9 @@ impl Tile<SilverSpine> for Controller {
         }
 
         let sync_engine = &mut self.sync_engine;
+        for (request_id, peer) in self.peer_manager.drain_empty_attempts() {
+            sync_engine.on_empty_attempt(request_id, peer);
+        }
         for (request_id, peer, delivered) in self.peer_manager.drain_finished_requests() {
             sync_engine.on_terminator(request_id, peer, delivered, now);
         }
