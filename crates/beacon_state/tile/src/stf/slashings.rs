@@ -258,12 +258,24 @@ pub fn process_attester_slashings(
                 return Err(AttesterSlashingError::IndicesNotSorted);
             }
 
+            for indices in [i1, i2] {
+                if let Some(last) = indices.chunks_exact(8).next_back() {
+                    let vi = u64::from_le_bytes(last.try_into().unwrap());
+                    if vi >= n as u64 {
+                        return Err(AttesterSlashingError::ValidatorOutOfRange {
+                            vi: vi as usize,
+                            count: n,
+                        });
+                    }
+                }
+            }
+
             // Spec requires ≥1 currently-slashable validator in the
             // intersection; a no-op slashing makes the block invalid.
             let start = slashed_sink.len();
             let validators = view.validators.reader();
             for_each_sorted_intersection(index_values(i1), index_values(i2), |vi| {
-                if vi < n && validators.is_slashable(vi, current_epoch) {
+                if validators.is_slashable(vi, current_epoch) {
                     slashed_sink.push(vi as u32);
                 }
                 false

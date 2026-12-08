@@ -1232,6 +1232,9 @@ impl BeaconStateTile {
             {
                 return Feedback::reject("attestation committees invalid");
             }
+            if self.stf_scratch.active.is_empty() {
+                return Feedback::reject("attestation has no attesters");
+            }
         }
 
         let n = self.state.read_view(canon_id).validators.count();
