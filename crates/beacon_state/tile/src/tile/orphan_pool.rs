@@ -32,7 +32,7 @@ impl BeaconStateTile {
             // parent: relay it now. Recursively applies chained orphans.
             // Not pre-verified: the signature was checked against the head's
             // registry and lookahead, not the parent's.
-            self.replay_pending_block(child, true, false, producers);
+            self.replay_pending_block(child, false, producers);
         }
     }
 
@@ -119,23 +119,21 @@ impl BeaconStateTile {
         producers: &mut Producers,
     ) {
         for child in self.held.payload_orphans.take(&verified_root) {
-            let do_relay = !child.msg.relayed_once_parsed();
             // Pre-verified: the parking check read the same parent state.
-            self.replay_pending_block(child, do_relay, true, producers);
+            self.replay_pending_block(child, true, producers);
         }
     }
 
     fn replay_pending_block(
         &mut self,
         orphan: Orphan,
-        do_relay: bool,
         pre_verified: bool,
         producers: &mut Producers,
     ) {
         let Orphan { block_root, slot, msg, .. } = orphan;
         let replayed = match msg {
             BlockSourceMsg::Gossip(g, pin) => {
-                self.handle_gossip(pin.to_read(), g, do_relay, pre_verified, producers)
+                self.handle_gossip(pin.to_read(), g, pre_verified, producers)
             }
             BlockSourceMsg::Rpc(stream_id, pin) => {
                 self.handle_rpc_block(stream_id, pin.to_read(), pre_verified, producers)

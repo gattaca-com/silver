@@ -1124,7 +1124,7 @@ impl BeaconStateTile {
             return;
         }
         self.flush_votes(producers);
-        self.handle_gossip(m.ssz, m, true, false, producers);
+        self.handle_gossip(m.ssz, m, false, producers);
     }
 
     fn consume_shared(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {

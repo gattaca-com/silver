@@ -2063,7 +2063,7 @@ fn block_relay_requires_the_expected_proposer() {
                 let msg_seq = msg.ssz.seq();
                 let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
                 engine_requests(&mut sink);
-                assert!(tile.handle_gossip(msg.ssz, msg, true, true, &mut adapter.producers));
+                assert!(tile.handle_gossip(msg.ssz, msg, true, &mut adapter.producers));
 
                 let mut relays = Vec::new();
                 adapter.consume(|event: PeerEvent, _| {
@@ -3727,14 +3727,14 @@ fn ignored_local_aggregate_emits_a_terminal_verdict() {
     let mut message = gossip_msg(&mut gp, &unknown_root, GossipTopic::BeaconAggregateAndProof);
     message.stream_id = LOCAL_GOSSIP_STREAM_ID;
     message.msg_hash = MessageId { id: [0x55; 20] };
-    tile.handle_gossip(message.ssz, message, true, false, &mut adapter.producers);
+    tile.handle_gossip(message.ssz, message, false, &mut adapter.producers);
 
     let message = gossip_msg(&mut gp, &aggregate, GossipTopic::BeaconAggregateAndProof);
-    tile.handle_gossip(message.ssz, message, true, false, &mut adapter.producers);
+    tile.handle_gossip(message.ssz, message, false, &mut adapter.producers);
     let mut message = gossip_msg(&mut gp, &aggregate, GossipTopic::BeaconAggregateAndProof);
     message.stream_id = LOCAL_GOSSIP_STREAM_ID;
     message.msg_hash = MessageId { id: [0x66; 20] };
-    tile.handle_gossip(message.ssz, message, true, false, &mut adapter.producers);
+    tile.handle_gossip(message.ssz, message, false, &mut adapter.producers);
 
     let mut verdicts = Vec::new();
     adapter.consume(|event: BeaconStateEvent, _| {
@@ -3760,7 +3760,7 @@ fn gossip_reject_carries_its_reason_and_penalizes_the_peer() {
     );
 
     let message = gossip_msg(&mut gp, &[0u8; 10], GossipTopic::BeaconAggregateAndProof);
-    tile.handle_gossip(message.ssz, message, true, false, &mut adapter.producers);
+    tile.handle_gossip(message.ssz, message, false, &mut adapter.producers);
     let mut invalid = 0;
     adapter.consume(|event: PeerEvent, _| {
         if let PeerEvent::P2pGossipInvalidMsg { .. } = event {

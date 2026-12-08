@@ -3,8 +3,8 @@ use std::collections::hash_map::Entry;
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot, StateId};
 use silver_common::{
-    BlockSource, BroadcastValidation, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, P2pStreamId,
-    PayloadValidationStatus, TRead, hex32,
+    BlockSource, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, P2pStreamId, PayloadValidationStatus, TRead,
+    hex32,
 };
 use silver_config::PendingBounds;
 
@@ -41,15 +41,6 @@ impl BlockSourceMsg {
             Self::Gossip(m, _) if m.stream_id == LOCAL_GOSSIP_STREAM_ID => BlockSource::LocalGossip,
             Self::Gossip(..) => BlockSource::Gossip,
             Self::Rpc(..) => BlockSource::Rpc,
-        }
-    }
-
-    /// A block parked after it parsed was relayed then, unless its broadcast
-    /// validation waits for the state transition.
-    pub(super) fn relayed_once_parsed(&self) -> bool {
-        match self {
-            Self::Gossip(m, _) => m.validation == BroadcastValidation::Gossip,
-            Self::Rpc(..) => true,
         }
     }
 }
