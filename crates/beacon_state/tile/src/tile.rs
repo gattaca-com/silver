@@ -1396,6 +1396,9 @@ impl BeaconStateTile {
                 if self.fork_choice.is_payload_verified(&block_root) {
                     return Feedback::AlreadySeen;
                 }
+                if !gossip::envelope_block_hash_matches(ssz) {
+                    return Feedback::reject("envelope block hash");
+                }
                 self.mark_envelope_verified(block_root, ssz);
                 self.recompute_head(|_| {});
                 Feedback::Accept

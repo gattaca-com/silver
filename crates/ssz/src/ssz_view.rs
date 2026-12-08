@@ -7,6 +7,7 @@ pub use silver_preset::{
 
 use crate::{
     body_offsets::{BodyFork, BodyOffsets},
+    merkle::variable_containers,
     ssz_hash_gloas::ExecutionRequestsView,
 };
 
@@ -2950,10 +2951,8 @@ impl ExecutionPayloadView {
         Self::bounded(buf, Self::transactions_offset(buf), Self::withdrawals_offset(buf))
     }
 
-    /// Read from the offset table, so only for a canonical payload.
     pub fn transaction_count(buf: &[u8]) -> usize {
-        let transactions = Self::transactions(buf);
-        if transactions.len() < 4 { 0 } else { u32_le(transactions, 0) as usize / 4 }
+        variable_containers(Self::transactions(buf)).count()
     }
 
     pub fn withdrawals(buf: &[u8]) -> &[u8] {

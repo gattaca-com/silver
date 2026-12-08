@@ -3,14 +3,15 @@ use silver_beacon_state_data::{
     Withdrawal, bls::G2_POINT_AT_INFINITY, hash_tree_root_block_header,
 };
 use silver_common::{
-    BuilderBidsRequest, BuilderBidsResponse, EnginePreparePayloadReq, PayloadFrame,
+    BuilderBidsRequest, BuilderBidsResponse, EnginePreparePayloadReq, ExecutionBlockHeader,
+    PayloadFrame,
     ssz_hash::HashedBody,
     ssz_hash_gloas::{
         EMPTY_EXECUTION_REQUESTS, EMPTY_EXECUTION_REQUESTS_ROOT, ExecutionRequestsView,
     },
     ssz_view::{
         BYTES_PER_BLOB, BeaconBlockBodyGloasView, EXECUTION_PAYLOAD_FIXED_GLOAS,
-        ExecutionPayloadEnvelopeView, SignedExecutionPayloadBidView,
+        ExecutionPayloadEnvelopeView, ExecutionPayloadView, SignedExecutionPayloadBidView,
     },
 };
 
@@ -120,7 +121,6 @@ impl ProductionRig {
         payload[372..404].copy_from_slice(&attrs.attrs_prev_randao);
         payload[412..420].copy_from_slice(&attrs.attrs_target_gas_limit.to_le_bytes());
         payload[428..436].copy_from_slice(&attrs.attrs_timestamp.to_le_bytes());
-        payload[472..504].copy_from_slice(&[0xa1; 32]);
         for offset in [436, 504, 508] {
             payload[offset..offset + 4]
                 .copy_from_slice(&(EXECUTION_PAYLOAD_FIXED_GLOAS as u32).to_le_bytes());
@@ -134,6 +134,8 @@ impl ProductionRig {
         }
         let end = payload.len() as u32;
         payload[528..532].copy_from_slice(&end.to_le_bytes());
+        let block_hash = mock_block_hash(&payload, &attrs);
+        payload[472..504].copy_from_slice(&block_hash);
         let mut frame = vec![0; PayloadFrame::HEADER_LEN];
         PayloadFrame::write_header(
             &mut frame,
@@ -182,6 +184,16 @@ impl ProductionRig {
     }
 }
 
+fn mock_block_hash(payload: &[u8], attrs: &EnginePreparePayloadReq) -> [u8; 32] {
+    ExecutionBlockHeader::gloas(
+        payload,
+        &attrs.attrs_parent_beacon_block_root,
+        &EMPTY_EXECUTION_REQUESTS,
+    )
+    .unwrap()
+    .hash()
+}
+
 #[test]
 fn self_build_commits_payload_fields_and_caches_its_unsigned_envelope() {
     let mut rig = ProductionRig::new("empty_block_transition");
@@ -196,7 +208,8 @@ fn self_build_commits_payload_fields_and_caches_its_unsigned_envelope() {
     );
     assert_eq!(block.execution_payload_value, wei_le(123_456_789));
     assert_eq!(block.builder_entry, None);
-    assert_eq!(bid.block_hash, [0xa1; 32]);
+    let payload = PayloadFrame::parse(&frame).unwrap().execution_payload;
+    assert_eq!(&bid.block_hash, ExecutionPayloadView::block_hash(payload));
     assert_eq!(bid.parent_block_hash, attrs.head_block_hash);
     assert_eq!(bid.parent_block_root, rig.proposal.parent_root);
     assert_eq!(bid.prev_randao, attrs.attrs_prev_randao);
