@@ -4,7 +4,7 @@ use std::{fs, path::Path};
 
 mod ef_common;
 
-use ef_common::{load_state, load_state_gloas, preset_tests_dir, snappy_decode};
+use ef_common::{loader_for, preset_tests_dir, snappy_decode};
 use silver_beacon_state::stf;
 use silver_beacon_state_data::{Epoch, EpochView, StateWriterView};
 
@@ -149,7 +149,7 @@ fn run_rewards_handler(handler_name: &str) {
 
 fn run_rewards_handler_fork(fork: &str, handler_name: &str) {
     let base = preset_tests_dir().join(format!("{fork}/rewards")).join(handler_name);
-    let loader = if fork == "gloas" { load_state_gloas } else { load_state };
+    let loader = loader_for(fork);
     let Ok(suites) = fs::read_dir(&base) else {
         eprintln!("{handler_name}: no test dir, skipping");
         return;
@@ -267,4 +267,19 @@ fn gloas_rewards_leak() {
 #[test]
 fn gloas_rewards_random() {
     run_rewards_handler_fork("gloas", "random");
+}
+
+#[test]
+fn heze_rewards_basic() {
+    run_rewards_handler_fork("heze", "basic");
+}
+
+#[test]
+fn heze_rewards_leak() {
+    run_rewards_handler_fork("heze", "leak");
+}
+
+#[test]
+fn heze_rewards_random() {
+    run_rewards_handler_fork("heze", "random");
 }

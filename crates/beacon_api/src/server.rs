@@ -1096,7 +1096,7 @@ impl BeaconApi {
         match block.buffer() {
             Ok((buf, _)) => {
                 let slot = SignedBeaconBlockView::slot(buf);
-                let root = block_root(buf, self.ctx.spec.gloas_active_at_slot(slot));
+                let root = block_root(buf, self.ctx.spec.body_fork_at_slot(slot));
                 self.publish_block_gossip(slot, &root);
             }
             Err(e) => silver_log::warn!(?e, "relayed block unavailable to block_gossip"),
@@ -1752,19 +1752,21 @@ mod tests {
 
     use serde_json::Value;
     use silver_beacon_state_data::{
-        BeaconState, BeaconStateOwner, EpochStateFinalized, FAR_FUTURE_EPOCH, SLOTS_PER_EPOCH,
-        ValSeed,
+        BeaconState, BeaconStateOwner, BodyFork, EpochStateFinalized, FAR_FUTURE_EPOCH,
+        SLOTS_PER_EPOCH, ValSeed,
     };
     use silver_common::{
         BlockLookup, BlockSource, ColumnOrigin, EngineNewPayloadResp, ForkName, GossipDomain,
         HeadRoots, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MessageId, Nanos, P2pStreamId,
         PayloadFrame, PayloadResolution, PeerConnectionId, ProduceBlockFailure, ProducedBlock,
         ServedBlock, SszCache, StreamProtocol, TCache, TCacheId, TCacheProducer, TProducer,
+        block_body::{BeaconBlockBodyFulu, EMPTY_SYNC_AGGREGATE},
         body_root,
         ssz_view::{
             ATTESTATION_FIXED, BEACON_BLOCK_BODY_FIXED, BYTES_PER_BLOB, BYTES_PER_KZG_COMMITMENT,
-            DATA_COLUMN_SIDECAR_GLOAS_MIN, DATA_COLUMN_SIDECAR_MIN, SIGNED_BEACON_BLOCK_MIN,
-            SINGLE_ATT_SIZE, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE,
+            DATA_COLUMN_SIDECAR_GLOAS_MIN, DATA_COLUMN_SIDECAR_MIN, EXECUTION_PAYLOAD_FIXED,
+            SIGNED_BEACON_BLOCK_MIN, SINGLE_ATT_SIZE, STATUS_V2_SIZE,
+            SYNC_COMMITTEE_CONTRIBUTION_SIZE,
         },
         test_util::empty_signed_envelope,
     };
@@ -2904,7 +2906,7 @@ mod tests {
         pump_until(&mut server, "subscribed", |server| subscribers(server) == 1);
 
         let bytes = gloas_block();
-        let root = block_root(&bytes, true);
+        let root = block_root(&bytes, BodyFork::Gloas);
         let ssz = server.submissions.write_with(bytes.len(), |out| out.copy_from_slice(&bytes));
         let block = control.acquire(ssz.unwrap());
         server.api.handle_peer_event(relayed(GossipTopic::BeaconBlock, block.to_read()));
@@ -3768,7 +3770,7 @@ mod tests {
     #[test]
     fn published_gloas_block_is_forwarded_to_its_builder() {
         let block = gloas_block();
-        let root = block_root(&block, true);
+        let root = block_root(&block, BodyFork::Gloas);
         let received = BeaconStateEvent::BlockReceived {
             slot: SignedBeaconBlockView::slot(&block),
             block_root: root,
@@ -4169,12 +4171,32 @@ mod tests {
         let mut list = 4u32.to_le_bytes().to_vec();
         list.extend_from_slice(&attestation);
 
+        // A payload of its fixed part alone: empty extra data, transactions
+        // and withdrawals.
+        let mut payload = [0u8; EXECUTION_PAYLOAD_FIXED];
+        for at in [436, 504, 508] {
+            payload[at..at + 4].copy_from_slice(&(EXECUTION_PAYLOAD_FIXED as u32).to_le_bytes());
+        }
+        let block_body = BeaconBlockBodyFulu {
+            randao_reveal: &[0; 96],
+            eth1_data: &[0; 72],
+            graffiti: &[0; 32],
+            proposer_slashings: &[],
+            attester_slashings: &[],
+            attestations: &list,
+            deposits: &[],
+            voluntary_exits: &[],
+            sync_aggregate: &EMPTY_SYNC_AGGREGATE,
+            execution_payload: &payload,
+            bls_to_execution_changes: &[],
+            blob_kzg_commitments: &[],
+            execution_requests: &[],
+        };
         let mut block = block_bytes(10, 0xef);
-        let at = SIGNED_BEACON_BLOCK_MIN;
-        let fixed = BEACON_BLOCK_BODY_FIXED as u32;
-        block[at + 208..at + 212].copy_from_slice(&fixed.to_le_bytes());
-        block[at + 212..at + 216].copy_from_slice(&(fixed + list.len() as u32).to_le_bytes());
-        block.extend_from_slice(&list);
+        block.truncate(SIGNED_BEACON_BLOCK_MIN);
+        let at = block.len();
+        block.resize(at + block_body.ssz_len(), 0);
+        block_body.encode(&mut block[at..]);
         server.serve_block(request_id, 10, [0xcd; 32], &block);
         let reader = std::thread::spawn(move || read_to_eof(client));
         let response = serve(&mut server, reader, "attestations response");

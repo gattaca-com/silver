@@ -37,7 +37,7 @@ fn load_gloas(store_dir: String) -> super::Store {
     super::Store::load(store_dir, super::test_spec(0), CustodyChange::from_genesis(0)).unwrap()
 }
 
-use silver_common::{block_root, block_root_fulu, test_util::SynthBlock};
+use silver_common::{block_root, block_root_fulu, body_offsets::BodyFork, test_util::SynthBlock};
 
 use crate::tile::IoEvent;
 
@@ -934,7 +934,7 @@ fn promoted_block_missing_its_envelope_becomes_backfill_work() {
 
     let slot = 42u64;
     let block = bare_block(slot, [0x31; 32]);
-    let root = block_root(&block, true);
+    let root = block_root(&block, BodyFork::Gloas);
     let mut staged = stage("promote_hole", &block, 1);
 
     store.sync_update(SyncUpdate::Following);
@@ -1134,9 +1134,9 @@ fn promotion_draining_under_a_later_finality_keeps_its_needs() {
     let mut store = load_gloas(store_path.clone());
 
     let first = bare_block(40, [0x31; 32]);
-    let root_first = block_root(&first, true);
+    let root_first = block_root(&first, BodyFork::Gloas);
     let second = bare_block(44, root_first);
-    let root_second = block_root(&second, true);
+    let root_second = block_root(&second, BodyFork::Gloas);
     let mut staged_first = stage("promote_race_first", &first, 1);
     let mut staged_second = stage("promote_race_second", &second, 1);
 
@@ -1549,11 +1549,11 @@ fn vanished_unfinalized_files_stay_missing_at_promotion() {
     .unwrap();
 
     let blob = gloas_chain_block(40, [0x31; 32], &[0u8; 48]);
-    let root_blob = block_root(&blob, true);
+    let root_blob = block_root(&blob, BodyFork::Gloas);
     let middle = gloas_chain_block(44, root_blob, &[]);
-    let root_middle = block_root(&middle, true);
+    let root_middle = block_root(&middle, BodyFork::Gloas);
     let top = gloas_chain_block(48, root_middle, &[]);
-    let root_top = block_root(&top, true);
+    let root_top = block_root(&top, BodyFork::Gloas);
     let mut staged_blob = stage("vanished_blob", &blob, 1);
     let mut staged_middle = stage("vanished_middle", &middle, 1);
     let mut staged_top = stage("vanished_top", &top, 1);
@@ -1673,9 +1673,9 @@ fn rebuild_across_the_fork_misses_envelopes_only_above_it() {
     let fulu_b = bare_block(31, root_a);
     let root_b = block_root_fulu(&fulu_b);
     let gloas_a = gloas_chain_block(32, root_b, &[]);
-    let root_c = block_root(&gloas_a, true);
+    let root_c = block_root(&gloas_a, BodyFork::Gloas);
     let gloas_b = gloas_chain_block(33, root_c, &[]);
-    let root_d = block_root(&gloas_b, true);
+    let root_d = block_root(&gloas_b, BodyFork::Gloas);
     for (slot, block, root) in [
         (30, &fulu_a, root_a),
         (31, &fulu_b, root_b),

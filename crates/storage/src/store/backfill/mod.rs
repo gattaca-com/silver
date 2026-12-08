@@ -1,14 +1,11 @@
 mod pending;
 
 pub(super) use pending::{Pending, VerifiedColumns, envelope_block_root, sidecar_head};
-use silver_beacon_state_data::SpecConfig;
+use silver_beacon_state_data::{BodyFork, SpecConfig};
 use silver_common::{
     block_root,
     merkle::B256,
-    ssz_view::{
-        BeaconBlockBodyFuluView, BeaconBlockBodyGloasView, ExecutionPayloadBidView,
-        SignedBeaconBlockView,
-    },
+    ssz_view::{ExecutionPayloadBidView, SignedBeaconBlockView},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,20 +22,19 @@ pub(super) struct Needs {
 }
 
 impl PayloadFacts {
-    pub(in crate::store) fn of(block: &[u8], is_gloas: bool) -> Self {
-        if !is_gloas {
+    pub(in crate::store) fn of(block: &[u8], fork: BodyFork) -> Self {
+        if !fork.since_gloas() {
             let has_blobs = SignedBeaconBlockView::has_data_columns_fulu(block);
             return Self { has_blobs, ..Self::default() };
         }
 
-        if !SignedBeaconBlockView::check_gloas_size(block) {
+        let Some(bid) = SignedBeaconBlockView::gloas_bid(block, fork) else {
             silver_log::error!(
                 slot = SignedBeaconBlockView::slot(block),
                 "gloas block bid out of bounds; taken as missing nothing"
             );
             return Self::default();
-        }
-        let bid = SignedBeaconBlockView::gloas_bid(block);
+        };
         Self {
             has_blobs: !ExecutionPayloadBidView::blob_kzg_commitments(bid).is_empty(),
             payload_hash: *ExecutionPayloadBidView::block_hash(bid),
@@ -73,24 +69,18 @@ impl BlockFacts {
             return None;
         }
         let slot = SignedBeaconBlockView::slot(buffer);
-        let is_gloas = spec.gloas_active_at_slot(slot);
-        let body = SignedBeaconBlockView::body(buffer);
-        let canonical = if is_gloas {
-            BeaconBlockBodyGloasView::check_canonical(body)
-        } else {
-            BeaconBlockBodyFuluView::check_canonical(body)
-        };
+        let fork = spec.body_fork_at_slot(slot);
         // the root hashes some malformed bodies like a valid one, so linkage alone does
         // not pin the bytes
-        if !canonical {
+        if !fork.check_canonical(SignedBeaconBlockView::body(buffer)) {
             silver_log::warn!(slot, "backfill block has non-canonical body");
             return None;
         }
         Some(Self {
             slot,
-            block_root: block_root(buffer, is_gloas),
+            block_root: block_root(buffer, fork),
             parent_root: *SignedBeaconBlockView::parent_root(buffer),
-            payload: PayloadFacts::of(buffer, is_gloas),
+            payload: PayloadFacts::of(buffer, fork),
         })
     }
 
@@ -294,7 +284,8 @@ mod tests {
     #[test]
     fn withheld_payload_needs_neither_envelope_nor_columns() {
         let commitments = [0x11u8; 48];
-        let facts = PayloadFacts::of(&gloas_block_bytes(GLOAS_FORK_SLOT, &commitments), true);
+        let facts =
+            PayloadFacts::of(&gloas_block_bytes(GLOAS_FORK_SLOT, &commitments), BodyFork::Gloas);
         assert_eq!(facts.payload_hash, BID_BLOCK_HASH);
         assert!(facts.has_blobs);
 
@@ -304,7 +295,7 @@ mod tests {
         assert_eq!(facts.needs(true, Some([0xFF; 32])), withheld, "the child builds past it");
         assert_eq!(facts.needs(true, None), revealed, "no child to ask");
 
-        let fulu = PayloadFacts::of(&block_bytes(1, [0; 32]), false);
+        let fulu = PayloadFacts::of(&block_bytes(1, [0; 32]), BodyFork::Fulu);
         assert!(!fulu.needs(false, None).envelope, "no envelopes before the fork");
     }
 }

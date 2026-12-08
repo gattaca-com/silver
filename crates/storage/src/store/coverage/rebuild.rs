@@ -95,8 +95,7 @@ impl Coverage {
                 (true, Some(child)) => match child_read {
                     Some((read, payload_parent)) if read == child => Some(payload_parent),
                     _ => read_block(store_dir, child, block).then(|| {
-                        PayloadFacts::of(block, spec.gloas_active_at_slot(child))
-                            .parent_payload_hash
+                        PayloadFacts::of(block, spec.body_fork_at_slot(child)).parent_payload_hash
                     }),
                 },
                 (true, None) => finalized_block
@@ -108,7 +107,7 @@ impl Coverage {
                 child_read = None;
                 continue;
             }
-            let facts = PayloadFacts::of(block, is_gloas);
+            let facts = PayloadFacts::of(block, spec.body_fork_at_slot(slot));
             child_read = Some((slot, facts.parent_payload_hash));
 
             let needs = facts.needs(is_gloas, child);
@@ -179,7 +178,7 @@ fn close_bottom(
         return;
     }
     span.wanted_parent = *SignedBeaconBlockView::parent_root(block);
-    span.wanted_payload = PayloadFacts::of(block, is_gloas).parent_payload_hash;
+    span.wanted_payload = PayloadFacts::of(block, spec.body_fork_at_slot(slot)).parent_payload_hash;
 }
 
 fn read_parent_root(store_dir: &str, slot: u64) -> Option<B256> {

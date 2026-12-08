@@ -5,7 +5,7 @@ use std::fs;
 mod ef_common;
 
 use ef_common::{
-    compare_states, iter_test_cases, load_state, load_state_gloas, preset_tests_dir, snappy_decode,
+    compare_states, iter_test_cases, load_state, loader_for, preset_tests_dir, snappy_decode,
 };
 use silver_beacon_state::stf::{self, BlockInput, BlockVotes, ShufflingRef, StfScratch};
 use silver_beacon_state_data::{
@@ -23,6 +23,14 @@ fn gloas_sanity_blocks() {
     let mut cfg = SpecConfig::reference();
     cfg.gloas_fork_epoch = 0;
     sanity_blocks_fork("gloas", cfg);
+}
+
+#[test]
+fn heze_sanity_blocks() {
+    let mut cfg = SpecConfig::reference();
+    cfg.gloas_fork_epoch = 0;
+    cfg.heze_fork_epoch = 0;
+    sanity_blocks_fork("heze", cfg);
 }
 
 /// A proposer fills `state_root` from `post_state_root_unchecked`; every
@@ -101,7 +109,7 @@ fn sanity_blocks_fork(fork: &str, cfg: SpecConfig) {
         eprintln!("sanity_blocks[{fork}]: no test cases, skipping");
         return;
     }
-    let loader = if fork == "gloas" { load_state_gloas } else { load_state };
+    let loader = loader_for(fork);
 
     let mut pass = 0;
     let mut fail = 0;

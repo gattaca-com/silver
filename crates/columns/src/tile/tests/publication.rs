@@ -4,7 +4,9 @@ use silver_beacon_state_data::{
     types::{EpochState, Fork, PROPOSER_LOOKAHEAD_SIZE},
 };
 use silver_common::{
-    GossipDomain, TCacheId, TCacheTable, block_root_fulu, block_root_gloas, body_root,
+    GossipDomain, TCacheId, TCacheTable, block_root, block_root_fulu,
+    body_offsets::BodyFork,
+    body_root,
     cell_store::{CellKey, CellOrigin, CellValidationRequest},
     merkle::hash_concat,
     ssz_hash::{hash_tree_root_fork_data, kzg_commitments_inclusion_proof},
@@ -226,7 +228,7 @@ fn rpc_first_requires_validation_of_the_exact_gossip_backing() {
     const SLOT: u64 = 7;
     let blob = BlockBlob::counting();
     let block = SynthBlock::gloas(SLOT, SynthBid::new(&blob.commitment)).into_bytes();
-    let root = block_root_gloas(&block);
+    let root = block_root(&block, BodyFork::Gloas);
     let mut rig = Rig::gloas(CUSTODY_COLUMNS);
     let mut allocator = rig.attach_cell_store(SLOT, CUSTODY_COLUMNS);
     let domain = rig.tile.validator.domain_at(SLOT).unwrap();
@@ -374,7 +376,7 @@ fn gloas_context_needs_approval_in_either_arrival_order_and_is_revocable() {
     const SLOT: u64 = 7;
     let blob = BlockBlob::counting();
     let block = SynthBlock::gloas(SLOT, SynthBid::new(&blob.commitment)).into_bytes();
-    let root = block_root_gloas(&block);
+    let root = block_root(&block, BodyFork::Gloas);
     for approval_first in [false, true] {
         let mut rig = Rig::gloas(CUSTODY_COLUMNS);
         let mut allocator = rig.attach_cell_store(SLOT, CUSTODY_COLUMNS);
@@ -408,7 +410,7 @@ fn gloas_commitment_capacity_covers_the_retention_window() {
     let mut rig = Rig::gloas(CUSTODY_COLUMNS);
     for slot in 1..=4 * SLOTS_PER_EPOCH {
         let block = SynthBlock::gloas(slot, SynthBid::new(&blob.commitment)).into_bytes();
-        let root = block_root_gloas(&block);
+        let root = block_root(&block, BodyFork::Gloas);
         rig.tile.validator.cache_gloas_commitments(root, &block);
         rig.tile.validator.note_validated(root, slot);
         assert_eq!(rig.tile.validator.gloas_commitments(&root), Some(blob.commitment.as_slice()));
@@ -429,7 +431,7 @@ fn unvalidated_gossip_blocks_leave_gloas_commitment_capacity_free() {
         SynthBlock::gloas(1, SynthBid::new(&blob.commitment)).parent_root([1; 32]).into_bytes();
     rig.persist(&accepted);
     assert_eq!(
-        rig.tile.validator.gloas_commitments(&block_root_gloas(&accepted)),
+        rig.tile.validator.gloas_commitments(&block_root(&accepted, BodyFork::Gloas)),
         Some(blob.commitment.as_slice())
     );
 }
@@ -452,7 +454,7 @@ fn verified_assemblies_complete_da_persist_and_publish_once_in_both_forks() {
             SynthBlock::gloas(SLOT, SynthBid::new(&blob.commitment))
         }
         .into_bytes();
-        let root = block_root(&block, format == ForkName::Gloas);
+        let root = block_root(&block, format.into());
         let domain = rig.tile.validator.domain_at(SLOT).unwrap();
         if format == ForkName::Gloas {
             rig.block(&block);
@@ -596,7 +598,7 @@ fn gossip_columns_are_relayed_and_rpc_columns_only_persisted() {
     const SLOT: u64 = 40;
     let blob = BlockBlob::counting();
     let block = SynthBlock::gloas(SLOT, SynthBid::new(&blob.commitment)).into_bytes();
-    let block_root = block_root_gloas(&block);
+    let block_root = block_root(&block, BodyFork::Gloas);
     for (origin, following, index) in [
         (ColumnOrigin::Gossip, true, 3),
         (ColumnOrigin::Gossip, true, 5),
@@ -712,7 +714,7 @@ fn held_columns_do_not_request_publication_again() {
     const SLOT: u64 = 40;
     let blob = BlockBlob::counting();
     let block = SynthBlock::gloas(SLOT, SynthBid::new(&blob.commitment)).into_bytes();
-    let block_root = block_root_gloas(&block);
+    let block_root = block_root(&block, BodyFork::Gloas);
     let mut rig = Rig::gloas(CUSTODY_COLUMNS);
     rig.follow([0xAA; 32]);
     rig.block(&block);
@@ -740,7 +742,7 @@ fn only_columns_with_valid_kzg_proofs_request_publication() {
     const SLOT: u64 = 40;
     let blob = BlockBlob::counting();
     let block = SynthBlock::gloas(SLOT, SynthBid::new(&blob.commitment)).into_bytes();
-    let block_root = block_root_gloas(&block);
+    let block_root = block_root(&block, BodyFork::Gloas);
     let mut rig = Rig::gloas(CUSTODY_COLUMNS);
     rig.follow([0xAA; 32]);
     rig.block(&block);
@@ -763,7 +765,7 @@ fn buffered_gloas_columns_are_processed_without_publication() {
     const SLOT: u64 = 40;
     let blob = BlockBlob::counting();
     let block = SynthBlock::gloas(SLOT, SynthBid::new(&blob.commitment)).into_bytes();
-    let block_root = block_root_gloas(&block);
+    let block_root = block_root(&block, BodyFork::Gloas);
     for origin in [ColumnOrigin::Gossip, ColumnOrigin::Rpc] {
         let mut rig = Rig::gloas(CUSTODY_COLUMNS);
         rig.follow([0xAA; 32]);

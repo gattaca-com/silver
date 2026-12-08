@@ -1,17 +1,14 @@
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BeaconBlockHeader, BodyFork, BodyOffsets, Checkpoint, Epoch, ForkName, ForkWriter,
-    SLOTS_PER_EPOCH, Slot, StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
+    B256, BeaconBlockHeader, BodyFork, BodyOffsets, Checkpoint, Epoch, ForkWriter, SLOTS_PER_EPOCH,
+    Slot, StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
     SyncNeed, SyncUpdate, TCacheRead, TRead, hex32,
     ssz_hash::{BlockFork, HashedBody},
-    ssz_view::{
-        self, BeaconBlockBodyFuluView, BeaconBlockBodyGloasView, BeaconBlockBodyHezeView,
-        SignedBeaconBlockView,
-    },
+    ssz_view::{self, SignedBeaconBlockView},
 };
 
 use super::{
@@ -725,12 +722,8 @@ impl BeaconStateTile {
         debug_assert!(SignedBeaconBlockView::check_size(data));
         let block_slot = SignedBeaconBlockView::slot(data);
         let body = SignedBeaconBlockView::body(data);
-        let (canonical, body_fork) = match self.spec.fork_at_slot(block_slot) {
-            ForkName::Heze => (BeaconBlockBodyHezeView::check_canonical(body), BodyFork::Heze),
-            ForkName::Gloas => (BeaconBlockBodyGloasView::check_canonical(body), BodyFork::Gloas),
-            _ => (BeaconBlockBodyFuluView::check_canonical(body), BodyFork::Fulu),
-        };
-        if !canonical {
+        let body_fork = self.spec.body_fork_at_slot(block_slot);
+        if !body_fork.check_canonical(body) {
             return Err(PrecheckError::NonCanonicalBody { block_slot, body_len: body.len() });
         }
 
@@ -851,7 +844,7 @@ impl BeaconStateTile {
             self.precheck_fulu_payload(body, block_slot, block_epoch, &rv, block_root)?;
         }
 
-        let has_data_columns = SignedBeaconBlockView::has_data_columns(data, is_gloas);
+        let has_data_columns = offsets.has_blob_commitments();
 
         Ok(ParsedBlock {
             header: block_header,
@@ -956,9 +949,7 @@ impl BeaconStateTile {
         block_root: B256,
     ) -> Result<PayloadStatus, PrecheckError> {
         let bid = body
-            .signed_bid()
-            .filter(|bid| ssz_view::SignedExecutionPayloadBidView::check_size(bid))
-            .map(ssz_view::SignedExecutionPayloadBidView::message)
+            .bid()
             .ok_or(PrecheckError::NonCanonicalBody { block_slot: 0, body_len: body.ssz_len() })?;
 
         let max = self.spec.blob_params_at(block_epoch).max_blobs_per_block as usize;

@@ -20,7 +20,9 @@ use silver_common::{
     EngineReq, EngineResp, GossipTopic, MessageId, NewGossipMsg, NodeId, Origin, P2pStreamId,
     PayloadValidationStatus, PeerConnectionId, PeerEvent, RequestId, RpcInbound,
     RpcResponseInbound, SilverSpine, StreamProtocol, SyncNeed, SyncUpdate, TCache, TCacheId,
-    TCacheProducer, TCacheTable, TProducer, block_root_gloas, hex32,
+    TCacheProducer, TCacheTable, TProducer, block_root,
+    body_offsets::BodyFork,
+    hex32,
     ssz_view::{
         BeaconBlockBodyGloasView, ExecutionPayloadBidView, STATUS_V2_SIZE, SignedBeaconBlockView,
         SignedExecutionPayloadBidView,
@@ -401,7 +403,8 @@ impl Harness {
 
     pub fn inject_blocks_range_resp(&mut self, ssz: &[u8]) {
         if self.gloas {
-            self.bid_parent_hashes.insert(block_root_gloas(ssz), bid_parent_block_hash(ssz));
+            self.bid_parent_hashes
+                .insert(block_root(ssz, BodyFork::Gloas), bid_parent_block_hash(ssz));
         }
         let len = ssz.len();
         let tcache = Self::inj_reserve(&mut self.rpc_in_producer, len, |buf| {

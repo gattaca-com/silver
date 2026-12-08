@@ -4,7 +4,7 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     ssz_hash_gloas::{EMPTY_EXECUTION_REQUESTS_ROOT, ExecutionRequestsView},
-    ssz_view::{ExecutionPayloadBidView, SignedExecutionPayloadBidView},
+    ssz_view::ExecutionPayloadBidView,
 };
 
 use super::builders::{
@@ -29,11 +29,9 @@ pub fn process_parent_execution_payload(
     body: &BodyOffsets<'_>,
     parent_slot: Slot,
 ) -> Result<(), E> {
-    let signed_bid = body.signed_bid().filter(|bid| bid.len() >= 132).ok_or(E::Malformed)?;
+    let bid = body.bid().ok_or(E::Malformed)?;
     let requests = body.parent_execution_requests();
-    let bid_parent_block_hash: [u8; 32] = *ExecutionPayloadBidView::parent_block_hash(
-        SignedExecutionPayloadBidView::message(signed_bid),
-    );
+    let bid_parent_block_hash = *ExecutionPayloadBidView::parent_block_hash(bid);
     let parent_bid_block_hash = view.slot.state().latest_execution_payload_bid.block_hash;
 
     if bid_parent_block_hash != parent_bid_block_hash {

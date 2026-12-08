@@ -54,17 +54,9 @@ pub(crate) struct GloasOffsets {
     pub(crate) payload_expected_withdrawals: usize,
 }
 
-pub(super) fn decompose(
-    ssz: &[u8],
-    cfg: &SpecConfig,
-    pubkeys: Option<&[PublicKey]>,
-) -> Result<BeaconState, DecomposeError> {
-    decompose_with_layout(ssz, cfg, pubkeys, StateLayout::Gloas)
-}
-
 /// Decodes a state laid out as Gloas, or as a later fork that only drops
 /// Gloas fields.
-pub(super) fn decompose_with_layout(
+pub(super) fn decompose(
     ssz: &[u8],
     cfg: &SpecConfig,
     pubkeys: Option<&[PublicKey]>,

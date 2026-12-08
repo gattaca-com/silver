@@ -9,7 +9,7 @@ use silver_beacon_state_data::{
     hash_tree_root_block_header,
 };
 #[cfg(feature = "ef_tests")]
-use silver_beacon_state_data::{BodyFork, ForkName, ValidatorsView};
+use silver_beacon_state_data::{BodyFork, ValidatorsView};
 use silver_common::ssz_view::{ETH1_DATA_SIZE, Eth1DataView};
 #[cfg(feature = "ef_tests")]
 use silver_common::{
@@ -170,11 +170,7 @@ pub fn apply_signed_block_debug(
     // epoch view, so a block at the fork boundary uses the upgraded fork (Gloas
     // body layout / signing version), not the parent's.
     let block_epoch = block_slot / SLOTS_PER_EPOCH;
-    let body_fork = match epoch_view.fork_name(view.imm) {
-        ForkName::Heze => BodyFork::Heze,
-        ForkName::Gloas => BodyFork::Gloas,
-        _ => BodyFork::Fulu,
-    };
+    let body_fork = BodyFork::from(epoch_view.fork_name(view.imm));
     let offsets = BodyOffsets::validated(body, body_fork).map_err(|e| wrap(e.into()))?;
     let HashedBody { root: body_root, fork: block_fork } = HashedBody::of(&offsets);
     if !verify_block_sig(

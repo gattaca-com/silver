@@ -9,7 +9,7 @@ use silver_beacon_state::ssz_hash;
 use silver_beacon_state_data::hash_tree_root_block_header;
 use silver_common::{
     merkle::FixedContainer,
-    ssz_hash::HashedBody,
+    ssz_hash::{HashedBody, hash_tree_root_body},
     ssz_hash_gloas::ExecutionRequestsView,
     ssz_view::{
         AttestationView, AttesterSlashingView, BEACON_BLOCK_BODY_FIXED, BeaconBlockBodyFuluView,
@@ -127,7 +127,7 @@ fn gloas_beacon_block_body_encodes_from_its_fields() {
         let mut encoded = vec![0; body.ssz_len()];
         body.encode(&mut encoded);
         assert_eq!(encoded, ssz);
-        BeaconBlockBodyGloasView::hash_tree_root(&encoded)
+        hash_tree_root_body(&encoded, BodyFork::Gloas)
     });
 }
 
@@ -151,7 +151,7 @@ fn reencode_gloas_body(ssz: &[u8]) -> BeaconBlockBodyGloas<'_> {
     let field = |i: usize| &ssz[starts[i]..starts.get(i + 1).copied().unwrap_or(ssz.len())];
     BeaconBlockBodyGloas {
         randao_reveal: BeaconBlockBodyGloasView::randao_reveal(ssz),
-        eth1_data: BeaconBlockBodyGloasView::eth1_data(ssz),
+        eth1_data: Some(BeaconBlockBodyGloasView::eth1_data(ssz)),
         graffiti: BeaconBlockBodyGloasView::graffiti(ssz),
         proposer_slashings: field(0),
         attester_slashings: field(1),
@@ -213,7 +213,7 @@ fn fulu_attester_slashing() {
 #[test]
 fn gloas_beacon_block_body() {
     run_ssz_static("gloas", "BeaconBlockBody", move |ssz| {
-        BeaconBlockBodyGloasView::hash_tree_root(ssz)
+        hash_tree_root_body(ssz, BodyFork::Gloas)
     });
 }
 
@@ -310,5 +310,33 @@ fn fulu_beacon_block_header() {
             body_root: ssz[80..112].try_into().unwrap(),
         };
         hash_tree_root_block_header(&h)
+    });
+}
+
+/// Rebuilt from its fields by the production encoder, every body is
+/// byte-identical.
+#[test]
+fn heze_beacon_block_body_encodes_from_its_fields() {
+    run_ssz_static("heze", "BeaconBlockBody", |ssz| {
+        let offsets = BodyOffsets::new(ssz, BodyFork::Heze).unwrap();
+        let body = BeaconBlockBodyGloas {
+            randao_reveal: offsets.randao_reveal(),
+            eth1_data: None,
+            graffiti: offsets.graffiti(),
+            proposer_slashings: offsets.proposer_slashings().unwrap(),
+            attester_slashings: offsets.attester_slashings().unwrap(),
+            attestations: offsets.attestations().unwrap(),
+            deposits: &[],
+            voluntary_exits: offsets.voluntary_exits().unwrap(),
+            sync_aggregate: offsets.sync_aggregate(),
+            bls_to_execution_changes: offsets.bls_changes().unwrap(),
+            signed_execution_payload_bid: offsets.signed_bid().unwrap(),
+            payload_attestations: offsets.payload_attestations().unwrap(),
+            parent_execution_requests: offsets.parent_execution_requests(),
+        };
+        let mut encoded = vec![0; body.ssz_len()];
+        body.encode(&mut encoded);
+        assert_eq!(encoded, ssz);
+        HashedBody::of(&offsets).root
     });
 }

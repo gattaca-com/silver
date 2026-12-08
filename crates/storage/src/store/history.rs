@@ -199,10 +199,10 @@ impl History {
         self.block_scratch = block;
     }
     pub(super) fn seed_pending(&mut self, slot: u64, block: &[u8], finalized: &Finalized) {
-        let is_gloas = self.spec.gloas_active_at_slot(slot);
+        let fork = self.spec.body_fork_at_slot(slot);
         let missing = finalized.coverage().columns_missing(slot);
-        let envelope = is_gloas && finalized.coverage().envelope_missing(slot);
-        self.pending.seed_block(slot, block, is_gloas, missing, envelope);
+        let envelope = fork.since_gloas() && finalized.coverage().envelope_missing(slot);
+        self.pending.seed_block(slot, block, fork, missing, envelope);
     }
 
     /// Every served block waits for the chain to reach it, held or not: one
@@ -352,6 +352,7 @@ mod tests {
 
     use silver_common::{
         TCache, TCacheId, TCacheProducer, TCacheReader, TReadMode, block_root, block_root_fulu,
+        body_offsets::BodyFork,
     };
 
     use super::*;
@@ -363,7 +364,7 @@ mod tests {
     #[test]
     fn gloas_block_links_by_its_gloas_root() {
         let block = gloas_chain_block(GLOAS_FORK_SLOT, [0xCC; 32], &[]);
-        let gloas_root = block_root(&block, true);
+        let gloas_root = block_root(&block, BodyFork::Gloas);
         let fulu_root = block_root_fulu(&block);
         assert_ne!(gloas_root, fulu_root, "layouts must disagree for this to mean anything");
 

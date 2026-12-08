@@ -1475,10 +1475,11 @@ impl BeaconStateTile {
     ) -> Result<BuiltBlock, ProduceBlockFailure> {
         let slot = proposal.slot;
         let (parent, proposer_index) = self.proposal_parent(&proposal)?;
+        let body_fork = self.spec.body_fork_at_slot(slot);
         let eth1_data = self.state.read_view(parent).slot.state().eth1_data.to_ssz();
         let body = BeaconBlockBodyGloas {
             randao_reveal: &proposal.randao_reveal,
-            eth1_data: &eth1_data,
+            eth1_data: (body_fork == BodyFork::Gloas).then_some(&eth1_data),
             graffiti: &proposal.graffiti,
             proposer_slashings: operations.proposer_slashings,
             attester_slashings: operations.attester_slashings,
@@ -1494,7 +1495,7 @@ impl BeaconStateTile {
         // No payload to splice around, so the body is encoded whole.
         let mut encoded = vec![0; body.ssz_len()];
         body.encode(&mut encoded);
-        let offsets = BodyOffsets::validated(&encoded, BodyFork::Gloas).map_err(|e| {
+        let offsets = BodyOffsets::validated(&encoded, body_fork).map_err(|e| {
             silver_log::warn!(?e, slot, "assembled body is over its limits");
             ProduceBlockFailure::Invalid
         })?;

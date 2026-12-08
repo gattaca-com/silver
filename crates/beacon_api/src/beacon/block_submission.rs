@@ -5,7 +5,7 @@ use silver_common::{
     ProducedBlock, TCacheReader, TRead,
     block_contents::SignedBlockContents,
     ssz_hash::HashedBody,
-    ssz_view::{BeaconBlockBodyGloasView, ExecutionPayloadHeaderFuluView, SignedBeaconBlockView},
+    ssz_view::{ExecutionPayloadHeaderFuluView, SignedBeaconBlockView},
 };
 use silver_pbs::plain_http_url;
 
@@ -27,13 +27,14 @@ pub(crate) fn post_block_v2(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response
     // Gloas blocks are posted bare, Fulu blocks as `SignedBlockContents`; the
     // leading offset (100 or 12) tells the two apart.
     let (signed_block, body_fork) = if SignedBeaconBlockView::check_size(body) {
-        if !ctx.spec.gloas_active_at_slot(SignedBeaconBlockView::slot(body)) {
+        let body_fork = ctx.spec.body_fork_at_slot(SignedBeaconBlockView::slot(body));
+        if !body_fork.since_gloas() {
             return resp.error(400, "only Gloas blocks are published without their blobs");
         }
-        if !BeaconBlockBodyGloasView::check_canonical(SignedBeaconBlockView::body(body)) {
+        if !body_fork.check_canonical(SignedBeaconBlockView::body(body)) {
             return resp.error(400, "invalid SignedBeaconBlock");
         }
-        (body, BodyFork::Gloas)
+        (body, body_fork)
     } else {
         let Some(contents) = SignedBlockContents::parse(body) else {
             return resp.error(400, "invalid SignedBlockContents");

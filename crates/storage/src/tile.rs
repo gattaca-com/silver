@@ -263,7 +263,7 @@ impl StorageTile {
             // Gloas checks availability on the envelope, which is persisted only after it.
             let needs_columns = SignedBeaconBlockView::check_size(ssz) &&
                 !self.spec.gloas_active_at_slot(SignedBeaconBlockView::slot(ssz)) &&
-                SignedBeaconBlockView::has_data_columns(ssz, false);
+                SignedBeaconBlockView::has_data_columns_fulu(ssz);
             if let ReplayStep::Block { columns_on_disk: false, .. } = step &&
                 needs_columns
             {

@@ -1,12 +1,13 @@
 use crate::{
-    ssz_hash_gloas::{ExecutionRequestsView, RequestCountOutOfBounds},
+    ssz_hash_gloas::{ExecutionRequestsView, RequestCountOutOfBounds, gloas_body_canonical},
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_BODY_HEZE_FIXED, BeaconBlockBodyFuluView,
         BeaconBlockBodyHezeView, DEPOSIT_SIZE, ETH1_DATA_SIZE, EXECUTION_PAYLOAD_FIXED,
-        EXECUTION_PAYLOAD_HEADER_FIXED, MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTER_SLASHINGS_ELECTRA,
-        MAX_BLS_TO_EXECUTION_CHANGES, MAX_PAYLOAD_ATTESTATIONS, MAX_PROPOSER_SLASHINGS,
-        MAX_VOLUNTARY_EXITS, PAYLOAD_ATTESTATION_SIZE, PROPOSER_SLASHING_SIZE,
-        SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE, SYNC_AGGREGATE_SIZE,
+        EXECUTION_PAYLOAD_HEADER_FIXED, ExecutionPayloadBidView, MAX_ATTESTATIONS_ELECTRA,
+        MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_BLS_TO_EXECUTION_CHANGES, MAX_PAYLOAD_ATTESTATIONS,
+        MAX_PROPOSER_SLASHINGS, MAX_VOLUNTARY_EXITS, PAYLOAD_ATTESTATION_SIZE,
+        PROPOSER_SLASHING_SIZE, SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE,
+        SYNC_AGGREGATE_SIZE, SignedExecutionPayloadBidView,
     },
 };
 
@@ -72,6 +73,13 @@ impl BodyFork {
     #[inline]
     pub fn since_gloas(self) -> bool {
         matches!(self, Self::Gloas | Self::Heze)
+    }
+
+    pub fn check_canonical(self, body: &[u8]) -> bool {
+        match self {
+            Self::Fulu | Self::FuluBlinded => BeaconBlockBodyFuluView::check_canonical(body),
+            Self::Gloas | Self::Heze => gloas_body_canonical(body, self),
+        }
     }
 
     fn fixed_len(self) -> usize {
@@ -202,7 +210,8 @@ impl<'a> BodyOffsets<'a> {
             let start = read_offset(fixed, field.offset_at);
             let end =
                 variable.get(i + 1).map_or(body.len(), |next| read_offset(fixed, next.offset_at));
-            fields[field.slot] = (start <= end && end <= body.len()).then(|| &body[start..end]);
+            let in_bounds = fixed_len <= start && start <= end && end <= body.len();
+            fields[field.slot] = in_bounds.then(|| &body[start..end]);
         }
         let offsets = Self { fork, fixed, fields, len: body.len(), serialized: Some(body) };
         offsets.check_execution_field()?;
@@ -351,6 +360,23 @@ impl<'a> BodyOffsets<'a> {
     #[inline]
     pub fn signed_bid(&self) -> Option<&'a [u8]> {
         self.fields[6]
+    }
+
+    /// The bid message, when every accessor of its view is in bounds.
+    pub fn bid(&self) -> Option<&'a [u8]> {
+        let signed_bid =
+            self.signed_bid().filter(|bid| SignedExecutionPayloadBidView::check_size(bid))?;
+        Some(SignedExecutionPayloadBidView::message(signed_bid))
+            .filter(|bid| ExecutionPayloadBidView::check_size(bid))
+    }
+
+    pub fn has_blob_commitments(&self) -> bool {
+        if self.fork.since_gloas() {
+            self.bid()
+                .is_some_and(|bid| !ExecutionPayloadBidView::blob_kzg_commitments(bid).is_empty())
+        } else {
+            !self.blob_commitments_fulu().is_empty()
+        }
     }
     #[inline]
     pub fn payload_attestations(&self) -> Option<&'a [u8]> {

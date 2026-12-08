@@ -4,7 +4,7 @@ use std::{
 };
 
 use fxhash::FxHashMap;
-use silver_beacon_state_data::{SLOTS_PER_EPOCH, SpecConfig};
+use silver_beacon_state_data::{BodyFork, SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
     MAX_BLOBS_PER_BLOCK, PREFILL_SLOTS, PeerConnectionId, TRead,
     column_util::{self, KzgBatchEntry, KzgScratch},
@@ -103,11 +103,8 @@ struct Bid {
 }
 
 impl Bid {
-    fn of(block: &[u8]) -> Option<Self> {
-        if !SignedBeaconBlockView::check_gloas_size(block) {
-            return None;
-        }
-        let bid = SignedBeaconBlockView::gloas_bid(block);
+    fn of(block: &[u8], fork: BodyFork) -> Option<Self> {
+        let bid = SignedBeaconBlockView::gloas_bid(block, fork)?;
         Some(Self {
             builder_index: ExecutionPayloadBidView::builder_index(bid),
             prev_randao: *ExecutionPayloadBidView::prev_randao(bid),
@@ -219,16 +216,16 @@ impl Pending {
         &mut self,
         slot: u64,
         block: &[u8],
-        is_gloas: bool,
+        fork: BodyFork,
         missing: u128,
         envelope: bool,
     ) {
         if (missing == 0 && !envelope) || self.blocks.contains_key(&slot) {
             return;
         }
-        let bid = match is_gloas {
+        let bid = match fork.since_gloas() {
             false => None,
-            true => match Bid::of(block) {
+            true => match Bid::of(block, fork) {
                 Some(bid) => Some(bid),
                 None => {
                     silver_log::error!(slot, "gloas block bid unreadable; nothing seeded");
@@ -401,13 +398,14 @@ mod tests {
         let commitments: Vec<u8> = (0..96u8).map(|i| i.wrapping_add(1)).collect();
         let block = gloas_block_bytes(GLOAS_FORK_SLOT, &commitments);
         assert_eq!(
-            SignedBeaconBlockView::gloas_block_commitments(&block),
-            &commitments[..],
+            SignedBeaconBlockView::gloas_bid(&block, BodyFork::Gloas)
+                .map(ExecutionPayloadBidView::blob_kzg_commitments),
+            Some(&commitments[..]),
             "fixture must be a parseable gloas block"
         );
 
         let mut pending = Pending::new();
-        pending.seed_block(GLOAS_FORK_SLOT, &block, true, 0b101, false);
+        pending.seed_block(GLOAS_FORK_SLOT, &block, BodyFork::Gloas, 0b101, false);
         let held = pending.blocks[&GLOAS_FORK_SLOT].bid.as_ref().expect("a bid");
         assert_eq!(held.commitments.as_slice(), &commitments[..]);
     }
@@ -426,7 +424,8 @@ mod tests {
             envelope: false,
         };
         let fulu = fresh(None);
-        let gloas = fresh(Bid::of(&gloas_block_bytes(GLOAS_FORK_SLOT, &[0u8; 48])));
+        let gloas =
+            fresh(Bid::of(&gloas_block_bytes(GLOAS_FORK_SLOT, &[0u8; 48]), BodyFork::Gloas));
         assert!(gloas.bid.is_some());
 
         // Contents are irrelevant: the layout arm is what refuses.
@@ -459,7 +458,7 @@ mod tests {
         let mut tc = Tc::new("backfill_kzg_batch", 1 << 22);
         let mut pending = Pending::new();
         let requested = 0b1011u128; // columns 0, 1, 3
-        pending.seed_block(20, &block, false, requested, false);
+        pending.seed_block(20, &block, BodyFork::Fulu, requested, false);
 
         for &col in &[0usize, 1] {
             let (verified, rejected) =
@@ -487,7 +486,7 @@ mod tests {
         let (block, sidecars) = fulu_fixture(20);
         let mut tc = Tc::new("backfill_kzg_forged", 1 << 22);
         let mut pending = Pending::new();
-        pending.seed_block(20, &block, false, 0b11, false);
+        pending.seed_block(20, &block, BodyFork::Fulu, 0b11, false);
 
         let mut forged = sidecars[1].clone();
         let proofs_off = column_util::data_column_sidecar_len(2) - 2 * 48;
@@ -519,7 +518,7 @@ mod tests {
         let (block, sidecars) = fulu_fixture(20);
         let mut tc = Tc::new("backfill_kzg_expire", 1 << 22);
         let mut pending = Pending::new();
-        pending.seed_block(20, &block, false, 0b11, false);
+        pending.seed_block(20, &block, BodyFork::Fulu, 0b11, false);
         add(&mut pending, &mut tc, &sidecars[0], 20, PeerConnectionId::new(7, 0), now);
 
         pending.expire_incomplete(now + INCOMPLETE_BLOCK_TIMEOUT - Duration::from_millis(1));
@@ -534,8 +533,8 @@ mod tests {
     #[test]
     fn moving_on_drops_blocks_outside_the_range() {
         let mut pending = Pending::new();
-        pending.seed_block(40, &block_bytes(40, [0; 32]), false, 0b1, false);
-        pending.seed_block(72, &block_bytes(72, [0; 32]), false, 0b1, false);
+        pending.seed_block(40, &block_bytes(40, [0; 32]), BodyFork::Fulu, 0b1, false);
+        pending.seed_block(72, &block_bytes(72, [0; 32]), BodyFork::Fulu, 0b1, false);
         pending.retain_range(64, 96);
         assert!(!pending.blocks.contains_key(&40), "below the range");
         assert!(pending.blocks.contains_key(&72), "inside it");
@@ -548,7 +547,7 @@ mod tests {
         const ROOT: B256 = [0x5A; 32];
         let block = gloas_block_bytes(GLOAS_FORK_SLOT, &[]);
         let mut pending = Pending::new();
-        pending.seed_block(GLOAS_FORK_SLOT, &block, true, 0, true);
+        pending.seed_block(GLOAS_FORK_SLOT, &block, BodyFork::Gloas, 0, true);
         assert!(pending.blocks.contains_key(&GLOAS_FORK_SLOT), "a gloas block carries a bid");
 
         let good = envelope_bytes(ROOT, BID_BUILDER_INDEX, BID_BLOCK_HASH);
@@ -570,7 +569,7 @@ mod tests {
     #[test]
     fn blocks_without_a_readable_bid_need_no_envelope() {
         let mut pending = Pending::new();
-        pending.seed_block(1, &block_bytes(1, [0; 32]), false, 0, true);
+        pending.seed_block(1, &block_bytes(1, [0; 32]), BodyFork::Fulu, 0, true);
         assert!(
             pending.blocks.contains_key(&1),
             "held, since the caller said an envelope is missing"
@@ -580,7 +579,13 @@ mod tests {
             "but no bid can match"
         );
 
-        pending.seed_block(GLOAS_FORK_SLOT, &block_bytes(GLOAS_FORK_SLOT, [0; 32]), true, 0, true);
+        pending.seed_block(
+            GLOAS_FORK_SLOT,
+            &block_bytes(GLOAS_FORK_SLOT, [0; 32]),
+            BodyFork::Gloas,
+            0,
+            true,
+        );
         assert!(!pending.blocks.contains_key(&GLOAS_FORK_SLOT), "no bid, nothing held");
     }
 }

@@ -1,10 +1,7 @@
-use blst::min_pk::PublicKey;
-
 use super::{
-    common::{DecomposeError, F7_OFF, F8, F11_OFF, StateLayout},
-    gloas::{self, G_DEPOSIT_BALANCE_TO_CONSUME, G_DEPOSIT_REQUESTS_START_INDEX},
+    common::{F7_OFF, F8, F11_OFF},
+    gloas::{G_DEPOSIT_BALANCE_TO_CONSUME, G_DEPOSIT_REQUESTS_START_INDEX},
 };
-use crate::{BeaconState, SpecConfig};
 
 /// EIP-8015 drops `eth1_data`, `eth1_data_votes` and `eth1_deposit_index`,
 /// which sit between `historical_roots` and `validators`, and
@@ -25,12 +22,4 @@ pub(super) const fn position(gloas_pos: usize) -> usize {
         pos -= DEPOSIT_REQUESTS_START_INDEX;
     }
     pos
-}
-
-pub(super) fn decompose(
-    ssz: &[u8],
-    cfg: &SpecConfig,
-    pubkeys: Option<&[PublicKey]>,
-) -> Result<BeaconState, DecomposeError> {
-    gloas::decompose_with_layout(ssz, cfg, pubkeys, StateLayout::Heze)
 }

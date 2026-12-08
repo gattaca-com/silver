@@ -5,7 +5,10 @@ pub use silver_preset::{
     MAX_COMMITTEES_PER_SLOT, MAX_WITHDRAWALS_PER_PAYLOAD, SYNC_COMMITTEE_SIZE,
 };
 
-use crate::ssz_hash_gloas::ExecutionRequestsView;
+use crate::{
+    body_offsets::{BodyFork, BodyOffsets},
+    ssz_hash_gloas::ExecutionRequestsView,
+};
 
 pub enum SszView {
     SingleAttestation(SingleAttestationView),
@@ -716,8 +719,13 @@ impl SignedBeaconBlockView {
     }
 
     #[inline]
-    pub fn has_data_columns(buf: &[u8], is_gloas: bool) -> bool {
-        if is_gloas { Self::has_data_columns_gloas(buf) } else { Self::has_data_columns_fulu(buf) }
+    pub fn has_data_columns(buf: &[u8], fork: BodyFork) -> bool {
+        if fork.since_gloas() {
+            Self::gloas_bid(buf, fork)
+                .is_some_and(|bid| !ExecutionPayloadBidView::blob_kzg_commitments(bid).is_empty())
+        } else {
+            Self::has_data_columns_fulu(buf)
+        }
     }
 
     #[inline]
@@ -735,43 +743,14 @@ impl SignedBeaconBlockView {
             kzg_commitments_offset < execution_requests_offset
     }
 
-    #[inline]
-    pub fn check_gloas_size(buf: &[u8]) -> bool {
+    /// The bid message, when the body bounds it and every accessor of its
+    /// view is in bounds.
+    pub fn gloas_bid(buf: &[u8], fork: BodyFork) -> Option<&[u8]> {
+        debug_assert!(fork.since_gloas());
         if !Self::check_size(buf) {
-            return false;
+            return None;
         }
-        let body = Self::body(buf);
-        if body.len() < BEACON_BLOCK_BODY_FIXED {
-            return false;
-        }
-        let bid_off = BeaconBlockBodyGloasView::signed_execution_payload_bid_offset(body) as usize;
-        let pa_off = BeaconBlockBodyGloasView::payload_attestations_offset(body) as usize;
-        if bid_off < BEACON_BLOCK_BODY_FIXED || bid_off > pa_off || pa_off > body.len() {
-            return false;
-        }
-        let signed_bid = &body[bid_off..pa_off];
-        SignedExecutionPayloadBidView::check_size(signed_bid) &&
-            ExecutionPayloadBidView::check_size(SignedExecutionPayloadBidView::message(
-                signed_bid,
-            ))
-    }
-
-    #[inline]
-    pub fn gloas_bid(buf: &[u8]) -> &[u8] {
-        let body = Self::body(buf);
-        let bid_off = BeaconBlockBodyGloasView::signed_execution_payload_bid_offset(body) as usize;
-        let pa_off = BeaconBlockBodyGloasView::payload_attestations_offset(body) as usize;
-        SignedExecutionPayloadBidView::message(&body[bid_off..pa_off])
-    }
-
-    #[inline]
-    pub fn gloas_block_commitments(buf: &[u8]) -> &[u8] {
-        ExecutionPayloadBidView::blob_kzg_commitments(Self::gloas_bid(buf))
-    }
-
-    #[inline]
-    pub fn has_data_columns_gloas(buf: &[u8]) -> bool {
-        !Self::gloas_block_commitments(buf).is_empty()
+        BodyOffsets::new(Self::body(buf), fork).ok()?.bid()
     }
 }
 

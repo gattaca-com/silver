@@ -24,7 +24,9 @@ use silver_common::{
         RetentionEvent, StoreError,
     },
     column_util::{self as util, KzgScratch},
-    ssz_view::{BYTES_PER_KZG_COMMITMENT, SignedBeaconBlockView, StatusView},
+    ssz_view::{
+        BYTES_PER_KZG_COMMITMENT, ExecutionPayloadBidView, SignedBeaconBlockView, StatusView,
+    },
     ticker::SlotTicker,
 };
 
@@ -195,16 +197,21 @@ impl DataColumnsTile {
             return None;
         }
 
-        let is_gloas = self.spec.gloas_active_at_slot(slot);
-        if is_gloas && !SignedBeaconBlockView::check_gloas_size(buffer) {
-            silver_log::warn!(slot, ?stream_id, "beacon block bid out of bounds");
-            return None;
-        }
-        let has_columns = SignedBeaconBlockView::has_data_columns(buffer, is_gloas);
+        let fork = self.spec.body_fork_at_slot(slot);
+        let is_gloas = fork.since_gloas();
+        let has_columns = if is_gloas {
+            let Some(bid) = SignedBeaconBlockView::gloas_bid(buffer, fork) else {
+                silver_log::warn!(slot, ?stream_id, "beacon block bid out of bounds");
+                return None;
+            };
+            !ExecutionPayloadBidView::blob_kzg_commitments(bid).is_empty()
+        } else {
+            SignedBeaconBlockView::has_data_columns_fulu(buffer)
+        };
 
         silver_log::info!(slot, has_columns, "beacon block recv");
 
-        let block_root = block_root(buffer, is_gloas);
+        let block_root = block_root(buffer, fork);
 
         if !has_columns {
             // recorded once the beacon state accepts the block
@@ -749,11 +756,11 @@ impl DataColumnsTile {
         let block = self.reader.acquire(ssz);
         if let Ok((buf, _)) = block.buffer() {
             let slot = SignedBeaconBlockView::slot(buf);
-            let is_gloas = self.spec.gloas_active_at_slot(slot);
-            let root = block_root(buf, is_gloas);
+            let fork = self.spec.body_fork_at_slot(slot);
+            let root = block_root(buf, fork);
             self.validator.note_validated(root, slot);
             self.validator.cache_parent_state_root(root, buf);
-            if is_gloas {
+            if fork.since_gloas() {
                 self.validator.cache_gloas_commitments(root, buf);
             }
         }
@@ -857,13 +864,13 @@ impl DataColumnsTile {
 
                 match t_read.buffer() {
                     Ok((buf, _)) => {
-                        let is_gloas = self.spec.gloas_active_at_slot(slot);
+                        let fork = self.spec.body_fork_at_slot(slot);
                         self.validator.cache_parent_state_root(block_root, buf);
-                        if !SignedBeaconBlockView::has_data_columns(buf, is_gloas) {
+                        if !SignedBeaconBlockView::has_data_columns(buf, fork) {
                             self.tracker.record_columnless(block_root, slot, producers);
                         }
 
-                        if is_gloas {
+                        if fork.since_gloas() {
                             self.validator.cache_gloas_commitments(block_root, buf);
                         } else if self.sync_state.is_synced() &&
                             slot > self.sync_state.data_availability_floor() &&
@@ -1248,7 +1255,7 @@ mod tests {
 
         fn persist(&mut self, bytes: &[u8]) {
             let slot = SignedBeaconBlockView::slot(bytes);
-            let block_root = block_root(bytes, self.tile.spec.gloas_active_at_slot(slot));
+            let block_root = block_root(bytes, self.tile.spec.body_fork_at_slot(slot));
             let ssz = tcache_write(&mut self.gossip_p, bytes);
             self.tile.handle_beacon_state_event(
                 BeaconStateEvent::PersistBlock {
@@ -1860,7 +1867,7 @@ mod tests {
 
         let mut block_bytes = blob_block_bytes(42);
         block_bytes[184 + 392..184 + 396].copy_from_slice(&400u32.to_le_bytes());
-        let root = block_root(&block_bytes, false);
+        let root = block_root_fulu(&block_bytes);
         let (mut consumer, ssz) = produce_block(&block_bytes, "blobless_block_prod");
         let read = consumer.acquire(ssz);
 

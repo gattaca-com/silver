@@ -51,6 +51,23 @@ pub fn load_state_gloas(path: &Path) -> LoadedState {
     )
 }
 
+pub fn load_state_heze(path: &Path) -> LoadedState {
+    anchor(
+        BeaconState::decompose_heze(&snappy_decode(path), &SpecConfig::reference(), None)
+            .unwrap_or_else(|e| panic!("{}: decompose_heze failed: {e}", path.display())),
+    )
+}
+
+/// The decoder for an EF fork directory's states.
+pub fn loader_for(fork: &str) -> fn(&Path) -> LoadedState {
+    match fork {
+        "fulu" => load_state,
+        "gloas" => load_state_gloas,
+        "heze" => load_state_heze,
+        _ => panic!("no state loader for {fork}"),
+    }
+}
+
 fn anchor(bs: BeaconState) -> LoadedState {
     let mut bs = Box::new(bs);
     // Anchor each working fork at the decoded base; epoch/longtail stay

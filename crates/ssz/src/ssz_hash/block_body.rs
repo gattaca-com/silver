@@ -13,9 +13,8 @@ use crate::{
     },
     ssz_hash_gloas::gloas_body_root,
     ssz_view::{
-        BeaconBlockBodyGloasView, DepositView, ExecutionPayloadHeaderFuluView,
-        ProposerSlashingView, SYNC_COMMITTEE_BITS_SIZE, SignedBlsToExecutionChangeView,
-        SignedVoluntaryExitView,
+        DepositView, ExecutionPayloadHeaderFuluView, ProposerSlashingView,
+        SYNC_COMMITTEE_BITS_SIZE, SignedBlsToExecutionChangeView, SignedVoluntaryExitView,
     },
 };
 
@@ -36,11 +35,12 @@ pub fn hash_sync_aggregate(data: &[u8]) -> B256 {
     hash_concat(&bits_hash, &sig_hash)
 }
 
-pub fn hash_tree_root_body(body: &[u8], is_gloas: bool) -> B256 {
-    if is_gloas {
-        BeaconBlockBodyGloasView::hash_tree_root(body)
-    } else {
-        hash_tree_root_body_fulu(body)
+pub fn hash_tree_root_body(body: &[u8], fork: BodyFork) -> B256 {
+    match fork {
+        BodyFork::Fulu | BodyFork::FuluBlinded => hash_tree_root_body_fulu(body),
+        BodyFork::Gloas | BodyFork::Heze => {
+            BodyOffsets::new(body, fork).map_or(ZERO_HASH, |offsets| gloas_body_root(&offsets))
+        }
     }
 }
 
