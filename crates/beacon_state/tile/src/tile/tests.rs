@@ -2789,6 +2789,29 @@ fn block_accepts(
 }
 
 #[test]
+fn slashing_transition_checks_indices_outside_the_intersection() {
+    let mut tile = make_tile();
+    seed_tile_with_keys(&mut tile, 4, 0);
+    let mut fork = tile.state.apply_block_view(tile.canonical_state_id());
+    let epoch = fork.epoch.view_opt(fork.epoch_idx);
+    let count = fork.view.validators.count();
+    for invalid_first in [true, false] {
+        let indices = [0, count as u64];
+        let (first, second): (&[u64], &[u64]) =
+            if invalid_first { (&indices, &[0]) } else { (&[0], &indices) };
+        let slashing = wrap_attester_slashing(
+            &build_ia_with_indices(0, 0xAA, first),
+            &build_ia_with_indices(0, 0xBB, second),
+        );
+        let list = [&4u32.to_le_bytes()[..], &slashing].concat();
+        assert!(matches!(
+            stf::process_attester_slashings(&mut fork.view, epoch, &tile.spec, &list, &mut Vec::new()),
+            Err(crate::error::AttesterSlashingError::ValidatorOutOfRange { vi, .. }) if vi == count
+        ));
+    }
+}
+
+#[test]
 fn ps_accept_pools_the_proof() {
     let mut tile = make_tile();
     seed_tile_with_keys(&mut tile, 4, 0);
