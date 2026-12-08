@@ -18,9 +18,7 @@ use silver_common::{
     SidecarBidRequest, SidecarBidResponse, TCacheProducer, TCacheRead, TRead,
     block_contents::BLOCK_CONTENTS_FIXED,
     ssz_hash::{BlockFork, HashedBody},
-    ssz_hash_gloas::{
-        EMPTY_EXECUTION_REQUESTS, EMPTY_EXECUTION_REQUESTS_ROOT, ExecutionRequestsView,
-    },
+    ssz_hash_gloas::{ExecutionRequestsView, RequestsLayout},
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_FIXED, BuilderBidFuluView,
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, SYNC_AGGREGATE_SIZE,
@@ -36,6 +34,7 @@ use super::{
     bid_pool::BidBranch,
     block::AppliedBlock,
     payload_attributes::{PayloadBasis, PayloadContext},
+    payload_execution_requests::requests_layout_at,
 };
 use crate::stf::{self, BlockInput, decode_bid, get_expected_withdrawals};
 
@@ -107,10 +106,12 @@ impl BlockBuild {
 
     fn fetch(&mut self, payload_id: [u8; 8], producers: &mut Producers) {
         let id = self.engine_id;
+        let context = self.context.expect("payload prepared before fetch");
         producers.produce(EngineReq::GetPayload(EngineGetPayloadReq {
             id,
             payload_id,
-            is_gloas: self.context.expect("payload prepared before fetch").is_gloas,
+            is_gloas: context.is_gloas,
+            is_heze: context.is_heze,
         }));
         self.stage = PayloadStage::Fetching { payload_id };
     }
@@ -1207,7 +1208,7 @@ impl BeaconStateTile {
                 return None;
             }
         };
-        let parent_requests = self.parent_requests(full, &proposal.parent_root);
+        let parent_requests = self.parent_requests(full, &proposal.parent_root, proposal.slot);
         let parent_state = self.state.read_view(parent);
         Some(BidCommitment {
             signed_bid,
@@ -1283,7 +1284,9 @@ impl BeaconStateTile {
         let frame = PayloadFrame::parse(bytes).ok_or(ProduceBlockFailure::Invalid)?;
         let execution = frame.execution_payload;
         let (branch, full) = self.bid_branch(proposal)?;
+        let layout = requests_layout_at(&self.spec, proposal.slot);
         if !ExecutionPayloadView::check_canonical_gloas(execution) ||
+            RequestsLayout::of(frame.execution_requests) != Some(layout) ||
             !ExecutionRequestsView::check_canonical(frame.execution_requests) ||
             ExecutionRequestsView::check_counts(frame.execution_requests).is_err()
         {
@@ -1345,7 +1348,7 @@ impl BeaconStateTile {
             value: 0,
             execution_payment: 0,
             blob_kzg_commitments: Default::default(),
-            execution_requests_root: *EMPTY_EXECUTION_REQUESTS_ROOT,
+            execution_requests_root: requests_layout_at(&self.spec, proposal.slot).empty_root(),
         };
         Ok(self.self_build_commitment(&bid, full, [0; 32], None))
     }
@@ -1364,19 +1367,37 @@ impl BeaconStateTile {
             value,
             weight: BidWeight::local(&value),
             local,
-            parent_requests: self.parent_requests(builds_on_full_parent, &bid.parent_block_root),
+            parent_requests: self.parent_requests(
+                builds_on_full_parent,
+                &bid.parent_block_root,
+                bid.slot,
+            ),
             builds_on_full_parent,
             builder_entry: None,
         }
     }
 
-    fn parent_requests(&self, builds_on_full_parent: bool, parent_root: &B256) -> Box<[u8]> {
-        let requests = if builds_on_full_parent {
-            self.payload_execution_requests.get(parent_root)
-        } else {
-            &EMPTY_EXECUTION_REQUESTS
-        };
-        requests.into()
+    /// The body carries its own fork's layout, which the first Heze block's
+    /// Gloas parent did not use.
+    fn parent_requests(
+        &self,
+        builds_on_full_parent: bool,
+        parent_root: &B256,
+        slot: Slot,
+    ) -> Box<[u8]> {
+        let layout = requests_layout_at(&self.spec, slot);
+        let parent_slot = self
+            .fork_choice
+            .find_node_idx(parent_root)
+            .map(|parent| self.fork_choice.node(parent).slot);
+        match parent_slot {
+            Some(parent_slot) if builds_on_full_parent => {
+                let parent_layout = requests_layout_at(&self.spec, parent_slot);
+                let requests = self.payload_execution_requests.get(parent_root, parent_layout);
+                ExecutionRequestsView::to_layout(requests, layout)
+            }
+            _ => layout.empty().into(),
+        }
     }
 
     #[timed]

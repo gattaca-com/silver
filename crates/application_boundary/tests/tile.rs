@@ -831,6 +831,7 @@ fn gloas_engine_requests_use_v4_and_v6_through_the_spine() {
         id: 8,
         payload_id: payload_id.unwrap(),
         is_gloas: true,
+        is_heze: false,
     }));
     while el.requests.len() < 6 {
         crank(&mut tile, &mut el);

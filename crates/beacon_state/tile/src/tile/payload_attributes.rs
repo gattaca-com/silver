@@ -8,7 +8,7 @@ use silver_common::{
     TProducer, ssz_hash_gloas::ExecutionRequestsView, ssz_view::WITHDRAWAL_SIZE,
 };
 
-use super::{BeaconStateTile, Producers};
+use super::{BeaconStateTile, Producers, payload_execution_requests::requests_layout_at};
 use crate::{
     fork_choice::FcuExecutionHashes,
     stf::{self, get_expected_withdrawals},
@@ -20,6 +20,7 @@ pub(super) struct PayloadContext {
     pub(super) fee_recipient: ExecutionAddress,
     pub(super) target_gas_limit: u64,
     pub(super) is_gloas: bool,
+    pub(super) is_heze: bool,
     pub(super) full_parent: bool,
 }
 
@@ -60,6 +61,7 @@ impl PayloadBasis {
         self.slot == other.slot &&
             self.head_root == other.head_root &&
             self.context.is_gloas == other.context.is_gloas &&
+            self.context.is_heze == other.context.is_heze &&
             self.context.full_parent == other.context.full_parent
     }
 }
@@ -141,6 +143,7 @@ impl BeaconStateTile {
                 fee_recipient,
                 target_gas_limit,
                 is_gloas,
+                is_heze: self.spec.fork_at_slot(slot).since_heze(),
                 full_parent,
             },
         })
@@ -171,7 +174,10 @@ impl BeaconStateTile {
         let withdrawals = match (context.is_gloas, context.full_parent) {
             (false, _) => get_expected_withdrawals(&fork.view).withdrawals,
             (true, true) => {
-                let requests = self.payload_execution_requests.get(&head_root);
+                let parent_slot = fork.view.slot.state().latest_execution_payload_bid.slot;
+                let requests = self
+                    .payload_execution_requests
+                    .get(&head_root, requests_layout_at(&self.spec, parent_slot));
                 withdrawals_after_parent_payload(&mut fork, &self.spec, requests, slot)?
             }
             (true, false) => withdrawals_owed_by_empty_parent(&fork),

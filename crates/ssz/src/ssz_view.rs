@@ -158,6 +158,8 @@ pub const MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD: usize = 16;
 pub const MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD: usize = 2;
 pub const MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD: usize = 64;
 pub const MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD: usize = 16;
+pub const MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: usize = 1 << 10;
+pub const MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: usize = 1 << 10;
 pub const DEPOSIT_CONTRACT_TREE_DEPTH: usize = 32;
 
 // -- SingleAttestation (beacon_attestation_{subnet_id}) ---------------
@@ -2842,6 +2844,68 @@ impl BuilderExitRequestView {
     #[inline]
     pub fn pubkey(buf: &[u8; BUILDER_EXIT_REQUEST_SIZE]) -> &[u8; 48] {
         fixed(buf, 20)
+    }
+}
+
+// -- ValidatorPQRegistrationRequest (Heze ExecutionRequests element) --
+//
+// All fixed, 132B.
+//   [0..20)    source_address
+//   [20..68)   validator_pubkey
+//   [68..132)  pq_data: leanXMSS pubkey (32) ++ 32 bytes reserved for VRF data
+
+pub const VALIDATOR_PQ_DATA_SIZE: usize = 64;
+pub const VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE: usize = 20 + 48 + VALIDATOR_PQ_DATA_SIZE;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[repr(C)]
+pub struct ValidatorPqRegistrationRequestView;
+
+impl ValidatorPqRegistrationRequestView {
+    #[inline]
+    pub fn source_address(buf: &[u8; VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE]) -> &[u8; 20] {
+        fixed(buf, 0)
+    }
+    #[inline]
+    pub fn validator_pubkey(buf: &[u8; VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE]) -> &[u8; 48] {
+        fixed(buf, 20)
+    }
+    #[inline]
+    pub fn pq_data(
+        buf: &[u8; VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE],
+    ) -> &[u8; VALIDATOR_PQ_DATA_SIZE] {
+        fixed(buf, 68)
+    }
+}
+
+// -- BuilderPQRegistrationRequest (Heze ExecutionRequests element) ----
+//
+// All fixed, 100B.
+//   [0..20)    source_address
+//   [20..68)   builder_pubkey
+//   [68..100)  pq_data: leanXMSS pubkey
+
+pub const BUILDER_PQ_DATA_SIZE: usize = 32;
+pub const BUILDER_PQ_REGISTRATION_REQUEST_SIZE: usize = 20 + 48 + BUILDER_PQ_DATA_SIZE;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[repr(C)]
+pub struct BuilderPqRegistrationRequestView;
+
+impl BuilderPqRegistrationRequestView {
+    #[inline]
+    pub fn source_address(buf: &[u8; BUILDER_PQ_REGISTRATION_REQUEST_SIZE]) -> &[u8; 20] {
+        fixed(buf, 0)
+    }
+    #[inline]
+    pub fn builder_pubkey(buf: &[u8; BUILDER_PQ_REGISTRATION_REQUEST_SIZE]) -> &[u8; 48] {
+        fixed(buf, 20)
+    }
+    #[inline]
+    pub fn pq_data(
+        buf: &[u8; BUILDER_PQ_REGISTRATION_REQUEST_SIZE],
+    ) -> &[u8; BUILDER_PQ_DATA_SIZE] {
+        fixed(buf, 68)
     }
 }
 

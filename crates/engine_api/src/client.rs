@@ -53,7 +53,7 @@ pub enum ReqKind {
     Fcu(B256),           // head beacon block root
     PreparePayload(u64), // spine request id
     NewPayload(B256),    // block root
-    GetPayloadFetch { spine_id: u64, is_gloas: bool },
+    GetPayloadFetch { spine_id: u64, is_gloas: bool, is_heze: bool },
     GetBlobs { block_root: B256, slot: u64 },
 }
 
@@ -331,10 +331,16 @@ fn append_decimal_u64(v: u64, out: &mut Vec<u8>) {
     out.extend_from_slice(&buf[20 - n..]);
 }
 
-pub fn get_payload(c: &mut EngineClient, payload_id: [u8; 8], req_id: u64, is_gloas: bool) {
+pub fn get_payload(
+    c: &mut EngineClient,
+    payload_id: [u8; 8],
+    req_id: u64,
+    is_gloas: bool,
+    is_heze: bool,
+) {
     let mut params = *b"[\"0x0000000000000000\"]";
     hex::encode_to_slice(payload_id, &mut params[4..20]).expect("8 bytes are 16 hex digits");
-    let kind = ReqKind::GetPayloadFetch { spine_id: req_id, is_gloas };
+    let kind = ReqKind::GetPayloadFetch { spine_id: req_id, is_gloas, is_heze };
     let method = if is_gloas { "engine_getPayloadV6" } else { "engine_getPayloadV5" };
     let Ok(()) = enqueue_with::<Infallible>(c, method, kind, |out| {
         out.extend_from_slice(&params);
@@ -458,7 +464,13 @@ mod tests {
         );
 
         for (is_gloas, version) in [(false, 5), (true, 6)] {
-            get_payload(&mut client, [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef], 7, is_gloas);
+            get_payload(
+                &mut client,
+                [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef],
+                7,
+                is_gloas,
+                false,
+            );
 
             let id = client.id - 1;
             let expected = format!(
@@ -467,7 +479,7 @@ mod tests {
             assert_eq!(client.scratch, expected.as_bytes());
             assert!(matches!(
                 client.pending_requests.get(&id),
-                Some(ReqKind::GetPayloadFetch { spine_id: 7, is_gloas: fork }) if *fork == is_gloas
+                Some(ReqKind::GetPayloadFetch { spine_id: 7, is_gloas: fork, is_heze: false }) if *fork == is_gloas
             ));
         }
     }

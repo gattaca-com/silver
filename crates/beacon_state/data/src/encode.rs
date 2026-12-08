@@ -12,7 +12,7 @@ use blst::min_pk::PublicKey;
 
 use crate::{
     BeaconState, ForkName,
-    decompose::{FULU_FIXED_PART, StateLayout, gloas::GLOAS_FIXED_PART},
+    decompose::{FULU_FIXED_PART, StateLayout, gloas::fixed_part_len},
     types::{B256, Checkpoint, Eth1Data, SyncCommittee},
 };
 
@@ -42,6 +42,9 @@ pub(crate) const GLOAS_VAR_LEN_SECTIONS: usize = 15;
 /// Number of checkpoint sections for Gloas: the fixed part + the 15 var bodies.
 pub const GLOAS_CHECKPOINT_SECTIONS: usize = 1 + GLOAS_VAR_LEN_SECTIONS;
 
+/// Gloas's 15 plus the two EIP-8483 registration lists.
+pub(crate) const HEZE_VAR_LEN_SECTIONS: usize = GLOAS_VAR_LEN_SECTIONS + 2;
+
 const BUILDER_PENDING_WITHDRAWAL_SSZ: usize = 36;
 const WITHDRAWAL_SSZ: usize = 44;
 
@@ -64,6 +67,8 @@ pub(crate) enum Section {
     BuilderPendingWithdrawals,
     LatestExecutionPayloadBid,
     PayloadExpectedWithdrawals,
+    ValidatorPqRegistrations,
+    BuilderPqRegistrations,
 }
 
 impl Section {
@@ -102,9 +107,10 @@ impl Section {
         Section::PayloadExpectedWithdrawals,
     ];
 
-    /// Gloas without `eth1_data_votes` (EIP-8015). Offsets keep the Gloas
-    /// indexing, with an empty `eth1_data_votes` body.
-    pub(crate) const HEZE: [Section; GLOAS_CHECKPOINT_SECTIONS - 1] = [
+    /// Gloas without `eth1_data_votes` (EIP-8015), plus the two registration
+    /// lists (EIP-8483). Offsets keep the Gloas indexing, with an empty
+    /// `eth1_data_votes` body.
+    pub(crate) const HEZE: [Section; GLOAS_CHECKPOINT_SECTIONS + 1] = [
         Section::FixedPart,
         Section::HistoricalRoots,
         Section::Validators,
@@ -120,6 +126,8 @@ impl Section {
         Section::BuilderPendingWithdrawals,
         Section::LatestExecutionPayloadBid,
         Section::PayloadExpectedWithdrawals,
+        Section::ValidatorPqRegistrations,
+        Section::BuilderPqRegistrations,
     ];
 }
 
@@ -183,10 +191,11 @@ impl BeaconState {
         ]
     }
 
-    /// Byte lengths of the 15 Gloas variable-length fields, in SSZ-declared
-    /// order (offset-slot order): the 11 Fulu-shared bodies (no
-    /// `execution_payload_header`) then the four Gloas-only bodies.
-    pub(crate) fn var_len_section_lens_gloas(&self) -> [usize; GLOAS_VAR_LEN_SECTIONS] {
+    /// Byte lengths of the Gloas and Heze variable-length fields, in
+    /// SSZ-declared order (offset-slot order): the 11 Fulu-shared bodies (no
+    /// `execution_payload_header`), the four Gloas-only bodies, then Heze's
+    /// two registration lists, which are empty before Heze.
+    pub(crate) fn var_len_section_lens_gloas(&self) -> [usize; HEZE_VAR_LEN_SECTIONS] {
         let eth1_votes = self.eth1.finalized().len() * ETH1_DATA_SSZ;
         debug_assert!(self.finalized_layout().has_eth1() || eth1_votes == 0);
         let n = self.validators.finalized().validator_count();
@@ -212,6 +221,8 @@ impl BeaconState {
             bpw * BUILDER_PENDING_WITHDRAWAL_SSZ,
             sl.latest_execution_payload_bid.ssz_len(),
             sl.payload_expected_withdrawals.len() * WITHDRAWAL_SSZ,
+            self.pq_registrations.validators.with_finalized_locked(|registry| registry.ssz_len()),
+            self.pq_registrations.builders.with_finalized_locked(|registry| registry.ssz_len()),
         ]
     }
 
@@ -224,10 +235,10 @@ impl BeaconState {
     }
 
     fn offsets_from_lens_gloas(
-        lens: &[usize; GLOAS_VAR_LEN_SECTIONS],
+        lens: &[usize; HEZE_VAR_LEN_SECTIONS],
         layout: StateLayout,
-    ) -> [u32; GLOAS_VAR_LEN_SECTIONS] {
-        Self::offsets_with_base(lens, layout.at(GLOAS_FIXED_PART))
+    ) -> [u32; HEZE_VAR_LEN_SECTIONS] {
+        Self::offsets_with_base(lens, fixed_part_len(layout))
     }
 
     fn offsets_with_base<const N: usize>(lens: &[usize; N], base: usize) -> [u32; N] {
@@ -244,7 +255,7 @@ impl BeaconState {
     pub fn ssz_len(&self) -> usize {
         let layout = self.finalized_layout();
         if layout != StateLayout::Fulu {
-            layout.at(GLOAS_FIXED_PART) + self.var_len_section_lens_gloas().iter().sum::<usize>()
+            fixed_part_len(layout) + self.var_len_section_lens_gloas().iter().sum::<usize>()
         } else {
             FULU_FIXED_PART + self.var_len_section_lens_fulu().iter().sum::<usize>()
         }
@@ -260,9 +271,9 @@ impl BeaconState {
     }
 
     /// Variable-body offsets for the streaming checkpoint cursor, widened to
-    /// the Gloas array; Fulu fills only the leading [`VAR_LEN_SECTIONS`].
-    pub(crate) fn checkpoint_offsets(&self) -> [u32; GLOAS_VAR_LEN_SECTIONS] {
-        let mut out = [0u32; GLOAS_VAR_LEN_SECTIONS];
+    /// the Heze array; Fulu fills only the leading [`VAR_LEN_SECTIONS`].
+    pub(crate) fn checkpoint_offsets(&self) -> [u32; HEZE_VAR_LEN_SECTIONS] {
+        let mut out = [0u32; HEZE_VAR_LEN_SECTIONS];
         let layout = self.finalized_layout();
         if layout != StateLayout::Fulu {
             out = Self::offsets_from_lens_gloas(&self.var_len_section_lens_gloas(), layout);
@@ -299,7 +310,7 @@ impl BeaconState {
     fn encode_ssz_gloas(&self, w: &mut Vec<u8>) -> io::Result<()> {
         let layout = self.finalized_layout();
         let lens = self.var_len_section_lens_gloas();
-        w.reserve(layout.at(GLOAS_FIXED_PART) + lens.iter().sum::<usize>());
+        w.reserve(fixed_part_len(layout) + lens.iter().sum::<usize>());
         let offsets = Self::offsets_from_lens_gloas(&lens, layout);
         for &section in self.checkpoint_sections() {
             self.write_section(section, &offsets, w)?;
@@ -357,6 +368,12 @@ impl BeaconState {
                 }
                 Ok(())
             }
+            Section::ValidatorPqRegistrations => {
+                self.pq_registrations.validators.with_finalized_locked(|r| r.write_ssz(w))
+            }
+            Section::BuilderPqRegistrations => {
+                self.pq_registrations.builders.with_finalized_locked(|r| r.write_ssz(w))
+            }
         }
     }
 
@@ -381,6 +398,18 @@ impl BeaconState {
             Section::PreviousParticipation => (self.previous_participation.finalized_len(), 1, 32),
             Section::CurrentParticipation => (self.current_participation.finalized_len(), 1, 32),
             Section::InactivityScores => (self.inactivity.finalized_len(), 8, 4),
+            Section::ValidatorPqRegistrations => {
+                return self
+                    .pq_registrations
+                    .validators
+                    .with_finalized_locked(|r| r.write_ssz_chunk(chunk, chunk_bytes, w));
+            }
+            Section::BuilderPqRegistrations => {
+                return self
+                    .pq_registrations
+                    .builders
+                    .with_finalized_locked(|r| r.write_ssz_chunk(chunk, chunk_bytes, w));
+            }
             _ => {
                 debug_assert_eq!(chunk, 0, "only the per-validator lists are chunked");
                 self.write_section(section, offsets, w)?;
@@ -540,6 +569,10 @@ impl BeaconState {
                 w_u64(w, *v)?;
             }
         }
+        if self.finalized_layout() == StateLayout::Heze {
+            w_u32(w, offs[15])?;
+            w_u32(w, offs[16])?;
+        }
         Ok(())
     }
 
@@ -668,8 +701,8 @@ pub fn decode_checkpoint_pubkeys(bytes: &[u8]) -> Result<Vec<PublicKey>, Pubkeys
 #[cfg(test)]
 mod tests {
     use crate::{
-        BeaconState, EpochGroup, EpochStateFinalized, ForkName, SpecConfig, ValSeed,
-        decode_checkpoint_pubkeys,
+        BeaconState, EpochGroup, EpochStateFinalized, ForkName, PqRegistrationsGroup, SpecConfig,
+        ValSeed, decode_checkpoint_pubkeys,
         encode::{PERSIST_CHUNK_BYTES, Section},
     };
 
@@ -787,6 +820,37 @@ mod tests {
         let bs = state_at_fork(cfg.heze_fork_version, &cfg);
         assert_eq!(bs.finalized_fork(), ForkName::Heze);
         encode_round_trip(&bs, &cfg);
+    }
+
+    #[test]
+    fn encode_decompose_heze_pq_registrations() {
+        let cfg = SpecConfig::mainnet();
+        let mut bs = state_at_fork(cfg.heze_fork_version, &cfg);
+        let validator_registrations: Vec<u8> = (0..5 * 72u32).map(|i| i as u8).collect();
+        let builder_registrations: Vec<u8> = (0..3 * 80u32).map(|i| !(i as u8)).collect();
+        bs.pq_registrations =
+            PqRegistrationsGroup::from_ssz(&validator_registrations, &builder_registrations)
+                .expect("whole records");
+        encode_round_trip(&bs, &cfg);
+
+        let mut once = Vec::with_capacity(bs.ssz_len());
+        bs.encode_ssz(&mut once).expect("encode");
+        assert!(once.ends_with(&[validator_registrations, builder_registrations].concat()));
+
+        let offsets = bs.checkpoint_offsets();
+        for chunk_bytes in [1, 100] {
+            let mut streamed = Vec::with_capacity(bs.ssz_len());
+            for &section in bs.checkpoint_sections() {
+                let mut chunk = 0;
+                while !bs
+                    .write_section_chunk(section, chunk, &offsets, chunk_bytes, &mut streamed)
+                    .expect("chunk")
+                {
+                    chunk += 1;
+                }
+            }
+            assert_eq!(once, streamed, "chunk budget {chunk_bytes}");
+        }
     }
 
     /// Write the decompressed-pubkey sidecar, decode it, rebuild the validators

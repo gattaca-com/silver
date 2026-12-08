@@ -287,11 +287,12 @@ impl<'a> Responses<'a> {
         &mut self,
         spine_id: u64,
         is_gloas: bool,
+        is_heze: bool,
         response: Result<&mut [u8], EngineError>,
     ) {
         let resp = match response {
             Ok(raw) => match self.scratch.encode(raw, self.producer, |root, out| {
-                json_get_payload_to_tcache(root, out, is_gloas)
+                json_get_payload_to_tcache(root, out, is_gloas, is_heze)
             }) {
                 Ok(Some(((), data))) => {
                     silver_log::info!(id = spine_id, "getPayload ok");

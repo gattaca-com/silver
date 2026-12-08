@@ -1707,6 +1707,7 @@ pub struct EngineGetPayloadReq {
     pub id: u64,
     pub payload_id: [u8; 8],
     pub is_gloas: bool,
+    pub is_heze: bool,
 }
 
 /// Response to `EngineGetPayloadReq`.

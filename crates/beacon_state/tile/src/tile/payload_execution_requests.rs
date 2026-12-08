@@ -1,9 +1,13 @@
 use rustc_hash::FxHashMap;
-use silver_beacon_state_data::B256;
+use silver_beacon_state_data::{B256, Slot, SpecConfig};
 use silver_common::{
-    ssz_hash_gloas::{EMPTY_EXECUTION_REQUESTS, ExecutionRequestsView},
+    ssz_hash_gloas::{ExecutionRequestsView, RequestsLayout},
     ssz_view::BUILDER_EXIT_REQUEST_SIZE,
 };
+
+pub(super) fn requests_layout_at(spec: &SpecConfig, slot: Slot) -> RequestsLayout {
+    if spec.fork_at_slot(slot).since_heze() { RequestsLayout::Heze } else { RequestsLayout::Gloas }
+}
 
 /// Execution requests of verified payloads, by block root, as the SSZ
 /// `ExecutionRequests` the envelope carried. A child building on a payload
@@ -21,16 +25,18 @@ impl PayloadExecutionRequests {
         }
     }
 
-    /// The `parent_execution_requests` of a block building on this payload.
-    pub fn get(&self, block_root: &B256) -> &[u8] {
-        self.0.get(block_root).map_or(&EMPTY_EXECUTION_REQUESTS, |requests| requests)
+    /// The requests of this payload, laid out as its envelope carried them:
+    /// `layout` is the block's own.
+    pub fn get(&self, block_root: &B256, layout: RequestsLayout) -> &[u8] {
+        self.0.get(block_root).map_or(layout.empty(), |requests| requests)
     }
 
     pub fn builder_exits(
         &self,
         block_root: &B256,
     ) -> impl Iterator<Item = &[u8; BUILDER_EXIT_REQUEST_SIZE]> {
-        let [.., builder_exits] = ExecutionRequestsView::sections(self.get(block_root));
+        let requests = self.get(block_root, RequestsLayout::Gloas);
+        let [_, _, _, _, builder_exits, ..] = ExecutionRequestsView::sections(requests);
         builder_exits
             .chunks_exact(BUILDER_EXIT_REQUEST_SIZE)
             .map(|request| request.try_into().expect("BUILDER_EXIT_REQUEST_SIZE bytes"))
@@ -43,8 +49,6 @@ impl PayloadExecutionRequests {
 
 #[cfg(test)]
 mod tests {
-    use silver_common::ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS_ROOT;
-
     use super::*;
 
     /// One builder exit and nothing else: the first four sections empty.
@@ -57,27 +61,21 @@ mod tests {
     #[test]
     fn only_payloads_with_requests_are_held() {
         let mut requests = PayloadExecutionRequests::default();
-        requests.insert([1; 32], &EMPTY_EXECUTION_REQUESTS);
-        assert!(requests.0.is_empty());
-        assert_eq!(requests.get(&[1; 32]), EMPTY_EXECUTION_REQUESTS);
+        for layout in [RequestsLayout::Gloas, RequestsLayout::Heze] {
+            requests.insert([1; 32], layout.empty());
+            assert!(requests.0.is_empty());
+            assert_eq!(requests.get(&[1; 32], layout), layout.empty());
+        }
         assert_eq!(requests.builder_exits(&[1; 32]).count(), 0);
 
         let exit = one_builder_exit(7);
         requests.insert([2; 32], &exit);
-        assert_eq!(requests.get(&[2; 32]), exit);
+        assert_eq!(requests.get(&[2; 32], RequestsLayout::Gloas), exit);
         assert_eq!(requests.builder_exits(&[2; 32]).collect::<Vec<_>>(), [
             &[7; BUILDER_EXIT_REQUEST_SIZE]
         ]);
 
         requests.drop_outdated(|root| *root != [2; 32]);
-        assert_eq!(requests.get(&[2; 32]), EMPTY_EXECUTION_REQUESTS);
-    }
-
-    #[test]
-    fn the_empty_container_roots_to_the_empty_requests_root() {
-        assert_eq!(
-            ExecutionRequestsView::hash_tree_root(&EMPTY_EXECUTION_REQUESTS),
-            *EMPTY_EXECUTION_REQUESTS_ROOT
-        );
+        assert_eq!(requests.get(&[2; 32], RequestsLayout::Gloas), RequestsLayout::Gloas.empty());
     }
 }

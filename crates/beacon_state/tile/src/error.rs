@@ -291,6 +291,8 @@ pub enum ParentExecutionPayloadError {
     RequestsRootMismatch { expected: B256, got: B256 },
     #[error("{kind} request count {count} over the per-payload limit {max}")]
     TooManyRequests { kind: &'static str, count: usize, max: usize },
+    #[error("parent payload from before heze carries pq registration requests")]
+    PqRegistrationsBeforeHeze,
 }
 
 impl From<RequestCountOutOfBounds> for ParentExecutionPayloadError {

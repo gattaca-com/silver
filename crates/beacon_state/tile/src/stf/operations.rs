@@ -348,6 +348,7 @@ fn process_consolidation_request(
         source_index: source_idx as u64,
         target_index: target_idx as u64,
     });
+    view.pq_registrations.validators.remove(&(source_idx as u64));
 }
 
 /// Pass 1 — push bls_to_execution_change sigs. Signer is the validator's

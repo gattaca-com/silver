@@ -6,7 +6,7 @@ use crate::{
     merkle::B256,
     ordered_trie::OrderedTrie,
     rlp::{HEADER_ROOM, RlpList},
-    ssz_hash_gloas::ExecutionRequestsView,
+    ssz_hash_gloas::{ExecutionRequestsView, MAX_REQUEST_LISTS},
     ssz_view::{
         EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadView, WITHDRAWAL_SIZE, WithdrawalView,
     },
@@ -29,7 +29,7 @@ pub struct ExecutionBlockHeader<'a> {
     withdrawals: &'a [u8],
     parent_beacon_block_root: &'a B256,
     /// Request lists in request-type order; an empty list is left out.
-    requests: [&'a [u8]; 5],
+    requests: [&'a [u8]; MAX_REQUEST_LISTS],
     /// The Gloas fields, absent from earlier headers.
     access_list_and_slot: Option<(&'a [u8], u64)>,
 }
@@ -142,16 +142,18 @@ impl<'a> ExecutionBlockHeader<'a> {
 mod tests {
     use std::{fs, path::Path};
 
-    use super::ExecutionBlockHeader;
+    use super::{ExecutionBlockHeader, MAX_REQUEST_LISTS};
     use crate::ssz_view::{BeaconBlockBodyFuluView, ExecutionPayloadView, SignedBeaconBlockView};
 
-    fn fulu_requests(requests: &[u8]) -> [&[u8]; 5] {
+    fn fulu_requests(requests: &[u8]) -> [&[u8]; MAX_REQUEST_LISTS] {
         let offset = |at: usize| u32::from_le_bytes(requests[at..at + 4].try_into().unwrap());
         let bounds = [offset(0), offset(4), offset(8), requests.len() as u32].map(|o| o as usize);
         [
             &requests[bounds[0]..bounds[1]],
             &requests[bounds[1]..bounds[2]],
             &requests[bounds[2]..bounds[3]],
+            &[],
+            &[],
             &[],
             &[],
         ]

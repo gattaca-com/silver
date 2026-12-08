@@ -6,7 +6,7 @@ use super::common::{
 };
 use crate::{
     BeaconState, EpochStateFinalized, FinalizedBuilders, PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE,
-    SlotStateFinalized, SpecConfig,
+    PqRegistrationsGroup, SlotStateFinalized, SpecConfig,
     gloas::{
         BUILDER_PENDING_PAYMENT_SSZ, BUILDER_PENDING_PAYMENTS_LEN,
         EXECUTION_PAYLOAD_AVAILABILITY_BYTES, PTC_WINDOW_LEN,
@@ -43,15 +43,27 @@ pub(crate) const G_PTC_WINDOW: usize = G_PAYLOAD_EXPECTED_WITHDRAWALS_OFF + OFFS
 pub(crate) const GLOAS_FIXED_PART: usize =
     G_PTC_WINDOW + PTC_WINDOW_LEN * PTC_SIZE * size_of::<u64>();
 
+/// Heze (EIP-8483) appends the offsets of its two registration lists after
+/// `ptc_window`.
+pub(crate) const fn fixed_part_len(layout: StateLayout) -> usize {
+    match layout {
+        StateLayout::Fulu | StateLayout::Gloas => layout.at(GLOAS_FIXED_PART),
+        StateLayout::Heze => layout.at(GLOAS_FIXED_PART) + 2 * OFFSET,
+    }
+}
+
 /// Validated Gloas variable-field offsets: the Fulu-shaped `shared` set (with
 /// `eph` repurposed as the inactivity/historical_summaries boundary) plus the
-/// four Gloas-only var bodies.
+/// four Gloas-only var bodies and Heze's two, which sit empty at the end of a
+/// Gloas state.
 pub(crate) struct GloasOffsets {
     pub(crate) shared: Offsets,
     pub(crate) builders: usize,
     pub(crate) builder_pending_withdrawals: usize,
     pub(crate) latest_execution_payload_bid: usize,
     pub(crate) payload_expected_withdrawals: usize,
+    pub(crate) validator_pq_registrations: usize,
+    pub(crate) builder_pq_registrations: usize,
 }
 
 /// Decodes a state laid out as Gloas, or as a later fork that only drops
@@ -63,7 +75,7 @@ pub(super) fn decompose(
     layout: StateLayout,
 ) -> Result<BeaconState, DecomposeError> {
     debug_assert_ne!(layout, StateLayout::Fulu);
-    let fixed_part = layout.at(GLOAS_FIXED_PART);
+    let fixed_part = fixed_part_len(layout);
     if ssz.len() < fixed_part {
         return Err(DecomposeError::TruncatedFixedPart { len: ssz.len(), need: fixed_part });
     }
@@ -86,6 +98,10 @@ pub(super) fn decompose(
         epoch,
         slot,
         builders,
+        PqRegistrationsGroup::from_ssz(
+            &ssz[off.validator_pq_registrations..off.builder_pq_registrations],
+            &ssz[off.builder_pq_registrations..],
+        )?,
         cfg,
     )
 }
@@ -107,6 +123,13 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
     let builder_pending_withdrawals = offset(G_BUILDER_PENDING_WITHDRAWALS_OFF);
     let latest_execution_payload_bid = offset(G_LATEST_EXECUTION_PAYLOAD_BID_OFF);
     let payload_expected_withdrawals = offset(G_PAYLOAD_EXPECTED_WITHDRAWALS_OFF);
+    let (validator_pq_registrations, builder_pq_registrations) = match layout {
+        StateLayout::Heze => {
+            let at = layout.at(GLOAS_FIXED_PART);
+            (u32_le(ssz, at) as usize, u32_le(ssz, at + OFFSET) as usize)
+        }
+        StateLayout::Fulu | StateLayout::Gloas => (ssz.len(), ssz.len()),
+    };
 
     let in_order = [historical_roots].into_iter().chain(eth1_votes).chain([
         validators,
@@ -122,8 +145,10 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
         builder_pending_withdrawals,
         latest_execution_payload_bid,
         payload_expected_withdrawals,
+        validator_pq_registrations,
+        builder_pq_registrations,
     ]);
-    validate_offsets(in_order, layout.at(GLOAS_FIXED_PART), ssz.len())?;
+    validate_offsets(in_order, fixed_part_len(layout), ssz.len())?;
 
     Ok(GloasOffsets {
         // `eph` (Fulu's EPH offset) is unused in Gloas; set to `hist_summaries`
@@ -148,5 +173,7 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
         builder_pending_withdrawals,
         latest_execution_payload_bid,
         payload_expected_withdrawals,
+        validator_pq_registrations,
+        builder_pq_registrations,
     })
 }

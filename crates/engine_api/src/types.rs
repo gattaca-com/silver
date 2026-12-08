@@ -3,6 +3,7 @@ use hex_simd::Out;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use silver_common::{
     FrameOut, PayloadFrame,
+    ssz_hash_gloas::RequestsLayout,
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BYTES_PER_BLOB, BeaconBlockBodyFuluView,
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, NUMBER_OF_COLUMNS,
@@ -392,10 +393,16 @@ pub(crate) fn write_new_payload_params_gloas(
     append_hex(ExecutionPayloadEnvelopeView::parent_beacon_block_root(envelope), out);
     out.push(b'"');
 
-    write_execution_requests_json::<5>(
-        ExecutionPayloadEnvelopeView::execution_requests(envelope),
-        out,
-    )?;
+    let requests = ExecutionPayloadEnvelopeView::execution_requests(envelope);
+    match RequestsLayout::of(requests) {
+        Some(RequestsLayout::Gloas) => {
+            write_execution_requests_json::<{ RequestsLayout::Gloas.list_count() }>(requests, out)?
+        }
+        Some(RequestsLayout::Heze) => {
+            write_execution_requests_json::<{ RequestsLayout::Heze.list_count() }>(requests, out)?
+        }
+        None => return Err(crate::EngineError::Ssz("execution_requests has no layout".into())),
+    }
 
     out.push(b']');
 
@@ -487,7 +494,8 @@ fn write_execution_payload_obj(
 /// envelope newPayload encoders. `N` is the request-list count — the type
 /// byte is the list's position: fulu has 3 (deposits 0x00, withdrawals 0x01,
 /// consolidations 0x02), gloas 5 (EIP-8282 adds builder_deposits 0x03 and
-/// builder_exits 0x04).
+/// builder_exits 0x04), heze 7 (EIP-8483 adds validator_pq_registrations 0x05
+/// and builder_pq_registrations 0x06).
 fn write_execution_requests_json<const N: usize>(
     er: &[u8],
     out: &mut Vec<u8>,
@@ -655,8 +663,10 @@ pub(crate) fn json_get_payload_to_tcache(
     root: TapeValue<'_, '_>,
     out: &mut FrameOut<'_>,
     is_gloas: bool,
+    is_heze: bool,
 ) -> Result<(), crate::EngineError> {
     debug_assert!(out.is_empty());
+    debug_assert!(is_gloas || !is_heze);
 
     if root.get("error").is_some() {
         return Err(crate::EngineError::Ssz("rpc error in getPayload response".into()));
@@ -760,8 +770,10 @@ pub(crate) fn json_get_payload_to_tcache(
     }
 
     let requests_at = out.len();
-    if is_gloas {
-        encode_execution_requests::<5>(exec_requests, out)?;
+    if is_heze {
+        encode_execution_requests::<{ RequestsLayout::Heze.list_count() }>(exec_requests, out)?;
+    } else if is_gloas {
+        encode_execution_requests::<{ RequestsLayout::Gloas.list_count() }>(exec_requests, out)?;
     } else {
         encode_execution_requests::<3>(exec_requests, out)?;
     }
@@ -980,7 +992,10 @@ mod tests {
 
     // Wraps a payload + 5-list gloas ExecutionRequests in a
     // SignedExecutionPayloadEnvelope (zeroed signature and roots).
-    fn make_signed_envelope(payload: &[u8], requests: [&[u8]; 5]) -> Vec<u8> {
+    fn make_signed_envelope<const LISTS: usize>(
+        payload: &[u8],
+        requests: [&[u8]; LISTS],
+    ) -> Vec<u8> {
         let mut out = vec![0u8; 100];
         out[0..4].copy_from_slice(&100u32.to_le_bytes());
 
@@ -991,7 +1006,7 @@ mod tests {
         out[msg + 4..msg + 8].copy_from_slice(&requests_off.to_le_bytes());
         out.extend_from_slice(payload);
 
-        let mut off = 20u32;
+        let mut off = 4 * LISTS as u32;
         for r in &requests {
             out.extend_from_slice(&off.to_le_bytes());
             off += r.len() as u32;
@@ -1475,6 +1490,24 @@ mod tests {
     }
 
     #[test]
+    fn write_new_payload_params_heze_seven_request_types() {
+        let payload = make_gloas_payload(&[], &[], 1);
+        let envelope =
+            make_signed_envelope(&payload, [&[0x11], &[], &[], &[], &[0x55], &[0x66], &[0x77]]);
+
+        let mut out = Vec::new();
+        write_new_payload_params_gloas(&envelope, &[], &mut out).unwrap();
+
+        let val = simd_json::to_borrowed_value(&mut out).unwrap();
+        let reqs = val.as_array().unwrap()[3].as_array().unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[0].as_str(), Some("0x0011"));
+        assert_eq!(reqs[1].as_str(), Some("0x0455"));
+        assert_eq!(reqs[2].as_str(), Some("0x0566"));
+        assert_eq!(reqs[3].as_str(), Some("0x0677"));
+    }
+
+    #[test]
     fn write_new_payload_params_gloas_empty_builder_requests_skipped() {
         let payload = make_gloas_payload(&[], &[], 1);
         let envelope = make_signed_envelope(&payload, [&[0x11], &[], &[], &[], &[0x55]]);
@@ -1567,7 +1600,15 @@ mod tests {
     ) -> Result<Vec<u8>, crate::EngineError> {
         let (mut scratch, mut producer) = (TapeScratch::new(FRAME_SLACK), frames());
         encode(&mut scratch, &mut producer, json, |root, out| {
-            json_get_payload_to_tcache(root, out, is_gloas)
+            json_get_payload_to_tcache(root, out, is_gloas, false)
+        })
+        .map(|((), f)| f)
+    }
+
+    fn heze_payload_frame(json: &mut [u8]) -> Result<Vec<u8>, crate::EngineError> {
+        let (mut scratch, mut producer) = (TapeScratch::new(FRAME_SLACK), frames());
+        encode(&mut scratch, &mut producer, json, |root, out| {
+            json_get_payload_to_tcache(root, out, true, true)
         })
         .map(|((), f)| f)
     }
@@ -1642,6 +1683,32 @@ mod tests {
             format!("0x04{}", "dd".repeat(68)),
         ]);
         simd_json::to_vec(&root).unwrap()
+    }
+
+    #[test]
+    fn get_payload_lays_requests_out_for_the_requested_fork() {
+        let mut json = gloas_payload_json();
+        let mut root = simd_json::to_owned_value(&mut json).unwrap();
+        root["result"]["executionRequests"] = simd_json::json!([
+            format!("0x04{}", "dd".repeat(68)),
+            format!("0x05{}", "ee".repeat(132)),
+            format!("0x06{}", "ff".repeat(100)),
+        ]);
+        let mut json = simd_json::to_vec(&root).unwrap();
+
+        let bytes = heze_payload_frame(&mut json.clone()).unwrap();
+        let frame = PayloadFrame::parse(&bytes).unwrap();
+        let mut requests = [28u32, 28, 28, 28, 28, 96, 228]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        for (byte, len) in [(0xdd, 68), (0xee, 132), (0xff, 100)] {
+            requests.extend(std::iter::repeat_n(byte, len));
+        }
+        assert_eq!(frame.execution_requests, requests);
+
+        // Gloas has no PQ registration lists.
+        assert!(payload_frame_for_fork(&mut json, true).is_err());
     }
 
     #[test]
@@ -1722,12 +1789,12 @@ mod tests {
         for _ in 0..2 {
             let mut missing_result = br#"{"jsonrpc":"2.0","id":1}"#.to_vec();
             let failed = encode(&mut scratch, &mut producer, &mut missing_result, |root, out| {
-                json_get_payload_to_tcache(root, out, false)
+                json_get_payload_to_tcache(root, out, false, false)
             });
             assert!(failed.is_err());
             let mut json = get_payload_json();
             let encoded = encode(&mut scratch, &mut producer, &mut json, |root, out| {
-                json_get_payload_to_tcache(root, out, false)
+                json_get_payload_to_tcache(root, out, false, false)
             });
             assert_eq!(encoded.unwrap().1, expected);
         }

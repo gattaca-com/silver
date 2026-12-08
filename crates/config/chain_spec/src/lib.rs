@@ -110,6 +110,10 @@ impl ForkName {
     pub const fn since_gloas(self) -> bool {
         self as u8 >= Self::Gloas as u8
     }
+
+    pub const fn since_heze(self) -> bool {
+        self as u8 >= Self::Heze as u8
+    }
 }
 
 impl From<ForkName> for BodyFork {

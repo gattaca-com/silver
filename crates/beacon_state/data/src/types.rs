@@ -12,8 +12,8 @@ pub use silver_state_hashing::HashFormat;
 
 use crate::{
     BalancesId, BlockRootsId, BuildersId, CurrentParticipationId, DecomposeError, EpochId, Eth1Id,
-    ForkName, InactivityId, LongtailId, PayloadWithdrawals, PendingId, PreviousParticipationId,
-    RandaoMixesId, SlashingsId, SlotStateId, StateRootsId, ValidatorsId,
+    ForkName, InactivityId, LongtailId, PayloadWithdrawals, PendingId, PqRegistrationsId,
+    PreviousParticipationId, RandaoMixesId, SlashingsId, SlotStateId, StateRootsId, ValidatorsId,
     decompose::common::{b256, u32_le, u64_le},
     gloas::{
         BUILDER_PENDING_PAYMENTS_LEN, BuilderPendingPayment, EXECUTION_PAYLOAD_AVAILABILITY_BYTES,
@@ -101,6 +101,8 @@ pub struct StateId {
     pub slot_idx: SlotStateId,
     /// Empty until the Gloas fork.
     pub builders_idx: BuildersId,
+    /// Empty until the Heze fork.
+    pub pq_registrations_idx: PqRegistrationsId,
 }
 
 // size: ~5.5 KB of plain data — the vote list lives in its own tier

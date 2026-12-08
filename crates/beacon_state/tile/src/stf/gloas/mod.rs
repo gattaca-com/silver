@@ -4,6 +4,7 @@ mod committee;
 mod envelope;
 mod parent_payload;
 mod payload_attestation;
+mod pq_registrations;
 mod withdrawals;
 
 pub use bid::{
