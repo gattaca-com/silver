@@ -177,7 +177,10 @@ pub fn decode_bid(signed_bid: &[u8]) -> Result<ExecutionPayloadBid, E> {
     ExecutionPayloadBid::from_ssz(message).map_err(|_| E::Malformed { len: signed_bid.len() })
 }
 
-/// The highest gas limit the EIP-1559 step allows after `parent`.
+/// The highest gas limit the EIP-1559 step allows after `parent`. EIP-1559
+/// requires `gas_limit < parent + parent // 1024`
+/// (<https://eips.ethereum.org/EIPS/eip-1559#specification>); spec
+/// `get_max_payload_gas_limit` applies the same bound.
 pub fn max_gas_limit_after(parent: u64) -> u64 {
     parent.saturating_add((parent / 1024).saturating_sub(1))
 }
