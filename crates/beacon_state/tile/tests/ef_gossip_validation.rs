@@ -268,6 +268,10 @@ fn import_setup(
             anchor_root
         } else if setup.pending {
             continue;
+        } else if setup.failed {
+            let root = block_root(&ssz, is_gloas);
+            tile.ef_mark_block_failed(root, SignedBeaconBlockView::slot(&ssz));
+            root
         } else {
             let root = block_root(&ssz, is_gloas);
             tile.ef_tick(base_time_ms.max(SignedBeaconBlockView::slot(&ssz) * slot_ms));
@@ -305,7 +309,7 @@ fn import_setup(
         let cp = Checkpoint { epoch: cp.epoch, root };
         tile.ef_set_finalized_checkpoint(cp);
         if tile.ef_fork_choice().finalized_checkpoint().root != root {
-            return Err("finalized root is not a block in the store");
+            return Err("fork choice is rooted at the finalized block, never an unknown root");
         }
         // `activate_builders` also finalizes the post-states builder
         // activation reads, the head's parent's included.
@@ -372,10 +376,10 @@ fn dispatch(tile: &mut BeaconStateTile, topic: &str, msg: &Message, ssz: &[u8]) 
 fn run_case(dir: &Path, is_gloas: bool) -> Result<Vec<String>, &'static str> {
     let meta: Meta = serde_yml::from_str(&std::fs::read_to_string(dir.join("meta.yaml")).unwrap())
         .unwrap_or_else(|e| panic!("{}: meta.yaml: {e}", dir.display()));
-    // A `failed` setup block is a valid block the vector declares invalid. The
-    // import path cannot record a valid block as seen-but-invalid.
-    if meta.blocks.iter().any(|b| b.failed) {
-        return Err("failed setup block");
+    // The columns tile hears of a rejected block only as one that no longer
+    // vouches for its sidecars, so it ignores them as if the block were unseen.
+    if meta.topic == "data_column_sidecar" && meta.blocks.iter().any(|b| b.failed) {
+        return Err("columns tile treats a failed block as unseen");
     }
     let spec = case_spec(dir, is_gloas);
     let state = snappy_decode(&dir.join("state.ssz_snappy"));
