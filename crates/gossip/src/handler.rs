@@ -167,6 +167,9 @@ impl GossipHandler {
         domain: GossipDomain,
         ssz: &[u8],
     ) -> Option<SelfBuiltGossip> {
+        if !topic.supports_format(domain.format()) {
+            return None;
+        }
         let mut encoded = [0; 8];
         let digest = if let Some((_, digest)) = self.domains.index_hex(domain) {
             digest
@@ -218,9 +221,14 @@ impl GossipHandler {
         validation: BroadcastValidation,
         recv_ts: Nanos,
     ) -> Result<Option<MessageId>, Error> {
-        let Some((domain, wire)) = self.domains.current_wire(topic) else {
+        let Some(state) = &self.domains.current else {
             return Ok(None);
         };
+        let domain = state.domain;
+        if !topic.supports_format(domain.format()) {
+            return Err(Error::TopicNotInFork);
+        }
+        let wire = topic.to_wire(&state.hex);
         if ssz.len() > topic.max_uncompressed_size() {
             return Err(Error::GossipPayloadTooLarge);
         }
@@ -702,15 +710,13 @@ impl ActiveDomains {
     pub(crate) fn parse(&self, wire: &str) -> Result<(GossipTopic, GossipDomain), Error> {
         for state in self.states() {
             if let Ok(topic) = GossipTopic::from_wire(wire, &state.hex) {
+                if !topic.supports_format(state.domain.format()) {
+                    return Err(Error::TopicNotInFork);
+                }
                 return Ok((topic, state.domain));
             }
         }
         Err(Error::ParseTopicError)
-    }
-
-    /// Local sends always use the current domain.
-    fn current_wire(&self, topic: GossipTopic) -> Option<(GossipDomain, String)> {
-        self.current.as_ref().map(|s| (s.domain, topic.to_wire(&s.hex)))
     }
 
     fn current_domain(&self) -> Option<GossipDomain> {
@@ -774,6 +780,22 @@ mod tests {
     }
 
     #[test]
+    fn payload_topics_follow_the_fork_of_the_wire_digest() {
+        let fulu = GossipDomain::new([1; 4], ForkName::Fulu);
+        let gloas = GossipDomain::new([2; 4], ForkName::Gloas);
+        let topic = GossipTopic::ExecutionPayload;
+        let mut domains = ActiveDomains::default();
+        for (current, other) in [(fulu, gloas), (gloas, fulu)] {
+            domains.set(current, Some(other));
+            assert!(matches!(
+                domains.parse(&topic.to_wire("01010101")),
+                Err(Error::TopicNotInFork)
+            ));
+            assert_eq!(domains.parse(&topic.to_wire("02020202")).unwrap(), (topic, gloas));
+        }
+    }
+
+    #[test]
     fn delayed_publications_keep_their_fork_and_digest_domain() {
         let old = GossipDomain::new([1; 4], ForkName::Fulu);
         let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
@@ -789,6 +811,12 @@ mod tests {
         )
         .unwrap();
         handler.open_tcaches().unwrap();
+        let payload = GossipTopic::ExecutionPayload;
+        assert!(matches!(
+            handler.inject_local(payload, &[], None, BroadcastValidation::Gossip, Nanos::now()),
+            Err(Error::TopicNotInFork)
+        ));
+        assert!(handler.publish_in_domain(payload, old, &[]).is_none());
         let topic = GossipTopic::DataColumnSidecar(3);
         for (index, current) in
             [GossipDomain::new([2; 4], ForkName::Fulu), GossipDomain::new([3; 4], ForkName::Gloas)]
