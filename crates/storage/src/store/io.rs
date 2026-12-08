@@ -16,11 +16,13 @@ use std::{
 use flux_profiler::timed;
 use fxhash::FxHashSet;
 use silver_beacon_state_data::SLOTS_PER_EPOCH;
-use silver_common::{DataKind, Enr, PeerEvent, TProducer, TRead, hex32, merkle::B256};
+use silver_common::{
+    DataKind, Enr, PeerEvent, TCacheProducer, TProducer, TRead, hex32, merkle::B256,
+};
 
 use super::{
     Payload, PendingWrite, QueryUnit, SLOTS_PER_DIR, Store,
-    backfill::BlockFacts,
+    backfill::{BlockFacts, PayloadFacts},
     block_index, block_path, column_path,
     coverage::{self, Block},
     envelope_path,
@@ -404,20 +406,43 @@ impl Store {
         F: FnMut(IoEvent),
     {
         let (query_queue, mut delivered) = (&mut self.query_queue, false);
-        self.reader.step(producer, |(mut query, unit), outcome| {
+        self.reader.step(producer, |(mut query, unit), outcome, producer| {
             delivered = true;
-            match outcome {
-                ReadOutcome::Sent(read) => {
-                    // Context fork-digest for the served object's own slot's fork
-                    // (a request can span a fork boundary).
+            match (outcome, unit) {
+                (ReadOutcome::Sent(read), QueryUnit::CheckColumnCommitments { slot }) => {
+                    let blobless = producer.read_buffer(read).ok().is_some_and(|block| {
+                        PayloadFacts::at_slot(block, slot, &self.spec).has_blobs == Some(false)
+                    });
+                    if blobless {
+                        query.units_total -= 1;
+                        while query.units.front().is_some_and(|next| next.slot() == slot) {
+                            query.units.pop_front();
+                            query.units_total -= 1;
+                        }
+                        query_queue.push_back(query);
+                    } else {
+                        query.finish(true, emit);
+                    }
+                }
+                (ReadOutcome::Sent(read), unit) => {
+                    // Context fork-digest for the served object's own slot's
+                    // fork (a request can span a fork boundary).
                     if query.deliver(&unit, read, fork_digest_at(unit.slot()), emit) {
                         query_queue.push_back(query);
                     }
                 }
-                // Skipped slots and EMPTY payloads leave holes in any envelope range.
-                ReadOutcome::Missing if unit.is_envelope() => query_queue.push_back(query),
-                ReadOutcome::Missing => query.finish(true, emit),
-                ReadOutcome::Failed(error) => {
+                // Skipped slots and EMPTY payloads leave holes in any envelope
+                // range.
+                (ReadOutcome::Missing, unit) if unit.is_envelope() => query_queue.push_back(query),
+                (
+                    ReadOutcome::Missing,
+                    QueryUnit::Column { slot, check_block_on_miss: true, .. },
+                ) => {
+                    query.units.push_front(QueryUnit::CheckColumnCommitments { slot });
+                    query_queue.push_back(query);
+                }
+                (ReadOutcome::Missing, _) => query.finish(true, emit),
+                (ReadOutcome::Failed(error), unit) => {
                     silver_log::warn!(?error, ?unit, "serving a stored file failed");
                     query.finish(true, emit);
                 }
@@ -541,11 +566,13 @@ impl Store {
 
     fn unit_path(&self, unit: &QueryUnit) -> PathBuf {
         match unit {
-            QueryUnit::Block { slot } => block_path(&self.store_dir, *slot),
+            QueryUnit::Block { slot } | QueryUnit::CheckColumnCommitments { slot } => {
+                block_path(&self.store_dir, *slot)
+            }
             QueryUnit::UnfinalizedBlock { slot, parent_root, block_root } => self
                 .unfinalized_dir(Payload::Block)
                 .join(unfinalized_name(*slot, parent_root, block_root)),
-            QueryUnit::Column { slot, column } => column_path(&self.store_dir, *slot, *column),
+            QueryUnit::Column { slot, column, .. } => column_path(&self.store_dir, *slot, *column),
             QueryUnit::UnfinalizedColumn { slot, block_root, column } => self
                 .unfinalized_dir(Payload::Column)
                 .join(unfinalized_column_name(*slot, block_root, *column)),
