@@ -1097,7 +1097,7 @@ fn handle_sync_action(
 ) -> bool {
     match action {
         SyncAction::Request { request_id, request, exclude } => {
-            peer_manager.place(request, request_id, exclude, now, emit)
+            peer_manager.place(request, request_id, &exclude, now, emit)
         }
         SyncAction::DiscoverPeers => {
             emit(PeerControl::DiscoverNodes);

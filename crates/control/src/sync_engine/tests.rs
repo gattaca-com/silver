@@ -771,7 +771,7 @@ fn silence_is_confirmed_by_a_second_peer() {
         SyncAction::Request { request_id, exclude, .. } if request_id == rid => Some(exclude),
         _ => None,
     });
-    assert_eq!(exclude, Some(Some(PEER)), "re-offered to any peer but the silent one");
+    assert_eq!(exclude, Some(vec![PEER]), "re-offered to any peer but the silent one");
     assert_eq!(tail(&e), 0, "one peer's silence is not emptiness");
 
     peer_status(&mut e, WITNESS, HEAD_ROOT, 200);
@@ -790,16 +790,16 @@ fn failed_confirmation_keeps_the_first_silence() {
     let (rid, _, count) = issue_one(&mut e, 200, 0, now);
     let excluded = |e: &mut SyncEngine| {
         actions(e, now, true).into_iter().find_map(|a| match a {
-            SyncAction::Request { request_id, exclude, .. } if request_id == rid => exclude,
+            SyncAction::Request { request_id, exclude, .. } if request_id == rid => Some(exclude),
             _ => None,
         })
     };
 
     e.on_terminator(rid, PEER, true, now);
-    assert_eq!(excluded(&mut e), Some(PEER));
+    assert_eq!(excluded(&mut e), Some(vec![PEER]));
 
     e.on_terminator(rid, FAILING, false, now);
-    assert_eq!(excluded(&mut e), Some(PEER), "still kept from the silent peer");
+    assert_eq!(excluded(&mut e), Some(vec![PEER]), "still kept from the silent peer");
     assert_eq!(tail(&e), 0);
 
     peer_status(&mut e, WITNESS, HEAD_ROOT, 200);

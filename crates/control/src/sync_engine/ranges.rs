@@ -39,7 +39,7 @@ impl Range {
                 scope: Scope::Range { start: self.start, count: self.count },
                 columns,
             },
-            exclude,
+            exclude: exclude.into_iter().collect(),
         }
     }
 }
