@@ -439,6 +439,68 @@ fn envelope_becomes_available_only_after_a_verdict_other_than_invalid() {
     assert_eq!(rig.available_envelopes(), [signed]);
 }
 
+/// A node booted from a checkpoint whose epoch start slot was empty holds the
+/// finalized block below that slot, its payload unverified. Ignoring the
+/// envelope there left every FULL child parked for good.
+#[test]
+fn finalized_block_below_its_epoch_start_accepts_its_envelope() {
+    let (mut rig, signed, _) = ProductionRig::self_build_for_publication(1);
+    let root = *ExecutionPayloadEnvelopeView::beacon_block_root(
+        SignedExecutionPayloadEnvelopeView::message(&signed),
+    );
+    let idx = rig.tile.fork_choice.find_node_idx(&root).unwrap();
+    let node = rig.tile.fork_choice.node(idx);
+    let (slot, state_id) = (node.slot, node.state_id);
+    let epoch = slot / SLOTS_PER_EPOCH + 1;
+    let boundary = epoch * SLOTS_PER_EPOCH;
+
+    rig.tile.fork_choice.set_finalized_checkpoint(Checkpoint { epoch, root: [0xF1; 32] });
+    assert_eq!(rig.gossip_envelope(&signed), Feedback::Ignore, "settled below finality");
+
+    let mut checkpoint = rig.tile.epoch_start_state(state_id, boundary);
+    rig.tile.state.write().finalize(checkpoint, [&mut checkpoint]);
+    let mut bytes = Vec::new();
+    rig.tile.state.state().encode_ssz(&mut bytes).unwrap();
+    let spec = (*rig.tile.spec).clone();
+    drop(rig);
+
+    let state = BeaconState::from_checkpoint(&bytes, &spec, &[]).unwrap();
+    let (mut tile, mut gossip, _rpc, mut spine, mut adapter) =
+        tile_with_producers_on(boundary, state, spec);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    engine_requests(&mut sink);
+    sink.consume(|_: BeaconStateEvent, _| {});
+    tile.sync_target = SyncUpdate::Following;
+    assert_eq!(tile.fork_choice.finalized_checkpoint(), Checkpoint { epoch, root });
+    assert_eq!(tile.head_state_slot(), boundary);
+    let (_, read) = publish_block_bytes(&mut gossip, &signed);
+    let acquired = tile.reader.acquire(read);
+    assert_eq!(
+        tile.handle_execution_payload_envelope(
+            acquired,
+            &signed,
+            BlockSource::Gossip,
+            &mut adapter.producers,
+        ),
+        Feedback::Accept,
+    );
+    assert!(matches!(engine_requests(&mut sink)[..], [EngineReq::NewPayloadEnvelope(_)]));
+    let verdict = EngineNewPayloadResp {
+        block_root: root,
+        status: PayloadValidationStatus::Valid,
+        latest_valid_hash: None,
+    };
+    tile.handle_engine_response(EngineResp::NewPayload(verdict), &mut adapter.producers);
+    assert!(tile.fork_choice.is_payload_verified(&root), "FULL children can apply");
+    let mut available = Vec::new();
+    sink.consume(|event: BeaconStateEvent, _| {
+        if let BeaconStateEvent::EnvelopeAvailable { slot, block_root, .. } = event {
+            available.push((slot, block_root));
+        }
+    });
+    assert_eq!(available, [(slot, root)]);
+}
+
 /// The sync engine re-asks for anything left uncovered past its settle
 /// window, so coverage cannot wait on the EL.
 #[test]

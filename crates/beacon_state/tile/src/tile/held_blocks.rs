@@ -195,10 +195,11 @@ impl HeldBlocks {
         self.rejected.get(block_root).is_some_and(|r| r.payload_processed)
     }
 
-    pub(super) fn reject(&mut self, block_root: B256, slot: Slot) {
-        let reason = RejectReason::FailedTransition;
-        let payload_processed = false;
+    /// The block can never import, so neither can its orphans.
+    pub(super) fn reject(&mut self, block_root: B256, slot: Slot, reason: RejectReason) {
+        let payload_processed = reason == RejectReason::InvalidPayload;
         self.rejected.insert(block_root, Rejected { slot, reason, payload_processed });
+        self.orphans.drop_children(&block_root);
     }
 
     pub(super) fn stage(&mut self, staged: StagedBlock) -> B256 {
@@ -207,6 +208,19 @@ impl HeldBlocks {
         debug_assert!(!self.available.contains_key(&block_root));
         self.staged.insert(block_root, staged);
         block_root
+    }
+
+    /// Whether a held block other than `block_root` is `proposer`'s at `slot`.
+    pub(super) fn holds_other_proposal(
+        &self,
+        slot: Slot,
+        proposer: u64,
+        block_root: &B256,
+    ) -> bool {
+        self.staged.iter().any(|(root, block)| {
+            let header = &block.parsed.header;
+            header.slot == slot && header.proposer_index == proposer && root != block_root
+        })
     }
 
     /// Availability is announced once, so the record outlives the release
@@ -239,10 +253,7 @@ impl HeldBlocks {
             PayloadValidationStatus::Invalid => {
                 let staged = staged.remove();
                 let slot = staged.parsed.header.slot;
-                let reason = RejectReason::InvalidPayload;
-                let payload_processed = true;
-                self.rejected.insert(*block_root, Rejected { slot, reason, payload_processed });
-                self.orphans.drop_children(block_root);
+                self.reject(*block_root, slot, RejectReason::InvalidPayload);
                 return StagedVerdict::Rejected(staged.source);
             }
             PayloadValidationStatus::Syncing | PayloadValidationStatus::Accepted => {}
@@ -250,17 +261,23 @@ impl HeldBlocks {
         StagedVerdict::Kept
     }
 
-    /// Finalization pruned fork choice; staged blocks whose parent went with
-    /// it, and the orphans parked on them, no longer descend from it.
-    pub(super) fn drop_outdated(&mut self, parent_known: impl Fn(&B256) -> bool) {
+    /// Finalization pruned fork choice. A held block no longer descends from
+    /// the finalized block when its parent went with it, or when it sits at or
+    /// below the finalized slot, beside that block. Its orphans go with it.
+    pub(super) fn drop_outdated(
+        &mut self,
+        finalized_slot: Slot,
+        parent_known: impl Fn(&B256) -> bool,
+    ) {
         let Self { staged, orphans, .. } = self;
         staged.retain(|root, block| {
-            if parent_known(&block.parsed.header.parent_root) {
+            let header = &block.parsed.header;
+            if header.slot > finalized_slot && parent_known(&header.parent_root) {
                 return true;
             }
             silver_log::warn!(
                 block = hex32(root),
-                "staged block dropped at finalization: its parent left fork choice"
+                "held block dropped at finalization: it conflicts with the finalized block"
             );
             orphans.drop_children(root);
             false

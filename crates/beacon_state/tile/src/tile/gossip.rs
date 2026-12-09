@@ -1409,7 +1409,8 @@ impl BeaconStateTile {
             return EnvelopeCheck::AwaitBlock(block_root);
         };
         let node = self.fork_choice.node(idx);
-        if node.slot < self.fork_choice.finalized_checkpoint().epoch * SLOTS_PER_EPOCH {
+        let finalized = self.fork_choice.finalized_checkpoint();
+        if node.slot < finalized.epoch * SLOTS_PER_EPOCH && block_root != finalized.root {
             return EnvelopeCheck::Ignore;
         }
         let state_id = node.state_id;
@@ -1545,7 +1546,7 @@ impl BeaconStateTile {
         let signature = *SignedPayload::signature(ssz);
 
         let rv = self.state.read_view(state_id);
-        let slot = rv.slot.slot_number();
+        let slot = rv.slot.state().latest_block_header.slot;
         self.envelope_arrivals.record(block_root, slot, self.ticker.millis_since_genesis());
         let slot_state = rv.slot;
 
@@ -1570,7 +1571,10 @@ impl BeaconStateTile {
             None => return Feedback::reject("envelope bid versioned hashes"),
         };
 
-        if hash_count > 0 && self.columns_pending(&block_root) {
+        // The trusted bootstrap block lies below the column fetch floor. Its
+        // envelope still needs the signed bid checks and an execution verdict.
+        if hash_count > 0 && block_root != self.bootstrap_root && self.columns_pending(&block_root)
+        {
             let parked = ParkedEnvelope { read: acquired, kind: ParkedKind::Verified };
             self.pending_envelopes.park(block_root, parked);
             return Feedback::Accept;
@@ -2179,8 +2183,11 @@ impl BeaconStateTile {
         Self::relay_gossip(m, Some(block_root), producers);
     }
 
-    /// Another block in fork choice from the same proposer for the same slot.
+    /// Another imported or held block from the same proposer for the same slot.
     pub(super) fn equivocates(&self, slot: Slot, proposer_index: u64, block_root: &B256) -> bool {
+        if self.held.holds_other_proposal(slot, proposer_index, block_root) {
+            return true;
+        }
         self.fork_choice.nodes.iter().any(|node| {
             node.slot == slot &&
                 node.block_root != *block_root &&

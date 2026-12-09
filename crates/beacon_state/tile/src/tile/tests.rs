@@ -4677,7 +4677,7 @@ fn vote_for_transition_failed_block_is_rejected() {
     let (slot, ci, _, _) = find_committee_for_vi0(&tile);
     let subnet = expected_subnet(&tile, slot, ci);
     let failed = [0xAA; 32];
-    tile.held.reject(failed, slot);
+    tile.held.reject(failed, slot, RejectReason::FailedTransition);
     let single = test_signing::sign_single_attestation(
         0,
         0,
@@ -5642,7 +5642,7 @@ fn el_invalid_staged_block_is_remembered_as_rejected() {
 fn child_of_transition_failed_block_is_rejected() {
     const X_ROOT: B256 = [0x06; 32];
     let mut forks = ThreeForks::new();
-    forks.tile.held.reject(X_ROOT, 3);
+    forks.tile.held.reject(X_ROOT, 3, RejectReason::FailedTransition);
 
     let child = empty_block_at(4, X_ROOT);
     let Err(err) = forks.tile.parse_and_verify_block(&child, false) else {
@@ -7888,4 +7888,41 @@ fn attached_validators_raise_custody_at_the_epoch_boundary() {
     assert_eq!(custody_changes(&mut sink), [(16, 16, 64)]);
     tile.slot_tick(64, &mut adapter.producers);
     assert!(custody_changes(&mut sink).is_empty(), "announced once");
+}
+
+#[test]
+fn held_blocks_at_or_below_the_finalized_slot_are_dropped() {
+    const S_ROOT: B256 = [0x05; 32];
+    let mut forks = ThreeForks::new();
+    let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
+    forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
+
+    forks.tile.held.drop_outdated(2, |_| true);
+    assert!(forks.tile.held.is_staged(&S_ROOT));
+    forks.tile.held.drop_outdated(3, |_| true);
+    assert!(!forks.tile.held.is_staged(&S_ROOT));
+}
+
+#[test]
+fn a_staged_block_counts_toward_equivocation() {
+    const S_ROOT: B256 = [0x05; 32];
+    let mut forks = ThreeForks::new();
+    let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
+    forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
+
+    assert!(forks.tile.equivocates(3, 0, &[0x06; 32]));
+    assert!(!forks.tile.equivocates(3, 0, &S_ROOT), "not against itself");
+    assert!(!forks.tile.equivocates(3, 1, &[0x06; 32]), "another proposer");
+}
+
+#[test]
+fn a_rejected_block_drops_its_orphans() {
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
+    seed_tile(&mut tile, 4, 10);
+    buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, 1);
+    let (parent, child) = (root_with(1, 0x00), root_with(1, 0xFF));
+    assert!(tile.held.holds(&child));
+
+    tile.held.reject(parent, tile.head_state_slot(), RejectReason::FailedTransition);
+    assert!(!tile.held.holds(&child));
 }

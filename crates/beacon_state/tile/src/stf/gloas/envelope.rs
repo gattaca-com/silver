@@ -3,7 +3,7 @@
 
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    BUILDER_INDEX_SELF_BUILD, SpecConfig, StateReadView, Version,
+    BUILDER_INDEX_SELF_BUILD, SLOTS_PER_EPOCH, SpecConfig, StateReadView, Version,
     bls::{self, DOMAIN_BEACON_BUILDER},
 };
 use silver_common::{
@@ -59,13 +59,15 @@ pub fn verify_execution_payload_envelope(
     }
     ExecutionRequestsView::check_counts(requests)?;
 
-    if ExecutionPayloadView::slot_number(payload) != state.slot {
+    // A checkpoint can advance through empty slots beyond its latest block.
+    let block_slot = state.latest_block_header.slot;
+    if ExecutionPayloadView::slot_number(payload) != block_slot {
         return Err(E::PayloadMismatch { field: "slot_number" });
     }
     if *ExecutionPayloadView::parent_hash(payload) != state.latest_block_hash {
         return Err(E::PayloadMismatch { field: "parent_hash" });
     }
-    let expected_timestamp = rv.imm.genesis_time + state.slot * cfg.seconds_per_slot();
+    let expected_timestamp = rv.imm.genesis_time + block_slot * cfg.seconds_per_slot();
     if ExecutionPayloadView::timestamp(payload) != expected_timestamp {
         return Err(E::PayloadMismatch { field: "timestamp" });
     }
@@ -78,7 +80,7 @@ pub fn verify_execution_payload_envelope(
         return Err(E::PayloadMismatch { field: "withdrawals" });
     }
 
-    let fork_version = rv.epoch.fork_version_at(rv.slot.current_epoch());
+    let fork_version = rv.epoch.fork_version_at(block_slot / SLOTS_PER_EPOCH);
     verify_envelope_signature(
         rv,
         signed,

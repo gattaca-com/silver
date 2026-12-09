@@ -31,6 +31,7 @@ use silver_config::{PendingBounds, SyncingConfig};
 use silver_slashing::{Offence, SlashingDetection, SlashingPool};
 
 use crate::{
+    error::RejectReason,
     fork_choice::{ExecutionStatus, FORK_CHOICE_NODES_HINT, ForkChoice},
     ssz_hash, stf,
     tile::{
@@ -249,6 +250,7 @@ pub struct BeaconStateTile {
 
     precomputed_epochs: PrecomputedEpochs,
 
+    bootstrap_root: B256,
     last_seen_head_root: B256,
     /// Kept separate from the reorg marker: an early Status must not hide a
     /// reorg that the end-of-loop check has yet to report.
@@ -367,6 +369,7 @@ impl BeaconStateTile {
             fork_data_roots: ForkDataRoots::default(),
             last_applied: anchor,
             precomputed_epochs: PrecomputedEpochs::default(),
+            bootstrap_root: [0; 32],
             last_seen_head_root: [0u8; 32],
             emitted_head: None,
             sent_fcu: None,
@@ -518,6 +521,7 @@ impl BeaconStateTile {
         };
 
         let trusted = Checkpoint { epoch: slot.div_ceil(SLOTS_PER_EPOCH), root: block_root };
+        self.bootstrap_root = block_root;
         self.last_seen_head_root = block_root;
 
         // A checkpoint state can be ahead of its latest block. Peers need
@@ -1303,7 +1307,7 @@ impl BeaconStateTile {
     /// A setup block the vector declares failed: recorded as a failed
     /// transition, as importing it would.
     pub fn ef_mark_block_failed(&mut self, block_root: B256, slot: Slot) {
-        self.held.reject(block_root, slot);
+        self.held.reject(block_root, slot, RejectReason::FailedTransition);
     }
 
     /// An envelope seen on gossip and verified against its bid, with the EL
