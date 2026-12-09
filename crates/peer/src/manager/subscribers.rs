@@ -1,7 +1,7 @@
 use fxhash::FxHashMap;
 use silver_common::{GossipTopic, PeerConnectionId};
 
-type TopicKey = ([u8; 4], GossipTopic);
+use crate::state::TopicKey;
 
 /// Live connections per `(digest, topic)` they announced SUBSCRIBE for: the
 /// inverse of each peer's `subscriptions`, so a topic's subscribers are found

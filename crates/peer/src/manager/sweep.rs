@@ -14,7 +14,7 @@ use super::{
 use crate::{
     counters::GossipTopicCounters,
     scoring,
-    state::{IpPrefix, PeerState},
+    state::{IpPrefix, PeerState, TopicKey},
 };
 
 /// Per-peer work recorded by its triggers since the last pass, so that one
@@ -160,10 +160,11 @@ impl PeerManager {
         let status =
             if work.status { self.status().copied().map(RpcRequest::StatusV2) } else { None };
         let active_domains = self.active_gossip_domains;
+        let is_active = |&(digest, topic): &TopicKey| {
+            Self::topic_active_on_domains(active_domains, topic, digest)
+        };
         if work.drop_inactive_subscriptions {
-            self.subscribers.retain_topics(|&(digest, topic)| {
-                Self::topic_active_on_domains(active_domains, topic, digest)
-            });
+            self.subscribers.retain_topics(is_active);
         }
 
         let Self { peers, params, database, .. } = self;
@@ -178,9 +179,9 @@ impl PeerManager {
                 }));
             }
             if work.drop_inactive_subscriptions {
-                peer.subscriptions.retain(|(digest, topic), _| {
-                    Self::topic_active_on_domains(active_domains, *topic, *digest)
-                });
+                peer.subscriptions.retain(|key, _| is_active(key));
+                peer.backoffs.retain(|key, _| is_active(key));
+                peer.advertised_backoffs.retain(|key, _| is_active(key));
             }
             if work.reset_heartbeat {
                 peer.ihave_frames_received = 0;
