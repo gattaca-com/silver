@@ -1,0 +1,42 @@
+# Show
+
+The shared tail of [current.md](current.md) and design-diff's [diff.md](../design-diff/diff.md): render, look, have a newcomer read, reply.
+A step here is a command or a judgment, never both (`GUARD/ONE`).
+
+1. **Render.** Run `design-drafter build <design>`. It draws every view, writes the doc and runs every check.
+   - A refusal names a rule and the fix: change the spec, the notes or the inventory, not the tool.
+   - A role or a cargo that does not fit is shortened, never dropped.
+   - **Gate:** `design-drafter build` exits 0.
+2. **Look.** Do what the tool cannot, for each changed view:
+   - compare each printed `trace:` with the inventory's `Lifecycle` or `Interfaces` (`READ/TRACE`);
+   - delete test for each note and label (`TEXT/EARN`), and echo test by meaning (`TEXT/NO_ECHO`);
+   - for the delete test, `design-drafter build <design> --skeleton` draws the views without roles, cargo, notes, labels and far ends;
+   - look once at `<design>-png/`: `light`, `dark` and `430` (`READ/HALF`). Without Chrome, use `html_preview` in both appearances and at `width: 430`.
+3. **Read.** Whenever the last line of `design-drafter build` says `READER NOT RUN`, start one fresh reader agent per doc with this brief, and give it no other context (`READ/NEWCOMER`):
+
+   > You are a consensus engineer who knows the Ethereum specs and silver's basic vocabulary (tiles, tcaches, spine queues), but not this design. Do not be charitable: if something is unclear, say so. Read `<absolute path of <design>.v<N>.md>` with the Read tool. Look at its pictures with `html_preview`, as inline HTML holding one `<img src="<absolute path>">` per file, with no `file://` prefix: `<absolute paths of the SVGs, in doc order>`. Load the tool with ToolSearch, query `select:mcp__t3-code__html_preview`. Read no other file, and not the SVG source.
+   > 1. What is this for, in one sentence?
+   > 2. Per picture, what does every box do, and what would be missing without it?
+   > 3. Per picture, what moves along every arrow or queue, and who or what starts each way back?
+   > 4. Per goal: what cannot be done today, what it costs, what the design does, what someone gets.
+   > 5. What happens to one item from arrival to done, per picture that follows one?
+   > 6. What is proposed and what exists? How did you tell?
+   > 7. Every word, name or symbol the doc did not explain.
+   > 8. Every place where you guessed, per picture.
+   > 9. Anything that looked wrong or contradictory, or that slowed you down.
+   > 10. Which view could you skip without losing anything about the change?
+
+   - A current design has no goals, nothing proposed and no change: drop questions 4, 6 and 10 from its brief, and keep the numbers of the others.
+   - Compare the answer with the inventory:
+     - a wrong statement means fix the source: a role, a purpose, a cargo, a line or the structure, in `<design>.notes.yaml` or the specs;
+     - a shape that misleads by itself goes into [TODO.md](TODO.md) and to the user; never edit the renderer during show;
+     - a guess means a role, a purpose or a cargo is too thin, or a word needs plain words; in a current design, a word that must stay is defined under `terms` (`TEXT/TERMS`); add a note only when no slot fits;
+     - a contradiction between two views is fixed in the lines;
+     - a missed fact goes to the picture or the lines if the reader needs it, else it stays in the inventory;
+     - a view named under question 10 is a `SCOPE` finding ([design-diff](../design-diff/rules.md)): drop it, or move its one fact into the next view's lines.
+   - Target: 0 wrong statements, and at most 2 guesses per view, not counting domain words. If a statement was wrong, fix it, then repeat step 1, and read again once.
+   - Then run `design-drafter explained <design>`. It records the read.
+4. **Reply.** Reply to the user. The first line is the reader's result: wrong statements and guesses, or that the reader was not run and why (`READ/NEWCOMER`).
+   - Then a few lines: what is verified, what is inferred or proposed, what is left out.
+   - Link `<design>.v<N>.md` by its absolute path, so it opens in the T3 side viewer, and give the inventory path.
+   - After a change, add the edits, the ripple, the findings, and the old and new file paths.

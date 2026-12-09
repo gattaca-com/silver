@@ -1,0 +1,65 @@
+view: L0
+kind: focus
+caption: L0 · SYSTEM · design-current + design-diff
+aria: You ask the Agent and get a doc of pictures, checked by a program and a newcomer, or a pull request. Only the Implementer changes code, and only after you say build.
+lines:
+  shows: You ask the Agent and get a doc of pictures, checked by a program and a newcomer, or a pull request. Only the Implementer changes code, and only after you say build.
+  parts:
+  - name: Agent
+    purpose: 'The user''s only contact: it starts every other part and brings back each result.'
+  closed:
+  - reason: No deeper picture yet. Planned, see `design-current/TODO.md`.
+    names:
+    - Implementer
+    - design-drafter
+  - reason: Nothing deeper to show. Each starts fresh with one brief, a written task, and replies once; a Reviewer also writes a findings file.
+    names:
+    - Reader
+    - Reviewer
+picture:
+  tile: design-current + design-diff
+  label: SYSTEM
+  role: draws designs, builds agreed changes
+  areas:
+  - name: Agent
+    label: AGENT
+    col: 1
+    row: 1
+  - name: design-drafter
+    label: PROGRAM
+    col: 2
+    row: 1
+  - name: Reader
+    label: AGENT
+    col: 1
+    row: 2
+  - name: Implementer
+    label: AGENT
+    col: 2
+    row: 2
+  - name: Reviewer
+    label: AGENT
+    col: 3
+    row: 2
+  in:
+  - external: User
+    label: PERSON
+    to: Agent
+    answered: true
+  flow:
+  - from: Agent
+    to: design-drafter
+    answered: true
+  - from: Agent
+    to: Reader
+    answered: true
+  - from: Agent
+    to: Implementer
+    answered: true
+  - from: Agent
+    to: Reviewer
+    answered: true
+  out: []
+  legend:
+    message: sends
+    answered: asks and gets an answer

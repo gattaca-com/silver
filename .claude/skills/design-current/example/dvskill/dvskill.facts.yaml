@@ -1,0 +1,1511 @@
+system: design-current + design-diff
+source: design-current, design-diff
+nodes:
+- id: channel:accept
+  kind: channel
+  name: accept
+  source: design-diff/SKILL.md:24
+  seen: a4be3ccbe73e
+  form: event
+- id: channel:answers
+  kind: channel
+  name: answers
+  source: design-current/show.md:15
+  seen: fd1aa5723333
+  form: answer
+- id: channel:brief
+  kind: channel
+  name: brief
+  source: design-current/show.md:15
+  seen: 3285ed5619de
+  form: message
+  call: true
+- id: channel:build
+  kind: channel
+  name: build
+  source: design-diff/SKILL.md:23
+  seen: 4ebb81b90bce
+  form: event
+- id: channel:build brief
+  kind: channel
+  name: build brief
+  source: design-diff/implement.md:13
+  seen: 43405835130a
+  form: message
+  call: true
+- id: channel:change
+  kind: channel
+  name: change
+  source: design-diff/SKILL.md:22
+  seen: 7fdcb76db705
+  form: event
+- id: channel:current
+  kind: channel
+  name: current
+  source: design-current/SKILL.md:44
+  seen: 7c5b4cd99453
+  form: event
+- id: channel:design-drafter <command>
+  kind: channel
+  name: design-drafter <command>
+  source: design-current/drafterlib/cli.py:313
+  seen: 82b344207a55
+  form: command
+  variants:
+  - build
+  - check
+  - rename
+  - bump
+  - explained
+  - draw-from-code
+  - agree
+  - brief
+  - drift
+  - pr
+  call: true
+- id: channel:design-drafter agree
+  kind: channel
+  name: design-drafter agree
+  source: design-current/drafterlib/cli.py:343
+  seen: 6e15e67d5c4b
+  form: command
+  call: true
+- id: channel:design-drafter brief
+  kind: channel
+  name: design-drafter brief
+  source: design-current/drafterlib/cli.py:346
+  seen: c3660e696582
+  form: command
+  call: true
+- id: channel:design-drafter build
+  kind: channel
+  name: design-drafter build
+  source: design-current/drafterlib/cli.py:313
+  seen: 8797a1920954
+  form: command
+  call: true
+- id: channel:design-drafter build --skeleton
+  kind: channel
+  name: design-drafter build --skeleton
+  source: design-current/show.md:10
+  seen: 702c2b5a9825
+  form: command
+  call: true
+- id: channel:design-drafter bump
+  kind: channel
+  name: design-drafter bump
+  source: design-current/drafterlib/cli.py:329
+  seen: 6d0aa27ae3ba
+  form: command
+  call: true
+- id: channel:design-drafter check
+  kind: channel
+  name: design-drafter check
+  source: design-current/drafterlib/cli.py:318
+  seen: d1cd0fd4731d
+  form: command
+  call: true
+- id: channel:design-drafter draw-from-code
+  kind: channel
+  name: design-drafter draw-from-code
+  source: design-current/drafterlib/cli.py:336
+  seen: 789f545049e8
+  form: command
+  call: true
+- id: channel:design-drafter drift
+  kind: channel
+  name: design-drafter drift
+  source: design-current/drafterlib/cli.py:349
+  seen: f84d3cadca62
+  form: command
+  call: true
+- id: channel:design-drafter explained
+  kind: channel
+  name: design-drafter explained
+  source: design-current/drafterlib/cli.py:332
+  seen: 179d4ac094f9
+  form: command
+  call: true
+- id: channel:design-drafter pr
+  kind: channel
+  name: design-drafter pr
+  source: design-current/drafterlib/cli.py:356
+  seen: 174b49b70d1d
+  form: command
+  call: true
+- id: channel:design-drafter rename
+  kind: channel
+  name: design-drafter rename
+  source: design-current/drafterlib/cli.py:322
+  seen: f74a1448b9be
+  form: command
+  call: true
+- id: channel:diff
+  kind: channel
+  name: diff
+  source: design-current/SKILL.md:46
+  seen: 040b2c4ed367
+  form: event
+- id: channel:findings
+  kind: channel
+  name: findings
+  source: design-diff/implement.md:25
+  seen: 342a58e5aedc
+  form: answer
+- id: channel:go
+  kind: channel
+  name: go
+  source: design-diff/SKILL.md:26
+  seen: 173d20c9131c
+  form: event
+- id: channel:redo
+  kind: channel
+  name: redo
+  source: design-diff/SKILL.md:25
+  seen: c35d334a4c84
+  form: event
+- id: channel:reply
+  kind: channel
+  name: reply
+  source: design-current/show.md:39
+  seen: 6eb105e4f174
+  form: message
+- id: channel:report
+  kind: channel
+  name: report
+  source: design-diff/implement.md:13
+  seen: 28635afc53e7
+  form: answer
+- id: channel:request
+  kind: channel
+  name: request
+  source: design-current/SKILL.md:106
+  seen: a0cfbaaad23e
+  form: message
+- id: channel:review brief
+  kind: channel
+  name: review brief
+  source: design-diff/implement.md:25
+  seen: 1532b57c8fbb
+  form: message
+  call: true
+- id: channel:stale
+  kind: channel
+  name: stale
+  source: design-current/SKILL.md:45
+  seen: 5a74aa4a4f0d
+  form: event
+- id: channel:stdout
+  kind: channel
+  name: stdout
+  source: design-current/drafterlib/cli.py:77
+  seen: f75a252d34c0
+  form: output
+- id: external:User
+  kind: external
+  name: User
+  source: design-current/SKILL.md:106
+  seen: db1ed0f25135
+- id: part:Agent.current
+  kind: part
+  name: current
+  source: design-current/current.md:1
+  seen: 629a016d05e0
+  owner: process:Agent
+  form: mode
+  skill: design-current
+  order: 0
+  asked: true
+- id: part:Agent.current.Draw
+  kind: part
+  name: Draw
+  source: design-current/current.md:18
+  seen: 544f30045a33
+  owner: part:Agent.current
+  form: step
+  order: 0
+  guard: deterministic
+  gate:
+  - draw-from-code
+  cites:
+  - GUARD/FORMAT
+  - CURRENT/FOLD
+  - CURRENT/EXTRACTOR
+  checkers: []
+  events:
+  - event: current
+    guard: '`CURRENT/EXTRACTOR`: `design-drafter draw-from-code` refuses a folder it cannot read'
+- id: part:Agent.current.Word
+  kind: part
+  name: Word
+  source: design-current/current.md:25
+  seen: 79ff4afd09be
+  owner: part:Agent.current
+  form: step
+  order: 1
+  guard: checked
+  gate:
+  - draw-from-code
+  cites:
+  - CURRENT/NOTES
+  - DOC/OVERVIEW
+  - TEXT/TERMS
+  - SHAPE/ROLE
+  - DOC/PARTS
+  - DOC/CLOSED
+  - LINK/CARRIES
+  - LINK/PAIR
+  - FLOW/HANDOVER
+  - FLOW/LOOP
+  - GUARD/RETRY
+  - CURRENT/LINES
+  - SYSTEM/BOUNDARY
+  - TEXT/SENTENCE
+  - NOTES/KEY
+  - DOC/BUDGET
+  checkers:
+  - reader
+  retry: part:Agent.current.Draw
+- id: part:Agent.diff
+  kind: part
+  name: diff
+  source: design-diff/diff.md:1
+  seen: 597f99560757
+  owner: process:Agent
+  form: mode
+  skill: design-diff
+  order: 2
+  asked: true
+- id: part:Agent.diff.Baseline
+  kind: part
+  name: Baseline
+  source: design-diff/diff.md:7
+  seen: 4d35218819cc
+  owner: part:Agent.diff
+  form: step
+  order: 0
+  guard: checked
+  gate:
+  - draw-from-code
+  cites:
+  - CURRENT/HAND
+  checkers:
+  - user
+  events:
+  - event: diff
+    guard: '`FLOW/DISCUSS`, the user'
+  - event: diff
+    guard: '`FLOW/DISCUSS`, the user'
+- id: part:Agent.diff.Change
+  kind: part
+  name: Change
+  source: design-diff/diff.md:12
+  seen: 414920ccc801
+  owner: part:Agent.diff
+  form: step
+  order: 1
+  guard: agent-only
+  gate: []
+  cites:
+  - SHAPE/ROLE
+  - LINK/CARRIES
+  - LINK/PAIR
+  checkers:
+  - reader
+  events:
+  - event: change
+    guard: '`FLOW/DISCUSS`, the user'
+  - event: accept
+    guard: '`IMPL/SHOW`, the user'
+- id: part:Agent.diff.Cut
+  kind: part
+  name: Cut
+  source: design-diff/diff.md:28
+  seen: 7c6291647e58
+  owner: part:Agent.diff
+  form: step
+  order: 3
+  guard: checked
+  gate:
+  - build
+  cites:
+  - SCOPE/TOP
+  - SCOPE/EMPTY
+  - BUDGET/FOCUS
+  - BUDGET/TWO_VIEWS
+  - CURRENT/CUT
+  - DOC/PARTS
+  - GOAL/WHY
+  - GOAL/GAIN
+  - GOAL/DISTINCT
+  - GOAL/FIRST_USE
+  - DOC/PR
+  - INV/HOME
+  - TEXT/EARN
+  checkers:
+  - reader
+  - user
+- id: part:Agent.diff.Judge
+  kind: part
+  name: Judge
+  source: design-diff/diff.md:27
+  seen: 3723d63d49d2
+  owner: part:Agent.diff
+  form: step
+  order: 2
+  guard: agent-only
+  gate: []
+  cites:
+  - FLOW/JUDGE
+  checkers:
+  - user
+- id: part:Agent.diff.Version
+  kind: part
+  name: Version
+  source: design-diff/diff.md:58
+  seen: dace6c0afd28
+  owner: part:Agent.diff
+  form: step
+  order: 4
+  guard: checked
+  gate:
+  - build
+  cites:
+  - DOC/VERSION
+  - DOC/REUSE
+  - BUDGET/COLOUR
+  checkers:
+  - user
+- id: part:Agent.implement
+  kind: part
+  name: implement
+  source: design-diff/implement.md:1
+  seen: 9c8acfd2bda8
+  owner: process:Agent
+  form: mode
+  skill: design-diff
+  order: 3
+  asked: true
+- id: part:Agent.implement.Audit
+  kind: part
+  name: Audit
+  source: design-diff/implement.md:25
+  seen: e149572fc790
+  owner: part:Agent.implement
+  form: step
+  order: 3
+  guard: agent-only
+  gate: []
+  cites:
+  - IMPL/AUDIT
+  - IMPL/DECISIONS
+  checkers:
+  - user
+  - reviewer
+- id: part:Agent.implement.Brief
+  kind: part
+  name: Brief
+  source: design-diff/implement.md:6
+  seen: 9253ca8f4b85
+  owner: part:Agent.implement
+  form: step
+  order: 0
+  guard: deterministic
+  gate:
+  - agree
+  - brief
+  cites:
+  - IMPL/FROZEN
+  - IMPL/CONTRACT
+  checkers:
+  - reviewer
+  events:
+  - event: build
+    guard: '`design-drafter agree` refuses an unread doc'
+  - event: redo
+    guard: '`IMPL/SHOW`, the user'
+- id: part:Agent.implement.Code
+  kind: part
+  name: Code
+  source: design-diff/implement.md:13
+  seen: 61d825cbf036
+  owner: part:Agent.implement
+  form: step
+  order: 1
+  guard: agent-only
+  gate: []
+  cites:
+  - IMPL/DECISIONS
+  checkers:
+  - reviewer
+- id: part:Agent.implement.Drift
+  kind: part
+  name: Drift
+  source: design-diff/implement.md:18
+  seen: ea0c29c53167
+  owner: part:Agent.implement
+  form: step
+  order: 2
+  guard: deterministic
+  gate:
+  - drift
+  cites:
+  - IMPL/DRIFT
+  checkers:
+  - user
+- id: part:Agent.implement.Present
+  kind: part
+  name: Present
+  source: design-diff/implement.md:31
+  seen: 5bfe7555e7b9
+  owner: part:Agent.implement
+  form: step
+  order: 4
+  guard: agent-only
+  gate: []
+  cites:
+  - IMPL/SHOW
+  checkers:
+  - user
+- id: part:Agent.implement.Send
+  kind: part
+  name: Send
+  source: design-diff/implement.md:38
+  seen: 7296daf40641
+  owner: part:Agent.implement
+  form: step
+  order: 5
+  guard: checked
+  gate:
+  - pr
+  cites:
+  - IMPL/PR
+  - FLOW/STATE
+  checkers:
+  - user
+  events:
+  - event: go
+    guard: '`design-drafter pr` refuses while a call waits'
+- id: part:Agent.show
+  kind: part
+  name: show
+  source: design-current/show.md:1
+  seen: 0959747b8f37
+  owner: process:Agent
+  form: mode
+  skill: design-current
+  order: 1
+  asked: false
+- id: part:Agent.show.Look
+  kind: part
+  name: Look
+  source: design-current/show.md:10
+  seen: f99765aaa40a
+  owner: part:Agent.show
+  form: step
+  order: 1
+  guard: agent-only
+  gate: []
+  cites:
+  - READ/TRACE
+  - TEXT/EARN
+  - TEXT/NO_ECHO
+  - READ/HALF
+  checkers:
+  - reader
+- id: part:Agent.show.Read
+  kind: part
+  name: Read
+  source: design-current/show.md:15
+  seen: 855693bd587a
+  owner: part:Agent.show
+  form: step
+  order: 2
+  guard: agent-only
+  gate: []
+  cites:
+  - READ/NEWCOMER
+  - TEXT/TERMS
+  checkers:
+  - user
+  - reader
+- id: part:Agent.show.Render
+  kind: part
+  name: Render
+  source: design-current/show.md:6
+  seen: 1935256cb183
+  owner: part:Agent.show
+  form: step
+  order: 0
+  guard: deterministic
+  gate:
+  - build
+  cites: []
+  checkers: []
+- id: part:Agent.show.Reply
+  kind: part
+  name: Reply
+  source: design-current/show.md:39
+  seen: 8e5ba478c86a
+  owner: part:Agent.show
+  form: step
+  order: 3
+  guard: agent-only
+  gate: []
+  cites:
+  - READ/NEWCOMER
+  checkers:
+  - user
+- id: part:design-drafter.check.py
+  kind: part
+  name: check.py
+  source: design-current/drafterlib/check.py:1
+  seen: 64218017cdd8
+  owner: process:design-drafter
+  form: module
+- id: part:design-drafter.cli.py
+  kind: part
+  name: cli.py
+  source: design-current/drafterlib/cli.py:1
+  seen: 3833ddaaeb2c
+  owner: process:design-drafter
+  form: module
+- id: part:design-drafter.design.py
+  kind: part
+  name: design.py
+  source: design-current/drafterlib/design.py:1
+  seen: f44dc9cc06aa
+  owner: process:design-drafter
+  form: module
+- id: part:design-drafter.doc.py
+  kind: part
+  name: doc.py
+  source: design-current/drafterlib/doc.py:1
+  seen: f66a420f167d
+  owner: process:design-drafter
+  form: module
+- id: part:design-drafter.extract_skill.py
+  kind: part
+  name: extract_skill.py
+  source: design-current/drafterlib/extract_skill.py:1
+  seen: adbc5df9463a
+  owner: process:design-drafter
+  form: module
+- id: part:design-drafter.facts.py
+  kind: part
+  name: facts.py
+  source: design-current/drafterlib/facts.py:1
+  seen: 74f201c7d33c
+  owner: process:design-drafter
+  form: module
+- id: part:design-drafter.focus.py
+  kind: part
+  name: focus.py
+  source: design-current/drafterlib/focus.py:1
+  seen: 8909bfaa8eff
+  owner: process:design-drafter
+  form: module
+- id: part:design-drafter.implement.py
+  kind: part
+  name: implement.py
+  source: design-current/drafterlib/implement.py:1
+  seen: 3af69216b6e6
+  owner: process:design-drafter
+  form: module
+- id: part:design-drafter.kinds.py
+  kind: part
+  name: kinds.py
+  source: design-current/drafterlib/kinds.py:1
+  seen: b5717e285873
+  owner: process:design-drafter
+  form: module
+- id: part:design-drafter.mapgen.py
+  kind: part
+  name: mapgen.py
+  source: design-current/drafterlib/mapgen.py:1
+  seen: 0a5390389284
+  owner: process:design-drafter
+  form: module
+- id: part:design-drafter.scope.py
+  kind: part
+  name: scope.py
+  source: design-current/drafterlib/scope.py:1
+  seen: 7505a069e207
+  owner: process:design-drafter
+  form: module
+- id: part:design-drafter.steps.py
+  kind: part
+  name: steps.py
+  source: design-current/drafterlib/steps.py:1
+  seen: 26c69bdf2178
+  owner: process:design-drafter
+  form: module
+- id: part:design-drafter.svg.py
+  kind: part
+  name: svg.py
+  source: design-current/drafterlib/svg.py:1
+  seen: 4afd4384c152
+  owner: process:design-drafter
+  form: module
+- id: part:design-drafter.system.py
+  kind: part
+  name: system.py
+  source: design-current/drafterlib/system.py:1
+  seen: 60e8bbb1ed19
+  owner: process:design-drafter
+  form: module
+- id: part:design-drafter.typeview.py
+  kind: part
+  name: typeview.py
+  source: design-current/drafterlib/typeview.py:1
+  seen: c734ef78bdc9
+  owner: process:design-drafter
+  form: module
+- id: process:Agent
+  kind: process
+  name: Agent
+  source: design-current/SKILL.md:115
+  seen: bd166d5beb46
+  form: agent
+- id: process:Implementer
+  kind: process
+  name: Implementer
+  source: design-diff/SKILL.md:96
+  seen: b68abd3719a4
+  form: agent
+- id: process:Reader
+  kind: process
+  name: Reader
+  source: design-current/SKILL.md:116
+  seen: e9ceedb658c7
+  form: agent
+- id: process:Reviewer
+  kind: process
+  name: Reviewer
+  source: design-diff/SKILL.md:97
+  seen: ee76339b74e8
+  form: agent
+- id: process:design-drafter
+  kind: process
+  name: design-drafter
+  source: design-current/drafterlib/cli.py:310
+  seen: d9e845044206
+  form: program
+- id: store:<design>-drift.v1.md
+  kind: store
+  name: <design>-drift.v1.md
+  source: design-diff/SKILL.md:53
+  seen: 1e65ae6ced43
+  writer: process:design-drafter
+  form: file
+- id: store:<design>-history/v<N>/
+  kind: store
+  name: <design>-history/v<N>/
+  source: design-diff/SKILL.md:54
+  seen: 466e56026ec3
+  writer: process:design-drafter
+  form: file
+- id: store:<design>-png/<view>.{light,dark,430}.png
+  kind: store
+  name: <design>-png/<view>.{light,dark,430}.png
+  source: design-current/SKILL.md:73
+  seen: 4568398ef55d
+  writer: process:design-drafter
+  form: file
+- id: store:<design>-pr/<design>-<view>.png
+  kind: store
+  name: <design>-pr/<design>-<view>.png
+  source: design-diff/SKILL.md:56
+  seen: a03c2eae272c
+  writer: process:design-drafter
+  form: file
+- id: store:<design>.<view>.view.yaml
+  kind: store
+  name: <design>.<view>.view.yaml
+  source: design-current/SKILL.md:70
+  seen: 03037b879a0e
+  writer: process:Agent
+  form: file
+- id: store:<design>.decisions.yaml
+  kind: store
+  name: <design>.decisions.yaml
+  source: design-diff/SKILL.md:52
+  seen: e6dcaec0bdea
+  writer: process:Implementer
+  form: file
+- id: store:<design>.design.md
+  kind: store
+  name: <design>.design.md
+  source: design-current/SKILL.md:68
+  seen: 2b2ca8828f97
+  writer: process:Agent
+  form: file
+- id: store:<design>.doc.yaml
+  kind: store
+  name: <design>.doc.yaml
+  source: design-current/SKILL.md:69
+  seen: 82c8a9cf866a
+  writer: process:Agent
+  form: file
+- id: store:<design>.drafter.lock
+  kind: store
+  name: <design>.drafter.lock
+  source: design-current/SKILL.md:74
+  seen: 1ffa7cf0e992
+  writer: process:design-drafter
+  form: file
+- id: store:<design>.facts.yaml
+  kind: store
+  name: <design>.facts.yaml
+  source: design-current/SKILL.md:66
+  seen: f1ed371afb3f
+  writer: process:design-drafter
+  form: file
+- id: store:<design>.notes.yaml
+  kind: store
+  name: <design>.notes.yaml
+  source: design-current/SKILL.md:67
+  seen: d0150d8380bd
+  writer: process:Agent
+  form: file
+- id: store:<design>.pr.md
+  kind: store
+  name: <design>.pr.md
+  source: design-diff/SKILL.md:55
+  seen: 01d1e9834910
+  writer: process:design-drafter
+  form: file
+- id: store:<design>.v<N>.<view>.svg
+  kind: store
+  name: <design>.v<N>.<view>.svg
+  source: design-current/SKILL.md:72
+  seen: d652a2bc7812
+  writer: process:design-drafter
+  form: file
+- id: store:<design>.v<N>.md
+  kind: store
+  name: <design>.v<N>.md
+  source: design-current/SKILL.md:71
+  seen: 209d75408226
+  writer: process:design-drafter
+  form: file
+- id: store:base.*
+  kind: store
+  name: base.*
+  source: design-diff/SKILL.md:49
+  seen: d2264ffd439f
+  writer: process:design-drafter
+  form: file
+- id: store:built.*
+  kind: store
+  name: built.*
+  source: design-diff/SKILL.md:50
+  seen: bc42fe70ab51
+  writer: process:design-drafter
+  form: file
+- id: store:the code tree
+  kind: store
+  name: the code tree
+  source: design-current/SKILL.md:82
+  seen: 06199207fcbf
+  writer: process:Implementer
+  form: tree
+edges:
+- from: external:User
+  to: part:Agent.current.Draw
+  kind: send
+  source: design-current/SKILL.md:44
+  via: channel:current
+- from: external:User
+  to: part:Agent.diff.Baseline
+  kind: send
+  source: design-current/SKILL.md:46
+  via: channel:diff
+- from: external:User
+  to: part:Agent.diff.Change
+  kind: send
+  source: design-diff/SKILL.md:24
+  via: channel:accept
+- from: external:User
+  to: part:Agent.diff.Change
+  kind: send
+  source: design-diff/SKILL.md:22
+  via: channel:change
+- from: external:User
+  to: part:Agent.implement.Brief
+  kind: send
+  source: design-diff/SKILL.md:23
+  via: channel:build
+- from: external:User
+  to: part:Agent.implement.Brief
+  kind: send
+  source: design-diff/SKILL.md:25
+  via: channel:redo
+- from: external:User
+  to: part:Agent.implement.Send
+  kind: send
+  source: design-diff/SKILL.md:26
+  via: channel:go
+- from: external:User
+  to: process:Agent
+  kind: send
+  source: design-current/SKILL.md:106
+  via: channel:request
+- from: external:User
+  to: store:<design>-drift.v1.md
+  kind: read
+  source: design-diff/SKILL.md:53
+- from: external:User
+  to: store:<design>-pr/<design>-<view>.png
+  kind: read
+  source: design-diff/SKILL.md:56
+- from: external:User
+  to: store:<design>.pr.md
+  kind: read
+  source: design-diff/SKILL.md:55
+- from: external:User
+  to: store:<design>.v<N>.<view>.svg
+  kind: read
+  source: design-current/SKILL.md:72
+- from: external:User
+  to: store:<design>.v<N>.md
+  kind: read
+  source: design-current/SKILL.md:71
+- from: part:Agent.current.Draw
+  to: part:Agent.current.Word
+  kind: next
+  source: design-current/current.md:25
+- from: part:Agent.current.Draw
+  to: part:Agent.show
+  kind: next
+  source: design-current/current.md:18
+- from: part:Agent.current.Draw
+  to: process:design-drafter
+  kind: send
+  source: design-current/current.md:18
+  via: channel:design-drafter draw-from-code
+- from: part:Agent.current.Word
+  to: part:Agent.current.Draw
+  kind: next
+  source: design-current/current.md:25
+  back: true
+- from: part:Agent.current.Word
+  to: store:<design>.notes.yaml
+  kind: write
+  source: design-current/current.md:25
+- from: part:Agent.diff.Baseline
+  to: part:Agent.diff.Change
+  kind: next
+  source: design-diff/diff.md:12
+- from: part:Agent.diff.Baseline
+  to: process:design-drafter
+  kind: send
+  source: design-diff/diff.md:7
+  via: channel:design-drafter draw-from-code
+- from: part:Agent.diff.Change
+  to: part:Agent.diff.Judge
+  kind: next
+  source: design-diff/diff.md:27
+- from: part:Agent.diff.Change
+  to: process:design-drafter
+  kind: send
+  source: design-diff/diff.md:12
+  via: channel:design-drafter rename
+- from: part:Agent.diff.Change
+  to: store:<design>.design.md
+  kind: write
+  source: design-diff/diff.md:12
+- from: part:Agent.diff.Change
+  to: store:<design>.doc.yaml
+  kind: write
+  source: design-diff/diff.md:12
+- from: part:Agent.diff.Cut
+  to: part:Agent.diff.Version
+  kind: next
+  source: design-diff/diff.md:58
+- from: part:Agent.diff.Cut
+  to: process:design-drafter
+  kind: send
+  source: design-diff/diff.md:28
+  via: channel:design-drafter build
+- from: part:Agent.diff.Cut
+  to: store:<design>.<view>.view.yaml
+  kind: write
+  source: design-diff/diff.md:28
+- from: part:Agent.diff.Cut
+  to: store:<design>.doc.yaml
+  kind: write
+  source: design-diff/diff.md:28
+- from: part:Agent.diff.Judge
+  to: part:Agent.diff.Cut
+  kind: next
+  source: design-diff/diff.md:28
+- from: part:Agent.diff.Version
+  to: part:Agent.show
+  kind: next
+  source: design-diff/diff.md:58
+- from: part:Agent.diff.Version
+  to: process:design-drafter
+  kind: send
+  source: design-diff/diff.md:58
+  via: channel:design-drafter bump
+- from: part:Agent.implement.Audit
+  to: part:Agent.implement.Present
+  kind: next
+  source: design-diff/implement.md:31
+- from: part:Agent.implement.Audit
+  to: process:Reviewer
+  kind: send
+  source: design-diff/implement.md:25
+  via: channel:review brief
+- from: part:Agent.implement.Brief
+  to: part:Agent.implement.Code
+  kind: next
+  source: design-diff/implement.md:13
+- from: part:Agent.implement.Brief
+  to: process:design-drafter
+  kind: send
+  source: design-diff/implement.md:6
+  via: channel:design-drafter agree
+- from: part:Agent.implement.Brief
+  to: process:design-drafter
+  kind: send
+  source: design-diff/implement.md:6
+  via: channel:design-drafter brief
+- from: part:Agent.implement.Code
+  to: part:Agent.implement.Drift
+  kind: next
+  source: design-diff/implement.md:18
+- from: part:Agent.implement.Code
+  to: process:Implementer
+  kind: send
+  source: design-diff/implement.md:13
+  via: channel:build brief
+- from: part:Agent.implement.Drift
+  to: part:Agent.implement.Audit
+  kind: next
+  source: design-diff/implement.md:25
+- from: part:Agent.implement.Drift
+  to: process:design-drafter
+  kind: send
+  source: design-diff/implement.md:18
+  via: channel:design-drafter drift
+- from: part:Agent.implement.Present
+  to: external:User
+  kind: send
+  source: design-diff/implement.md:31
+  via: channel:reply
+- from: part:Agent.implement.Present
+  to: part:Agent.implement.Send
+  kind: next
+  source: design-diff/implement.md:38
+- from: part:Agent.implement.Send
+  to: part:Agent.implement.Present
+  kind: next
+  source: design-diff/implement.md:38
+  back: true
+- from: part:Agent.implement.Send
+  to: process:design-drafter
+  kind: send
+  source: design-diff/implement.md:38
+  via: channel:design-drafter pr
+- from: part:Agent.show.Look
+  to: part:Agent.show.Read
+  kind: next
+  source: design-current/show.md:15
+- from: part:Agent.show.Look
+  to: process:design-drafter
+  kind: send
+  source: design-current/show.md:10
+  via: channel:design-drafter build --skeleton
+- from: part:Agent.show.Read
+  to: part:Agent.show.Render
+  kind: next
+  source: design-current/show.md:15
+  back: true
+- from: part:Agent.show.Read
+  to: part:Agent.show.Reply
+  kind: next
+  source: design-current/show.md:39
+- from: part:Agent.show.Read
+  to: process:Reader
+  kind: send
+  source: design-current/show.md:15
+  via: channel:brief
+- from: part:Agent.show.Read
+  to: process:design-drafter
+  kind: send
+  source: design-current/show.md:15
+  via: channel:design-drafter explained
+- from: part:Agent.show.Read
+  to: store:<design>.notes.yaml
+  kind: write
+  source: design-current/show.md:15
+- from: part:Agent.show.Render
+  to: part:Agent.show.Look
+  kind: next
+  source: design-current/show.md:10
+- from: part:Agent.show.Render
+  to: process:design-drafter
+  kind: send
+  source: design-current/show.md:6
+  via: channel:design-drafter build
+- from: part:Agent.show.Reply
+  to: external:User
+  kind: send
+  source: design-current/show.md:39
+  via: channel:reply
+- from: part:design-drafter.check.py
+  to: part:design-drafter.design.py
+  kind: call
+  source: design-current/drafterlib/check.py:15
+- from: part:design-drafter.check.py
+  to: part:design-drafter.kinds.py
+  kind: call
+  source: design-current/drafterlib/check.py:17
+- from: part:design-drafter.check.py
+  to: part:design-drafter.scope.py
+  kind: call
+  source: design-current/drafterlib/check.py:18
+- from: part:design-drafter.check.py
+  to: part:design-drafter.svg.py
+  kind: call
+  source: design-current/drafterlib/check.py:19
+- from: part:design-drafter.cli.py
+  to: part:design-drafter.check.py
+  kind: call
+  source: design-current/drafterlib/cli.py:11
+- from: part:design-drafter.cli.py
+  to: part:design-drafter.design.py
+  kind: call
+  source: design-current/drafterlib/cli.py:12
+- from: part:design-drafter.cli.py
+  to: part:design-drafter.doc.py
+  kind: call
+  source: design-current/drafterlib/cli.py:13
+- from: part:design-drafter.cli.py
+  to: part:design-drafter.extract_skill.py
+  kind: call
+  source: design-current/drafterlib/cli.py:271
+- from: part:design-drafter.cli.py
+  to: part:design-drafter.facts.py
+  kind: call
+  source: design-current/drafterlib/cli.py:272
+- from: part:design-drafter.cli.py
+  to: part:design-drafter.implement.py
+  kind: call
+  source: design-current/drafterlib/cli.py:14
+- from: part:design-drafter.cli.py
+  to: part:design-drafter.kinds.py
+  kind: call
+  source: design-current/drafterlib/cli.py:15
+- from: part:design-drafter.cli.py
+  to: part:design-drafter.mapgen.py
+  kind: call
+  source: design-current/drafterlib/cli.py:273
+- from: part:design-drafter.cli.py
+  to: part:design-drafter.scope.py
+  kind: call
+  source: design-current/drafterlib/cli.py:16
+- from: part:design-drafter.cli.py
+  to: part:design-drafter.svg.py
+  kind: call
+  source: design-current/drafterlib/cli.py:17
+- from: part:design-drafter.design.py
+  to: part:design-drafter.svg.py
+  kind: call
+  source: design-current/drafterlib/design.py:9
+- from: part:design-drafter.doc.py
+  to: part:design-drafter.design.py
+  kind: call
+  source: design-current/drafterlib/doc.py:6
+- from: part:design-drafter.doc.py
+  to: part:design-drafter.svg.py
+  kind: call
+  source: design-current/drafterlib/doc.py:7
+- from: part:design-drafter.extract_skill.py
+  to: part:design-drafter.design.py
+  kind: call
+  source: design-current/drafterlib/extract_skill.py:12
+- from: part:design-drafter.extract_skill.py
+  to: part:design-drafter.facts.py
+  kind: call
+  source: design-current/drafterlib/extract_skill.py:13
+- from: part:design-drafter.facts.py
+  to: part:design-drafter.design.py
+  kind: call
+  source: design-current/drafterlib/facts.py:13
+- from: part:design-drafter.focus.py
+  to: part:design-drafter.design.py
+  kind: call
+  source: design-current/drafterlib/focus.py:5
+- from: part:design-drafter.focus.py
+  to: part:design-drafter.steps.py
+  kind: call
+  source: design-current/drafterlib/focus.py:29
+- from: part:design-drafter.focus.py
+  to: part:design-drafter.svg.py
+  kind: call
+  source: design-current/drafterlib/focus.py:6
+- from: part:design-drafter.implement.py
+  to: part:design-drafter.check.py
+  kind: call
+  source: design-current/drafterlib/implement.py:12
+- from: part:design-drafter.implement.py
+  to: part:design-drafter.design.py
+  kind: call
+  source: design-current/drafterlib/implement.py:13
+- from: part:design-drafter.implement.py
+  to: part:design-drafter.svg.py
+  kind: call
+  source: design-current/drafterlib/implement.py:14
+- from: part:design-drafter.kinds.py
+  to: part:design-drafter.focus.py
+  kind: call
+  source: design-current/drafterlib/kinds.py:2
+- from: part:design-drafter.kinds.py
+  to: part:design-drafter.svg.py
+  kind: call
+  source: design-current/drafterlib/kinds.py:3
+- from: part:design-drafter.kinds.py
+  to: part:design-drafter.system.py
+  kind: call
+  source: design-current/drafterlib/kinds.py:4
+- from: part:design-drafter.kinds.py
+  to: part:design-drafter.typeview.py
+  kind: call
+  source: design-current/drafterlib/kinds.py:26
+- from: part:design-drafter.mapgen.py
+  to: part:design-drafter.design.py
+  kind: call
+  source: design-current/drafterlib/mapgen.py:14
+- from: part:design-drafter.mapgen.py
+  to: part:design-drafter.kinds.py
+  kind: call
+  source: design-current/drafterlib/mapgen.py:15
+- from: part:design-drafter.mapgen.py
+  to: part:design-drafter.svg.py
+  kind: call
+  source: design-current/drafterlib/mapgen.py:16
+- from: part:design-drafter.scope.py
+  to: part:design-drafter.svg.py
+  kind: call
+  source: design-current/drafterlib/scope.py:5
+- from: part:design-drafter.steps.py
+  to: part:design-drafter.focus.py
+  kind: call
+  source: design-current/drafterlib/steps.py:10
+- from: part:design-drafter.steps.py
+  to: part:design-drafter.svg.py
+  kind: call
+  source: design-current/drafterlib/steps.py:11
+- from: part:design-drafter.system.py
+  to: part:design-drafter.svg.py
+  kind: call
+  source: design-current/drafterlib/system.py:5
+- from: part:design-drafter.typeview.py
+  to: part:design-drafter.svg.py
+  kind: call
+  source: design-current/drafterlib/typeview.py:2
+- from: process:Agent
+  to: process:design-drafter
+  kind: send
+  source: design-current/drafterlib/cli.py:313
+  via: channel:design-drafter <command>
+- from: process:Agent
+  to: store:<design>-png/<view>.{light,dark,430}.png
+  kind: read
+  source: design-current/SKILL.md:73
+- from: process:Agent
+  to: store:<design>.<view>.view.yaml
+  kind: write
+  source: design-diff/SKILL.md:48
+- from: process:Agent
+  to: store:<design>.design.md
+  kind: write
+  source: design-diff/SKILL.md:46
+- from: process:Agent
+  to: store:<design>.doc.yaml
+  kind: write
+  source: design-diff/SKILL.md:47
+- from: process:Agent
+  to: store:<design>.notes.yaml
+  kind: write
+  source: design-current/SKILL.md:67
+- from: process:Implementer
+  to: part:Agent.implement.Code
+  kind: send
+  source: design-diff/implement.md:13
+  answers: channel:build brief
+  via: channel:report
+- from: process:Implementer
+  to: store:<design>.decisions.yaml
+  kind: write
+  source: design-diff/SKILL.md:52
+- from: process:Implementer
+  to: store:the code tree
+  kind: write
+  source: design-diff/SKILL.md:64
+- from: process:Reader
+  to: part:Agent.show.Read
+  kind: send
+  source: design-current/show.md:15
+  answers: channel:brief
+  via: channel:answers
+- from: process:Reader
+  to: store:<design>.v<N>.<view>.svg
+  kind: read
+  source: design-current/SKILL.md:72
+- from: process:Reader
+  to: store:<design>.v<N>.md
+  kind: read
+  source: design-current/SKILL.md:71
+- from: process:Reviewer
+  to: part:Agent.implement.Audit
+  kind: send
+  source: design-diff/implement.md:25
+  answers: channel:review brief
+  via: channel:findings
+- from: process:Reviewer
+  to: store:the code tree
+  kind: read
+  source: design-diff/SKILL.md:64
+- from: process:design-drafter
+  to: process:Agent
+  kind: send
+  source: design-current/drafterlib/cli.py:77
+  via: channel:stdout
+- from: process:design-drafter
+  to: store:<design>-drift.v1.md
+  kind: write
+  source: design-diff/SKILL.md:53
+- from: process:design-drafter
+  to: store:<design>-history/v<N>/
+  kind: read
+  source: design-diff/SKILL.md:54
+- from: process:design-drafter
+  to: store:<design>-history/v<N>/
+  kind: write
+  source: design-diff/SKILL.md:54
+- from: process:design-drafter
+  to: store:<design>-png/<view>.{light,dark,430}.png
+  kind: write
+  source: design-current/SKILL.md:73
+- from: process:design-drafter
+  to: store:<design>-pr/<design>-<view>.png
+  kind: write
+  source: design-diff/SKILL.md:56
+- from: process:design-drafter
+  to: store:<design>.<view>.view.yaml
+  kind: read
+  source: design-current/drafterlib/cli.py:121
+- from: process:design-drafter
+  to: store:<design>.<view>.view.yaml
+  kind: write
+  source: design-current/SKILL.md:70
+- from: process:design-drafter
+  to: store:<design>.decisions.yaml
+  kind: read
+  source: design-current/drafterlib/design.py:390
+- from: process:design-drafter
+  to: store:<design>.design.md
+  kind: read
+  source: design-current/drafterlib/design.py:304
+- from: process:design-drafter
+  to: store:<design>.design.md
+  kind: write
+  source: design-current/SKILL.md:68
+- from: process:design-drafter
+  to: store:<design>.doc.yaml
+  kind: read
+  source: design-current/drafterlib/cli.py:147
+- from: process:design-drafter
+  to: store:<design>.doc.yaml
+  kind: write
+  source: design-current/SKILL.md:69
+- from: process:design-drafter
+  to: store:<design>.drafter.lock
+  kind: read
+  source: design-current/drafterlib/design.py:371
+- from: process:design-drafter
+  to: store:<design>.drafter.lock
+  kind: write
+  source: design-current/SKILL.md:74
+- from: process:design-drafter
+  to: store:<design>.facts.yaml
+  kind: read
+  source: design-current/drafterlib/cli.py:279
+- from: process:design-drafter
+  to: store:<design>.facts.yaml
+  kind: write
+  source: design-current/SKILL.md:66
+- from: process:design-drafter
+  to: store:<design>.notes.yaml
+  kind: read
+  source: design-current/drafterlib/cli.py:233
+- from: process:design-drafter
+  to: store:<design>.pr.md
+  kind: write
+  source: design-diff/SKILL.md:55
+- from: process:design-drafter
+  to: store:<design>.v<N>.<view>.svg
+  kind: write
+  source: design-current/SKILL.md:72
+- from: process:design-drafter
+  to: store:<design>.v<N>.md
+  kind: write
+  source: design-current/SKILL.md:71
+- from: process:design-drafter
+  to: store:base.*
+  kind: read
+  source: design-diff/SKILL.md:49
+- from: process:design-drafter
+  to: store:base.*
+  kind: write
+  source: design-diff/SKILL.md:49
+- from: process:design-drafter
+  to: store:built.*
+  kind: read
+  source: design-diff/SKILL.md:50
+- from: process:design-drafter
+  to: store:built.*
+  kind: write
+  source: design-diff/SKILL.md:50
+- from: process:design-drafter
+  to: store:the code tree
+  kind: read
+  source: design-current/SKILL.md:82
+flow:
+- state: Undrawn
+  on_disk: nothing
+  event: '`current`: the user asks how it works'
+  runs: current.md from **Draw**, then show.md
+  next: Drawn
+  guard: '`CURRENT/EXTRACTOR`: `design-drafter draw-from-code` refuses a folder it cannot read'
+  source: design-current/SKILL.md:44
+  by: User
+  segments:
+  - mode: part:Agent.current
+    first: Draw
+    through: null
+    single: false
+  - mode: part:Agent.show
+    first: null
+    through: null
+    single: false
+- state: Drawn
+  on_disk: facts, notes, inventory, specs, doc, SVGs, the read receipt
+  event: '`stale`: the code changed'
+  runs: current.md from **Draw**
+  next: Drawn
+  guard: '`CURRENT/NOTES`: `design-drafter draw-from-code` prints `STALE`'
+  source: design-current/SKILL.md:45
+  by: null
+  segments:
+  - mode: part:Agent.current
+    first: Draw
+    through: null
+    single: false
+- state: Drawn
+  on_disk: ''
+  event: '`diff`: the user asks for a change'
+  runs: design-diff's diff.md from **Baseline**
+  next: a change, Shown
+  guard: '`FLOW/DISCUSS`, the user'
+  source: design-current/SKILL.md:46
+  by: User
+  segments:
+  - mode: part:Agent.diff
+    first: Baseline
+    through: null
+    single: false
+- state: Discussed
+  on_disk: nothing
+  event: '`diff`: the user agrees in conversation, or asks to see it'
+  runs: diff.md from **Baseline**, then show.md
+  next: Shown
+  guard: '`FLOW/DISCUSS`, the user'
+  source: design-diff/SKILL.md:21
+  by: User
+  segments:
+  - mode: part:Agent.diff
+    first: Baseline
+    through: null
+    single: false
+  - mode: part:Agent.show
+    first: null
+    through: null
+    single: false
+- state: Shown
+  on_disk: '`base.*`; the sources; `v<N>.md` and its SVGs; the read receipt'
+  event: '`change`: the user asks for a change'
+  runs: diff.md from **Change**, then show.md
+  next: Shown
+  guard: '`FLOW/DISCUSS`, the user'
+  source: design-diff/SKILL.md:22
+  by: User
+  segments:
+  - mode: part:Agent.diff
+    first: Change
+    through: null
+    single: false
+  - mode: part:Agent.show
+    first: null
+    through: null
+    single: false
+- state: Shown
+  on_disk: ''
+  event: '`build`: the user asks to build it'
+  runs: implement.md from **Brief**
+  next: Built
+  guard: '`design-drafter agree` refuses an unread doc'
+  source: design-diff/SKILL.md:23
+  by: User
+  segments:
+  - mode: part:Agent.implement
+    first: Brief
+    through: null
+    single: false
+- state: Built
+  on_disk: code; `<design>.decisions.yaml`; `built.*`; `<design>-drift.*`; the agreed, brief and drift receipts
+  event: '`accept`: the user accepts a decision'
+  runs: diff.md from **Change**, then `design-drafter agree` and implement.md **Drift**
+  next: Built
+  guard: '`IMPL/SHOW`, the user'
+  source: design-diff/SKILL.md:24
+  by: User
+  segments:
+  - mode: part:Agent.diff
+    first: Change
+    through: null
+    single: false
+  - mode: part:Agent.implement
+    first: Drift
+    through: null
+    single: true
+- state: Built
+  on_disk: ''
+  event: '`redo`: the user sends a call back'
+  runs: implement.md from **Brief**
+  next: Built
+  guard: '`IMPL/SHOW`, the user'
+  source: design-diff/SKILL.md:25
+  by: User
+  segments:
+  - mode: part:Agent.implement
+    first: Brief
+    through: null
+    single: false
+- state: Built
+  on_disk: an empty decisions log
+  event: '`go`: the user says go'
+  runs: implement.md **Send**
+  next: Sent
+  guard: '`design-drafter pr` refuses while a call waits'
+  source: design-diff/SKILL.md:26
+  by: User
+  segments:
+  - mode: part:Agent.implement
+    first: Send
+    through: null
+    single: true

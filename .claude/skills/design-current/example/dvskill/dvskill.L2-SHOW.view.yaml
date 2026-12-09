@@ -1,0 +1,66 @@
+view: L2-SHOW
+kind: focus
+caption: L2 · `show` · in Agent
+aria: You get a doc that a newcomer with no context could explain back, and you hear first what they guessed. A fixed wrong statement reruns Render and one more read; Read's last call, `design-drafter explained`,
+  is not drawn.
+lines:
+  shows: You get a doc that a newcomer with no context could explain back, and you hear first what they guessed. A fixed wrong statement reruns Render and one more read; Read's last call, `design-drafter
+    explained`, is not drawn.
+picture:
+  tile: show
+  label: SKILL
+  layout: steps
+  areas:
+  - name: Render
+    guard: deterministic
+  - name: Look
+    guard: agent-only
+  - name: Read
+    guard: agent-only
+  - name: Reply
+    guard: agent-only
+  in:
+  - hand: current, diff
+    to: Render
+  flow:
+  - from: Render
+    to: Look
+  - from: Look
+    to: Read
+  - from: Read
+    to: Reply
+  - from: Read
+    to: Render
+    label: Agent fixed a misreading
+    feedback: true
+  out:
+  - queue: design-drafter build
+    from:
+    - Render
+    far: → design-drafter
+    answer: doc, failed checks
+  - queue: design-drafter build --skeleton
+    from:
+    - Look
+    far: → design-drafter
+    answer: traces, bare views
+  - queue: brief
+    from:
+    - Read
+    far: → Reader
+    carries: doc and questions
+    answer: explanation, guesses
+  - tcache: design sources
+    from:
+    - Read
+    carries: '`.notes.yaml`'
+  - queue: reply
+    from:
+    - Reply
+    far: → User
+    carries: doc link, result
+  legend:
+    chip: command or prompt
+    write: writes files
+    feedback: goes back
+    steps: the Agent does every step

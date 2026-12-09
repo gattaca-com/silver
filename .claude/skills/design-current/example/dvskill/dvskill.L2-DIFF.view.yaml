@@ -1,0 +1,88 @@
+view: L2-DIFF
+kind: focus
+caption: L2 · `diff` · in Agent
+aria: You get pictures of a proposed change against today's facts, new parts in orange, once Baseline has no gaps left. A change you ask for, or a decision you accept, restarts it at Change; no code changes
+  here.
+lines:
+  shows: You get pictures of a proposed change against today's facts, new parts in orange, once Baseline has no gaps left. A change you ask for, or a decision you accept, restarts it at Change; no code
+    changes here.
+picture:
+  tile: diff
+  label: SKILL
+  layout: steps
+  areas:
+  - name: Baseline
+    guard: checked
+  - name: Change
+    guard: agent-only
+  - name: Judge
+    guard: agent-only
+  - name: Cut
+    guard: checked
+  - name: Version
+    guard: checked
+  in:
+  - queues:
+    - diff
+    to: Baseline
+    far: ← User
+  - queues:
+    - accept
+    to: Change
+    far: ← User
+  flow:
+  - from: Baseline
+    to: Change
+  - from: Change
+    to: Judge
+  - from: Judge
+    to: Cut
+  - from: Cut
+    to: Version
+  - from: Version
+    to: Change
+    label: user asks a change
+    feedback: true
+  out:
+  - queue: design-drafter draw-from-code
+    from:
+    - Baseline
+    far: → design-drafter
+    repeat: until it passes
+    answer: pictures, gaps
+  - tcache: design sources
+    from:
+    - Change
+    carries: inventory, goals
+  - queue: design-drafter rename
+    from:
+    - Change
+    far: → design-drafter
+    answer: renamed doc, checks
+  - tcache: design sources
+    from:
+    - Cut
+    carries: doc, view specs
+  - queue: design-drafter build
+    from:
+    - Cut
+    far: → design-drafter
+    repeat: until it passes
+    answer: doc, failed checks
+  - hand: show
+    from:
+    - Version
+  - hand: implement
+    from:
+    - Version
+    carries: after show, user says build
+  - queue: design-drafter bump
+    from:
+    - Version
+    far: → design-drafter
+    answer: new doc version
+  legend:
+    chip: command, prompt or request
+    write: writes files
+    feedback: goes back
+    steps: the Agent does every step
