@@ -11,7 +11,7 @@ use silver_beacon_state_data::{
 };
 
 use crate::{
-    CacheFrameRef, DataKind, Enr, GossipDomain, GossipTopic, GossipTraffic, Identify,
+    CacheFrameRef, DataKind, Enr, ForkName, GossipDomain, GossipTopic, GossipTraffic, Identify,
     LOCAL_GOSSIP_STREAM_ID, MessageId, Origin, P2pStreamId, PayloadFrame, PeerConnectionId, PeerId,
     StreamProtocol, TCacheProducer, TCacheRead, TProducer,
     block_contents::BLOCK_CONTENTS_FIXED,
@@ -1706,8 +1706,7 @@ pub struct EnginePreparePayloadResp {
 pub struct EngineGetPayloadReq {
     pub id: u64,
     pub payload_id: [u8; 8],
-    pub is_gloas: bool,
-    pub is_heze: bool,
+    pub fork: ForkName,
 }
 
 /// Response to `EngineGetPayloadReq`.

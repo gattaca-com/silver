@@ -105,7 +105,8 @@ impl<'a> StateWriterView<'a> {
             randao_mixes_idx: self.randao_mixes.commit(),
             slot_idx: self.slot.commit(),
             builders_idx: self.builders.commit(),
-            pq_registrations_idx: self.pq_registrations.commit(),
+            validator_pq_registrations_idx: self.pq_registrations.validators.commit(),
+            builder_pq_registrations_idx: self.pq_registrations.builders.commit(),
         }
     }
 

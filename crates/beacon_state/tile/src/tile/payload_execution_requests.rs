@@ -6,7 +6,7 @@ use silver_common::{
 };
 
 pub(super) fn requests_layout_at(spec: &SpecConfig, slot: Slot) -> RequestsLayout {
-    if spec.fork_at_slot(slot).since_heze() { RequestsLayout::Heze } else { RequestsLayout::Gloas }
+    RequestsLayout::for_fork(spec.fork_at_slot(slot).since_heze())
 }
 
 /// Execution requests of verified payloads, by block root, as the SSZ
@@ -25,8 +25,8 @@ impl PayloadExecutionRequests {
         }
     }
 
-    /// The requests of this payload, laid out as its envelope carried them:
-    /// `layout` is the block's own.
+    /// The requests of this payload, laid out as its envelope carried them.
+    /// A payload without requests reads as the empty `layout` container.
     pub fn get(&self, block_root: &B256, layout: RequestsLayout) -> &[u8] {
         self.0.get(block_root).map_or(layout.empty(), |requests| requests)
     }

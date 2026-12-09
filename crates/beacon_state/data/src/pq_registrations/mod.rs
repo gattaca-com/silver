@@ -15,7 +15,6 @@ mod tests;
 
 pub use delta::{PqRegistryView, PqRegistryWriteView};
 pub(crate) use finalized::Registry;
-use flux_profiler::timed;
 use group::RegistryGroup;
 pub use record::{BuilderPqRegistration, PqRegistration, ValidatorPqRegistration, XmssPubkey};
 
@@ -24,12 +23,8 @@ use crate::{DecomposeError, ring::Id};
 type ValidatorsRegistry = RegistryGroup<ValidatorPqRegistration>;
 type BuildersRegistry = RegistryGroup<BuilderPqRegistration>;
 
-/// The two lists roll in lockstep, so a fork carries one id for both.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct PqRegistrationsId {
-    validators: Id<ValidatorsRegistry>,
-    builders: Id<BuildersRegistry>,
-}
+pub type ValidatorPqRegistrationsId = Id<ValidatorsRegistry>;
+pub type BuilderPqRegistrationsId = Id<BuildersRegistry>;
 
 pub struct PqRegistrationsGroup {
     pub(crate) validators: ValidatorsRegistry,
@@ -54,10 +49,14 @@ impl PqRegistrationsGroup {
     }
 
     #[inline]
-    pub fn view(&self, id: PqRegistrationsId) -> PqRegistrationsView<'_> {
+    pub fn view(
+        &self,
+        validators: ValidatorPqRegistrationsId,
+        builders: BuilderPqRegistrationsId,
+    ) -> PqRegistrationsView<'_> {
         PqRegistrationsView {
-            validators: self.validators.view(id.validators),
-            builders: self.builders.view(id.builders),
+            validators: self.validators.view(validators),
+            builders: self.builders.view(builders),
         }
     }
 
@@ -70,28 +69,15 @@ impl PqRegistrationsGroup {
     }
 
     #[inline]
-    pub fn roll_from(&mut self, parent: PqRegistrationsId) -> PqRegistrationsWriteView<'_> {
-        PqRegistrationsWriteView {
-            validators: self.validators.roll_from(parent.validators),
-            builders: self.builders.roll_from(parent.builders),
-        }
-    }
-
-    #[timed]
-    pub fn finalize(
+    pub fn roll_from(
         &mut self,
-        winner: PqRegistrationsId,
-        survivors: &[PqRegistrationsId],
-    ) -> Vec<PqRegistrationsId> {
-        let validator_ids = survivors.iter().map(|s| s.validators).collect::<Vec<_>>();
-        let builder_ids = survivors.iter().map(|s| s.builders).collect::<Vec<_>>();
-        let validators = self.validators.finalize(winner.validators, &validator_ids);
-        let builders = self.builders.finalize(winner.builders, &builder_ids);
-        validators
-            .into_iter()
-            .zip(builders)
-            .map(|(validators, builders)| PqRegistrationsId { validators, builders })
-            .collect()
+        validators: ValidatorPqRegistrationsId,
+        builders: BuilderPqRegistrationsId,
+    ) -> PqRegistrationsWriteView<'_> {
+        PqRegistrationsWriteView {
+            validators: self.validators.roll_from(validators),
+            builders: self.builders.roll_from(builders),
+        }
     }
 }
 
@@ -107,11 +93,6 @@ pub struct PqRegistrationsWriteView<'a> {
 }
 
 impl PqRegistrationsWriteView<'_> {
-    #[inline]
-    pub fn commit(self) -> PqRegistrationsId {
-        PqRegistrationsId { validators: self.validators.commit(), builders: self.builders.commit() }
-    }
-
     #[inline]
     pub fn reader(&self) -> PqRegistrationsView<'_> {
         PqRegistrationsView {

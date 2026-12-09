@@ -89,6 +89,10 @@ pub enum RequestsLayout {
 }
 
 impl RequestsLayout {
+    pub const fn for_fork(since_heze: bool) -> Self {
+        if since_heze { Self::Heze } else { Self::Gloas }
+    }
+
     pub const fn list_count(self) -> usize {
         match self {
             Self::Gloas => 5,
@@ -208,7 +212,8 @@ impl ExecutionRequestsView {
         let (kept, dropped) = sections.split_at(layout.list_count());
         debug_assert!(dropped.iter().all(|section| section.is_empty()));
 
-        let mut out = Vec::with_capacity(layout.fixed_len() + data.len());
+        let len = layout.fixed_len() + kept.iter().map(|section| section.len()).sum::<usize>();
+        let mut out = Vec::with_capacity(len);
         let mut offset = layout.fixed_len();
         for section in kept {
             out.extend_from_slice(&(offset as u32).to_le_bytes());

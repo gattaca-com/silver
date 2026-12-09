@@ -1,3 +1,4 @@
+use flux_profiler::timed;
 use parking_lot::Mutex;
 
 use super::{
@@ -67,7 +68,8 @@ impl<R: PqRegistration> RegistryGroup<R> {
         fork.commit()
     }
 
-    pub(super) fn finalize(&mut self, winner: Id<Self>, survivors: &[Id<Self>]) -> Vec<Id<Self>> {
+    #[timed]
+    pub(crate) fn finalize(&mut self, winner: Id<Self>, survivors: &[Id<Self>]) -> Vec<Id<Self>> {
         debug_assert!(survivors.contains(&winner), "winner must be among the survivors");
         self.deltas.free_outdated(survivors);
 
@@ -80,7 +82,7 @@ impl<R: PqRegistration> RegistryGroup<R> {
         }
 
         self.deltas.free_outdated(&fresh);
-        self.index.indexed = None;
+        self.index.invalidate();
 
         fresh
     }

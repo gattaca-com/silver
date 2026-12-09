@@ -54,7 +54,7 @@ pub fn verify_execution_payload_envelope(
         return Err(E::BidMismatch { field: "block_hash" });
     }
     let requests = ExecutionPayloadEnvelopeView::execution_requests(envelope);
-    let layout = if rv.since_heze() { RequestsLayout::Heze } else { RequestsLayout::Gloas };
+    let layout = RequestsLayout::for_fork(rv.since_heze());
     if RequestsLayout::of(requests) != Some(layout) {
         return Err(E::Malformed);
     }

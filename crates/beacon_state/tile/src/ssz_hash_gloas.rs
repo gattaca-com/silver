@@ -45,9 +45,9 @@ impl BeaconStateGloas {
         let slot = rv.slot.state();
         let common = hash_common_fields(rv, slot.latest_block_hash);
 
-        let mut fields = [[0u8; 32]; 46];
+        let mut fields = [[0u8; 32]; 48];
         fields[..38].copy_from_slice(&common);
-        fields[38..].copy_from_slice(&[
+        fields[38..46].copy_from_slice(&[
             rv.builders_hash.hash_root(),
             uint64_chunk(slot.next_withdrawal_builder_index),
             hash_fixed_bytes(&slot.execution_payload_availability),
@@ -65,13 +65,11 @@ impl BeaconStateGloas {
         ]);
 
         if rv.since_heze() {
-            let mut heze_fields = [[0u8; 32]; 48];
-            heze_fields[..46].copy_from_slice(&fields);
-            heze_fields[46] = rv.pq_registrations.validators.hash_root();
-            heze_fields[47] = rv.pq_registrations.builders.hash_root();
-            BeaconStateHeze::progressive_root(&heze_fields)
+            fields[46] = rv.pq_registrations.validators.hash_root();
+            fields[47] = rv.pq_registrations.builders.hash_root();
+            BeaconStateHeze::progressive_root(&fields)
         } else {
-            Self::progressive_root(&fields)
+            Self::progressive_root(&fields[..46])
         }
     }
 }

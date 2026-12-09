@@ -29,9 +29,9 @@ pub use pending::{
     PendingGroup, PendingId, PendingView, PendingWriteView, QueueItem, QueueView, QueueWriteView,
 };
 pub use pq_registrations::{
-    BuilderPqRegistration, PqRegistration, PqRegistrationsGroup, PqRegistrationsId,
+    BuilderPqRegistration, BuilderPqRegistrationsId, PqRegistration, PqRegistrationsGroup,
     PqRegistrationsView, PqRegistrationsWriteView, PqRegistryView, PqRegistryWriteView,
-    ValidatorPqRegistration, XmssPubkey,
+    ValidatorPqRegistration, ValidatorPqRegistrationsId, XmssPubkey,
 };
 pub use silver_chain_spec::{BlobParameters, ForkName, ScheduledGasLimit, SpecConfig};
 pub use silver_ssz::body_offsets::{BlockBodyError, BodyFork, BodyOffsets, OperationKind, Payload};
@@ -187,7 +187,10 @@ impl BeaconState {
             slot: self.slot_states.roll_from(parent.slot_idx),
             validators: self.validators.roll_from(parent.validators_idx),
             builders: self.builders.roll_from(parent.builders_idx),
-            pq_registrations: self.pq_registrations.roll_from(parent.pq_registrations_idx),
+            pq_registrations: self.pq_registrations.roll_from(
+                parent.validator_pq_registrations_idx,
+                parent.builder_pq_registrations_idx,
+            ),
         };
         (view, &mut self.epoch, &mut self.longtail)
     }
@@ -200,7 +203,10 @@ impl BeaconState {
             read,
             eth1: self.eth1.view(state_id.eth1_idx),
             pending: self.pending.view(state_id.pending_idx),
-            pq_registrations: self.pq_registrations.view(state_id.pq_registrations_idx),
+            pq_registrations: self.pq_registrations.view(
+                state_id.validator_pq_registrations_idx,
+                state_id.builder_pq_registrations_idx,
+            ),
         }
     }
 

@@ -2,7 +2,7 @@ use flux_profiler::timed;
 use hex_simd::Out;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use silver_common::{
-    FrameOut, PayloadFrame,
+    ForkName, FrameOut, PayloadFrame,
     ssz_hash_gloas::RequestsLayout,
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BYTES_PER_BLOB, BeaconBlockBodyFuluView,
@@ -662,11 +662,10 @@ fn encode_withdrawals_json(
 pub(crate) fn json_get_payload_to_tcache(
     root: TapeValue<'_, '_>,
     out: &mut FrameOut<'_>,
-    is_gloas: bool,
-    is_heze: bool,
+    fork: ForkName,
 ) -> Result<(), crate::EngineError> {
     debug_assert!(out.is_empty());
-    debug_assert!(is_gloas || !is_heze);
+    let is_gloas = fork.since_gloas();
 
     if root.get("error").is_some() {
         return Err(crate::EngineError::Ssz("rpc error in getPayload response".into()));
@@ -770,7 +769,7 @@ pub(crate) fn json_get_payload_to_tcache(
     }
 
     let requests_at = out.len();
-    if is_heze {
+    if fork.since_heze() {
         encode_execution_requests::<{ RequestsLayout::Heze.list_count() }>(exec_requests, out)?;
     } else if is_gloas {
         encode_execution_requests::<{ RequestsLayout::Gloas.list_count() }>(exec_requests, out)?;
@@ -1600,7 +1599,11 @@ mod tests {
     ) -> Result<Vec<u8>, crate::EngineError> {
         let (mut scratch, mut producer) = (TapeScratch::new(FRAME_SLACK), frames());
         encode(&mut scratch, &mut producer, json, |root, out| {
-            json_get_payload_to_tcache(root, out, is_gloas, false)
+            json_get_payload_to_tcache(
+                root,
+                out,
+                if is_gloas { ForkName::Gloas } else { ForkName::Fulu },
+            )
         })
         .map(|((), f)| f)
     }
@@ -1608,7 +1611,7 @@ mod tests {
     fn heze_payload_frame(json: &mut [u8]) -> Result<Vec<u8>, crate::EngineError> {
         let (mut scratch, mut producer) = (TapeScratch::new(FRAME_SLACK), frames());
         encode(&mut scratch, &mut producer, json, |root, out| {
-            json_get_payload_to_tcache(root, out, true, true)
+            json_get_payload_to_tcache(root, out, ForkName::Heze)
         })
         .map(|((), f)| f)
     }
@@ -1789,12 +1792,12 @@ mod tests {
         for _ in 0..2 {
             let mut missing_result = br#"{"jsonrpc":"2.0","id":1}"#.to_vec();
             let failed = encode(&mut scratch, &mut producer, &mut missing_result, |root, out| {
-                json_get_payload_to_tcache(root, out, false, false)
+                json_get_payload_to_tcache(root, out, ForkName::Fulu)
             });
             assert!(failed.is_err());
             let mut json = get_payload_json();
             let encoded = encode(&mut scratch, &mut producer, &mut json, |root, out| {
-                json_get_payload_to_tcache(root, out, false, false)
+                json_get_payload_to_tcache(root, out, ForkName::Fulu)
             });
             assert_eq!(encoded.unwrap().1, expected);
         }

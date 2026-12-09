@@ -1,5 +1,5 @@
 use silver_beacon_state_data::{
-    BuilderPqRegistration, FAR_FUTURE_EPOCH, StateWriterView, ValidatorPqRegistration, XmssPubkey,
+    BuilderPqRegistration, FAR_FUTURE_EPOCH, StateWriterView, ValidatorPqRegistration,
 };
 use silver_common::ssz_view::{
     BUILDER_PQ_REGISTRATION_REQUEST_SIZE, BuilderPqRegistrationRequestView,
@@ -33,14 +33,11 @@ fn process_validator_pq_registration_request(
     {
         return;
     }
-    let pq_data = *ValidatorPqRegistrationRequestView::pq_data(request);
-    let xmss_pubkey: &XmssPubkey = pq_data[..32].try_into().expect("32 of 64 bytes");
-    let validator_index = validator_index as u64;
-    if view.pq_registrations.validators.is_xmss_pubkey_taken(xmss_pubkey, &validator_index) {
-        return;
-    }
 
-    view.pq_registrations.validators.register(ValidatorPqRegistration { validator_index, pq_data });
+    view.pq_registrations.validators.register(ValidatorPqRegistration {
+        validator_index: validator_index as u64,
+        pq_data: *ValidatorPqRegistrationRequestView::pq_data(request),
+    });
 }
 
 pub(super) fn process_builder_pq_registration_requests(view: &mut StateWriterView, data: &[u8]) {
@@ -67,12 +64,11 @@ fn process_builder_pq_registration_request(
     if builder.execution_address != *BuilderPqRegistrationRequestView::source_address(request) {
         return;
     }
-    let pq_data = *BuilderPqRegistrationRequestView::pq_data(request);
-    if view.pq_registrations.builders.is_xmss_pubkey_taken(&pq_data, &builder_pubkey) {
-        return;
-    }
 
-    view.pq_registrations.builders.register(BuilderPqRegistration { builder_pubkey, pq_data });
+    view.pq_registrations.builders.register(BuilderPqRegistration {
+        builder_pubkey,
+        pq_data: *BuilderPqRegistrationRequestView::pq_data(request),
+    });
 }
 
 #[cfg(test)]

@@ -110,8 +110,7 @@ impl BlockBuild {
         producers.produce(EngineReq::GetPayload(EngineGetPayloadReq {
             id,
             payload_id,
-            is_gloas: context.is_gloas,
-            is_heze: context.is_heze,
+            fork: context.fork,
         }));
         self.stage = PayloadStage::Fetching { payload_id };
     }
@@ -334,7 +333,9 @@ impl BlockProduction {
                 self.pending_gloas
                     .iter()
                     .any(|pending| pending.proposal.builds_on(slot, parent_root));
-        self.built.take_if(|built| built.proposal.builds_on(slot, parent_root) && context.is_gloas);
+        self.built.take_if(|built| {
+            built.proposal.builds_on(slot, parent_root) && context.fork.since_gloas()
+        });
         let build = self.build(slot, parent_root, producers);
         build.engine_id = id;
         build.stage = PayloadStage::Preparing;
@@ -489,7 +490,7 @@ impl BeaconStateTile {
             attrs_fee_recipient: context.fee_recipient,
             attrs_parent_beacon_block_root: head_root,
             attrs_withdrawals: inputs.withdrawals,
-            is_gloas: context.is_gloas,
+            is_gloas: context.fork.since_gloas(),
             attrs_slot_number: slot,
             attrs_target_gas_limit: context.target_gas_limit,
         }));
@@ -1386,18 +1387,11 @@ impl BeaconStateTile {
         slot: Slot,
     ) -> Box<[u8]> {
         let layout = requests_layout_at(&self.spec, slot);
-        let parent_slot = self
-            .fork_choice
-            .find_node_idx(parent_root)
-            .map(|parent| self.fork_choice.node(parent).slot);
-        match parent_slot {
-            Some(parent_slot) if builds_on_full_parent => {
-                let parent_layout = requests_layout_at(&self.spec, parent_slot);
-                let requests = self.payload_execution_requests.get(parent_root, parent_layout);
-                ExecutionRequestsView::to_layout(requests, layout)
-            }
-            _ => layout.empty().into(),
+        if !builds_on_full_parent {
+            return layout.empty().into();
         }
+        let requests = self.payload_execution_requests.get(parent_root, layout);
+        ExecutionRequestsView::to_layout(requests, layout)
     }
 
     #[timed]

@@ -211,11 +211,7 @@ fn forks_match_the_list_model_across_finalizations() {
                     Op::Remove(rng.gen_range(0..VALIDATORS))
                 };
                 match op {
-                    Op::Register(new) => {
-                        if !fork.is_xmss_pubkey_taken(new.xmss_pubkey(), &new.key()) {
-                            fork.register(new);
-                        }
-                    }
+                    Op::Register(new) => fork.register(new),
                     Op::Remove(validator_index) => fork.remove(&validator_index),
                 }
                 apply_to_model(&mut list, op);

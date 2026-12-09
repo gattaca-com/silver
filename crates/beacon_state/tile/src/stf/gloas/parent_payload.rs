@@ -39,8 +39,7 @@ pub fn process_parent_execution_payload(
     let bid_parent_block_hash = *ExecutionPayloadBidView::parent_block_hash(bid);
     let parent_bid = &view.slot.state().latest_execution_payload_bid;
 
-    let layout =
-        if epoch.since_heze(view.imm) { RequestsLayout::Heze } else { RequestsLayout::Gloas };
+    let layout = RequestsLayout::for_fork(epoch.since_heze(view.imm));
     if RequestsLayout::of(requests) != Some(layout) ||
         !ExecutionRequestsView::check_canonical(requests)
     {
