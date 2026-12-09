@@ -135,18 +135,24 @@ impl History {
             );
             return;
         }
-        let Some(end) = finalized.coverage().next_window_end(floors, head.finalized_slot) else {
+        // Once nothing is missing, the last window is described as filled, so
+        // its requester stops asking for it.
+        let next_start = finalized
+            .coverage()
+            .next_window_end(floors, head.finalized_slot)
+            .map(coverage::window_start);
+        let Some(start) = next_start.or(self.published.map(|last| last.start)) else {
             return;
         };
-        let start = coverage::window_start(end);
         let wanted = finalized.wanted_root(head.finalized_slot, head.finalized_root);
         let (prefill, needs) = finalized.describe(start, floors, head.finalized_slot, wanted);
-        // A window missing nothing is one whose entry a queued truncation is
-        // about to prune.
-        if !needs || self.published == Some(prefill) {
+        let new_window = self.published.is_none_or(|last| last.start != start);
+        // A new window missing nothing is one whose entry a queued truncation
+        // is about to prune.
+        if (!needs && new_window) || self.published == Some(prefill) {
             return;
         }
-        if self.published.is_none_or(|last| last.start != start) {
+        if new_window {
             self.seed_window(&prefill, store_dir, finalized);
         }
         self.published = Some(prefill);

@@ -1663,6 +1663,28 @@ fn custody_change_rebuilds_and_misses_only_the_new_columns() {
 }
 
 #[test]
+fn filled_last_window_is_published_covered() {
+    let store_path = format!("/tmp/test_store_filled_window_{}", rand::random::<u32>());
+    let _ = std::fs::remove_dir_all(&store_path);
+    let block = blob_block(1, [0x31; 32]);
+    let root = block_root_fulu(&block);
+    place_block(&store_path, 1, &block, root);
+
+    let mut store = load_fulu_custodying(store_path.clone(), 0b1);
+    following(&mut store, 1, root);
+    let owed = first_prefill(&mut store);
+    assert!(!bit(&owed, owed.columns_covered, 1));
+
+    store.finalized.column_landed(1, 0);
+    let filled = prefills(&mut store);
+    assert_eq!(filled.len(), 1, "the filled window is published");
+    assert_eq!(filled[0].start, owed.start);
+    assert!(bit(&filled[0], filled[0].columns_covered, 1));
+    assert!(prefills(&mut store).is_empty(), "once");
+    let _ = std::fs::remove_dir_all(&store_path);
+}
+
+#[test]
 fn rebuild_across_the_fork_misses_envelopes_only_above_it() {
     use super::backfill::fixtures::{envelope_for, gloas_chain_block};
 

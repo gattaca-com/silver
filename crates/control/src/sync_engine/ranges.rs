@@ -240,10 +240,14 @@ impl Ranges {
     ) {
         // A block fetched past the columns the ring holds waits for them and
         // chases them by root.
-        let mut last = up_to.min(window.ceiling());
-        if needs.reachable(DataKind::Columns, last) {
-            last = last.min(window.tail().saturating_add(needs.column_ceiling));
+        let mut ceiling = window.ceiling();
+        if needs.reachable(DataKind::Columns, up_to.min(ceiling)) {
+            ceiling = ceiling.min(window.tail().saturating_add(needs.column_ceiling));
         }
+        let last = up_to.min(ceiling);
+        // The ceiling rises with the tail one slot at a time, so a range it
+        // cuts short waits until a whole batch fits under it.
+        let shortest = self.batch.min(ceiling - window.tail());
         for kind in DataKind::ALL {
             let state = &mut self.ranges[kind.index()];
             if matches!(state, RangeState::WithPeers(_)) || !needs.reachable(kind, last) {
@@ -254,6 +258,9 @@ impl Ranges {
             else {
                 continue;
             };
+            if last < up_to && last - start < shortest - 1 {
+                continue;
+            }
             if let RangeState::Settling(settling) = state &&
                 settling.holds(start, now, self.settle)
             {

@@ -171,6 +171,7 @@ mod tests {
         let mut blocks = BlockIndex::default();
         let mut chain = Chain::default();
         blocks.index(root(96), 96);
+        blocks.write_failed(96);
         for slot in [100, 92, 88] {
             blocks.hold(root(slot), slot);
             assert!(chain.note(&block(slot, slot - 4, 100), &blocks));
@@ -183,6 +184,21 @@ mod tests {
         assert!(chain.note(&block(96, 92, 100), &blocks));
         assert_eq!(bounds(&chain), vec![(88, 100)]);
         assert_eq!(chain.spans()[0].wanted_parent, root(84));
+    }
+
+    #[test]
+    fn promotions_landing_out_of_order_join_one_span() {
+        let mut blocks = BlockIndex::default();
+        let mut chain = Chain::default();
+        for slot in 29..=33 {
+            blocks.index(root(slot), slot);
+        }
+        for slot in [33, 32, 29, 31, 30] {
+            blocks.hold(root(slot), slot);
+            assert!(chain.note(&block(slot, slot - 1, 33), &blocks), "slot {slot}");
+        }
+        assert_eq!(bounds(&chain), vec![(29, 33)]);
+        assert_eq!(chain.spans()[0].wanted_parent, root(28));
     }
 
     #[test]

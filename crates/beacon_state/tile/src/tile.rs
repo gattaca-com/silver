@@ -1300,7 +1300,10 @@ impl BeaconStateTile {
         status: PayloadValidationStatus,
         latest_valid_hash: Option<B256>,
     ) {
-        if matches!(self.pending_blocks.on_payload_verdict(&block_root, status), StagedVerdict::NotStaged) {
+        if matches!(
+            self.pending_blocks.on_payload_verdict(&block_root, status),
+            StagedVerdict::NotStaged
+        ) {
             self.on_payload_verdict(&block_root, latest_valid_hash, status, |_| {});
         }
     }

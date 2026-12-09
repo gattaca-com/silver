@@ -2,9 +2,9 @@
 # Reference validators retain 75% of the stake if Silver stops proposing or attesting.
 participants:
   - el_type: reth
-    el_image: &reth ethpandaops/reth:main@sha256:3d12ccffa4373e59b496b8d960f066812ffe830065d8a6f84bc39a7ac5006411
+    el_image: &reth ethpandaops/reth:main@sha256:d613571eba0d942f7b753900d19e66648cb1b7131979e56249d6e4c83def3c2c
     cl_type: lighthouse
-    cl_image: &lighthouse ethpandaops/lighthouse:unstable@sha256:2e72e97b49c284e4df36466c45834befb4303da85ded3250f3c5ac285231ba11
+    cl_image: &lighthouse ethpandaops/lighthouse:unstable@sha256:e1e3cfd5f84dd6c42a2faf90109aeb01009c26e55fd290b474069aa76d99fa15
     use_separate_vc: true
     vc_type: lighthouse
     vc_image: *lighthouse

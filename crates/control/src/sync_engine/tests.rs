@@ -2189,3 +2189,28 @@ fn ranges_stop_at_the_column_ceiling() {
     assert_eq!(issued.block.map(|(_, _, count)| count), Some(ceiling));
     assert_eq!(issued.columns.map(|(_, start, count, _)| (start, count)), Some((1, ceiling)));
 }
+
+/// Each imported block lifts the ceiling one slot. Asking for that slot alone
+/// sent one request per block on a fast sync.
+#[test]
+fn range_cut_by_the_ceiling_waits_for_a_whole_batch() {
+    let now = Instant::now();
+    let max_blobs = SpecConfig::mainnet().max_scheduled_blobs_per_block();
+    let ceiling = super::sync_window::column_ceiling(u128::MAX, max_blobs);
+    let mut e = syncing_with_custody(u128::MAX);
+    let (rid, _, _, _) = drive_all(&mut e, now).columns.expect("first column range");
+    for slot in 1..=ceiling {
+        e.on_msg_served(rid);
+        columns_covered(&mut e, slot, [slot as u8; 32]);
+    }
+    e.on_terminator(rid, PEER, true, now);
+
+    block_at(&mut e, 1, Some(0));
+    assert_eq!(drive_all(&mut e, now).columns, None, "one slot above the old ceiling");
+
+    for slot in 2..=ceiling {
+        block_at(&mut e, slot, Some(slot - 1));
+    }
+    let next = drive_all(&mut e, now).columns.map(|(_, start, count, _)| (start, count));
+    assert_eq!(next, Some((ceiling + 1, ceiling)));
+}

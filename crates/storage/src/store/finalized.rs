@@ -84,6 +84,10 @@ impl Finalized {
         self.blocks.index(root, slot);
     }
 
+    pub(super) fn promote_failed(&mut self, slot: u64) {
+        self.blocks.write_failed(slot);
+    }
+
     /// The block's file is down; returns its index record.
     pub(super) fn landed(&mut self, block: Block) -> Record {
         let record = Record { block_root: block.facts.block_root, slot: block.facts.slot };
