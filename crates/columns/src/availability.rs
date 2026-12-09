@@ -113,16 +113,23 @@ impl ColumnTracker {
         slot: u64,
         producers: &mut SilverSpineProducers,
     ) {
-        if self.custody_complete(&block_root, slot) {
-            producers.produce(SyncNeed::Arrived {
-                root: block_root,
-                slot,
-                kind: DataKind::Columns,
-            });
-            return;
+        if !self.reannounce_custody(block_root, slot, producers) {
+            let custody = self.custody.at(slot);
+            self.record_and_notify(block_root, slot, custody, IngestionTime::now(), producers);
         }
-        let custody = self.custody.at(slot);
-        self.record_and_notify(block_root, slot, custody, IngestionTime::now(), producers);
+    }
+
+    pub(crate) fn reannounce_custody(
+        &self,
+        root: BlockRoot,
+        slot: u64,
+        producers: &mut SilverSpineProducers,
+    ) -> bool {
+        let complete = self.custody_complete(&root, slot);
+        if complete {
+            producers.produce(SyncNeed::Arrived { root, slot, kind: DataKind::Columns });
+        }
+        complete
     }
 
     pub(crate) fn becomes_available(&self, root: &BlockRoot, slot: u64, columns: u128) -> bool {

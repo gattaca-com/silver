@@ -5,13 +5,13 @@ use std::{
 
 use flux_profiler::timed;
 use fxhash::FxHashMap;
-use silver_beacon_state_data::{BeaconStateReader, SLOTS_PER_EPOCH, SpecConfig};
+use silver_beacon_state_data::{BeaconStateReader, Checkpoint, SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
     GossipDomain, IngestionTime, P2pStreamId, SszCache, TRead, column_util as util,
     ssz_view::{
         BYTES_PER_CELL, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF,
         DATA_COLUMN_SIDECAR_GLOAS_MIN, DataColumnSidecarFuluView, DataColumnSidecarGloasView,
-        NUMBER_OF_COLUMNS, SidecarLayout,
+        NUMBER_OF_COLUMNS, SidecarLayout, StatusView,
     },
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
 };
@@ -119,7 +119,7 @@ pub(crate) struct ColumnValidator {
     // slot each sits at — parent-seen and parent-slot checks beyond the head
     // fork.
     validated_block_roots: FxHashMap<BlockRoot, u64>,
-    finalized: (u64, BlockRoot),
+    finalized: Checkpoint,
     partial_parents: partial::PartialParents,
     max_gloas_sidecar_size: usize,
 }
@@ -136,7 +136,7 @@ impl ColumnValidator {
             ticker,
             gloas_commitments: FxHashMap::default(),
             validated_block_roots: FxHashMap::default(),
-            finalized: (0, [0; 32]),
+            finalized: Checkpoint::default(),
             partial_parents: partial::PartialParents::new(epoch_duration * 2),
             max_gloas_sidecar_size: max_gloas_sidecar_size(&spec),
             spec,
@@ -214,15 +214,21 @@ impl ColumnValidator {
     }
 
     fn retains(&self, slot: u64, root: &BlockRoot) -> bool {
-        slot >= self.finalized.0 || root == &self.finalized.1
+        slot >= self.finalized_slot() || root == &self.finalized.root
+    }
+
+    fn finalized_slot(&self) -> u64 {
+        self.finalized.epoch * SLOTS_PER_EPOCH
     }
 
     /// The finalized root can predate the epoch boundary after skipped slots.
-    pub fn prune_finalized(&mut self, slot: u64, root: BlockRoot) {
-        if slot <= self.finalized.0 {
+    pub fn prune_finalized(&mut self, status: &[u8; 92]) {
+        let epoch = StatusView::finalized_epoch(status);
+        if epoch <= self.finalized.epoch {
             return;
         }
-        self.finalized = (slot, root);
+        self.finalized = Checkpoint { epoch, root: *StatusView::finalized_root(status) };
+        let (slot, root) = (self.finalized_slot(), self.finalized.root);
         self.gloas_commitments.retain(|r, b| b.slot >= slot || r == &root);
         self.validated_block_roots.retain(|r, s| *s >= slot || r == &root);
     }

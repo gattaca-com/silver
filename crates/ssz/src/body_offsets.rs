@@ -1,13 +1,14 @@
 use crate::{
     ssz_hash_gloas::{ExecutionRequestsView, RequestCountOutOfBounds, gloas_body_canonical},
     ssz_view::{
-        BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_BODY_HEZE_FIXED, BeaconBlockBodyFuluView,
-        BeaconBlockBodyHezeView, DEPOSIT_SIZE, ETH1_DATA_SIZE, EXECUTION_PAYLOAD_FIXED,
-        EXECUTION_PAYLOAD_HEADER_FIXED, ExecutionPayloadBidView, MAX_ATTESTATIONS_ELECTRA,
-        MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_BLS_TO_EXECUTION_CHANGES, MAX_PAYLOAD_ATTESTATIONS,
-        MAX_PROPOSER_SLASHINGS, MAX_VOLUNTARY_EXITS, PAYLOAD_ATTESTATION_SIZE,
-        PROPOSER_SLASHING_SIZE, SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE,
-        SYNC_AGGREGATE_SIZE, SignedExecutionPayloadBidView,
+        BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_BODY_HEZE_FIXED, BYTES_PER_KZG_COMMITMENT,
+        BeaconBlockBodyFuluView, BeaconBlockBodyHezeView, DEPOSIT_SIZE, ETH1_DATA_SIZE,
+        EXECUTION_PAYLOAD_FIXED, EXECUTION_PAYLOAD_HEADER_FIXED, ExecutionPayloadBidView,
+        MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_BLOB_COMMITMENTS_PER_BLOCK,
+        MAX_BLS_TO_EXECUTION_CHANGES, MAX_PAYLOAD_ATTESTATIONS, MAX_PROPOSER_SLASHINGS,
+        MAX_VOLUNTARY_EXITS, PAYLOAD_ATTESTATION_SIZE, PROPOSER_SLASHING_SIZE,
+        SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE, SYNC_AGGREGATE_SIZE,
+        SignedExecutionPayloadBidView, fixed_list_ok,
     },
 };
 
@@ -368,6 +369,16 @@ impl<'a> BodyOffsets<'a> {
             self.signed_bid().filter(|bid| SignedExecutionPayloadBidView::check_size(bid))?;
         Some(SignedExecutionPayloadBidView::message(signed_bid))
             .filter(|bid| ExecutionPayloadBidView::check_size(bid))
+    }
+
+    pub fn blob_commitments(&self) -> Option<&'a [u8]> {
+        let commitments = if self.fork.since_gloas() {
+            ExecutionPayloadBidView::blob_kzg_commitments(self.bid()?)
+        } else {
+            self.fields[7]?
+        };
+        fixed_list_ok(commitments, BYTES_PER_KZG_COMMITMENT, MAX_BLOB_COMMITMENTS_PER_BLOCK)
+            .then_some(commitments)
     }
 
     pub fn has_blob_commitments(&self) -> bool {
