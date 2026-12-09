@@ -890,6 +890,10 @@ pub struct Prefill {
     pub wanted_parent: [u8; 32],
 }
 
+/// Sync fetches at most this many slots above its tail, so holders of data
+/// that waits on a fetched block size for it.
+pub const SYNC_FETCH_CEILING: u64 = 128;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
 #[repr(C, u8)]
 pub enum SyncNeed {
@@ -916,6 +920,15 @@ pub enum SyncNeed {
         slot: u64,
         kind: DataKind,
     },
+    /// Stored, but waiting on another block before it can be processed.
+    /// `columns` is every column received for `root` so far, 0 for an
+    /// envelope.
+    Waiting {
+        root: [u8; 32],
+        slot: u64,
+        kind: DataKind,
+        columns: u128,
+    },
 }
 
 impl SyncNeed {
@@ -929,6 +942,14 @@ impl SyncNeed {
 
     pub fn envelope_arrived(root: [u8; 32], slot: u64) -> Self {
         Self::Arrived { root, slot, kind: DataKind::Envelope }
+    }
+
+    pub fn envelope_waiting(root: [u8; 32], slot: u64) -> Self {
+        Self::Waiting { root, slot, kind: DataKind::Envelope, columns: 0 }
+    }
+
+    pub fn columns_waiting(root: [u8; 32], slot: u64, columns: u128) -> Self {
+        Self::Waiting { root, slot, kind: DataKind::Columns, columns }
     }
 
     pub fn missing_columns(root: [u8; 32], slot: u64, columns: u128) -> Self {

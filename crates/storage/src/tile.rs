@@ -172,6 +172,7 @@ impl StorageTile {
             "ds_network_processing",
             TReadMode::Sliding,
         )?;
+        self.reader.open(TCacheId::RpcColumns, "ds_rpc_columns", TReadMode::Sliding)?;
         self.persist_reader.open(
             TCacheId::ControlProcessing,
             "ds_persist_control_processing",
@@ -197,11 +198,17 @@ impl StorageTile {
             "ds_persist_proposed_columns",
             TReadMode::Sliding,
         )?;
+        self.persist_reader.open(
+            TCacheId::RpcColumns,
+            "ds_persist_rpc_columns",
+            TReadMode::Sliding,
+        )?;
         let forwarders = [TileId::BeaconState, TileId::Columns];
         self.persist_reader.declare(TCacheId::ControlProcessing, &forwarders);
         self.persist_reader.declare(TCacheId::NetworkProcessing, &forwarders);
         self.persist_reader.declare(TCacheId::BoundaryProcessing, &[TileId::BeaconState]);
         self.persist_reader.declare(TCacheId::ControlSlot, &[TileId::Columns]);
+        self.persist_reader.declare(TCacheId::RpcColumns, &[TileId::Columns]);
         Ok(())
     }
 
@@ -666,8 +673,11 @@ mod tests {
         let rpc = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
         let boundary = TCache::producer(TCacheId::BoundaryProcessing, 1 << 16);
         let proposed = TCache::producer(TCacheId::ProposedColumns, 1 << 12);
+        let rpc_columns = TCache::producer(TCacheId::RpcColumns, 1 << 16);
         let mut tile = StorageTile::new(
-            TCacheTable::from_iter([&pg, &dc, &rpc, &boundary, &proposed].map(|p| p.cache_ref())),
+            TCacheTable::from_iter(
+                [&pg, &dc, &rpc, &boundary, &proposed, &rpc_columns].map(|p| p.cache_ref()),
+            ),
             TCache::producer(TCacheId::StorageDelivery, 1 << 16),
             BeaconStateOwner::empty_test(0).reader(),
             0,
@@ -679,6 +689,29 @@ mod tests {
         .unwrap();
         tile.open_tcaches().unwrap();
         (tile, dc)
+    }
+
+    /// Backfill sidecars come straight from the network; live ones come
+    /// forwarded by the columns tile, to be persisted.
+    #[test]
+    fn fetched_columns_are_readable_through_both_readers() {
+        let directory = TempDir::new().unwrap();
+        let mut tile = empty_tile(directory.path().to_str().unwrap());
+        let mut ring = TCache::producer(TCacheId::RpcColumns, 1 << 16);
+        let mut table = *tile.reader.table();
+        table.set(ring.cache_ref());
+        (tile.reader, tile.persist_reader) = (TCacheReader::new(table), TCacheReader::new(table));
+        tile.open_tcaches().unwrap();
+        let mut columns = TCacheReader::new(table);
+        columns.open_forwarder(TileId::Columns, TCacheId::RpcColumns, TReadMode::Sliding).unwrap();
+
+        let backfill = ring.write_with(7, |buf| buf.copy_from_slice(b"sidecar")).unwrap();
+        let fetched = columns.acquire(backfill);
+        for (reader, read) in
+            [(&mut tile.reader, backfill), (&mut tile.persist_reader, fetched.to_read())]
+        {
+            assert_eq!(reader.acquire(read).buffer().unwrap().0, b"sidecar");
+        }
     }
 
     #[test]
@@ -792,10 +825,12 @@ mod tests {
         let rpc_tc = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
         let boundary_tc = TCache::producer(TCacheId::BoundaryProcessing, 1 << 20);
         let proposed_tc = TCache::producer(TCacheId::ProposedColumns, 1 << 12);
+        let rpc_columns_tc = TCache::producer(TCacheId::RpcColumns, 1 << 12);
 
         let mut tile = StorageTile::new(
             TCacheTable::from_iter(
-                [&pg_tc, &dc_tc, &rpc_tc, &boundary_tc, &proposed_tc].map(|p| p.cache_ref()),
+                [&pg_tc, &dc_tc, &rpc_tc, &boundary_tc, &proposed_tc, &rpc_columns_tc]
+                    .map(|p| p.cache_ref()),
             ),
             TCache::producer(TCacheId::StorageDelivery, 1 << 20),
             BeaconStateOwner::empty_test(0).reader(),

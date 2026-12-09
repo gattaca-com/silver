@@ -9,12 +9,13 @@ impl Rig {
     fn full_outcome(&mut self, bytes: &[u8]) -> ColumnOutcome {
         let ssz = tcache_write(&mut self.rpc_p, bytes);
         let column = PendingColumn {
-            stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::DataColumnSidecarsByRange, true),
             sidecar: self.tile.reader.acquire(ssz),
-            ssz_cache: SszCache::Rpc,
-            domain: None,
-            gossip_subnet: None,
-            recv_ts: IngestionTime::now(),
+            source: ColumnSource::rpc(P2pStreamId::new(
+                PEER_A,
+                0,
+                StreamProtocol::DataColumnSidecarsByRange,
+                true,
+            )),
         };
         self.tile.validator.validate_fulu(
             &column,

@@ -119,9 +119,11 @@ impl Node {
         let rpc_p = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
         let engine_p = TCache::producer(TCacheId::BoundaryProcessing, 1 << 20);
         let handoff = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 16);
+        let rpc_columns_p = TCache::producer(TCacheId::RpcColumns, 1 << 20);
         let mut tile = DataColumnsTile::new(
             TCacheTable::from_iter(
-                [&gossip_p, &frame_p, &rpc_p, &engine_p, &handoff].map(|p| p.cache_ref()),
+                [&gossip_p, &frame_p, &rpc_p, &engine_p, &handoff, &rpc_columns_p]
+                    .map(|p| p.cache_ref()),
             ),
             owner.reader(),
             custody,

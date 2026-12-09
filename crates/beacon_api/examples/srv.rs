@@ -21,6 +21,7 @@ fn main() {
             TCacheId::ControlSlot,
             TCacheId::StorageDelivery,
             TCacheId::BeaconStateHandoff,
+            TCacheId::RpcColumns,
         ]
         .map(|id| TCache::producer(id, 1 << 12).cache_ref()),
     );

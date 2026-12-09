@@ -187,7 +187,7 @@ impl BeaconStateTile {
         }
 
         let Some(idx) = self.fork_choice.find_node_idx(&block_root) else {
-            if self.held.failed_transition(&block_root) {
+            if self.pending_blocks.failed_transition(&block_root) {
                 return Err(Feedback::reject("ptc block failed validation"));
             }
             return Err(Feedback::Ignore);

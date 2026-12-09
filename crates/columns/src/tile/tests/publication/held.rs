@@ -17,7 +17,7 @@ fn held_gloas_root_keeps_the_first_copy_of_each_column() {
     }
     rig.gossip_sidecar(7, &honest.gloas_sidecar(7, SLOT, &root));
 
-    assert_eq!(rig.tile.gloas_pending_columns.len_of(&root), 2);
+    assert_eq!(rig.tile.pending_columns.len_of(&root), 2);
 }
 
 /// Range sync fetches columns beside their blocks, and those answers are this
@@ -30,11 +30,11 @@ fn rpc_sidecars_hold_beside_a_full_gossip_share() {
         rig.gossip_sidecar(3, &blob.gloas_sidecar(3, SLOT, &[i; 32]));
     }
     let gossip_overflow = [2 * SLOTS_PER_EPOCH as u8; 32];
-    assert!(!rig.tile.gloas_pending_columns.contains(&gossip_overflow));
+    assert!(!rig.tile.pending_columns.contains(&gossip_overflow));
 
     let rpc_root = [0xF0; 32];
     rig.rpc_sidecar(&blob.gloas_sidecar(3, SLOT, &rpc_root));
-    assert!(rig.tile.gloas_pending_columns.contains(&rpc_root));
+    assert!(rig.tile.pending_columns.contains(&rpc_root));
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn fulu_signed_sidecar_waits_for_its_unseen_parent() {
 
     rig.gossip_sidecar(3, &blob.fulu_sidecar(3, &block));
 
-    assert!(rig.tile.parent_pending_columns.contains(&UNSEEN_PARENT));
+    assert!(rig.tile.pending_columns.contains(&UNSEEN_PARENT));
     assert_eq!(rig.drain().misbehaviours, 0);
 }
 
@@ -56,7 +56,7 @@ fn fulu_sidecar_with_a_forged_header_signature_is_rejected_not_held() {
 
     rig.gossip_sidecar(3, &blob.fulu_sidecar(3, &block));
 
-    assert!(rig.tile.parent_pending_columns.is_empty());
+    assert!(rig.tile.pending_columns.is_empty());
     assert_eq!(rig.drain().misbehaviours, 1);
 }
 
@@ -69,7 +69,7 @@ fn fulu_sidecar_from_an_unknown_proposer_is_ignored_not_held() {
 
     rig.gossip_sidecar(3, &blob.fulu_sidecar(3, &block));
 
-    assert!(rig.tile.parent_pending_columns.is_empty());
+    assert!(rig.tile.pending_columns.is_empty());
     assert_eq!(rig.drain().misbehaviours, 0);
 }
 
@@ -81,7 +81,7 @@ fn fulu_sidecar_from_another_proposer_than_the_head_lookahead_is_ignored_not_hel
 
     rig.gossip_sidecar(3, &blob.fulu_sidecar(3, &block));
 
-    assert!(rig.tile.parent_pending_columns.is_empty());
+    assert!(rig.tile.pending_columns.is_empty());
     assert_eq!(rig.drain().misbehaviours, 0);
 }
 

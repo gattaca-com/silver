@@ -18,8 +18,8 @@ use silver_columns::tile::DataColumnsTile;
 use silver_common::metrics::CountingAllocator;
 use silver_common::{
     APP_NAME, ClientVersion, GossipTopic, Keypair, MAX_BLOBS_PER_BLOCK, MAX_CLUSTER_MESSAGE_BYTES,
-    PeerId, PersistedCustody, ProtoIdentify, SilverSpine, TCache, TCacheId, TCacheProducer,
-    TCacheReader, TCacheTable,
+    PeerId, PersistedCustody, ProtoIdentify, RPC_COLUMNS_BYTES, SilverSpine, TCache, TCacheId,
+    TCacheProducer, TCacheReader, TCacheTable,
     cell_store::{CellStoreConfig, GOSSIP_DELIVERY_RETENTION},
     column_util::data_column_sidecar_len,
     profiler::enable_profiler,
@@ -153,6 +153,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         TCache::producer(TCacheId::ControlGossip, config.outgoing_gossip_tcache_size());
     let network_processing_producer =
         TCache::producer(TCacheId::NetworkProcessing, config.incoming_rpc_tcache_size());
+    let rpc_columns_producer = TCache::producer(TCacheId::RpcColumns, RPC_COLUMNS_BYTES);
     let boundary_processing_producer = TCache::producer(
         TCacheId::BoundaryProcessing,
         config.engine_config().incoming_engine_resp_tcache_size,
@@ -276,6 +277,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         control_processing_producer.cache_ref(),
         control_gossip_producer.cache_ref(),
         network_processing_producer.cache_ref(),
+        rpc_columns_producer.cache_ref(),
         boundary_processing_producer.cache_ref(),
         cluster_inbound_producer.cache_ref(),
         cluster_outbound_producer.cache_ref(),
@@ -289,6 +291,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let p2p_context = Context {
         gossip_producer: network_ingress_producer,
         rpc_producer: network_processing_producer,
+        rpc_columns_producer,
         identify: Some(ProtoIdentify::from((&identify, &keypair))),
         cluster_nodes: config.cluster_config().map(|_| ClusterNodes::default()),
         cluster_inbound_producer,

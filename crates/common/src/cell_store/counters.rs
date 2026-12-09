@@ -39,5 +39,10 @@ crate::declare_counters! {
         PartialHeadersAccepted,
         PartialHeadersRejected,
         ElCellsQueued,
+        // Sidecars the ring overwrote while they waited for their block.
+        PendingColumnsLapped,
+        // Gloas sidecars of a validated block whose commitments are not cached:
+        // they stay owed, so its block's chase asks for them again.
+        PendingColumnsUncommitted,
     }
 }

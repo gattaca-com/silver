@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use fxhash::FxHashMap;
+use fxhash::{FxHashMap, FxHashSet};
 use silver_common::merkle::B256;
 
 use super::SLOTS_PER_DIR;
@@ -139,13 +139,14 @@ impl Held {
 }
 
 /// The finalized blocks: root → slot, and which slots have a file. A root is
-/// indexed when its promotion is queued and held once its file is down, so a
-/// root indexed at a slot not held is a block that finalized but was never
-/// written.
+/// indexed when its promotion is queued and held once its file is down.
+/// Writes land out of order, so a root indexed but not held may still be in
+/// flight: only a failed write is recorded as unwritten.
 pub(super) struct BlockIndex {
     by_root: FxHashMap<B256, u64>,
     by_slot: FxHashMap<u64, B256>,
     held: Held,
+    unwritten: FxHashSet<u64>,
     floor: u64,
 }
 
@@ -155,6 +156,7 @@ impl Default for BlockIndex {
             by_root: FxHashMap::default(),
             by_slot: FxHashMap::default(),
             held: Held::default(),
+            unwritten: FxHashSet::default(),
             floor: u64::MAX,
         }
     }
@@ -178,6 +180,11 @@ impl BlockIndex {
     pub(super) fn hold(&mut self, root: B256, slot: u64) {
         self.index(root, slot);
         self.held.set(slot);
+        self.unwritten.remove(&slot);
+    }
+
+    pub(super) fn write_failed(&mut self, slot: u64) {
+        self.unwritten.insert(slot);
     }
 
     pub(super) fn slot_of(&self, root: &B256) -> Option<u64> {
@@ -199,6 +206,7 @@ impl BlockIndex {
             }
         }
         self.held.clear_below(first_retained);
+        self.unwritten.retain(|&slot| slot >= first_retained);
         self.floor = self.floor.max(first_retained);
     }
 
@@ -211,9 +219,9 @@ impl BlockIndex {
         self.slot_of(root) == Some(slot) && self.held.has(slot)
     }
 
-    /// The slot of a block that finalized but whose file never landed.
+    /// The slot of a block that finalized but whose write failed.
     pub(super) fn unwritten(&self, root: &B256) -> Option<u64> {
-        self.slot_of(root).filter(|&slot| !self.held.has(slot))
+        self.slot_of(root).filter(|slot| self.unwritten.contains(slot))
     }
 
     /// The 32 slots from `start` with a block file, as bits.
@@ -303,9 +311,12 @@ mod tests {
     }
 
     #[test]
-    fn indexed_root_is_unwritten_until_held() {
+    fn failed_write_is_unwritten_until_held() {
         let mut index = BlockIndex::default();
         index.index([1; 32], 40);
+        assert_eq!(index.unwritten(&[1; 32]), None, "in flight");
+
+        index.write_failed(40);
         assert_eq!(index.unwritten(&[1; 32]), Some(40));
         assert!(!index.holds(40));
 

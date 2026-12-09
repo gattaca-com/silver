@@ -1,144 +1,222 @@
 use flux::spine::SpineProducers;
-use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot};
-use silver_common::{BlockSource, SyncNeed, TRead, hex32};
+use silver_common::{
+    BlockSource, Pending, SyncNeed, Unblocked, Waiting, hex32,
+    ssz_view::{
+        ExecutionPayloadEnvelopeView as Envelope,
+        SignedExecutionPayloadEnvelopeView as SignedPayload,
+    },
+};
 
-use super::{Producers, root_map};
+use super::Producers;
 
 /// Slots a signed envelope waits for its block, its own included. A block
 /// later than that has its envelope fetched by root, like any other.
 pub(super) const BLOCK_WAIT_SLOTS: Slot = 2;
 
-pub(super) struct ParkedEnvelope {
-    pub(super) read: TRead,
-    pub(super) kind: ParkedKind,
+/// Each wait is keyed by the envelope's block root. An envelope passes its
+/// block's checks between `BlockImported` and `Verdict`; only the last release
+/// marks its payload verified.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) enum EnvelopeBlocker {
+    BlockImported(B256),
+    Verdict(B256),
+    ColumnsAvailable(B256),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ParkedKind {
-    /// Its block is unknown, and only its signature is checked: the signer
-    /// can still put a body the bid does not commit to under it.
-    Signed {
-        slot: Slot,
-        builder_index: u64,
-    },
-    /// Fetched by sync ahead of its block, so nothing is checked yet. Sync runs
-    /// past the gossip wait window, and the parent's state that checks the
-    /// signer is not built yet either.
-    Synced {
-        slot: Slot,
-    },
-    /// Verified against its block, awaiting the block's columns.
-    Verified,
-    FromDisk,
+impl EnvelopeBlocker {
+    fn root(self) -> B256 {
+        match self {
+            Self::BlockImported(root) | Self::Verdict(root) | Self::ColumnsAvailable(root) => root,
+        }
+    }
+}
+
+pub(super) struct EnvelopeMeta {
+    pub(super) slot: Slot,
+    pub(super) arrival: EnvelopeArrival,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum EnvelopeArrival {
+    /// Over gossip only its signature is checked before its block: the signer
+    /// can still put a body the bid does not commit to under it. Sync fetches
+    /// it ahead of its block with nothing checked: sync runs past the gossip
+    /// wait window, and the parent's state that checks the signer is not built
+    /// yet either.
+    Network(BlockSource),
+    Disk,
+}
+
+impl EnvelopeArrival {
+    pub(super) fn source(self) -> BlockSource {
+        match self {
+            Self::Network(source) => source,
+            Self::Disk => BlockSource::Rpc,
+        }
+    }
+
+    fn signed(self) -> bool {
+        matches!(self, Self::Network(BlockSource::Gossip | BlockSource::LocalGossip))
+    }
 }
 
 /// Announced only once the EL has not rejected it: consensus checks cannot tie
 /// the body to its block hash, so a forged body would otherwise be persisted
-/// and served.
-pub(super) struct UnverifiedEnvelope {
-    pub(super) read: TRead,
-    pub(super) source: BlockSource,
-    pub(super) slot: Slot,
-    pub(super) signature: [u8; 96],
-}
-
+/// and served. Each stage holds one envelope per block root.
 pub(super) struct PendingEnvelopes {
-    parked: FxHashMap<B256, ParkedEnvelope>,
-    awaiting_verdict: FxHashMap<B256, UnverifiedEnvelope>,
-    cap: usize,
+    awaiting_block: Waiting<B256, EnvelopeMeta>,
+    awaiting_verdict: Waiting<B256, EnvelopeMeta>,
+    awaiting_columns: Waiting<B256, EnvelopeMeta>,
 }
 
 impl PendingEnvelopes {
+    /// Sync fetches up to `cap` envelopes ahead of their blocks.
     pub(super) fn new(cap: usize) -> Self {
-        Self { parked: root_map(), awaiting_verdict: root_map(), cap }
+        Self {
+            awaiting_block: Waiting::new(cap),
+            awaiting_verdict: Waiting::new(cap),
+            awaiting_columns: Waiting::new(cap),
+        }
     }
 
-    pub(super) fn await_verdict(&mut self, block_root: B256, envelope: UnverifiedEnvelope) {
-        self.awaiting_verdict.insert(block_root, envelope);
+    fn waiting(&self, blocker: EnvelopeBlocker) -> &Waiting<B256, EnvelopeMeta> {
+        match blocker {
+            EnvelopeBlocker::BlockImported(_) => &self.awaiting_block,
+            EnvelopeBlocker::Verdict(_) => &self.awaiting_verdict,
+            EnvelopeBlocker::ColumnsAvailable(_) => &self.awaiting_columns,
+        }
     }
 
-    pub(super) fn take_verdict(&mut self, block_root: &B256) -> Option<UnverifiedEnvelope> {
-        self.awaiting_verdict.remove(block_root)
+    fn waiting_mut(&mut self, blocker: EnvelopeBlocker) -> &mut Waiting<B256, EnvelopeMeta> {
+        match blocker {
+            EnvelopeBlocker::BlockImported(_) => &mut self.awaiting_block,
+            EnvelopeBlocker::Verdict(_) => &mut self.awaiting_verdict,
+            EnvelopeBlocker::ColumnsAvailable(_) => &mut self.awaiting_columns,
+        }
     }
 
+    /// A copy lapped in the ring is not held.
+    fn live(&self, blocker: EnvelopeBlocker) -> Option<&Pending<EnvelopeMeta>> {
+        let waiting = self.waiting(blocker).waiting_on(&blocker.root());
+        waiting.first().filter(|envelope| envelope.read.is_live())
+    }
+
+    /// False when the buffer is full. A lapped copy is replaced.
+    pub(super) fn park(
+        &mut self,
+        blocker: EnvelopeBlocker,
+        pending: Pending<EnvelopeMeta>,
+    ) -> bool {
+        debug_assert!(self.live(blocker).is_none());
+        let root = blocker.root();
+        let waiting = self.waiting_mut(blocker);
+        waiting.discard(&root);
+        let parked = waiting.park(root, pending);
+        if !parked {
+            silver_log::warn!(
+                block = hex32(&root),
+                ?blocker,
+                "pending-envelope buffer full; envelope dropped"
+            );
+        }
+        parked
+    }
+
+    /// A lapped envelope is fetched again.
+    pub(super) fn unblock(
+        &mut self,
+        blocker: EnvelopeBlocker,
+        producers: &mut Producers,
+    ) -> Option<Pending<EnvelopeMeta>> {
+        let root = blocker.root();
+        let waiting = self.waiting_mut(blocker);
+        let mut released = waiting.unblock(&root);
+        let unblocked = released.next();
+        waiting.recycle(released);
+        match unblocked? {
+            Unblocked::Ready(pending) => Some(pending),
+            Unblocked::Lost(meta) => {
+                silver_log::warn!(
+                    block = hex32(&root),
+                    slot = meta.slot,
+                    "parked envelope lapped; refetching"
+                );
+                self.request(root, meta.slot, producers);
+                None
+            }
+        }
+    }
+
+    /// The EL has the envelope, so its verdict is pending even when the ring
+    /// lapped the copy held here.
     pub(super) fn awaits_verdict(&self, block_root: &B256) -> bool {
-        self.awaiting_verdict.contains_key(block_root)
+        !self.awaiting_verdict.waiting_on(block_root).is_empty()
     }
 
-    pub(super) fn drop_verdicts_unless(&mut self, keep: impl Fn(&B256) -> bool) {
-        self.awaiting_verdict.retain(|root, _| keep(root));
+    /// Passed its block's checks: the EL has it, or only its columns are left.
+    pub(super) fn checked(&self, block_root: &B256) -> bool {
+        self.live(EnvelopeBlocker::Verdict(*block_root)).is_some() ||
+            self.live(EnvelopeBlocker::ColumnsAvailable(*block_root)).is_some()
+    }
+
+    pub(super) fn holds(&self, block_root: &B256) -> bool {
+        self.checked(block_root) || self.awaiting_block(block_root).is_some()
+    }
+
+    /// The slot of the envelope parked until `block_root` imports.
+    pub(super) fn awaiting_block(&self, block_root: &B256) -> Option<Slot> {
+        let parked = self.live(EnvelopeBlocker::BlockImported(*block_root));
+        parked.map(|envelope| envelope.meta.slot)
+    }
+
+    pub(super) fn next_awaiting_columns(&self) -> Option<B256> {
+        self.awaiting_columns.iter().next().map(|(root, _)| *root)
     }
 
     /// A signer publishes one envelope per slot, so a second root under the
     /// same signer and slot is the signer spamming, not a payload to keep.
     pub(super) fn admits_signed(&self, block_root: &B256, slot: Slot, builder_index: u64) -> bool {
-        let signed = ParkedKind::Signed { slot, builder_index };
-        !self.parked.contains_key(block_root) &&
-            !self.parked.values().any(|parked| parked.kind == signed)
-    }
-
-    pub(super) fn park(&mut self, block_root: B256, parked: ParkedEnvelope) {
-        debug_assert!(match parked.kind {
-            ParkedKind::Signed { slot, builder_index } => {
-                self.admits_signed(&block_root, slot, builder_index)
-            }
-            ParkedKind::Synced { .. } | ParkedKind::Verified | ParkedKind::FromDisk => true,
-        });
-        let has_room = self.parked.len() < self.cap || self.parked.contains_key(&block_root);
-        if !has_room {
-            silver_log::warn!(
-                block = hex32(&block_root),
-                cap = self.cap,
-                "pending-envelope buffer full; envelope dropped"
-            );
-            return;
-        }
-        self.parked.insert(block_root, parked);
+        let signer = |ssz: &[u8]| Envelope::builder_index(SignedPayload::message(ssz));
+        let same_signer = |pending: &Pending<EnvelopeMeta>| {
+            pending.meta.arrival.signed() &&
+                pending.meta.slot == slot &&
+                pending.read.is_live() &&
+                pending.read.buffer().is_ok_and(|(ssz, _)| signer(ssz) == builder_index)
+        };
+        !self.holds(block_root) &&
+            !self.awaiting_block.iter().any(|(_, parked)| parked.iter().any(same_signer))
     }
 
     pub(super) fn drop_signed_before(&mut self, oldest_slot: Slot) {
-        self.parked.retain(|_, parked| match parked.kind {
-            ParkedKind::Signed { slot, .. } => slot >= oldest_slot,
-            ParkedKind::Synced { .. } | ParkedKind::Verified | ParkedKind::FromDisk => true,
+        self.awaiting_block.trim(|_, parked| {
+            parked.retain(|p| !p.meta.arrival.signed() || p.meta.slot >= oldest_slot)
         });
     }
 
-    /// A block at or below the finalized slot is never imported, so its
-    /// synced envelope is never released.
+    /// A block at or below the finalized slot is never imported, so an
+    /// envelope synced or replayed ahead of it is never released.
     pub(super) fn drop_synced_through(&mut self, finalized_slot: Slot) {
-        self.parked.retain(|_, parked| match parked.kind {
-            ParkedKind::Synced { slot } => slot > finalized_slot,
-            ParkedKind::Signed { .. } | ParkedKind::Verified | ParkedKind::FromDisk => true,
+        self.awaiting_block.trim(|_, parked| {
+            parked.retain(|p| p.meta.arrival.signed() || p.meta.slot > finalized_slot)
         });
     }
 
-    pub(super) fn take(&mut self, block_root: &B256) -> Option<ParkedEnvelope> {
-        self.parked.remove(block_root)
+    /// Drops checked envelopes whose block left fork choice.
+    pub(super) fn drop_checked_unless(&mut self, keep: impl Fn(&B256) -> bool) {
+        for waiting in [&mut self.awaiting_verdict, &mut self.awaiting_columns] {
+            waiting.trim(|root, checked| {
+                if !keep(root) {
+                    checked.clear();
+                }
+            });
+        }
     }
 
-    pub(super) fn holds(&self, block_root: &B256) -> bool {
-        self.parked.contains_key(block_root) || self.awaits_verdict(block_root)
-    }
-
-    /// A held envelope, parked or awaiting its EL verdict, needs no second
-    /// copy.
+    /// A held envelope needs no second copy.
     pub(super) fn request(&self, block_root: B256, slot: Slot, producers: &mut Producers) {
         if !self.holds(&block_root) {
             producers.produce(SyncNeed::missing_envelope(block_root, slot));
         }
-    }
-
-    pub(super) fn drop_evicted(&mut self) {
-        self.parked.retain(|root, parked| {
-            let held = parked.read.buffer().is_ok();
-            if !held {
-                silver_log::error!(
-                    block = hex32(root),
-                    "parked envelope lapped in the tcache before its block arrived"
-                );
-            }
-            held
-        });
     }
 }

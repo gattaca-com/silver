@@ -76,6 +76,7 @@ pub fn broadcast(c: &mut Criterion) {
                             let context = Context {
                                 gossip_producer: gi_producer,
                                 rpc_producer: rpc_in,
+                                rpc_columns_producer: TCache::producer(TCacheId::RpcColumns, 32),
                                 identify: None,
                                 cluster_nodes: None,
                                 cluster_inbound_producer: cluster_in,
@@ -152,6 +153,7 @@ pub fn broadcast(c: &mut Criterion) {
                             let context = Context {
                                 gossip_producer: gi_producer,
                                 rpc_producer: rpc_in,
+                                rpc_columns_producer: TCache::producer(TCacheId::RpcColumns, 32),
                                 identify: None,
                                 cluster_nodes: None,
                                 cluster_inbound_producer: cluster_in,

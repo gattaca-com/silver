@@ -264,6 +264,8 @@ impl Store {
                 // rename, so a crash never indexes an unmoved block.
                 if promoted(result, slot, Payload::Block)? {
                     self.index_landed(block);
+                } else {
+                    self.finalized.promote_failed(slot);
                 }
             }
             PendingWrite::Prune { key, .. } => match result {

@@ -1,7 +1,8 @@
 use fxhash::FxHashMap;
 use silver_common::{
-    PeerConnectionId, PeerId, ProtoIdentify, TCacheError, TCacheId, TCacheProducer, TCacheReader,
-    TProducer, TReadMode, TileId, ssz_view::MAX_PAYLOAD_SIZE,
+    PeerConnectionId, PeerId, ProtoIdentify, StreamProtocol, TCacheError, TCacheId, TCacheProducer,
+    TCacheReader, TProducer, TReadMode, TileId,
+    ssz_view::{DATA_COLUMN_SIDECAR_MAX, MAX_PAYLOAD_SIZE},
 };
 
 use crate::{RemotePeer, p2p::streams::gossip_in::MAX_GOSSIP_RESERVATION_LEN};
@@ -9,6 +10,9 @@ use crate::{RemotePeer, p2p::streams::gossip_in::MAX_GOSSIP_RESERVATION_LEN};
 pub struct Context {
     pub gossip_producer: TProducer,
     pub rpc_producer: TProducer,
+    /// Column sidecars fetched ahead wait for their blocks; in their own ring
+    /// they lap neither those blocks nor envelopes.
+    pub rpc_columns_producer: TProducer,
     /// Local identify record.
     pub identify: Option<ProtoIdentify>,
     pub cluster_nodes: Option<ClusterNodes>,
@@ -49,11 +53,25 @@ impl Context {
             rpc >= MAX_PAYLOAD_SIZE,
             "rpc ingress tcache holds {rpc} bytes, need {MAX_PAYLOAD_SIZE}"
         );
+        let columns = self.rpc_columns_producer.cache_ref().max_payload_len();
+        assert!(
+            columns >= DATA_COLUMN_SIDECAR_MAX,
+            "rpc columns tcache holds {columns} bytes, need {DATA_COLUMN_SIDECAR_MAX}"
+        );
+    }
+
+    pub fn response_producer(&mut self, protocol: StreamProtocol) -> &mut TProducer {
+        match protocol {
+            StreamProtocol::DataColumnSidecarsByRange |
+            StreamProtocol::DataColumnSidecarsByRoot => &mut self.rpc_columns_producer,
+            _ => &mut self.rpc_producer,
+        }
     }
 
     pub fn loop_start(&mut self) {
         self.gossip_producer.loop_start();
         self.rpc_producer.loop_start();
+        self.rpc_columns_producer.loop_start();
         self.cluster_inbound_producer.loop_start();
     }
 

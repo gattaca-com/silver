@@ -1,10 +1,20 @@
-use silver_common::DataKind;
+pub(super) use silver_common::SYNC_FETCH_CEILING as FETCH_CEILING;
+use silver_common::{DataKind, RPC_COLUMNS_HOLDABLE_BYTES, column_util::data_column_sidecar_len};
 
 use super::BATCH;
 
 pub type Slot = u64;
 
-pub(super) const FETCH_CEILING: u64 = 2 * BATCH;
+const _: () = assert!(FETCH_CEILING == 2 * BATCH, "the window spans two batches");
+
+/// Slots of columns fetched ahead of the tail that fit in the `RpcColumns`
+/// ring without lapping the ones still waiting for their blocks. A Fulu
+/// sidecar is the larger layout, so it sizes both forks.
+pub(super) fn column_ceiling(custody: u128, max_blobs: u64) -> Slot {
+    let sidecar = data_column_sidecar_len(max_blobs as usize) as u64;
+    let per_slot = sidecar * u64::from(custody.count_ones().max(1));
+    (RPC_COLUMNS_HOLDABLE_BYTES / per_slot).clamp(1, FETCH_CEILING)
+}
 
 const N: usize = FETCH_CEILING as usize;
 const MASK: u64 = N as u64 - 1;
@@ -29,15 +39,17 @@ pub(super) struct SeenBlocks {
 #[derive(Clone, Copy)]
 pub(super) struct Needs {
     pub(super) data_availability_floor: Slot,
-    pub(super) custodies_columns: bool,
+    pub(super) custody: u128,
     pub(super) gloas_fork_slot: Slot,
+    /// While columns are owed, nothing is fetched further above the tail.
+    pub(super) column_ceiling: Slot,
 }
 
 impl Needs {
     pub(super) fn reachable(self, kind: DataKind, last: Slot) -> bool {
         match kind {
             DataKind::Block => true,
-            DataKind::Columns => self.custodies_columns && last > self.data_availability_floor,
+            DataKind::Columns => self.custody != 0 && last > self.data_availability_floor,
             DataKind::Envelope => last >= self.gloas_fork_slot,
         }
     }
@@ -56,6 +68,8 @@ pub enum PayloadState {
 pub struct Coverage {
     pub block: BlockState,
     pub columns_covered: bool,
+    /// Columns stored for this slot, validated or waiting on their block.
+    pub columns_received: u128,
     pub payload: PayloadState,
 }
 
@@ -67,7 +81,7 @@ impl Coverage {
         match kind {
             DataKind::Block => self.block == BlockState::Unknown,
             DataKind::Columns => {
-                needs.custodies_columns &&
+                self.columns_missing(needs.custody) != 0 &&
                     !self.columns_covered &&
                     !matches!(self.payload, PayloadState::Withheld | PayloadState::Silent) &&
                     slot > needs.data_availability_floor
@@ -76,6 +90,10 @@ impl Coverage {
                 self.payload == PayloadState::Owed && slot >= needs.gloas_fork_slot
             }
         }
+    }
+
+    pub(super) fn columns_missing(self, custody: u128) -> u128 {
+        custody & !self.columns_received
     }
 
     fn complete(self, slot: Slot, needs: Needs) -> bool {
@@ -205,6 +223,10 @@ impl SyncWindow {
         self.update(slot, |e| e.coverage.columns_covered = true);
     }
 
+    pub fn columns_received(&mut self, slot: Slot, columns: u128) {
+        self.update(slot, |e| e.coverage.columns_received |= columns);
+    }
+
     pub fn envelope_covered(&mut self, slot: Slot) {
         self.update(slot, |e| {
             if matches!(e.coverage.payload, PayloadState::Owed | PayloadState::Silent) {
@@ -263,7 +285,12 @@ mod tests {
     use super::*;
 
     fn needs() -> Needs {
-        Needs { data_availability_floor: 0, custodies_columns: false, gloas_fork_slot: u64::MAX }
+        Needs {
+            data_availability_floor: 0,
+            custody: 0,
+            gloas_fork_slot: u64::MAX,
+            column_ceiling: FETCH_CEILING,
+        }
     }
 
     /// The ring must let the tail go wherever it is put, or the second range

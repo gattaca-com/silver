@@ -196,6 +196,7 @@ impl PmBsHarness {
             TCache::producer(TCacheId::ControlRpc, 32),
             TCacheTable::from_iter([
                 rpc_p.cache_ref(),
+                TCache::producer(TCacheId::RpcColumns, 32).cache_ref(),
                 cluster_in.cache_ref(),
                 TCache::producer(TCacheId::BoundaryProcessing, 32).cache_ref(),
                 TCache::producer(TCacheId::ProposedColumns, 32).cache_ref(),

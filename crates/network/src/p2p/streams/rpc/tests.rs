@@ -9,8 +9,8 @@ use silver_common::{
     RpcInbound, TCache, TCacheId, TCacheProducer, TCacheReader, TCacheTable, TReadMode,
     encode_varint,
     ssz_view::{
-        DC_BY_ROOT_REQ_MAX, DataColumnsByRootRequestView, MAX_PAYLOAD_SIZE,
-        MAX_REQUEST_BLOCKS_DENEB, NUMBER_OF_COLUMNS, SIGNED_BEACON_BLOCK_MIN,
+        DATA_COLUMN_SIDECAR_MIN, DC_BY_ROOT_REQ_MAX, DataColumnsByRootRequestView,
+        MAX_PAYLOAD_SIZE, MAX_REQUEST_BLOCKS_DENEB, NUMBER_OF_COLUMNS, SIGNED_BEACON_BLOCK_MIN,
     },
 };
 
@@ -200,6 +200,7 @@ fn multipart_response_past_the_requested_count_is_rejected() {
     let mut context = Context {
         gossip_producer: TCache::producer(TCacheId::NetworkIngress, 1 << 16),
         rpc_producer: TCache::producer(TCacheId::NetworkProcessing, 1 << 16),
+        rpc_columns_producer: TCache::producer(TCacheId::RpcColumns, 1 << 16),
         identify: None,
         cluster_nodes: None,
         cluster_inbound_producer: TCache::producer(TCacheId::ClusterInbound, 1 << 16),
@@ -231,4 +232,63 @@ fn multipart_response_past_the_requested_count_is_rejected() {
         .unwrap_err();
     assert!(matches!(err, StreamError::ExcessResponseChunks), "{err:?}");
     assert_eq!(responses, 1);
+}
+
+/// Fetched columns wait for their blocks in their own ring, so they lap
+/// neither blocks nor envelopes.
+#[test]
+fn column_response_chunks_land_in_their_own_ring() {
+    for (protocol, len, ring) in [
+        (StreamProtocol::BeaconBlocksByRange, SIGNED_BEACON_BLOCK_MIN, TCacheId::NetworkProcessing),
+        (StreamProtocol::DataColumnSidecarsByRange, DATA_COLUMN_SIDECAR_MIN, TCacheId::RpcColumns),
+    ] {
+        let ssz = vec![0x11u8; len];
+        let mut body = Vec::new();
+        SnappyEncoder::new().compress(&ssz, &mut body).unwrap();
+        let mut chunk = vec![0u8, 1, 2, 3, 4];
+        let mut varint = [0u8; 10];
+        let n = encode_varint(ssz.len() as u64, &mut varint).unwrap();
+        chunk.extend_from_slice(&varint[..n]);
+        chunk.extend_from_slice(&body);
+
+        let mut context = Context {
+            gossip_producer: TCache::producer(TCacheId::NetworkIngress, 1 << 16),
+            rpc_producer: TCache::producer(TCacheId::NetworkProcessing, 1 << 16),
+            rpc_columns_producer: TCache::producer(TCacheId::RpcColumns, 1 << 16),
+            identify: None,
+            cluster_nodes: None,
+            cluster_inbound_producer: TCache::producer(TCacheId::ClusterInbound, 1 << 16),
+            evict_ingress: None,
+            partial_columns: false,
+            reader: TCacheReader::new(TCacheTable::from_iter([])),
+        };
+        let now = Instant::now();
+        let mut codec = RpcCodec::allocate();
+        let mut limits = InboundRateLimits::new(InboundLimits::default(), now);
+        let mut id = P2pStreamId::new(PeerConnectionId::new(0, 0), 0, protocol, false);
+        let mut io = WireIo { data: chunk, pos: 0 };
+        let state = StreamState::OutgoingRpc {
+            rpc: RpcOut::ReadResponse(RpcReadResponse::new(7, 0, now, &mut codec.dec)),
+            max_chunks: 1,
+        };
+        let mut landed = Vec::new();
+        let _ = state.spin(
+            &mut io,
+            &mut id,
+            &mut context,
+            Some(&mut codec),
+            now,
+            &mut limits,
+            &mut |e| {
+                if let NetEvent::RpcInbound(RpcInbound::Response(rsp)) = e {
+                    match rsp.response {
+                        RpcResponse::BeaconBlock { ssz, .. } |
+                        RpcResponse::DataColumnSidecar { ssz, .. } => landed.push(ssz.id()),
+                        _ => {}
+                    }
+                }
+            },
+        );
+        assert_eq!(landed, [ring], "{protocol:?}");
+    }
 }

@@ -70,6 +70,7 @@ impl Harness {
         let mut context = Box::new(Context {
             gossip_producer: TCache::producer(TCacheId::NetworkIngress, 1 << 16),
             rpc_producer: TCache::producer(TCacheId::NetworkProcessing, 1 << 16),
+            rpc_columns_producer: TCache::producer(TCacheId::RpcColumns, 1 << 16),
             identify: None,
             cluster_nodes: None,
             cluster_inbound_producer: TCache::producer(TCacheId::ClusterInbound, 1 << 16),

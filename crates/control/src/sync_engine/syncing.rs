@@ -65,8 +65,9 @@ impl Syncing {
             data_availability_floor: self
                 .target
                 .data_availability_floor(ctx.local.finalized_slot()),
-            custodies_columns: ctx.custody_columns != 0,
+            custody: ctx.custody_columns,
             gloas_fork_slot: ctx.spec.gloas_fork_slot(),
+            column_ceiling: ctx.column_ceiling,
         }
     }
 

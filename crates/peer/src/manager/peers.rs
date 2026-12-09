@@ -175,6 +175,12 @@ impl PeerManager {
             state.is_trusted = record.is_trusted;
         }
 
+        // Custody comes from the ENR or MetaData. A peer that dialled us may
+        // have no ENR, and pings wait for the next round.
+        let request_metadata =
+            self.database.by_peer_id(&peer_id).is_none_or(|record| record.metadata.is_none()) &&
+                state.try_admit_outbound(conn, StreamProtocol::Metadata, 1, now, true);
+
         self.peers_by_id.insert(peer_id, conn);
         self.database.add_peer_id(peer_id, conn);
 
@@ -186,6 +192,16 @@ impl PeerManager {
                     application_id: 0,
                     peer: conn,
                     request: silver_common::RpcRequest::StatusV2(status),
+                },
+            ))));
+        }
+
+        if request_metadata {
+            emit(PeerControl::P2pSend(P2pSend::Rpc(silver_common::RpcOutbound::Request(
+                RpcRequestOutbound {
+                    application_id: 0,
+                    peer: conn,
+                    request: silver_common::RpcRequest::MetaData,
                 },
             ))));
         }
@@ -1406,10 +1422,26 @@ mod tests {
     use super::*;
     use crate::manager::fixture::*;
 
-    /// `on_connected` always emits a `P2pSend::Identify` event; filter
-    /// it out so subscribe-focused tests can assert on subscribe counts.
+    /// `on_connected` emits `P2pSend::Identify` and a MetaData request; filter
+    /// them out so subscribe-focused tests can assert on subscribe counts.
     fn subscribe_events(cap: &Captured) -> Vec<&PeerControl> {
-        cap.0.iter().filter(|c| !matches!(c, PeerControl::P2pSend(P2pSend::Identify(_)))).collect()
+        cap.0
+            .iter()
+            .filter(|c| {
+                !matches!(
+                    c,
+                    PeerControl::P2pSend(
+                        P2pSend::Identify(_) |
+                            P2pSend::Rpc(silver_common::RpcOutbound::Request(
+                                RpcRequestOutbound {
+                                    request: silver_common::RpcRequest::MetaData,
+                                    ..
+                                }
+                            ))
+                    )
+                )
+            })
+            .collect()
     }
 
     #[test]
@@ -2662,6 +2694,33 @@ mod tests {
             c,
             PeerControl::P2pDisconnect { p2p_connection, .. } if *p2p_connection == connection_id(loser)
         )));
+    }
+
+    /// A peer that dialled us is unknown until its MetaData arrives, and no
+    /// column request can go to it.
+    #[test]
+    fn new_peer_is_asked_for_metadata_once() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let metadata_requests = |cap: &Captured| {
+            cap.0
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c,
+                        PeerControl::P2pSend(P2pSend::Rpc(silver_common::RpcOutbound::Request(
+                            RpcRequestOutbound { request: silver_common::RpcRequest::MetaData, .. }
+                        )))
+                    )
+                })
+                .count()
+        };
+        connect_dialler(&mut mgr, &mut cap, 1, 1, false, now);
+        assert_eq!(metadata_requests(&cap), 1);
+
+        mgr.database.p2p_metadata(connection_id(1), [0u8; METADATA_SIZE]);
+        connect_dialler(&mut mgr, &mut cap, 2, 1, false, now);
+        assert_eq!(metadata_requests(&cap), 1, "its MetaData is known");
     }
 
     #[test]
