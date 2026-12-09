@@ -7,7 +7,7 @@ use super::{
     by_root::ByRootRequests,
     peers::PeerView,
     ranges::Ranges,
-    sync_window::{BlockState, Coverage, Needs, Slot, SyncWindow},
+    sync_window::{BlockState, Coverage, Needs, PayloadState, Slot, SyncWindow},
 };
 
 pub(super) struct Backfill {
@@ -72,7 +72,11 @@ impl Backfill {
             self.window.reseed(slot, Coverage {
                 block,
                 columns_covered: prefill.columns_covered & bit != 0,
-                envelope_covered: prefill.envelopes & bit != 0,
+                payload: if prefill.envelopes & bit != 0 {
+                    PayloadState::Revealed
+                } else {
+                    PayloadState::Owed
+                },
             });
         }
     }
@@ -109,7 +113,9 @@ impl Backfill {
         // The one emptiness storage cannot prove: a run with no block above it
         // has no link over it. As on the live chase, peers that hold the span
         // and served nothing are the proof.
-        let Some(span) = self.ranges.on_terminator(peers, request_id, peer, delivered, now) else {
+        let Some((DataKind::Block, span)) =
+            self.ranges.on_terminator(peers, request_id, peer, delivered, now)
+        else {
             return;
         };
         for slot in span.0..=span.1 {

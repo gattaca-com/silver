@@ -44,10 +44,19 @@ impl Needs {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum PayloadState {
+    #[default]
+    Owed,
+    Revealed,
+    Withheld,
+    Silent,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Coverage {
     pub block: BlockState,
     pub columns_covered: bool,
-    pub envelope_covered: bool,
+    pub payload: PayloadState,
 }
 
 impl Coverage {
@@ -60,9 +69,12 @@ impl Coverage {
             DataKind::Columns => {
                 needs.custodies_columns &&
                     !self.columns_covered &&
+                    !matches!(self.payload, PayloadState::Withheld | PayloadState::Silent) &&
                     slot > needs.data_availability_floor
             }
-            DataKind::Envelope => !self.envelope_covered && slot >= needs.gloas_fork_slot,
+            DataKind::Envelope => {
+                self.payload == PayloadState::Owed && slot >= needs.gloas_fork_slot
+            }
         }
     }
 
@@ -194,7 +206,25 @@ impl SyncWindow {
     }
 
     pub fn envelope_covered(&mut self, slot: Slot) {
-        self.update(slot, |e| e.coverage.envelope_covered = true);
+        self.update(slot, |e| {
+            if matches!(e.coverage.payload, PayloadState::Owed | PayloadState::Silent) {
+                e.coverage.payload = PayloadState::Revealed;
+            }
+        });
+    }
+
+    pub(super) fn note_envelope_silence(&mut self, slot: Slot, needs: Needs) {
+        self.update(slot, |e| {
+            if matches!(e.coverage.block, BlockState::Parked | BlockState::Applied) &&
+                e.coverage.owes(DataKind::Envelope, slot, needs)
+            {
+                e.coverage.payload = PayloadState::Silent;
+            }
+        });
+    }
+
+    pub fn payload_withheld(&mut self, slot: Slot) {
+        self.update(slot, |e| e.coverage.payload = PayloadState::Withheld);
     }
 
     /// Slots above the tail, up to `up_to`, for which we have neither a block

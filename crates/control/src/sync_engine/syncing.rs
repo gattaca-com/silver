@@ -91,17 +91,20 @@ impl Syncing {
         delivered: bool,
         now: Instant,
     ) {
-        // Silence across a span the peer holds is the one emptiness proof
-        // beacon state cannot supply: with no block above the run, no
-        // `parent_slot` ever spans it, and the tail would owe these slots
-        // forever. Which *delivered* slots settle is beacon state's call, not
-        // the wire's — a block it has not reported may still be in its hands.
-        let Some(span) = self.ranges.on_terminator(&ctx.peers, request_id, peer, delivered, now)
+        // Column silence proves nothing: the peer may custody none of ours.
+        let Some((kind, span)) =
+            self.ranges.on_terminator(&ctx.peers, request_id, peer, delivered, now)
         else {
             return;
         };
-        for slot in span.0..=span.1 {
-            window.mark_empty(slot);
+        let span = span.0..=span.1;
+        match kind {
+            DataKind::Block => span.for_each(|slot| window.mark_empty(slot)),
+            DataKind::Envelope => {
+                let needs = self.needs(ctx);
+                span.for_each(|slot| window.note_envelope_silence(slot, needs));
+            }
+            DataKind::Columns => {}
         }
     }
 
