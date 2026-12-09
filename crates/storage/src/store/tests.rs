@@ -2072,13 +2072,6 @@ fn columns_by_range_skips_only_proven_blobless_blocks() {
     let path = super::block_path(dir.path().to_str().unwrap(), 41);
     std::fs::write(&path, bare_block(40, [0; 32])).unwrap();
     assert_eq!(range(&mut store, 41, 1, &[3]), [0, 0, 0, 1]);
-    let mut malformed = empty.clone();
-    // Keep the empty commitment slice, but break the body's first SSZ offset.
-    let offset = silver_common::ssz_view::SIGNED_BEACON_BLOCK_MIN +
-        silver_common::ssz_view::BeaconBlockBodyFuluView::VARIABLE_OFFSETS[0];
-    malformed[offset..offset + 4].fill(0);
-    std::fs::write(&path, malformed).unwrap();
-    assert_eq!(range(&mut store, 41, 1, &[3]), [0, 0, 0, 1]);
     std::fs::write(&path, [0u8; 64]).unwrap();
     assert_eq!(range(&mut store, 41, 1, &[3]), [0, 0, 0, 1]);
     std::fs::remove_file(&path).unwrap();

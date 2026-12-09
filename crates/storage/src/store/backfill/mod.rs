@@ -4,6 +4,7 @@ pub(super) use pending::{Pending, VerifiedColumns, envelope_block_root, sidecar_
 use silver_beacon_state_data::SpecConfig;
 use silver_common::{
     block_root,
+    body_offsets::BodyOffsets,
     merkle::B256,
     ssz_view::{ExecutionPayloadBidView, SignedBeaconBlockView},
 };
@@ -28,28 +29,19 @@ impl PayloadFacts {
             return Self::default();
         }
         let fork = spec.body_fork_at_slot(slot);
-        let mut facts = Self::default();
-        let commitments = if fork.since_gloas() {
-            let Some(bid) = SignedBeaconBlockView::gloas_bid(block, fork) else {
+        let Ok(body) = BodyOffsets::new(SignedBeaconBlockView::body(block), fork) else {
+            return Self::default();
+        };
+        let has_blobs = body.blob_commitments().map(|commitments| !commitments.is_empty());
+        let mut facts = Self { has_blobs, ..Self::default() };
+        if fork.since_gloas() {
+            let Some(bid) = body.bid() else {
                 silver_log::error!(slot, "block bid out of bounds; taken as missing nothing");
                 return facts;
             };
             facts.payload_hash = *ExecutionPayloadBidView::block_hash(bid);
             facts.parent_payload_hash = *ExecutionPayloadBidView::parent_block_hash(bid);
-            ExecutionPayloadBidView::blob_kzg_commitments(bid)
-        } else {
-            let Some(commitments) = SignedBeaconBlockView::blob_kzg_commitments(block, fork) else {
-                return facts
-            };
-            commitments
-        };
-        // Malformed offsets can also describe an empty slice. Only a canonical
-        // empty list lets the range responder skip a slot with no sidecars.
-        facts.has_blobs = if !commitments.is_empty() {
-            Some(true)
-        } else {
-            fork.check_canonical(SignedBeaconBlockView::body(block)).then_some(false)
-        };
+        }
         facts
     }
 
