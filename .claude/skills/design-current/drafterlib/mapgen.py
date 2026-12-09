@@ -1,0 +1,1022 @@
+"""Facts to a current-design doc (`CURRENT/*`): the inventory, the doc spec and view specs in the existing kinds.
+
+The hand-tuned renderers stay the only drawing code. This module only cuts: it picks what each
+view holds, places areas on the grid, and folds what a renderer refuses. Every fold is named in
+the inventory's `Not drawn` section, so the cut never drops a fact silently.
+"""
+import re
+from collections import defaultdict
+from pathlib import Path
+from types import SimpleNamespace
+
+import yaml
+
+from .design import Zoom, component_boxes, digest, view_label
+from .kinds import make_view
+from .svg import MAX_CHIPS, MAX_RUNS, MAX_WORDS, Refusal, words
+
+MAX_OUTS = 2       # stubs per grid area before the rest are folded (`LEVEL/SPAN`)
+SCREEN = 730      # `LAYOUT/SCREEN`
+FLOW_COLUMNS = {"state": "State", "on_disk": "On disk", "event": "Event", "runs": "Runs", "next": "Next", "guard": "Guard", "source": "Source"}
+
+
+def quote(name):
+    return f"`{name}`"
+
+
+def counted(n, noun):
+    return f"{n} {noun}{'' if n == 1 else 's'}"
+
+
+def suffix(pattern):
+    return pattern.removeprefix("<design>").removeprefix(".<view>")
+
+
+class StoreBox:
+    """`SYSTEM/BOUNDARY`: file types with the same writers and readers, plus the groups of its lane writer that the notes give its name."""
+
+    def __init__(self, name, writer):
+        self.name, self.writer = name, writer
+        self.groups, self.stores, self.writers, self.readers = [], [], [], []
+        self.out = False
+
+    @property
+    def id(self):
+        return f"box:{self.name}"
+
+    def add(self, group, stores, writers, readers):
+        self.groups.append(group)
+        self.stores += stores
+        self.writers = list(dict.fromkeys(self.writers + writers))
+        self.readers = list(dict.fromkeys(self.readers + readers))
+
+
+class CurrentDesign:
+    def __init__(self, facts, notes, prefix):
+        self.f, self.notes, self.prefix = facts, notes, Path(prefix)
+        self.name = self.prefix.name
+        self.vocab = facts.vocabulary
+        self.sends = [e for e in facts.edges if e["kind"] == "send"]
+        for e in notes.data["facts"].get("edges", []):
+            noted = dict(e, kind="send")
+            if e["from"] not in facts.nodes or e["to"] not in facts.nodes:
+                facts.problems.append(f"STALE edge {e['from']} → {e['to']}: delete it from the notes' facts.edges")
+            elif not any((x["from"], x["to"], x.get("via")) == (e["from"], e["to"], e.get("via")) for x in self.sends):
+                self.sends.append(noted)
+        self.specs, self.left, self.folds = {}, {}, []
+
+    # ---- wording, from the notes
+    def role(self, id):
+        node = self.f.nodes[id]
+        return self.notes.worded("roles", id, node["seen"])
+
+    def purpose(self, id):
+        """What a box is for, in one plain sentence, from the same notes entry as its role: the inventory's `Purpose`, and a row of `DOC/PARTS`."""
+        return self.notes.worded("roles", id, self.f.nodes[id]["seen"] if id in self.f.nodes else None, field="purpose")
+
+    def parts(self, spec, ids, order=None):
+        """Each box drawn, in reading order, with its purpose. `build` keeps the rows `DOC/PARTS` asks for."""
+        from .design import box_names
+        rows = [{"name": name, "purpose": self.purpose(ids[name])} for name in order or box_names(spec) if name in ids]
+        rows = [row for row in rows if row["purpose"]]
+        if rows:
+            spec["lines"]["parts"] = rows
+
+    def ids(self, owner=None):
+        """Drawn name → fact id, for the children of `owner`, or for the processes and externals."""
+        nodes = self.f.children(owner) if owner else [n for n in self.f.nodes.values() if n["kind"] in ("process", "external")]
+        return {n["name"]: n["id"] for n in nodes}
+
+    def cargo(self, channel):
+        """What a channel carries; an event is its own name and a command its own request, so the notes are never asked to word either."""
+        node = self.f.nodes.get(channel)
+        if node and node.get("form") in ("event", "command"):
+            return None
+        return self.notes.worded("cargo", channel, node["seen"] if node else None)
+
+    def reply_of(self, send):
+        """`LINK/PAIR`: what the sender of a call gets back, from its answer channel's cargo or the notes' `reply:` words; None for a one-way send."""
+        answer = next((a for a in self.sends if a.get("answers") == send.get("via") and a["to"] == send["from"]), None)
+        if answer:
+            return self.cargo(answer["via"])
+        node = self.f.nodes.get(send.get("via"), {})
+        return self.notes.worded("cargo", f"reply:{node['id']}", node["seen"]) if node.get("call") else None
+
+    def event_words(self, event):
+        """`FLOW/LOOP`: an event as a label, in the notes' plain words, else its own name."""
+        entry = self.notes.entry("cargo", f"channel:{event}")
+        return (entry.get("text") if isinstance(entry, dict) else entry) or event
+
+    def back_words(self, step):
+        """The label of a "repeat step" way back, worded in the notes under `back:<step id>`."""
+        return self.notes.worded("cargo", f"back:{step}", self.f.nodes[step]["seen"])
+
+    def group_stores(self):
+        """`SYSTEM/BOUNDARY`: each store by its writers and readers, lifted to their top owners.
+
+        A store only its writer reads is owned state, a row of that writer. The others group by writers and readers, and
+        groups of one lane writer that the notes give one name are one box.
+        """
+        f, grouped = self.f, self.vocab.get("grouped", [])
+        ends = defaultdict(lambda: ({}, {}))
+        for e in f.edges:
+            if e["kind"] in ("write", "read") and f.nodes[e["to"]]["kind"] == "store":
+                ends[e["to"]][e["kind"] == "read"][self.top(e["from"])] = True
+        self.owned, self.inputs, groups = defaultdict(list), defaultdict(list), {}
+        for store in sorted(ends):
+            writers, readers = (sorted(ids, key=f.name) for ids in ends[store])
+            if not writers:         # `SYSTEM/BOUNDARY`: nothing in the system writes it, so it is an input of its first reader
+                self.inputs[readers[0]].append(store)
+                continue
+            if len(writers) == 1 and set(readers) <= set(writers):
+                self.owned[writers[0]].append(store)
+                continue
+            id = (f"group:{'+'.join(map(f.name, writers))}>{'+'.join(map(f.name, readers))}" if f.nodes[store].get("form") in grouped
+                  else f"group:{f.name(store)}")
+            groups.setdefault(id, (writers, readers, []))[2].append(store)
+        boxes = {}
+        for k, (id, (writers, readers, stores)) in enumerate(sorted(groups.items()), 1):
+            writer = next((w for w in writers if w not in readers), writers[0])
+            name = self.notes.worded("names", id) or f"files {k}"
+            boxes.setdefault((writer, name), StoreBox(name, writer)).add(id, stores, writers, readers)
+        self.store_boxes = list(boxes.values())
+
+    def own_name(self, component):
+        """The owned-state row of a component's private files; a name the notes leave empty gives no row."""
+        worded = self.notes.worded("names", f"own:{self.f.name(component)}")
+        return "files" if worded is None else worded
+
+    def box_of(self, store):
+        box = next((box for box in self.store_boxes if store in box.stores), None)
+        return box.name if box else self.own_name(self.f.nodes[store]["writer"])
+
+    def shared(self, name):
+        """A name two parts carry, such as a `Show` step in two modes: no single inventory row can hold its role."""
+        return sum(1 for n in self.f.nodes.values() if n["name"] == name and n["kind"] != "channel") > 1
+
+    def channel_name(self, id):
+        return self.f.nodes[id]["name"] if id in self.f.nodes else id.split(":", 1)[1]
+
+    def top(self, id):
+        """The process or external a part belongs to: hand-offs between steps lift to the system view this way."""
+        while id in self.f.nodes and self.f.nodes[id].get("owner"):
+            id = self.f.nodes[id]["owner"]
+        return id
+
+    def label(self, node):
+        table = self.vocab.get(node["kind"])
+        return table.get(node.get("form")) if isinstance(table, dict) else table
+
+    # ---- views
+    def lifted_sends(self):
+        """Every send between two components, lifted from parts to their top owners; a step's send yields to a direct one."""
+        f, lifted, direct = self.f, {}, {(e["from"], e["to"]) for e in self.sends}
+        for e in self.sends:
+            a, b = f.nodes.get(self.top(e["from"])), f.nodes.get(self.top(e["to"]))
+            if not a or not b or a["id"] == b["id"]:
+                continue
+            if (e["from"], e["to"]) != (a["id"], b["id"]) and (a["id"], b["id"]) in direct:
+                continue
+            lifted.setdefault((a["id"], b["id"], e.get("via")), e)
+        return [(a, b, e) for (a, b, _), e in lifted.items()]
+
+    def paired_sends(self):
+        """`LINK/PAIR`: the sends between one pair of components, as one line the way of the request, with the answer as `back`.
+
+        An answer goes to an external, or travels on an answer or output channel. A pair that is not one request and one answer stays apart.
+        """
+        f, pairs = self.f, defaultdict(list)
+        for a, b, e in self.lifted_sends():
+            pairs[frozenset((a, b))].append((a, b, e))
+        is_answer = lambda a, b, e: f.nodes[b]["kind"] == "external" or f.nodes.get(e.get("via"), {}).get("form") in ("answer", "output")
+        paired = []
+        for sends in pairs.values():
+            requests, answers = [s for s in sends if not is_answer(*s)], [s for s in sends if is_answer(*s)]
+            if len(requests) == 1 and len(answers) == 1 and answers[0][0] == requests[0][1]:
+                paired.append((*requests[0], answers[0][2]))
+            else:
+                paired += [(*s, None) for s in sends]
+        return paired
+
+    def call_rank(self, id):
+        """Where a part sits in its owner's written order, from the top owner down: a component asked first ranks first."""
+        rank = []
+        while id in self.f.nodes:
+            rank.insert(0, self.f.nodes[id].get("order", 0))
+            id = self.f.nodes[id].get("owner")
+        return rank
+
+    def who_view(self):
+        """`CURRENT/CUT`: L0 as who runs and who asks whom, a grid on the system's canvas. No store, chip or cargo is drawn.
+
+        The component an external enters sits first, with the programs it asks to its right; the rest fill the row under
+        them, in the order they are first asked. A pair that talks both ways is one two-way line from the side that asks.
+        """
+        f, name = self.f, self.f.name
+        processes = {n["id"] for n in f.nodes.values() if n["kind"] == "process"}
+        is_answer = lambda b, e: f.nodes[b]["kind"] == "external" or e.get("answers") or f.nodes.get(e.get("via"), {}).get("form") in ("answer", "output")
+        ways, asks, first_asked = defaultdict(set), set(), {}
+        for a, b, e in self.lifted_sends():
+            ways[frozenset((a, b))].add((a, b))
+            if not is_answer(b, e):
+                asks.add((a, b))
+            if b in processes:
+                first_asked[b] = min(first_asked.get(b, [999]), self.call_rank(e["from"]))
+        lines = []
+        for pair, directions in ways.items():
+            asked = [d for d in directions if d in asks] or sorted(directions)
+            if len(asked) > 1:
+                raise Refusal("CURRENT/CUT", f"{' and '.join(sorted(map(name, pair)))} ask each other")
+            lines.append((*asked[0], len(directions) == 2))
+            if asked[0][0] in processes and asked[0][1] not in processes:
+                raise Refusal("CURRENT/CUT", f"{name(asked[0][0])} asks the external {name(asked[0][1])}, which the grid cannot draw")
+        entries = [(a, b, both) for a, b, both in lines if f.nodes[a]["kind"] == "external"]
+        if not entries:
+            raise Refusal("CURRENT/CUT", "no external enters the system")
+        entered = entries[0][1]
+        top = [entered] + sorted((b for a, b, _ in lines if a == entered and f.nodes[b].get("form") == "program"), key=name)
+        rest = sorted(processes - set(top), key=lambda id: (first_asked.get(id, [999]), name(id)))
+        place = {id: (k + 1, 1) for k, id in enumerate(top)} | {id: (k + 1, 2) for k, id in enumerate(rest)}
+        areas = [{"name": name(id), **({"label": self.label(f.nodes[id])} if self.label(f.nodes[id]) else {}), "col": col, "row": row}
+                 for id, (col, row) in place.items()]
+        ins = [{"external": name(a), **({"label": self.label(f.nodes[a])} if self.label(f.nodes[a]) else {}), "to": name(b), **({"answered": True} if both else {})}
+               for a, b, both in entries]
+        flows = [{"from": name(a), "to": name(b), **({"answered": True} if both else {})}
+                 for a, b, both in sorted(lines, key=lambda line: (place.get(line[1], (0, 0))[::-1])) if a in processes]
+        legend = {key: self.vocab["legend"][key] for key in ("send", "answered")}
+        picture = {"tile": f.system, "label": "SYSTEM", **({"role": self.role_of_system()} if self.role_of_system() else {}),
+                   "areas": areas, "in": ins, "flow": flows, "out": [], "legend": {"message": legend["send"], "answered": legend["answered"]}}
+        spec = self.spec("L0", "focus", f"L0 · SYSTEM · {f.system}", picture)
+        make_view(spec, self.design_stub()).draw()
+        self.parts(spec, self.ids())
+        self.absent = [n for n in f.nodes.values() if n["kind"] == "external" and n["id"] not in {a for a, _, _ in entries}]
+        return spec, []
+
+    def role_of_system(self):
+        return self.notes.worded("roles", "system")
+
+    def system_view(self):
+        """`CURRENT/CUT`: components and the stores between them (`SYSTEM/BOX`, `SYSTEM/BOUNDARY`).
+
+        `CURRENT/FOLD`: only a helper with its lines, and a further reader of the way out, fold. A message or a write between
+        two drawn boxes that the lanes refuse fails the current design with `SYSTEM/FIT`.
+        """
+        f, vocab = self.f, self.vocab
+        components = [n for n in f.nodes.values() if n["kind"] in ("process", "external")]
+        name = f.name
+        sends = self.paired_sends()
+        talks = defaultdict(set)
+        for a, b, _, _ in sends:
+            talks[a].add(b)
+            talks[b].add(a)
+        writing = {w for box in self.store_boxes for w in box.writers}
+        helpers = {n["id"] for n in components if n["kind"] == "process" and len(talks[n["id"]]) == 1 and n["id"] not in writing}
+        entered = {b for a, b, _, _ in sends if f.nodes[a]["kind"] == "external"}
+        for box in self.store_boxes:        # `SYSTEM/LOOP`: the way out; a reader writes it, and nobody enters that reader from outside
+            box.out = box.writer not in entered and any(box.writer in other.readers for other in self.store_boxes if other is not box)
+        lanes = sorted((box for box in self.store_boxes if not box.out), key=lambda box: (box.writer not in entered, name(box.writer), [name(r) for r in box.readers]))
+        external = lambda box: any(f.nodes[r]["kind"] == "external" for r in box.readers)
+        outs = sorted((box for box in self.store_boxes if box.out), key=lambda box: (not external(box), -len(box.readers), box.name))
+        writers = list(dict.fromkeys(box.writer for box in lanes))
+        order = [n for n in components if n["kind"] == "external"] + [f.nodes[w] for w in writers]
+        order += [n for n in components if n not in order]
+
+        nodes = {}
+        for n in order:
+            node = {"name": n["name"], "kind": "external" if n["kind"] == "external" else "tile"}
+            if self.label(n):
+                node["label"] = self.label(n)
+            if self.role(n["id"]):
+                node["role"] = self.role(n["id"])
+            if n["id"] in self.owned and self.own_name(n["id"]):
+                node["rows"] = [{"text": self.own_name(n["id"])}]
+            for store in self.inputs.get(n["id"], []):
+                node.setdefault("rows", []).append({"text": self.notes.worded("names", f"in:{f.name(store)}") or f"reads {f.name(store)}"})
+            nodes[n["name"]] = node
+        for box in lanes + outs:
+            nodes[box.name] = {"name": box.name, "kind": "tcache", "label": vocab["store"], "cells": False}
+            if self.notes.worded("roles", box.id):
+                nodes[box.name]["role"] = self.notes.worded("roles", box.id)
+
+        required, foldable = [], defaultdict(list)      # foldable: a helper with its lines, then each further read, in fold order
+        for box in lanes + outs:
+            required += [{"from": name(w), "to": box.name, "link": "write"} for w in box.writers]
+            first = next((r for r in box.readers if f.nodes[r]["kind"] == "external"), None) if box.out else None
+            for r in box.readers:
+                ref = {"from": box.name, "to": name(r), "link": "ref"}
+                if r in helpers:
+                    foldable[r].append(ref)
+                elif box.out and r != first:
+                    foldable[box.name, r].append(ref)
+                else:
+                    required.append(ref)
+        for a, b, e, answer in sends:
+            edge = {"from": name(a), "to": name(b), "queue": self.channel_name(e["via"])}
+            if self.cargo(e["via"]):
+                edge["carries"] = self.cargo(e["via"])
+            if answer:
+                edge["back"] = self.cargo(answer["via"]) or self.channel_name(answer["via"])
+            helper = next(iter({a, b} & helpers), None)
+            (foldable[helper] if helper else required).append(edge)
+        units = sorted(foldable, key=lambda unit: (isinstance(unit, tuple), str(unit)))
+        legend = {k: v for k, v in vocab["legend"].items() if k in ("ref", "chip", "write")}
+
+        reasons = []
+
+        def attempt(edges):
+            names = {e["from"] for e in edges} | {e["to"] for e in edges}
+            spec = self.spec("L0", "system", f"L0 · SYSTEM · {f.system}", {"nodes": [n for key, n in nodes.items() if key in names], "edges": edges, "legend": legend})
+            try:
+                make_view(spec, self.design_stub()).draw()
+                return spec
+            except Refusal as refusal:
+                reasons.append(str(refusal))
+                return None
+
+        folded = []
+        while not (spec := attempt(required + [e for unit in units for e in foldable[unit]])):
+            if not units:
+                raise Refusal("SYSTEM/FIT", f"L0 cannot draw a message or a write between two drawn boxes (`CURRENT/FOLD`): {reasons[-1]}")
+            folded.append(units.pop(0))
+            what = name(folded[-1]) if isinstance(folded[-1], str) else f"{folded[-1][0]} → {name(folded[-1][1])}"
+            self.folds.append(f"L0 folds {what}: {reasons[-1]}")
+        kept = [e for unit in units for e in foldable[unit]]
+
+        drawn = {n["name"] for n in spec["picture"]["nodes"]}
+        hosts = defaultdict(list)       # `CURRENT/FOLD`: a folded helper is named in one row of the component it talks to
+        for helper in sorted(helpers, key=name):
+            if name(helper) not in drawn:
+                hosts[next(iter(talks[helper]))].append(name(helper))
+        for host, names in hosts.items():
+            nodes[name(host)].setdefault("rows", []).append({"text": f"{vocab['helper']} {', '.join(names)}", "kind": "helper"})
+        if hosts and not (spec := attempt(required + kept)):
+            raise Refusal("SYSTEM/FIT", f"the helper rows do not fit; shorten the wording in the notes: {reasons[-1]}")
+
+        ids = self.ids() | {box.name: box.id for box in lanes + outs}
+        self.parts(spec, ids, [name for name in dict.fromkeys([n["name"] for n in order] + [box.name for box in lanes + outs]) if name in drawn])
+        self.absent = [n for n in components if n["name"] not in drawn]
+        left = [f"{quote(e['from'])} → {quote(e['to'])}" + (f" over {quote(e['queue'])}" if e.get("queue") else "") + ("" if e.get("link") else self.home(e.get("queue") or e["to"]))
+                for unit in folded for e in foldable[unit]]
+        hosted = {helper: host for host, names in hosts.items() for helper in names}
+        left += [quote(n["name"]) + (f", named in the row of {quote(name(hosted[n['name']]))}" if n["name"] in hosted else self.home(n["name"])) for n in self.absent]
+        left += [f"the input {quote(name(s))}, which nothing in the system writes, named in the row of {quote(name(reader))}"
+                 for reader, stores in self.inputs.items() for s in stores]
+        for owner, stores in sorted(self.owned.items(), key=lambda item: (-len(item[1]), name(item[0]))):
+            kinds = sorted(name(s) for s in stores)
+            row = f", kept in its row {quote(self.own_name(owner))}" if self.own_name(owner) else ""
+            left.append(f"the {counted(len(kinds), 'file type')} only {name(owner)} uses{row}: {', '.join(quote(k) for k in kinds)}")
+        return spec, left
+
+    def lifecycle_edges(self):
+        """`FLOW/LOOP`, `FLOW/HANDOVER`: the `Flow` rows and each "repeat step" as flows between steps and modes. Adds no fact.
+
+        A state rests at the exit step of each segment that only tail modes follow. An event out of a resting state is a
+        label or a way back inside the resting mode, else a hand-over to the mode it starts; a state with no rest is initial.
+        """
+        f = self.f
+        modes = {n["id"]: n for n in f.nodes.values() if n.get("form") == "mode"}
+        steps = {m: [s["id"] for s in sorted(f.children(m), key=lambda s: s["order"])] for m in modes}
+        mode_of = {s: m for m, ids in steps.items() for s in ids}
+        step = lambda m, name: next(s for s in steps[m] if f.name(s) == name) if name else steps[m][0]
+        life = SimpleNamespace(tops=[], chips=[], hands=[], labels=defaultdict(list), backs=[], left=defaultdict(list), modes=modes, mode_of=mode_of)
+        after, gives = defaultdict(list), {}
+        for e in f.edges:
+            if e["kind"] != "next" or e["from"] not in mode_of:
+                continue
+            if e.get("back"):
+                life.backs.append((e["from"], e["to"], self.back_words(e["from"])))
+            elif e["to"] in modes:
+                gives[e["from"]] = e["to"]
+                life.hands.append({"giver": e["from"], "to": steps[e["to"]][0], "event": None, "user": False, "entry": True})
+            else:
+                after[e["from"]].append(e["to"])
+        rows = [dict(r, name=m.group(1)) for r in f.flow if r.get("segments") and (m := re.search(r"`([^`]+)`", r["event"]))]
+        single = {step(r["segments"][0]["mode"], r["segments"][0]["first"]) for r in rows if r["segments"][0]["single"]}
+
+        def exit_of(seg):
+            s = step(seg["mode"], seg["through"] or seg["first"])
+            while not seg["single"] and not seg["through"] and s not in gives and not set(after[s]) & single and after[s]:
+                s = after[s][0]
+            return s
+
+        tails = {m for m in modes if not modes[m].get("asked")}
+        state = lambda text: text.split(",")[-1].strip()
+        rest = defaultdict(dict)
+        for r in rows:
+            segs = r["segments"]
+            for k, seg in enumerate(segs):
+                if all(s["mode"] in tails for s in segs[k + 1:]):
+                    x, held = exit_of(seg), rest[state(r["next"])].get(seg["mode"])
+                    if not held or f.nodes[x]["order"] > f.nodes[held]["order"]:
+                        rest[state(r["next"])][seg["mode"]] = x
+        backs = {(t, label) for _, t, label in life.backs}
+        for r in rows:
+            segs, event = r["segments"], r["name"]
+            m, t = segs[0]["mode"], step(segs[0]["mode"], segs[0]["first"])
+            rests, view = rest.get(r["state"], {}), self.mode_view_name(m)
+            if not rests:
+                life.tops.append((m, event))
+                life.chips.append((t, event, "← User"))
+            if m in rests:
+                x = rests[m]
+                if t == x:              # the step the state rests at starts again: an entry, not a loop onto itself
+                    life.chips.append((t, event, f"← {self.event_words(event)}"))
+                elif t in after[x]:
+                    life.labels[x, t].append(event)
+                elif steps[m].index(t) > steps[m].index(x):
+                    life.left[view].append(f"{quote(f.name(x))} → {quote(f.name(t))} on {quote(event)}, a skip forward")
+                elif (t, self.event_words(event)) in backs:
+                    life.left[view].append(f"{quote(f.name(x))} ⇢ {quote(f.name(t))} on {quote(event)}, the same way back as a drawn one")
+                else:
+                    backs.add((t, self.event_words(event)))
+                    life.backs.append((x, t, self.event_words(event)))
+            for x in (x for gm, x in rests.items() if gm != m):
+                life.hands.append({"giver": x, "to": t, "event": event, "user": r.get("by") == "User", "entry": m not in rests})
+            for a, b in zip(segs, segs[1:]):
+                life.hands.append({"giver": exit_of(a), "to": step(b["mode"], b["first"]), "event": None, "user": False, "entry": True, "row": event})
+        pairs = {(mode_of[h["giver"]], mode_of[h["to"]]) for h in life.hands}
+        for h in life.hands:            # a user's event after a tail mode leaves from the mode that tail ended, when that mode gives it too
+            t = mode_of[h["giver"]]
+            served = next((o for o in life.hands if h["user"] and t in tails and o is not h and o["event"] == h["event"]
+                           and o["to"] == h["to"] and (mode_of[o["giver"]], t) in pairs), None)
+            if served:
+                h["implied"], h["served"], served["after"] = mode_of[served["giver"]], True, t
+        pairs = {(mode_of[h["giver"]], mode_of[h["to"]]) for h in life.hands if not h.get("implied")}
+        for h in life.hands:            # rule 8: a hand-over that a chain through a tail mode already draws
+            a, c = mode_of[h["giver"]], mode_of[h["to"]]
+            through = next((t for t in tails if t not in (a, c) and (a, t) in pairs and (t, c) in pairs), None)
+            if through and not h.get("implied"):
+                h["implied"] = through
+        life.tails = tails
+        return life
+
+    def mode_view_name(self, mode):
+        return f"L2-{self.f.name(mode).upper()}"
+
+    def label_of(self, events):
+        """One event in the notes' words; several by their names, so the label stays short (`LINK/LABEL`)."""
+        events = list(dict.fromkeys(events))
+        return self.event_words(events[0]) if len(events) == 1 else ", ".join(events)
+
+    def modes_view(self, process, view):
+        """An agent's modes as the path of one request: each user's request enters its mode on the left, and replies and
+        prompts to other components leave on the right. Flows from `lifecycle_edges()` are hand-overs with no user's word.
+
+        A mode that replies or prompts sits in the last column, in the row of its last giver; a mode that only hands over sits in column 1.
+        """
+        f, life, name = self.f, self.life, self.f.name
+        modes = sorted((c for c in f.children(process) if c.get("form") == "mode"), key=lambda c: c["order"])
+        if not any(life.mode_of.get(h["giver"]) in {m["id"] for m in modes} for h in life.hands):
+            return self.modes_by_skill(process, view, modes)
+        user = next((n["name"] for n in f.nodes.values() if n["kind"] == "external"), "User")
+        asks, events, rows, handed, left = defaultdict(list), defaultdict(list), defaultdict(list), set(), []
+        for m, event in life.tops:
+            asks[name(m)].append(event)
+        for h in life.hands:
+            a, b = name(life.mode_of[h["giver"]]), name(life.mode_of[h["to"]])
+            if a == b:
+                continue
+            if h["event"] and h["user"]:            # `FLOW/HANDOVER`: the user's word enters the receiver as a request
+                if not h.get("implied"):
+                    handed.add((a, b))
+                asks[b].append(h["event"])
+                continue
+            if h.get("implied"):
+                why = (f", drawn from {quote(name(h['implied']))}, the mode {quote(a)} ends" if h.get("served")
+                       else f", which {quote(a)} → {quote(name(h['implied']))} → {quote(b)} implies")
+                left.append(f"{quote(a)} → {quote(b)}" + (f" on {quote(h['event'])}" if h["event"] else "") + why)
+                continue
+            events[a, b] += [h["event"]] if h["event"] else []
+            rows[a, b].append(None if h["event"] else h.get("row"))
+        flows = []
+        for (a, b), names in events.items():
+            flow = {"from": a, "to": b}
+            only_on = [] if names or not all(rows[a, b]) else rows[a, b]     # a hand-over only some request's chain makes says which
+            if names or only_on:           # `TEXT/ONCE`: words a way back of a step view already says stay there; this label is the bare event
+                flow["label"] = self.label_of(names or only_on)
+                if any(label == flow["label"] for _, _, label in life.backs):
+                    flow["label"] = ", ".join(dict.fromkeys(names or only_on))
+            flows.append(flow)
+
+        ranked, programs = {}, {}
+        for m in modes:
+            stubs = {}
+            for s in sorted(f.children(m["id"]), key=lambda s: s["order"]):
+                for e in (e for e in self.sends if e["from"] == s["id"] and e.get("via")):
+                    target = f.nodes[e["to"]]
+                    if target.get("form") == "program":
+                        programs.setdefault(target["name"], None)
+                        continue
+                    item = {"queue": self.channel_name(e["via"]), "from": [m["name"]], "far": f"→ {target['name']}"}
+                    if self.cargo(e["via"]):
+                        item["carries"] = self.cargo(e["via"])
+                    if self.reply_of(e):
+                        item["answer"] = self.reply_of(e)
+                    stubs.setdefault(item["queue"], (target["kind"] != "external", s["order"], item))
+            ranked[m["name"]] = [item for _, _, item in sorted(stubs.values(), key=lambda stub: stub[:2])]
+
+        givers = [m["name"] for m in modes if any(fl["from"] == m["name"] for fl in flows) and not ranked[m["name"]]]
+        place = {g: (k + 1, 1) for k, g in enumerate(givers)}          # (row, col)
+        last = 2 if givers else 1
+        for m in (m["name"] for m in modes if m["name"] not in place):
+            row = max((place[fl["from"]][0] for fl in flows if fl["to"] == m and fl["from"] in place), default=max((r for r, _ in place.values()), default=0) + 1)
+            while (row, last) in place.values():
+                row += 1
+            place[m] = (row, last)
+        areas = [{"name": m["name"], "label": self.label(m), "col": place[m["name"]][1], "row": place[m["name"]][0]} for m in modes]
+        for flow in flows:
+            if place[flow["to"]] < place[flow["from"]]:
+                flow["feedback"] = True
+
+        outs, ins = self.edge_outs(process), []
+        named = {o["far"][2:] for o in outs} | ({user} if asks else set())
+        for m in modes:         # `LEVEL/CARRY`: a stub whose far end no other line names keeps its place first
+            keep = MAX_OUTS if place[m["name"]][1] == last else 0         # a stub leaves from the last column
+            kept = sorted(ranked[m["name"]], key=lambda item: item["far"][2:] in named)[:keep]
+            named |= {item["far"][2:] for item in kept}
+            outs += [item for item in ranked[m["name"]] if item in kept]
+            left += [f"{quote(m['name'])} → {quote(item['queue'])} {item['far']}" + f" (drawn in L2 · {quote(m['name'])})"
+                     for item in ranked[m["name"]] if item not in kept]
+        for m in modes:
+            for k, event in enumerate(dict.fromkeys(asks[m["name"]])):
+                if k:
+                    left.append(f"{quote(event)} from {quote(user)} into {quote(m['name'])}, a second request into one mode")
+                else:
+                    ins.append({"queues": [event], "to": m["name"], "carries": f"← {user}"})
+        left += [f"the commands to {quote(program)} (drawn in the L2 views)" for program in programs if program not in named]
+
+        kinds = [kind for kind, drawn in (("request", ins), ("prompt", [o for o in outs if not o.get("far", "").endswith(user)]),
+                                          ("reply", [o for o in outs if o.get("far", "").endswith(user)])) if drawn]
+        legend = {"chip": ", ".join(kinds[:-1]) + " or " + kinds[-1] if len(kinds) > 1 else "".join(kinds),
+                  "message": self.vocab["legend"]["send"], "answered": self.vocab["legend"]["answered"], "feedback": self.vocab["legend"]["back"]}
+        while True:
+            picture = {"tile": f.name(process), "label": self.label(f.nodes[process]), "areas": areas, "in": ins, "flow": flows, "out": outs, "legend": legend}
+            spec = self.spec(view, "focus", f"L1 · {quote(f.name(process))} · in system", picture)
+            try:
+                make_view(spec, self.design_stub()).draw()
+                break
+            except Refusal as refusal:
+                if not flows:
+                    raise
+                flow = self.foldable(spec, flows)
+                flows.remove(flow)
+                arrow = "⇢" if flow.get("feedback") else "→"
+                left.append(f"{quote(flow['from'])} {arrow} {quote(flow['to'])}" + (f" on {flow['label']}" if flow.get("label") else "")
+                            + self.home_of(flow))
+                self.folds.append(f"{view} folds {flow['from']} {arrow} {flow['to']}: {refusal}")
+        self.handed = handed | {(flow["from"], flow["to"]) for flow in flows}
+        self.parts(spec, self.ids(process))
+        return spec, left
+
+    def edge_outs(self, process):
+        """`LEVEL/CARRY`: a program the agent itself calls is one line every one of its parts shares, drawn from the canvas's edge."""
+        f, outs = self.f, []
+        for e in (e for e in self.sends if e["from"] == process and e.get("via") and f.nodes[e["to"]].get("form") == "program"):
+            target = f.nodes[e["to"]]
+            item = {"queue": self.channel_name(e["via"]), "far": f"→ {target['name']}", "far_label": self.label(target)}
+            if self.cargo(e["via"]):
+                item["carries"] = self.cargo(e["via"])
+            if self.reply_of(e):
+                item["answer"] = self.reply_of(e)
+            outs.append(item)
+        return outs
+
+    def foldable(self, spec, flows):
+        """The flow whose fold lets the view draw: a way back first, the latest first; else the last one."""
+        for flow in sorted(flows, key=lambda fl: not fl.get("feedback")):
+            trial = dict(spec, picture=dict(spec["picture"], flow=[x for x in flows if x is not flow]))
+            try:
+                make_view(trial, self.design_stub()).draw()
+                return flow
+            except Refusal:
+                continue
+        return flows[-1]
+
+    def home_of(self, flow):
+        """`CURRENT/FOLD`: where a hand-over the modes view folds still shows: the receiver's way back on the same words, else the giver's stub."""
+        f, life = self.f, self.life
+        if any(label == flow.get("label") and f.name(life.mode_of[t]) == flow["to"] for _, t, label in life.backs):
+            return f" (drawn in L2 · {quote(flow['to'])} as a way back)"
+        giver = next(m for m in life.modes if f.name(m) == flow["from"])
+        return "" if giver in life.tails else f" (drawn in L2 · {quote(flow['from'])})"
+
+    def top_mode(self, id):
+        """The mode a step belongs to, or the id itself."""
+        node = self.f.nodes.get(id, {})
+        return node["owner"] if node.get("form") == "step" else id
+
+    def modes_by_skill(self, process, view, modes):
+        """With no hand-over in the facts: one row per skill that defines modes; the first mode of a row names its skill."""
+        f = self.f
+        skills = list(dict.fromkeys(m.get("skill", "") for m in modes))
+        areas, seen = [], set()
+        for m in modes:
+            row = skills.index(m.get("skill", "")) + 1
+            area = {"name": m["name"], "label": self.label(m), "col": 1 + sum(1 for a in areas if a["row"] == row), "row": row}
+            if m.get("skill") and m["skill"] not in seen:
+                area["note"] = f"this row: `{m['skill']}`"
+                seen.add(m["skill"])
+            areas.append(area)
+        request = [e for e in self.sends if e["to"] == process and f.nodes[e["from"]]["kind"] == "external"]
+        left = [f"the request from {quote(f.name(request[0]['from']))}, which starts the first step of each mode (L2 views)"] if request else []
+        picture = {"tile": f.name(process), "label": self.label(f.nodes[process]), "areas": areas, "in": [], "flow": [], "out": [],
+                   "legend": {"external": "person"}}
+        spec = self.spec(view, "focus", f"L1 · {quote(f.name(process))} · in system", picture)
+        self.handed = set()
+        self.parts(spec, self.ids(process))
+        return spec, left
+
+    def mode_view(self, mode, view):
+        """`LEVEL/BOX`: the steps of one mode in one column. Users' requests and hand-overs enter on the left; what a step does leaves on the right."""
+        f, life = self.f, self.life
+        owner = f.nodes[mode]["owner"]
+        steps = sorted(f.children(mode), key=lambda n: n["order"])
+        ids = [s["id"] for s in steps]
+        name = f.name
+        left = list(life.left.get(view, []))
+        areas = []
+        for s in steps:
+            area = {"name": s["name"]}
+            if self.shared(s["name"]) and self.role(s["id"]):
+                area["role"] = self.role(s["id"])
+            if s.get("guard"):
+                area["guard"] = s["guard"]
+            areas.append(area)
+        # `GUARD/RETRY`: a step a later gate reruns carries the program's verdicts, and reads what the checked step writes
+        retries = {f.nodes[x]["retry"]: x for x in ids if f.nodes[x].get("retry")}
+        verdict = lambda step, kind: f"[{self.notes.worded('cargo', f'{kind}:{step}', f.nodes[step]['seen'])}]"
+        flows = []
+        for e in f.edges:
+            if e["kind"] == "next" and e["from"] in ids and e["to"] in ids and not e.get("back"):
+                flow = {"from": name(e["from"]), "to": name(e["to"])}
+                labels = ([verdict(e["from"], "fail")] if e["from"] in retries else []) + ([self.label_of(life.labels[e["from"], e["to"]])] if life.labels.get((e["from"], e["to"])) else [])
+                if labels:
+                    flow["label"] = ", ".join(labels)
+                flows.append(flow)
+        for x, t, label in life.backs:
+            if x in ids:
+                flows.append({"from": name(x), "to": name(t), **({"label": label} if label else {}), "feedback": True})
+
+        ins = []          # (fold rank, item): rank 1 a re-entry from a sibling, 2 a second entry of the first step
+        hands_in = defaultdict(list)
+        for t, event, far in life.chips:
+            if t in ids:
+                ins.append({"queues": [event], "to": name(t), "far": far})
+        for h in life.hands:
+            giver = name(life.mode_of[h["giver"]])
+            if h["to"] not in ids or not h["entry"] or h.get("implied") or giver == name(mode):
+                continue
+            if h["user"] and h["event"]:        # the user's word, as L1 draws it: a request from the User
+                ins.append({"queues": [h["event"]], "to": name(h["to"]), "far": "← User"})
+            elif (giver, name(mode)) not in self.handed:
+                left.append(f"{quote(giver)} → {quote(name(h['to']))}, which L1 does not draw")
+            else:
+                hands_in[h["to"]].append(giver)
+        for t, givers in hands_in.items():
+            ins.append({"hand": ", ".join(dict.fromkeys(givers)), "to": name(t)})
+        unique = {}
+        for item in ins:
+            unique.setdefault((item["to"], tuple(item.get("queues", [])), item.get("hand")), item)
+        ins = sorted(unique.values(), key=lambda i: [s["name"] for s in steps].index(i["to"]))
+
+        moves = []        # (priority, step, item): a hand-over, then a request to someone, then a write, then a command (`FLOW/LOOP` fold order)
+        hands_out = {}
+        for h in life.hands:
+            receiver = life.mode_of[h["to"]]
+            if h["giver"] not in ids or mode in life.tails or receiver == mode or h.get("implied"):
+                continue
+            if (name(mode), name(receiver)) not in self.handed:
+                left.append(f"{quote(name(h['giver']))} → {quote(name(receiver))}, which L1 does not draw")
+                continue
+            key = (h["giver"], receiver)
+            hands_out.setdefault(key, ([], []))
+            if h["event"] and h["user"]:
+                hands_out[key][0].append(h["event"])
+            if h.get("after"):          # the user's word comes only after a tail mode, such as `show`, has run
+                hands_out[key][1].append(name(h["after"]))
+        for (giver, receiver), (events, after) in hands_out.items():
+            item = {"hand": name(receiver), "from": [name(giver)]}
+            if events:
+                item["carries"] = (f"after {after[0]}, " if after else "") + self.label_of(events)
+            elif giver in retries:
+                item["carries"] = verdict(giver, "pass")
+            moves.append((0, giver, item))
+        for e in self.sends:
+            if e["from"] in ids and e.get("via"):
+                target = f.nodes[e["to"]]
+                item = {"queue": self.channel_name(e["via"]), "from": [name(e["from"])], "far": f"→ {target['name']}"}
+                gate = f.nodes[e["from"]].get("gate", []) if f.nodes[e["from"]].get("guard") == "checked" else []
+                if f.nodes[e["from"]].get("retry") and item["queue"] in (f"{target['name']} {command}" for command in gate):
+                    continue            # `GUARD/RETRY`: drawn as the way back
+                goes_back = any(x == e["from"] for x, _, _ in life.backs)
+                if item["queue"] in (f"{target['name']} {command}" for command in gate) and not goes_back:      # `GUARD/KIND`: the step calls it again until it passes
+                    item["repeat"] = self.vocab["legend"]["repeat"]
+                if self.cargo(e["via"]):
+                    item["carries"] = self.cargo(e["via"])
+                if self.reply_of(e):
+                    item["answer"] = self.reply_of(e)
+                moves.append((1 if target["kind"] != "process" or target.get("form") == "agent" else 3, e["from"], item))
+        writes = defaultdict(list)
+        for e in f.edges:
+            if e["kind"] == "write" and e["from"] in ids:
+                writes[e["from"], self.box_of(e["to"])].append(f.name(e["to"]))
+        for (step, box), files in writes.items():
+            carries = f"`{suffix(files[0])}`" if len(files) == 1 else self.notes.worded("cargo", f"write:{step}", f.nodes[step]["seen"])
+            moves.append((2, step, {"tcache": box, "from": [name(step)], **({"carries": carries} if carries else {})}))
+        outs, per_step, exit = [], defaultdict(int), None
+        for _, step, item in sorted(moves, key=lambda m: (ids.index(m[1]), m[0])):
+            if "hand" in item and step == ids[-1] and not exit:        # the last step's first hand-over leaves through the bottom
+                exit = item
+                outs.append(item)
+                continue
+            if per_step[step] >= MAX_OUTS:
+                left.append(f"{quote(name(step))} → {quote(item.get('queue') or item.get('tcache') or item.get('hand'))}")
+                continue
+            per_step[step] += 1
+            outs.append(item)
+
+        programs = {e["to"] for e in self.sends if e["from"] in retries}
+        read = {e["to"] for e in f.edges if e["kind"] == "read" and e["from"] in programs}
+        reads = defaultdict(list)
+        for e in f.edges:
+            if e["kind"] == "write" and e["from"] in retries.values() and e["to"] in read:
+                reads[next(r for r, x in retries.items() if x == e["from"]), self.box_of(e["to"])].append(f.name(e["to"]))
+        for (step, box), files in reads.items():
+            outs.append({"tcache": box, "from": [name(step)], "read": True, "carries": f"`{suffix(files[0])}`" if len(files) == 1 else ", ".join(f"`{suffix(x)}`" for x in files)})
+        chip = self.vocab["legend"]["chip"] + (" or request" if any("queues" in i for i in ins) else "")
+        legend = {"chip": chip.replace(" or prompt or", ", prompt or"), "write": self.vocab["legend"]["read" if reads else "write"],
+                  "feedback": self.vocab["legend"]["back"], "steps": self.vocab["legend"]["steps"].format(owner=name(owner))}
+        if retries:
+            legend["verdict"] = self.vocab["legend"]["verdict"]
+        candidates = self.step_folds(ins, flows, outs, areas)
+        while True:
+            picture = {"tile": name(mode), "label": self.label(f.nodes[mode]), "layout": "steps", "areas": areas, "in": ins, "flow": flows, "out": outs, "legend": legend}
+            spec = self.spec(view, "focus", f"L2 · {quote(name(mode))} · in {name(owner)}", picture)
+            reason = self.step_fails(spec, {s["name"]: self.role(s["id"]) for s in steps + [f.nodes[mode]]})
+            if not reason:
+                break
+            fold = next((c for c in candidates if c[1] in ins + flows + outs), None)
+            if not fold:
+                if reason.startswith(("BUDGET", "LAYOUT")):
+                    self.folds.append(f"{view} keeps over budget, nothing left to fold: {reason}")
+                    break
+                raise Refusal("FOCUS/FIT", f"{view}: {reason}")
+            text, item = fold[0], fold[1]
+            for group in (ins, flows, outs):
+                if item in group:
+                    group.remove(item)
+            left.append(text)
+            self.folds.append(f"{view} folds {text}: {reason}")
+        self.parts(spec, self.ids() | self.ids(mode))
+        return spec, left
+
+    @staticmethod
+    def step_folds(ins, flows, outs, areas):
+        """The fold order of a step view (`FLOW/FOLD`): a re-entry into a middle step, a second entry of the first step,
+        then a second way back into one step with the same label."""
+        first = areas[0]["name"]
+        found = [(f"`{i['hand']}` → {quote(i['to'])}, a re-entry the L1 view draws", i) for i in ins if "hand" in i and i["to"] != first]
+        found += [(f"{quote(i['queues'][0])} into {quote(first)}, a second entry", i) for k, i in enumerate(x for x in ins if x["to"] == first) if k and "queues" in i]
+        found += [(f"`{i['hand']}` → {quote(first)}, a second entry", i) for k, i in enumerate(x for x in ins if x["to"] == first) if k and "hand" in i]
+        seen = set()
+        for flow in (fl for fl in flows if fl.get("feedback")):
+            if (flow["to"], flow.get("label")) in seen:
+                found.append((f"{quote(flow['from'])} ⇢ {quote(flow['to'])}, a second way back on {flow.get('label')}", flow))
+            seen.add((flow["to"], flow.get("label")))
+        return found
+
+    def step_fails(self, spec, roles):
+        """Why a step view cannot be shown as is: a refusal, the text budget, the span or the screen (`LEVEL/SPAN`, `LAYOUT/SCREEN`).
+
+        The roles come from the inventory at build time, so the trial carries them in the spec to count their words.
+        """
+        p = spec["picture"]
+        areas = [dict(a, role=a.get("role") or roles.get(a["name"]) or "") for a in p["areas"]]
+        try:
+            view = make_view(dict(spec, picture=dict(p, areas=areas, role=p.get("role") or roles.get(p["tile"]) or "")), self.design_stub())
+            view.draw()
+        except Refusal as refusal:
+            return str(refusal)
+        runs = view.svg.runs
+        chips = sum(len(i.get("queues", [])) for i in p["in"]) + sum(1 for o in p["out"] if "queue" in o)
+        fails = [f"BUDGET/TEXT runs: {len(runs)} > {MAX_RUNS}"] if len(runs) > MAX_RUNS else []
+        fails += [f"BUDGET/TEXT words: {n} > {MAX_WORDS}"] if (n := sum(len(words(r)) for r in runs)) > MAX_WORDS else []
+        fails += [f"LAYOUT/SCREEN {view.height:g} px > {SCREEN}"] if view.height > SCREEN else []
+        fails += [f"LEVEL/SPAN {chips} chips > {MAX_CHIPS}"] if chips > MAX_CHIPS else []
+        return fails[0] if fails else None
+
+    def homes(self, name):
+        """`CURRENT/FOLD`: the views that draw a folded fact, named as a zoom pointer names them."""
+        return [view_label(spec) for spec in self.specs.values() if name in self.boxes(spec)]
+
+    def home(self, name):
+        views = self.homes(name)
+        return f" (drawn in {', '.join(views)})" if views else ""
+
+    @staticmethod
+    def boxes(spec):
+        """The names drawn as boxes or chips in a view: a far line that names a box elsewhere does not count."""
+        p = spec["picture"]
+        names = {p.get("tile")} | {a["name"] for a in p.get("areas", [])} | {n["name"] for n in p.get("nodes", [])}
+        names |= {i.get("external") for i in p.get("in", [])} | {q for i in p.get("in", []) for q in i.get("queues", [])}
+        names |= {o.get("queue") or o.get("tcache") for o in p.get("out", [])} | {e.get("queue") for e in p.get("edges", [])}
+        return names - {None}
+
+    def spec(self, view, kind, caption, picture):
+        shows = self.notes.worded("shows", view) or ""
+        return {"view": view, "kind": kind, "caption": caption, "aria": shows or caption, "lines": {"shows": shows}, "picture": picture}
+
+    def design_stub(self):
+        from .design import Design
+        return Design(self.prefix.parent, "")
+
+    # ---- the whole current design
+    def build(self):
+        f = self.f
+        views = []
+        self.group_stores()
+        self.life = self.lifecycle_edges()
+        for process in sorted(n["id"] for n in f.nodes.values() if n["kind"] == "process"):
+            modes = sorted((c for c in f.children(process) if c.get("form") == "mode"), key=lambda c: c["order"])
+            if modes:
+                view = f"L1-{f.name(process).upper()}"
+                self.specs[view], self.left[view] = self.modes_view(process, view)
+                views.append(view)
+            for mode in modes:
+                view = f"L2-{mode['name'].upper()}"
+                self.specs[view], self.left[view] = self.mode_view(mode["id"], view)
+                self.left[view] = list(dict.fromkeys(self.left[view]))
+                views.append(view)
+        try:
+            self.specs["L0"], self.left["L0"] = self.who_view()
+        except Refusal as refusal:          # `CURRENT/CUT`: a graph the who-view grid refuses keeps the lanes
+            self.folds.append(f"L0 draws the lanes view: {refusal}")
+            self.specs["L0"], self.left["L0"] = self.system_view()
+        views.insert(0, "L0")
+        views.sort(key=lambda v: v[:2])         # `LEVEL/ORDER`: top-down by level, the cut order within one
+        zoom = Zoom([self.specs[view] for view in views])
+        components = {n["name"] for n in f.nodes.values() if n["kind"] == "process"}
+        lanes = self.specs["L0"]["kind"] == "system"
+        apart = lambda name: name in components and (lanes or (self.notes.data["roles"].get(self.ids().get(name)) or {}).get("apart"))
+        for view in views:          # `DOC/PARTS`: a row for a box that a deeper view opens, for a component of L0 that is apart, and for a name an arrow ends on that no view draws
+            lines = self.specs[view]["lines"]
+            ends = {text.split(arrow)[-1].strip() for item in self.walk(self.specs[view]["picture"]) for key in ("far", "carries")
+                    for arrow in ("→", "←") if isinstance(text := item.get(key), str) and arrow in text}
+            rows = [row for row in lines.pop("parts", []) if row["name"] in zoom.down[view] or (view == "L0" and apart(row["name"]))]
+            rows += [{"name": n["name"], "purpose": purpose} for n in self.absent if n["name"] in ends and (purpose := self.purpose(n["id"]))]
+            if rows:
+                lines["parts"] = rows
+            closed = defaultdict(list)          # `DOC/CLOSED`: a box drawn here that opens no view says why, grouped by reason
+            ids = self.ids() | self.ids(self.ids().get(self.specs[view]["picture"].get("tile")))
+            for name in sorted(component_boxes(self.specs[view]) - set(zoom.down[view])):
+                if (id := ids.get(name)) and (reason := self.notes.worded("roles", id, field="closed")):
+                    closed[reason].append(name)
+            if closed:
+                lines["closed"] = [{"reason": reason, "names": names} for reason, names in closed.items()]
+        return views
+
+    def write(self):
+        views = self.build()
+        for view in views:
+            path = self.prefix.parent / f"{self.name}.{view}.view.yaml"
+            path.write_text(yaml.safe_dump(self.specs[view], sort_keys=False, allow_unicode=True, width=200))
+        drawn = {label for view in views for item in self.walk(self.specs[view]["picture"]) if isinstance(label := item.get("label"), str)}
+        head = {"overview": self.notes.overview() or "", "source": f"facts {digest(self.f.dump())}, extracted from `{self.f.source}`", "levels": self.levels(views),
+                "tags": {tag: meaning for tag, meaning in self.vocab.get("meaning", {}).items() if tag in drawn},
+                "terms": dict(self.notes.data["terms"])}
+        doc = {"title": f"{self.f.system} · current design", "current": {key: value for key, value in head.items() if value or key == "overview"}, "views": views}
+        (self.prefix.parent / f"{self.name}.doc.yaml").write_text(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True, width=200))
+        (self.prefix.parent / f"{self.name}.design.md").write_text(self.inventory(views))
+        return views
+
+    def levels(self, views):
+        """`DOC/OVERVIEW`: per level, what it adds in the extractor's words, and the boxes its views open."""
+        held = defaultdict(list)
+        for view in views:
+            held[view[:2]].append(view)
+        lines = []
+        for level, level_views in held.items():
+            key = "L0 lanes" if level == "L0" and self.specs["L0"]["kind"] == "system" else level
+            if key not in self.vocab.get("levels", {}):
+                continue
+            name, adds = self.vocab["levels"][key]
+            shown = [(self.specs[view]["caption"].split(" · ")[1] if level != "L0" else None, self.specs[view]["lines"].get("shows"))
+                     for view in level_views]
+            if all(text for _, text in shown) and len(shown) == 1:
+                lines.append({"level": level, "name": name, "adds": shown[0][1].rstrip(".")})
+                continue
+            if all(text for _, text in shown):
+                lines.append({"level": level, "name": name, "adds": adds, "detail": [f"{box}: {text}" for box, text in shown]})
+                continue
+            opened = [box for box, _ in shown if box]
+            lines.append({"level": level, "name": name, "adds": adds, **({"views": opened} if opened else {})})
+        return lines
+
+    @classmethod
+    def walk(cls, node):
+        if isinstance(node, dict):
+            yield node
+        for value in node.values() if isinstance(node, dict) else node if isinstance(node, list) else []:
+            yield from cls.walk(value)
+
+    def not_drawn(self, views):
+        """`## Not drawn`: every fact a view folds, in full, under its view (`CURRENT/FOLD`). The doc does not repeat them."""
+        held = [view for view in views if self.left[view]]
+        if not held:
+            return ""
+        return "## Not drawn\n" + "\n".join(f"- {view}: {item}" for view in held for item in self.left[view]) + "\n\n"
+
+    def lifecycle(self):
+        """`## Lifecycle`: one line per flow-table row, `<State> --<event>--> <Next>`."""
+        if not self.f.flow:
+            return ""
+        lines = []
+        for row in self.f.flow:
+            if row["next"] in ("", "—"):
+                continue
+            event = row["event"].split("`")[1] if "`" in row["event"] else row["event"]
+            lines.append(f"- `{row['state']} --{event}--> {row['next']}`")
+        return "## Lifecycle\n" + "\n".join(lines) + "\n\n"
+
+    def flow_table(self):
+        """`## Flow`: the flow table as the skill writes it, one row per event, with its source. The doc leaves it out (`DOC/BUDGET`)."""
+        if not self.f.flow:
+            return ""
+        rows = ["| " + " | ".join(row.get(key, "").replace("|", "\\|") or "—" for key in FLOW_COLUMNS) + " |" for row in self.f.flow]
+        return f"## Flow\n| {' | '.join(FLOW_COLUMNS.values())} |\n|{' --- |' * len(FLOW_COLUMNS)}\n" + "\n".join(rows) + "\n\n"
+
+    def level(self, node, views):
+        """The first L1 or L2 view that draws the part as an area of its owner, as a `Level` cell such as `L2 ADJUST`; else `L0`.
+
+        The scope reads `L2 ADJUST` as the view `L2-ADJUST`, so a diff forked from this current design knows which view a change sits in.
+        """
+        owner = node.get("owner")
+        canvases = {self.f.name(n["id"]) for n in self.f.nodes.values() if owner and (n["id"] == owner or n.get("owner") == owner)}
+        for view in views:
+            picture = self.specs[view]["picture"]
+            if picture.get("tile") in canvases and any(a["name"] == node["name"] for a in picture.get("areas", [])):
+                return view.replace("-", " ", 1)
+        return "L0"
+
+    def guard_cell(self, node):
+        """`GUARD/KIND`, as a `Guard` cell: the kind, then the gate commands, the rules cited and their checkers; `—` off a step."""
+        if "guard" not in node:
+            return "—"
+        gate = ", ".join(f"design-drafter {command}" for command in node["gate"])
+        if node["guard"] == "deterministic":
+            return f"deterministic · {gate}"
+        parts = [node["guard"], gate, ", ".join(node["cites"]), ", ".join(node["checkers"])]
+        return " · ".join(part for part in parts if part)
+
+    def link_guard(self, edge):
+        """A command edge is deterministic; a user's event takes its flow row's guard; any other send takes its step's cell."""
+        f = self.f
+        start, end = f.nodes.get(edge["from"], {}), f.nodes.get(edge["to"], {})
+        if end.get("form") == "program" and start.get("form") == "step":
+            return f"deterministic · {f.name(edge['via'])}" if edge.get("via") in f.nodes else "—"
+        if f.nodes.get(edge.get("via"), {}).get("form") == "event":
+            text = next(e["guard"] for e in end["events"] if f"channel:{e['event']}" == edge["via"])
+            commands = list(dict.fromkeys(re.findall(r"`(design-drafter [\w-]+)", text)))
+            if commands:
+                return f"checked · {', '.join(commands)}"
+            return " · ".join(["agent-only", ", ".join(re.findall(r"`([A-Z]+/[A-Z_*]+)`", text)), "user"])
+        step = start if "guard" in start else end if "guard" in end else None
+        return self.guard_cell(step) if step else "—"
+
+    def inventory(self, views):
+        f = self.f
+        guarded = (lambda cell: f" {cell} |") if any("guard" in n for n in f.nodes.values()) else (lambda cell: "")
+        drawn = " ".join(yaml.safe_dump(dict(self.specs[v], lines={k: line for k, line in self.specs[v]["lines"].items() if k != "parts"})) for v in views)
+        rows = []
+        if self.specs["L0"]["picture"].get("tile") == f.system:        # the who-view's canvas is the system itself
+            source = f.nodes[self.ids()[self.specs["L0"]["picture"]["areas"][0]["name"]]]["source"]
+            rows.append(f"| {f.system} | {self.role_of_system() or '—'} | L0 | `{f.system}` | system | existing | — | {source} |{guarded('—')} — |")
+        for n in sorted(f.nodes.values(), key=lambda n: n["id"]):
+            if n["kind"] == "channel":
+                continue
+            shown = n["kind"] != "store" and n["name"] in drawn and not self.shared(n["name"])
+            worded = shown or n.get("form") == "module"       # a module is drawn nowhere; its row still says what it does
+            role = self.role(n["id"]) if worded else None
+            owner = f.name(n["owner"]) if n.get("owner") else "—"
+            kind = n.get("form") or n["kind"]
+            purpose = self.purpose(n["id"]) if role else None
+            rows.append(f"| {n['name'] if shown else '—'} | {role or '—'} | {self.level(n, views)} | `{n['name']}` | {kind} | existing | {owner} | {n['source']} |{guarded(self.guard_cell(n))} {purpose or '—'} |")
+        for box in self.store_boxes:
+            if box.name in drawn:
+                kinds = ", ".join(quote(f.name(store)) for store in box.stores)
+                rows.append(f"| {box.name} | {self.notes.worded('roles', box.id) or '—'} | L0 | {kinds} | files | existing | {f.name(box.writer)} | {f.nodes[box.stores[0]]['source']} |{guarded('—')}"
+                            f" {self.purpose(box.id) or '—'} |")
+        links = []
+        for e in self.sends:
+            via = self.channel_name(e["via"]) if e.get("via") else "message"
+            variants = ", ".join(f.nodes[e["via"]].get("variants", [])) if e.get("via") in f.nodes else "—"
+            carries = (self.cargo(e["via"]) or (f"returns {self.reply_of(e)}" if self.reply_of(e) else None)) if e.get("via") else None
+            links.append(f"| {f.name(e['from'])} | {f.name(e['to'])} | `{via}` | {carries or '—'} | {variants or '—'} | existing |{guarded(self.link_guard(e))}")
+        for box in self.store_boxes:
+            links += [f"| {f.name(w)} | {box.name} | write | — | — | existing |{guarded('—')}" for w in box.writers]
+            links += [f"| {box.name} | {f.name(r)} | ref | — | — | existing |{guarded('—')}" for r in box.readers]
+        column, rule = (" Guard |", " --- |") if any("guard" in n for n in f.nodes.values()) else ("", "")
+        return (f"# {self.name} — generated by `design-drafter draw-from-code`; edit `{self.name}.notes.yaml`, not this file\n\n"
+                f"## Parts\n| Id | Role | Level | Part | Kind | Status | Owner | Source |{column} Purpose |\n| --- | --- | --- | --- | --- | --- | --- | --- |{rule} --- |\n"
+                + "\n".join(rows) + f"\n\n## Interfaces\n| From | To | Via | Carries | Variants | Status |{column}\n| --- | --- | --- | --- | --- | --- |{rule}\n"
+                + "\n".join(links) + "\n\n" + self.lifecycle() + self.flow_table() + self.not_drawn(views) + "## Versions\n| v | Change | Why |\n| --- | --- | --- |\n| 1 | generated | `design-drafter draw-from-code` |\n")

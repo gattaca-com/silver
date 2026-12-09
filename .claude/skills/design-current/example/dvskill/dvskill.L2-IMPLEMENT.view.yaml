@@ -1,0 +1,97 @@
+view: L2-IMPLEMENT
+kind: focus
+caption: L2 · `implement` · in Agent
+aria: You get a pull request built to the agreed design; Audit briefs two Reviewers, and every difference reaches you first. A difference you send back restarts Brief; an accepted decision goes through
+  `diff` and `design-drafter agree`, then re-enters at Drift, not drawn.
+lines:
+  shows: You get a pull request built to the agreed design; Audit briefs two Reviewers, and every difference reaches you first. A difference you send back restarts Brief; an accepted decision goes through
+    `diff` and `design-drafter agree`, then re-enters at Drift, not drawn.
+picture:
+  tile: implement
+  label: SKILL
+  layout: steps
+  areas:
+  - name: Brief
+    guard: deterministic
+  - name: Code
+    guard: agent-only
+  - name: Drift
+    guard: deterministic
+  - name: Audit
+    guard: agent-only
+  - name: Present
+    guard: agent-only
+  - name: Send
+    guard: checked
+  in:
+  - queues:
+    - build
+    to: Brief
+    far: ← User
+  flow:
+  - from: Brief
+    to: Code
+  - from: Code
+    to: Drift
+  - from: Drift
+    to: Audit
+  - from: Audit
+    to: Present
+  - from: Present
+    to: Send
+    label: user says go
+  - from: Send
+    to: Present
+    label: design-drafter refused pr
+    feedback: true
+  - from: Present
+    to: Brief
+    label: user sends one back
+    feedback: true
+  out:
+  - queue: design-drafter agree
+    from:
+    - Brief
+    far: → design-drafter
+    answer: agreement recorded
+  - queue: design-drafter brief
+    from:
+    - Brief
+    far: → design-drafter
+    answer: allowed changes
+  - queue: build brief
+    from:
+    - Code
+    far: → Implementer
+    carries: agreed design
+    answer: commits, checks
+  - queue: design-drafter drift
+    from:
+    - Drift
+    far: → design-drafter
+    answer: differences
+  - queue: review brief
+    from:
+    - Audit
+    far: → Reviewer
+    carries: commits, design
+    answer: findings, counts
+  - hand: diff
+    from:
+    - Present
+    carries: accepted decision
+  - queue: reply
+    from:
+    - Present
+    far: → User
+    carries: doc link, result
+  - queue: design-drafter pr
+    from:
+    - Send
+    far: → design-drafter
+    answer: PR body
+  legend:
+    chip: command, prompt or request
+    write: writes files
+    feedback: goes back
+    steps: the Agent does every step

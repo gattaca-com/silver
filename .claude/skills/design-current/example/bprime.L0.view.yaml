@@ -45,7 +45,7 @@ picture:
     - {from: Beacon state, to: Control, queue: sync_needs}
     - {from: Storage, to: Control, queue: sync_needs}
     - {from: Data columns, to: Control, queue: sync_needs}
-    - {from: Beacon state, to: Boundary, queue: engine_reqs}
+    - {from: Beacon state, to: Boundary, queue: engine_reqs, back: EL verdict}
     - {from: Beacon state, to: Storage, queue: beacon_events}
     - {from: Data columns, to: Storage, queue: data_columns}
     - {from: Data columns, to: Beacon API, queue: data_columns}

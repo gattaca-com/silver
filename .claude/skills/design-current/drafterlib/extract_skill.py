@@ -1,0 +1,364 @@
+"""Facts of a skill folder: its agents, its program and modules, its modes and their steps, its files, its flow table.
+
+Read from `SKILL.md` tables, the numbered steps of each mode file, the rule IDs of `rules.md` and `inventory.md`,
+`argparse` subcommands and `import` statements. A step's guard, its hand-offs to other agents and its hand-over to
+another mode come from fixed phrases in its text (`GUARD/KIND`, `CURRENT/NOTES`). A file that lacks them reads as before.
+"""
+import ast
+import re
+from collections import defaultdict
+from pathlib import Path
+
+from .design import split_row
+from .facts import Facts
+
+VOCABULARY = {
+    "process": {"agent": "AGENT", "program": "PROGRAM"},
+    "external": "PERSON",
+    "store": "FILES",
+    "part": {"mode": "SKILL", "module": "MODULE"},
+    "legend": {"chip": "command or prompt", "write": "writes files", "ref": "reads the files", "back": "goes back",
+               "event": "the user's request", "send": "sends", "answered": "asks and gets an answer",
+               # `GUARD/KIND`: a step has no kind label; its view's key names who does every step, and a gate's call how often it runs.
+               "steps": "the {owner} does every step", "repeat": "until it passes",
+               # `GUARD/RETRY`: a step that reads what a later step writes, and a program's verdict in brackets.
+               "read": "reads or writes files", "verdict": "[ ] a program checked this"},
+    # `CURRENT/FOLD`: the verb of a helper row.
+    "helper": "starts",
+    # `DOC/OVERVIEW`: what each level of a current design adds, as the head's **Pictures** lines; `L0 lanes` when L0 falls back to the lanes view.
+    "levels": {
+        "L0": ["who", "who takes part, what each answers for, and who asks whom"],
+        "L0 lanes": ["the system", "who takes part, and the files and messages between them"],
+        "L1": ["inside one participant", "its kinds of request, and what it sends to whom"],
+        "L2": ["one kind of request", "its steps in order, with each command and file"],
+    },
+    # `SYSTEM/BOUNDARY`: the store forms whose file types group by writers and readers.
+    "grouped": ["file"],
+    # `TEXT/LEGEND`: what each kind label means, in the key of each picture that draws it.
+    "meaning": {
+        "AGENT": "an AI model following instructions",
+        "PROGRAM": "same input, same output",
+        "PERSON": "a human, outside the system",
+        "FILES": "files on disk",
+        "SKILL": "instructions an agent follows; a request in, a result out",      # `SYSTEM/BOX`: a skill is part of the agent that follows it
+        "MODULE": "one source file of the program",
+    },
+}
+STEP = re.compile(r"^\d+\. \*\*(.+?)\*\*")
+COMMAND = re.compile(r"`design-drafter ([\w-]+)([^`]*)`(?! (?:prints|exits|passes|says))")      # a command the step runs, not one it quotes
+GATE = re.compile(r"^\s+- \*\*Gate:\*\* ")
+RUNS_FIRST = re.compile(r"^\d+\. \*\*.+?\*\*\s*Run `design-drafter ([\w-]+)")
+CITED = re.compile(r"`([A-Z]+/[A-Z_*]+)`")
+RULE = re.compile(r"\*\*\[([RCL+]+)(?:·(\w+))?\] ([A-Z]+/[A-Z_]+)")
+HAND_OFF = re.compile(r"(?i)\bstart (?:one|a second)\b[^.\n]*?\b(\w+) agent\b")
+REPLY = re.compile(r"(?i)\breply to the user\b")
+HAND_OVER = re.compile(r"Then run \[(\w+)\.md\]\(([^)]*)\)")
+REPEAT = re.compile(r"(?i)\brepeat step (\d+)\b")
+MODE_LINK = re.compile(r"\[(\w+)\.md\]\(([^)]*)\)")
+FLOW_COLUMNS = ["State", "On disk", "Event", "Runs", "Next", "Guard"]
+FLOW_KEYS = ["state", "on_disk", "event", "runs", "next", "guard"]
+# `SYSTEM/BOUNDARY`: a store is whatever one component writes and another reads, inside the design's folder or not.
+STORE_TABLES = {"Files of one design": "file", "Outside the design's folder": "tree"}
+
+
+def tables(path):
+    """Every markdown table of a file, under the `##` heading it sits in: {heading: (first line, rows)}."""
+    found, heading, lines = {}, None, Path(path).read_text().splitlines()
+    for number, line in enumerate(lines, 1):
+        if line.startswith("## "):
+            heading = line[3:].strip()
+        elif line.startswith("|") and heading and heading not in found:
+            rows = []
+            for k in range(number - 1, len(lines)):
+                if not lines[k].startswith("|"):
+                    break
+                rows.append((k + 1, split_row(lines[k])))
+            header, body = rows[0][1], rows[2:]
+            found[heading] = [(n, dict(zip(header, cells))) for n, cells in body]
+    return found
+
+
+def unlink(cell):
+    """`[diff.md](diff.md)` → `diff.md`; `` `<design>.doc.yaml` `` → `<design>.doc.yaml`."""
+    return delink(cell).strip("`")
+
+
+def delink(cell):
+    """A table cell with its links as plain text, so a doc elsewhere carries no broken relative link."""
+    return re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", cell).strip()
+
+
+def named(cell, agents, caller, drafter):
+    """The ids a `Written by` or `Read by` cell names: `you`, `the user`, an agent's name, or `design-drafter …`; None for a name it does not know."""
+    found = []
+    for item in (unlink(part) for part in cell.split(",")):
+        name = item.removeprefix("the ").strip().lower()
+        if item in ("", "—"):
+            continue
+        found.append(caller if item == "you" else "external:User" if name == "user" else drafter if item.split()[0] == "design-drafter"
+                     else next((id for agent, id in agents.items() if agent.lower() == name), None))
+    return found
+
+
+def step_name(bold):
+    return re.split(r"[,(]", bold.rstrip("."))[0].strip().rstrip(".")
+
+
+class Rules:
+    """Every rule ID the skill folders define, with its tags and the checker its `L` tag names (`GUARD/NAMED`)."""
+
+    def __init__(self, roots):
+        self.tags = {}
+        for root in roots:
+            for name in ("rules.md", "inventory.md"):
+                path = root / name
+                if path.exists():
+                    for tags, checker, id in RULE.findall(path.read_text()):
+                        self.tags.setdefault(id, (tags, checker))
+
+    def matching(self, cited):
+        """The defined IDs a citation names: itself, or every ID of its group for `GROUP/*`."""
+        if cited.endswith("/*"):
+            return [id for id in self.tags if id.startswith(cited[:-1])]
+        return [cited] if cited in self.tags else []
+
+    def checkers(self, cited):
+        """Who checks the judgment of the `L` rules cited, in citation order."""
+        found = [self.tags[id][1] for c in cited for id in self.matching(c) if "L" in self.tags[id][0] and self.tags[id][1]]
+        return list(dict.fromkeys(found))
+
+    def judged(self, cited):
+        return any("L" in self.tags[id][0] for c in cited for id in self.matching(c))
+
+
+def guard_of(body, commands):
+    """`GUARD/KIND`: a `Gate:` line and a first sentence "Run `design-drafter …`" make a step deterministic; a `Gate:` line alone, checked."""
+    lines = body.split("\n")
+    gate = list(dict.fromkeys(name for line in lines if GATE.match(line) for name in re.findall(r"`design-drafter ([\w-]+)", line)))
+    unknown = [name for name in gate if name not in commands]
+    runs_first = RUNS_FIRST.match(lines[0])
+    if gate and runs_first:
+        return "deterministic", gate, unknown
+    return ("checked" if gate else "agent-only"), gate, unknown
+
+
+def runs_segments(runs, root, mode_files):
+    """A Flow row's `Runs` cell as segments: the mode, its first step, its last step, and whether it runs one step alone.
+
+    "from **X**" starts at X; "through **Y**" stops at Y; a bare "**X**" runs X alone; no bold starts at the mode's first step.
+    """
+    links, found = list(MODE_LINK.finditer(runs)), []
+    for i, link in enumerate(links):
+        mode = mode_files.get((root / link.group(2)).resolve())
+        if not mode:
+            continue
+        tail = runs[link.end():links[i + 1].start() if i + 1 < len(links) else len(runs)]
+        first, through = re.search(r"\bfrom \*\*(.+?)\*\*", tail), re.search(r"\bthrough \*\*(.+?)\*\*", tail)
+        alone = None if first else re.search(r"\*\*(.+?)\*\*", tail)
+        found.append({"mode": mode, "first": (first or alone).group(1) if first or alone else None,
+                      "through": through.group(1) if through else None, "single": bool(alone)})
+    return found
+
+
+def extract(roots):
+    """One system from one or more skill folders: agents with one name merge, file patterns merge, `drafterlib/` comes from the folder that has it."""
+    roots = [Path(r) for r in roots]
+    many = len(roots) > 1
+    where = lambda root, rel: f"{root.name}/{rel}" if many else rel
+    skills = [(root, tables(root / "SKILL.md")) for root in roots]
+    facts = Facts(" + ".join(r.name for r in roots), ", ".join(r.name for r in roots), VOCABULARY)
+    rules = Rules(roots)
+
+    agents, channels = {}, {}
+    for root, skill in skills:
+        for line, row in skill.get("Where agents remain", []):
+            if row["Count"].strip() != "0" and row["Agent"] not in agents:
+                agents[row["Agent"]] = facts.node(f"process:{row['Agent']}", "process", row["Agent"], where(root, f"SKILL.md:{line}"),
+                                                  text=" ".join(row.values()), form="agent")
+            gets, returns = unlink(row.get("Gets", "")), unlink(row.get("Returns", ""))
+            if gets not in ("", "—") and returns not in ("", "—"):
+                channels.setdefault(row["Agent"].lower(), (agents[row["Agent"]], f"channel:{gets}", f"channel:{returns}"))
+    caller = next(iter(agents.values()))
+
+    home = next(root for root in roots if (root / "drafterlib" / "cli.py").exists())
+    at = lambda rel: where(home, rel)
+    cli = home / "drafterlib" / "cli.py"
+    tree = ast.parse(cli.read_text())
+    main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+    drafter = facts.node("process:design-drafter", "process", "design-drafter", at(f"drafterlib/cli.py:{main.lineno}"), text=ast.unparse(main), form="program")
+    commands = [(call.lineno, call.args[0].value) for call in ast.walk(main)
+                if isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "add_parser"]
+    bundle = facts.node("channel:design-drafter <command>", "channel", "design-drafter <command>", at(f"drafterlib/cli.py:{commands[0][0]}"),
+                        text=" ".join(name for _, name in commands), form="command", variants=[name for _, name in commands], call=True)
+    facts.edge(caller, drafter, "send", at(f"drafterlib/cli.py:{commands[0][0]}"), via=bundle)
+    for line, name in commands:
+        facts.node(f"channel:design-drafter {name}", "channel", f"design-drafter {name}", at(f"drafterlib/cli.py:{line}"), form="command", call=True)
+    if "print(" in cli.read_text():
+        line = next(n for n, text in enumerate(cli.read_text().splitlines(), 1) if "print(" in text)
+        stdout = facts.node("channel:stdout", "channel", "stdout", at(f"drafterlib/cli.py:{line}"), form="output")
+        facts.edge(drafter, caller, "send", at(f"drafterlib/cli.py:{line}"), via=stdout)
+
+    modules = sorted(p for p in (home / "drafterlib").glob("*.py") if p.name != "__init__.py")
+    for path in modules:
+        facts.node(f"part:design-drafter.{path.name}", "part", path.name, at(f"drafterlib/{path.name}:1"), text=path.read_text(), owner=drafter, form="module")
+    for path in modules:
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module and (home / "drafterlib" / f"{node.module}.py").exists():
+                facts.edge(f"part:design-drafter.{path.name}", f"part:design-drafter.{node.module}.py", "call", at(f"drafterlib/{path.name}:{node.lineno}"))
+
+    writers, reads, problems = {}, [], []
+    for root, skill in skills:
+        for table, form in STORE_TABLES.items():
+            for line, row in skill.get(table, []):
+                pattern, source = unlink(row.get("File") or row["Store"]), where(root, f"SKILL.md:{line}")
+                owners = named(row["Written by"], agents, caller, drafter)
+                problems += [f"UNKNOWN WRITER {row['Written by']} at {source}" for owner in owners if owner is None]
+                owner = owners[0] if owners else None
+                id = f"store:{pattern}"
+                if id not in facts.nodes:
+                    facts.node(id, "store", pattern, source, text=" ".join(row.values()), writer=owner, form=form)
+                elif owner and (facts.nodes[id]["writer"] is None or owner == caller):
+                    facts.nodes[id]["writer"] = owner
+                if owner:
+                    facts.edge(owner, id, "write", source)
+                if "Read by" in row:
+                    readers = named(row["Read by"], agents, caller, drafter)
+                    problems += [f"UNKNOWN READER {row['Read by']} at {source}" for reader in readers if reader is None]
+                    reads += [(reader, id, source) for reader in readers if reader]
+    for id, node in facts.nodes.items():
+        if node["kind"] == "store":
+            writers.setdefault(node["writer"], []).append(id)
+    by_dv = {} if reads else dict.fromkeys(writers.get(caller, []))
+    for reader, store, source in reads:
+        if reader == drafter:
+            by_dv.setdefault(store, source)
+    for store, source in by_dv.items():
+        suffix = facts.name(store).removeprefix("<design>").removeprefix(".<view>")
+        hit = next(((path, n) for path in modules for n, text in enumerate(path.read_text().splitlines(), 1) if f'{suffix}"' in text), None)
+        if hit or source:
+            facts.edge(drafter, store, "read", at(f"drafterlib/{hit[0].name}:{hit[1]}") if hit else source)
+
+    names = {name for _, name in commands}
+    user, order, mode_files, hand_overs = None, 0, {}, []
+
+    def channel(id, source, form):
+        if id not in facts.nodes:
+            facts.node(id, "channel", id.removeprefix("channel:"), source, form=form)
+        return id
+
+    def calls(text, source):
+        """The commands a step runs. A flag makes its own call, since it changes what comes back, unless the step also runs
+        the command bare, or says to run it "without" the flag."""
+        forms = defaultdict(dict)
+        for command, rest in COMMAND.findall(text):
+            if command in names:
+                flags = tuple(re.findall(r"--[\w-]+", rest))
+                forms[command][flags] = None
+                if any(f"without `{flag}`" in text for flag in flags):
+                    forms[command][()] = None
+        for command, flagged in forms.items():
+            for flags in [()] if () in flagged else flagged:
+                id = "channel:design-drafter " + " ".join((command,) + flags)
+                if id not in facts.nodes:
+                    facts.node(id, "channel", id.removeprefix("channel:"), source, form="command", call=True)
+                yield id
+
+    def the_user(source, text):
+        nonlocal user
+        if not user:
+            user = facts.node("external:User", "external", "User", source, text=text)
+            request = facts.node("channel:request", "channel", "request", source, form="message")
+            facts.edge(user, caller, "send", source, via=request)
+        return user
+
+    for root, skill in skills:
+        for n, text in enumerate((root / "SKILL.md").read_text().splitlines(), 1):
+            problems += [f"UNKNOWN RULE {cited} at {where(root, f'SKILL.md:{n}')}" for cited in CITED.findall(text) if not rules.matching(cited)]
+        for line, row in skill.get("Modes", []):
+            file = unlink(row["Mode"])
+            mode = facts.node(f"part:{facts.name(caller)}.{Path(file).stem}", "part", Path(file).stem, where(root, f"{file}:1"),
+                              text=" ".join(row.values()), owner=caller, form="mode", skill=root.name, order=order,
+                              asked="the user" in row["When"])
+            mode_files[(root / file).resolve()] = mode
+            order += 1
+            if "the user" in row["When"]:
+                the_user(where(root, f"SKILL.md:{line}"), row["When"])
+            lines = (root / file).read_text().splitlines()
+            for n, text in enumerate(lines, 1):
+                problems += [f"UNKNOWN RULE {cited} at {where(root, f'{file}:{n}')}" for cited in CITED.findall(text) if not rules.matching(cited)]
+            starts = [(n, m) for n, text in enumerate(lines, 1) if (m := STEP.match(text))]
+            previous, steps = None, []
+            for k, (n, match) in enumerate(starts):
+                end = starts[k + 1][0] - 1 if k + 1 < len(starts) else len(lines)
+                for m in range(n, end):        # a step ends at the first unindented paragraph after it
+                    if lines[m - 1] == "" and m < len(lines) and lines[m] and not lines[m].startswith((" ", "\t", "-", "|")):
+                        end = m
+                        break
+                body = "\n".join(lines[n - 1:end])
+                source = where(root, f"{file}:{n}")
+                guard, gate, unknown = guard_of(body, names)
+                cites = list(dict.fromkeys(CITED.findall(body)))
+                name = step_name(match.group(1))
+                step = facts.node(f"{mode}.{name}", "part", name, source, text=body, owner=mode, form="step", order=k,
+                                  guard=guard, gate=gate, cites=cites, checkers=rules.checkers(cites))
+                problems += [f"UNKNOWN GATE {name}: design-drafter {command}" for command in unknown]
+                if guard == "agent-only" and not rules.judged(cites):
+                    problems.append(f"BARE {name}")
+                if previous:
+                    facts.edge(previous, step, "next", source)
+                previous = step
+                steps.append((step, body, source))
+                ran = "\n".join(text for text in body.split("\n") if not GATE.match(text))
+                for via in calls(ran, source):
+                    facts.edge(step, drafter, "send", source, via=via)
+                for store in writers.get(caller, []):
+                    if f"`{facts.name(store)}`" in body:
+                        facts.edge(step, store, "write", source)
+                for word in HAND_OFF.findall(body):
+                    if word.lower() in channels:
+                        agent, gets, returns = channels[word.lower()]
+                        facts.edge(step, agent, "send", source, via=channel(gets, source, "message"))
+                        facts.nodes[gets]["call"] = True        # `LINK/PAIR`: the step waits for the agent's answer
+                        facts.edge(agent, step, "send", source, via=channel(returns, source, "answer"), answers=gets)
+                if REPLY.search(body):
+                    facts.edge(step, the_user(source, "the user"), "send", source, via=channel("channel:reply", source, "message"))
+                for _, target in HAND_OVER.findall(body):
+                    hand_overs.append((step, ((root / file).parent / target).resolve(), source))
+            for step, body, source in steps:        # `FLOW/LOOP`: "repeat step N" is a way back
+                for number in REPEAT.findall(body):
+                    if 1 <= int(number) <= len(steps):
+                        facts.edge(step, steps[int(number) - 1][0], "next", source, back=True)
+            for k, (step, body, source) in enumerate(steps):        # `GUARD/RETRY`: a gate that is an earlier command step reruns that step
+                gates = {f"channel:design-drafter {name}" for name in facts.nodes[step]["gate"]} if facts.nodes[step]["guard"] == "checked" else set()
+                earlier = next((e for e, _, _ in steps[:k] if facts.nodes[e]["guard"] == "deterministic"
+                                for edge in facts.edges if edge["from"] == e and edge.get("via") in gates), None)
+                if earlier:
+                    facts.nodes[step]["retry"] = earlier
+                    facts.edge(step, earlier, "next", source, back=True)
+    for step, target, source in hand_overs:
+        if target in mode_files:
+            facts.edge(step, mode_files[target], "next", source)
+    for reader, store, source in reads:
+        if reader != drafter:
+            facts.edge(the_user(source, "the user") if reader == "external:User" else reader, store, "read", source)
+
+    for root, skill in skills:
+        rows = skill.get("Flow", [])
+        if not rows or list(rows[0][1]) != FLOW_COLUMNS:
+            continue
+        for line, row in rows:
+            source = where(root, f"SKILL.md:{line}")
+            event = re.search(r"`([^`]+)`", row["Event"])
+            segments = runs_segments(row["Runs"], root, mode_files)
+            problems += [f"UNKNOWN STEP {s['first']} at {source}" for s in segments if s["first"] and f"{s['mode']}.{s['first']}" not in facts.nodes]
+            by = "User" if "the user" in row["Event"] else None
+            facts.flow.append({key: delink(row[column]) for key, column in zip(FLOW_KEYS, FLOW_COLUMNS)} | {"source": source, "by": by, "segments": segments})
+            if not event or not segments or not segments[0]["first"]:
+                continue
+            via = channel(f"channel:{event.group(1)}", source, "event")
+            if by:
+                step = f"{segments[0]['mode']}.{segments[0]['first']}"
+                facts.edge(the_user(source, "the user"), step, "send", source, via=via)
+                facts.nodes[step].setdefault("events", []).append({"event": event.group(1), "guard": row["Guard"]})
+    facts.problems = problems
+    return facts

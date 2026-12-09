@@ -1,0 +1,301 @@
+overview: Two skill folders give an AI agent four skills. design-current draws how existing code works, with `current` and `show`. design-diff draws a proposed change with `diff`, and builds it into a pull
+  request with `implement`.
+terms:
+  brief: what one agent hands another to start a task.
+  on a change: on a later edit to a drawn design, not on its first drawing.
+roles:
+  system:
+    text: draws designs, builds agreed changes
+  process:Agent:
+    text: talks to you, runs the rest
+    seen: bd166d5beb46
+    purpose: 'The user''s only contact: it starts every other part and brings back each result.'
+  process:Reader:
+    text: shows where the doc is unclear
+    seen: e9ceedb658c7
+    purpose: A fresh agent with no context explains the doc back, so unclear text shows up.
+    closed: Nothing deeper to show. Each starts fresh with one brief, a written task, and replies once; a Reviewer also writes a findings file.
+  process:design-drafter:
+    text: draws and checks, same every time
+    seen: d9e845044206
+    purpose: Does every repeatable step, so the same files give the same pictures.
+    closed: No deeper picture yet. Planned, see `design-current/TODO.md`.
+  external:User:
+    text: asks, decides
+    seen: db1ed0f25135
+    purpose: The person who asks how something works or for a change, and who approves the result.
+  part:Agent.implement:
+    text: delivers the agreed code
+    seen: 9c8acfd2bda8
+    purpose: Gets an agreed design built, and shows the user where the code differs.
+  part:design-drafter.check.py:
+    text: tests every rule a program can
+    seen: 64218017cdd8
+    purpose: 'Catches mistakes before a person sees them: missing text, overlapping lines, crowded pictures and unexplained names.'
+  part:design-drafter.cli.py:
+    text: runs the requested command
+    seen: 3833ddaaeb2c
+    purpose: 'The entry point: it reads the command line and calls the module that does that job.'
+  part:design-drafter.design.py:
+    text: loads one design's files
+    seen: f44dc9cc06aa
+    purpose: Reads a design's files from disk and gives every other module one way to look things up.
+  part:design-drafter.doc.py:
+    text: writes the doc a person reads
+    seen: f66a420f167d
+    purpose: Turns the pictures and their text into the one markdown page that the user opens.
+  part:design-drafter.extract_skill.py:
+    text: reads a skill folder's parts
+    seen: adbc5df9463a
+    purpose: Finds the agents, steps, commands and files in a skill folder, so the current design starts from code, not memory.
+  part:design-drafter.facts.py:
+    text: holds facts and the agent's wording
+    seen: 74f201c7d33c
+    purpose: Stores what was read from code beside the agent's wording, and flags wording whose code has since changed.
+  part:design-drafter.focus.py:
+    text: lays out one box's inside
+    seen: 8909bfaa8eff
+    purpose: 'Draws what is inside one box: its parts in a grid, or as chains of waiting steps.'
+  part:design-drafter.implement.py:
+    text: takes a design to a PR
+    seen: 3af69216b6e6
+    purpose: 'Takes an agreed design to a pull request: records the agreement, compares the code with it, writes the request text.'
+  part:design-drafter.kinds.py:
+    text: picks the drawing code per picture
+    seen: b5717e285873
+    purpose: Chooses which layout draws a picture, so the modules that call it need not know the layouts.
+  part:design-drafter.mapgen.py:
+    text: splits the system into pictures
+    seen: 0a5390389284
+    purpose: Decides which boxes go into which picture, so that every picture stays small enough to read.
+  part:design-drafter.svg.py:
+    text: holds styles and text widths
+    seen: 4afd4384c152
+    purpose: Holds the shared drawing basics, so all pictures use one look and the same text measurements.
+  part:design-drafter.system.py:
+    text: lays out the lanes view
+    seen: 60e8bbb1ed19
+    purpose: 'Draws the lanes picture of a diff''s top level: who writes, who reads, and the stores between them.'
+  part:design-drafter.typeview.py:
+    text: draws one data type
+    seen: c734ef78bdc9
+    purpose: 'Draws one container type: what goes in, how it is stored, and what comes out.'
+  part:Agent.current:
+    text: draws today's code, changes none
+    seen: 629a016d05e0
+    purpose: Answers how something works now, with nothing proposed.
+  part:Agent.current.Draw:
+    text: draws from code, lists every gap
+    purpose: Reads the parts and links from the code itself, so nothing in the current design is recalled from memory.
+    seen: 544f30045a33
+  part:Agent.current.Word:
+    text: fills each gap, in its format
+    seen: 79ff4afd09be
+    purpose: 'Adds what code cannot say: what each box is for and what each arrow carries.'
+  part:design-drafter.scope.py:
+    text: finds what a change touches
+    seen: 7505a069e207
+    purpose: Works out which pictures a proposed change shows up in, so the doc leaves out the rest.
+  process:Implementer:
+    text: builds, writes a decisions file
+    seen: b68abd3719a4
+    purpose: Builds in its own context and never stops to ask; it writes each open decision to the decisions log.
+    closed: No deeper picture yet. Planned, see `design-current/TODO.md`.
+  process:Reviewer:
+    text: finds where code breaks design
+    seen: ee76339b74e8
+    purpose: An independent AI agent that reads the code change and reports where it breaks the design.
+    closed: Nothing deeper to show. Each starts fresh with one brief, a written task, and replies once; a Reviewer also writes a findings file.
+  part:Agent.implement.Code:
+    text: gets code, decisions logged
+    seen: 61d825cbf036
+    purpose: Gets the code written by a separate agent, which logs each decision instead of stopping to ask.
+  part:Agent.implement.Drift:
+    text: finds every difference
+    seen: ea0c29c53167
+    purpose: Finds every part that was built but not agreed, or agreed but not built.
+  part:Agent.diff:
+    text: draws a change, builds nothing
+    seen: 597f99560757
+    purpose: Turns a change the user asked for into pictures, new parts in orange.
+  part:Agent.diff.Baseline:
+    text: records today, to compare
+    seen: 4d35218819cc
+    purpose: Records today's design, so that the change is drawn against facts and not against memory.
+  part:Agent.diff.Change:
+    text: marks each change as proposed
+    seen: 414920ccc801
+    purpose: Lists what the change adds, removes or moves, each marked as proposed.
+  part:Agent.diff.Cut:
+    text: shows only pictures the change touches
+    seen: 7c6291647e58
+    purpose: Picks only the pictures where the change is visible, so the reader sees no unchanged picture.
+  part:Agent.diff.Judge:
+    text: on a change, finds faults
+    seen: 3723d63d49d2
+    purpose: On a change only, finds design problems in the edits before any drawing, and reports them to the user.
+  part:Agent.diff.Version:
+    text: on a change, keeps old docs
+    seen: dace6c0afd28
+    purpose: On a change only, keeps earlier docs intact; a change to what the design does gets a new doc.
+  part:Agent.implement.Brief:
+    text: pins the agreed changes
+    seen: 9253ca8f4b85
+    purpose: Records the user's yes, then gives the implementer exactly the agreed changes, so anything else counts as a difference.
+  part:Agent.implement.Send:
+    text: publishes on your go
+    seen: 7296daf40641
+    purpose: Publishes the result only on the user's go, with the pictures in the description.
+  part:Agent.show:
+    text: checks a newcomer can read it
+    seen: 0959747b8f37
+    purpose: Checks that a newcomer can read the doc before the user sees it.
+  part:Agent.show.Look:
+    text: views bare pictures, judges by eye
+    seen: f99765aaa40a
+    purpose: 'The Agent views the pictures, bare and full, to catch what no program can: a misleading layout, or useless text.'
+  part:Agent.show.Read:
+    text: finds what a newcomer misreads
+    seen: 855693bd587a
+    purpose: Tests the doc on a reader who knows nothing of it, and fixes whatever that reader gets wrong.
+  part:Agent.show.Render:
+    text: builds a doc that passes checks
+    seen: 1935256cb183
+    purpose: Produces the doc and its pictures, and stops on any rule a program can test.
+  part:Agent.show.Reply:
+    text: sends the doc, misreadings first
+    seen: 8e5ba478c86a
+    purpose: Hands the doc to the user, starting with what the newcomer misread or had to guess.
+  box:design sources:
+    text: describe one design, as text
+    purpose: '`design-drafter` takes only a name, so these files hold the design.'
+  box:doc and pictures:
+    text: show the design
+    purpose: Only `design-drafter` writes them, so they match the design sources.
+  part:design-drafter.steps.py:
+    text: lays out one skill's steps
+    seen: 26c69bdf2178
+    purpose: 'Draws a skill''s steps in one column: ways back on the left, calls on the right.'
+  box:code:
+    text: the repository's code
+    purpose: A program reads only files, so the built code crosses here.
+  part:Agent.implement.Audit:
+    text: catches faults before you
+    seen: e149572fc790
+    purpose: Two independent reviewers check the code's shape and its lifecycle before the user spends time on it.
+  part:Agent.implement.Present:
+    text: lets you judge each
+    seen: 5bfe7555e7b9
+    purpose: Lets the user accept each decision the implementer made, and pick what to redo.
+cargo:
+  channel:stdout:
+    text: results, failures
+    seen: f75a252d34c0
+  channel:request:
+    text: asks, says go
+    seen: a0cfbaaad23e
+  channel:brief:
+    text: doc and questions
+    seen: 3285ed5619de
+  channel:answers:
+    text: explanation, guesses
+    seen: fd1aa5723333
+  channel:reply:
+    text: doc link, result
+    seen: 6eb105e4f174
+  back:part:Agent.current.Word:
+    text: Agent filled the gaps
+    seen: 79ff4afd09be
+  fail:part:Agent.current.Draw:
+    text: gaps
+    seen: 544f30045a33
+  pass:part:Agent.current.Draw:
+    text: no gaps
+    seen: 544f30045a33
+  channel:report:
+    text: commits, checks
+    seen: 28635afc53e7
+  channel:review brief:
+    text: commits, design
+    seen: 1532b57c8fbb
+  channel:findings:
+    text: findings, counts
+    seen: 342a58e5aedc
+  back:part:Agent.implement.Send:
+    text: design-drafter refused pr
+    seen: 7296daf40641
+  write:part:Agent.diff.Change:
+    text: inventory, goals
+    seen: 414920ccc801
+  back:part:Agent.show.Read:
+    text: Agent fixed a misreading
+    seen: 855693bd587a
+  channel:build brief:
+    text: agreed design
+    seen: 43405835130a
+  channel:current: user asks how it works
+  channel:change: user asks a change
+  channel:build: user says build
+  channel:accept: accepted decision
+  channel:redo: user sends one back
+  channel:go: user says go
+  channel:stale: others edit the code
+  write:part:Agent.diff.Cut:
+    text: doc, view specs
+    seen: 7c6291647e58
+  channel:diff: user asks to see it
+  reply:channel:design-drafter <command>:
+    text: pictures, check results
+    seen: 82b344207a55
+  reply:channel:design-drafter draw-from-code:
+    text: pictures, gaps
+    seen: 789f545049e8
+  reply:channel:design-drafter build:
+    text: doc, failed checks
+    seen: 8797a1920954
+  reply:channel:design-drafter explained:
+    text: read recorded
+    seen: 179d4ac094f9
+  reply:channel:design-drafter rename:
+    text: renamed doc, checks
+    seen: f74a1448b9be
+  reply:channel:design-drafter bump:
+    text: new doc version
+    seen: 6d0aa27ae3ba
+  reply:channel:design-drafter agree:
+    text: agreement recorded
+    seen: 6e15e67d5c4b
+  reply:channel:design-drafter build --skeleton:
+    text: traces, bare views
+    seen: 702c2b5a9825
+  reply:channel:design-drafter brief:
+    text: allowed changes
+    seen: c3660e696582
+  reply:channel:design-drafter drift:
+    text: differences
+    seen: f84d3cadca62
+  reply:channel:design-drafter pr:
+    text: PR body
+    seen: 174b49b70d1d
+shows:
+  L0: You ask the Agent and get a doc of pictures, checked by a program and a newcomer, or a pull request. Only the Implementer changes code, and only after you say build.
+  L1-AGENT: You get a doc from `current` or `diff`, read by a newcomer before you see it, or a pull request from `implement`. A decision you accept goes back through `diff`; only `implement` gets code changed.
+  L2-CURRENT: 'You get pictures of today''s code you can trust: design-drafter reads the structure from the code, and only the words come from the Agent. Draw runs again when the Agent fills the gaps, or
+    others edit the code; no code changes here.'
+  L2-SHOW: You get a doc that a newcomer with no context could explain back, and you hear first what they guessed. A fixed wrong statement reruns Render and one more read; Read's last call, `design-drafter
+    explained`, is not drawn.
+  L2-DIFF: You get pictures of a proposed change against today's facts, new parts in orange, once Baseline has no gaps left. A change you ask for, or a decision you accept, restarts it at Change; no code
+    changes here.
+  L2-IMPLEMENT: You get a pull request built to the agreed design; Audit briefs two Reviewers, and every difference reaches you first. A difference you send back restarts Brief; an accepted decision goes
+    through `diff` and `design-drafter agree`, then re-enters at Drift, not drawn.
+names:
+  group:Agent+design-drafter>design-drafter: design sources
+  group:Agent>design-drafter: design sources
+  group:design-drafter>Agent: doc and pictures
+  group:design-drafter>Reader+User: doc and pictures
+  group:design-drafter>User: doc and pictures
+  own:design-drafter: ''
+  group:the code tree: code
+  group:Implementer>design-drafter: code
+facts:
+  edges: []

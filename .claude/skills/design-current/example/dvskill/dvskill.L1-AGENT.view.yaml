@@ -1,0 +1,89 @@
+view: L1-AGENT
+kind: focus
+caption: L1 · `Agent` · in system
+aria: You get a doc from `current` or `diff`, read by a newcomer before you see it, or a pull request from `implement`. A decision you accept goes back through `diff`; only `implement` gets code changed.
+lines:
+  shows: You get a doc from `current` or `diff`, read by a newcomer before you see it, or a pull request from `implement`. A decision you accept goes back through `diff`; only `implement` gets code changed.
+  parts:
+  - name: current
+    purpose: Answers how something works now, with nothing proposed.
+  - name: diff
+    purpose: Turns a change the user asked for into pictures, new parts in orange.
+  - name: show
+    purpose: Checks that a newcomer can read the doc before the user sees it.
+  - name: implement
+    purpose: Gets an agreed design built, and shows the user where the code differs.
+picture:
+  tile: Agent
+  label: AGENT
+  areas:
+  - name: current
+    label: SKILL
+    col: 1
+    row: 1
+  - name: show
+    label: SKILL
+    col: 2
+    row: 2
+  - name: diff
+    label: SKILL
+    col: 1
+    row: 2
+  - name: implement
+    label: SKILL
+    col: 2
+    row: 3
+  in:
+  - queues:
+    - current
+    to: current
+    carries: ← User
+  - queues:
+    - diff
+    to: diff
+    carries: ← User
+  - queues:
+    - build
+    to: implement
+    carries: ← User
+  flow:
+  - from: current
+    to: show
+  - from: diff
+    to: show
+  - from: diff
+    to: implement
+    label: accepted decision
+  out:
+  - queue: design-drafter <command>
+    far: → design-drafter
+    far_label: PROGRAM
+    answer: pictures, check results
+  - queue: reply
+    from:
+    - show
+    far: → User
+    carries: doc link, result
+  - queue: brief
+    from:
+    - show
+    far: → Reader
+    carries: doc and questions
+    answer: explanation, guesses
+  - queue: build brief
+    from:
+    - implement
+    far: → Implementer
+    carries: agreed design
+    answer: commits, checks
+  - queue: review brief
+    from:
+    - implement
+    far: → Reviewer
+    carries: commits, design
+    answer: findings, counts
+  legend:
+    chip: request, prompt or reply
+    message: sends
+    answered: asks and gets an answer
+    feedback: goes back

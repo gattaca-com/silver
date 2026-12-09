@@ -1,0 +1,39 @@
+title: design-current + design-diff · current design
+current:
+  overview: Two skill folders give an AI agent four skills. design-current draws how existing code works, with `current` and `show`. design-diff draws a proposed change with `diff`, and builds it into a
+    pull request with `implement`.
+  source: facts 0bc951ce77bb, extracted from `design-current, design-diff`
+  levels:
+  - level: L0
+    name: who
+    adds: You ask the Agent and get a doc of pictures, checked by a program and a newcomer, or a pull request. Only the Implementer changes code, and only after you say build
+  - level: L1
+    name: inside one participant
+    adds: You get a doc from `current` or `diff`, read by a newcomer before you see it, or a pull request from `implement`. A decision you accept goes back through `diff`; only `implement` gets code changed
+  - level: L2
+    name: one kind of request
+    adds: its steps in order, with each command and file
+    detail:
+    - '`current`: You get pictures of today''s code you can trust: design-drafter reads the structure from the code, and only the words come from the Agent. Draw runs again when the Agent fills the gaps,
+      or others edit the code; no code changes here.'
+    - '`show`: You get a doc that a newcomer with no context could explain back, and you hear first what they guessed. A fixed wrong statement reruns Render and one more read; Read''s last call, `design-drafter
+      explained`, is not drawn.'
+    - '`diff`: You get pictures of a proposed change against today''s facts, new parts in orange, once Baseline has no gaps left. A change you ask for, or a decision you accept, restarts it at Change; no
+      code changes here.'
+    - '`implement`: You get a pull request built to the agreed design; Audit briefs two Reviewers, and every difference reaches you first. A difference you send back restarts Brief; an accepted decision
+      goes through `diff` and `design-drafter agree`, then re-enters at Drift, not drawn.'
+  tags:
+    AGENT: an AI model following instructions
+    PROGRAM: same input, same output
+    PERSON: a human, outside the system
+    SKILL: instructions an agent follows; a request in, a result out
+  terms:
+    brief: what one agent hands another to start a task.
+    on a change: on a later edit to a drawn design, not on its first drawing.
+views:
+- L0
+- L1-AGENT
+- L2-CURRENT
+- L2-SHOW
+- L2-DIFF
+- L2-IMPLEMENT

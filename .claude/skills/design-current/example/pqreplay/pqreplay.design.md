@@ -1,6 +1,6 @@
 # pqreplay — vote replay into the real beacon-state tile
 
-A dv port of `pqreplay.v3` from the other session's `replay-design/` folder, which stays untouched.
+A design-drafter port of `pqreplay.v3` from the other session's `replay-design/` folder, which stays untouched.
 Sources: `REPLAY-DESIGN.md` (v1) and `REPLAY-DESIGN-E2E.md` (v2) there, by Mythos, 2026-12-01; the user's v3 decision; `pqreplay.consult.md`.
 Code facts are quoted from those notes, for pq-silver `origin/pq-devnet-1` 5f0de8f3. They were not re-read from code in this port.
 Short paths: `bs/` = `crates/beacon_state/tile/src/`, `agg/` = `bs/tile/pq_aggregation/`.
@@ -70,7 +70,6 @@ From, To and the Parts `Id` column use the names as drawn. A queue row is `propo
 
 ## Open questions
 - Controller and API CPU on core 0 is left out. Read it from the devnet node's per-thread CPU, or enter one queue earlier.
-- `leanvm_resps` is not drawn at L0: two reader messages would share one gap (`SYSTEM/FIT`). L1-BS draws it.
 
 ## Versions
 | v | Change | Why |

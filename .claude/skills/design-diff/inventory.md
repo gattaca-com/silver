@@ -20,18 +20,18 @@ When the change starts from a current design, copy its `.design.md` as the basel
 ```
 
 In `Parts` and `Interfaces`, `Status` is exactly `existing`, `proposed` or `removed`. `Source` is a `file:line` for an existing part and the decision in the conversation for a proposed one.
-In a diff you write `Guard` for each drawn step. `dv drift` compares it with the built current design's.
+In a diff you write `Guard` for each drawn step. `design-drafter drift` compares it with the built current design's.
 
 ## Inventory rules
 
-Both are `dv check` findings, beside design-current's `INV/SOURCE` and `INV/HOME`.
+Both are `design-drafter check` findings, beside design-current's `INV/SOURCE` and `INV/HOME`.
 
 - **[C] INV/STATUS.** `Status` is exactly `existing`, `proposed` or `removed`, and it alone drives colour: `proposed` is orange. A `removed` part is never a box; it is named in a `Replaces` row. A spec's explicit `status` must not contradict the part it names.
 - **[C] INV/COVERAGE.** Every PR lists at least one view of the doc in its `Views` cell.
 
 ## What the scope reads
 
-The scope report of `dv build` and the `SCOPE` rules ([rules.md](rules.md)) read the inventory alone.
+The scope report of `design-drafter build` and the `SCOPE` rules ([rules.md](rules.md)) read the inventory alone.
 
 | Column | Read as |
 | --- | --- |

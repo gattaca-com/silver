@@ -27,7 +27,7 @@ picture:
     - {from: MockedPqTile, to: BeaconStateTile, queue: new_gossip}
     - {from: MockedPqTile, to: BeaconStateTile, queue: beacon_api_requests}
     - {from: BeaconStateTile, to: MockedPqTile, queue: beacon_api_responses}
-    - {from: BeaconStateTile, to: LeanVmTile, queue: leanvm_reqs}
+    - {from: BeaconStateTile, to: LeanVmTile, queue: leanvm_reqs, back: proofs}
     - {from: BeaconStateTile, to: ReplayReport, queue: pq_events}
   legend: {ref: "reads the bytes a queue message points to"}
 

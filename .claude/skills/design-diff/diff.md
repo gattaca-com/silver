@@ -5,16 +5,17 @@ Run it when the user asks to see the design, says it is agreed, or wants a drawn
 Start at **Baseline** when the design's folder is empty, and at **Change** when it holds a design.
 
 1. **Baseline.** Record what exists, as a current design in the design's folder ([SKILL.md](SKILL.md)) with the prefix `base`.
-   - Where an extractor reads the code, today a skill folder: run `dv current <folder> <folder of the design>/base`. When a current design of the same code exists, copy its notes file to `base.notes.yaml` first, so its wording is kept.
+   - Where an extractor reads the code, today a skill folder: run `design-drafter draw-from-code <folder> <folder of the design>/base`. When a current design of the same code exists, copy its notes file to `base.notes.yaml` first, so its wording is kept.
    - Otherwise run [facts.sh](../design-current/facts.sh) from the repository root: `facts.sh system`, `facts.sh tile <tile.rs>` or `facts.sh type <file.rs> <Type>`. It lists tiles, queues with sizes, consumers, producers (approximate), tcaches and owned fields, with `file:line`. Read code for what it can't see. Record the facts in the inventory's `Facts` section, and say so in its `source` (`CURRENT/HAND`).
    - Start the inventory from `base.design.md`: drop its generated header, then add `PRs`, `Decisions` and `Open questions`.
-   - **Gate:** `dv current` exits 0 once every entry is worded. A hand-written baseline has no gate.
-2. **Change.** Write the change as edits to the inventory: add, remove, rename or move a part; change an interface; add a state or an event.
+   - **Gate:** `design-drafter draw-from-code` exits 0 once no gap is left. A hand-written baseline has no gate.
+2. **Change.** Write the change as edits to the inventory, `<design>.design.md`: add, remove, rename or move a part; change an interface; add a state or an event.
    - The first time, the edits come from the conversation. List every part the change touches as a `proposed` or `removed` row: PRs, new or changed types, states, events and rings.
    - Later, restate the user's request as edits. If it can be read two ways, ask which. A gap or a contradiction is a question for the user, not something to fill in.
-   - Apply a rename with `dv rename OLD NEW <design> --dry-run`: read the counts, then run it without `--dry-run`. Never rename by hand.
+   - Apply a rename with `design-drafter rename OLD NEW <design> --dry-run`: read the counts, then run it without `--dry-run`. Never rename by hand.
    - Give every part that will be a box its `Role`: what it does, verb first, at most six plain words (`SHAPE/ROLE`). Read the code for it; do not paraphrase the name.
-   - Give every queue row its `Carries`: what moves, in at most three plain words (`LINK/CARRIES`).
+   - Give every queue row its `Carries`: what is sent, in at most three plain words (`LINK/CARRIES`).
+     A response queue rides its request's line: write what it returns as `back` on the edge, or `answer` on the stub (`LINK/PAIR`).
    - Update every part the edits touch, so no part is left half-changed:
      - the ports, messages and tcache readers on the far side of each changed interface;
      - every consumer of a changed event (`facts.sh` lists them); add a variant rather than change what an existing one means;
@@ -25,7 +26,7 @@ Start at **Baseline** when the design's folder is empty, and at **Change** when 
    - An accepted call from a review is one such edit: add its rows, and move its entry from `<design>.decisions.yaml` to `Decisions`.
 3. **Judge.** On a change only, judge the edited parts against `/design-review`'s [rules.md](../design-review/rules.md) (`STATE`, `FIELDS`, `PARAMS`, `ISOLATION`, `COMPACT`, `INVARIANT`, `PERF`), and against code facts. For every wait, ask what happens when its release event comes before the waiter parks: it must be remembered and checked at park, or the waiter hangs. Report a broken rule as a finding with its ID and a fix; never apply the fix silently. A change the code can't support, or one that reopens an earlier decision, goes back to the user before anything is drawn (`FLOW/JUDGE`).
 4. **Cut.** Pick the views, then write the specs.
-   - Run `dv build <design>` first. Until the doc spec lists views, it prints the scope and stops: the changed parts and interfaces per level, then the top view.
+   - Run `design-drafter build <design>` first. Until the doc spec lists views, it prints the scope and stops: the changed parts and interfaces per level, then the top view.
    - Start the doc at the view it names (`SCOPE/TOP`). Never add a view only for context (`SCOPE/EMPTY`).
    - When a level above the top is dropped, state its one fact in the first view's lines, such as "no new spine queue or message".
    - A first view below L0 says what it sits in through its caption: ``L1 · `BeaconStateTile` · in system``. That caption is enough context.
@@ -53,10 +54,10 @@ Start at **Baseline** when the design's folder is empty, and at **Change** when 
    - A part with an `Id` must appear in a view (`INV/HOME`). A part kept on record only has the Id `—`.
    - Keep about 12 boxes per view. Do not set `status` where the inventory can answer.
    - Write notes and labels sparingly (`TEXT/EARN`). Roles and cargo are not optional; notes are.
-   - **Gate:** `dv build` fails a doc that starts above the top level, and a view that holds no change (`SCOPE/TOP`, `SCOPE/EMPTY`).
+   - **Gate:** `design-drafter build` fails a doc that starts above the top level, and a view that holds no change (`SCOPE/TOP`, `SCOPE/EMPTY`).
 5. **Version.** On a change only, decide whether it alters what the design does (`DOC/VERSION`).
-   - It does: run `dv bump <design>`. It copies the sources to `<design>-history/v<N>/` and adds a `Versions` row stub. Fill the row: what changed, and why. The next build writes `<design>.v<N+1>.md`.
+   - It does: run `design-drafter bump <design>`. It copies the sources to `<design>-history/v<N>/` and adds a `Versions` row stub. Fill the row: what changed, and why. The next build writes `<design>.v<N+1>.md`.
    - It does not (a rename, a wording, a layout fix): no bump. The build rewrites the current doc in place.
    - An unchanged view's SVG is linked from the earlier version, not copied (`DOC/REUSE`). The revision is recorded only in the inventory; it gets no new colour (`BUDGET/COLOUR`).
-   - **Gate:** `dv build` fails a version that changes nothing, and a `Versions` row left as a stub.
+   - **Gate:** `design-drafter build` fails a version that changes nothing, and a `Versions` row left as a stub.
    - Then run [show.md](../design-current/show.md).

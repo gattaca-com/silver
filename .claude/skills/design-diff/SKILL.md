@@ -14,46 +14,46 @@ The doc starts at the highest level where something visible changes (`SCOPE/TOP`
 
 ## Flow
 
-A change is in one state at a time. The state is what is on disk, and `dv build` prints it. The user's word moves it.
+A change is in one state at a time. The state is what is on disk, and `design-drafter build` prints it. The user's word moves it.
 
 | State | On disk | Event | Runs | Next | Guard |
 | --- | --- | --- | --- | --- | --- |
 | Discussed | nothing | `diff`: the user agrees in conversation, or asks to see it | [diff.md](diff.md) from **Baseline**, then [show.md](../design-current/show.md) | Shown | `FLOW/DISCUSS`, the user |
 | Shown | `base.*`; the sources; `v<N>.md` and its SVGs; the read receipt | `change`: the user asks for a change | [diff.md](diff.md) from **Change**, then [show.md](../design-current/show.md) | Shown | `FLOW/DISCUSS`, the user |
-| Shown | | `build`: the user asks to build it | [implement.md](implement.md) from **Brief** | Built | `dv agree` refuses an unread doc |
-| Built | code; `<design>.decisions.yaml`; `built.*`; `<design>-drift.*`; the agreed, brief and drift receipts | `accept`: the user accepts a decision | [diff.md](diff.md) from **Change**, then `dv agree` and [implement.md](implement.md) **Drift** | Built | `IMPL/SHOW`, the user |
+| Shown | | `build`: the user asks to build it | [implement.md](implement.md) from **Brief** | Built | `design-drafter agree` refuses an unread doc |
+| Built | code; `<design>.decisions.yaml`; `built.*`; `<design>-drift.*`; the agreed, brief and drift receipts | `accept`: the user accepts a decision | [diff.md](diff.md) from **Change**, then `design-drafter agree` and [implement.md](implement.md) **Drift** | Built | `IMPL/SHOW`, the user |
 | Built | | `redo`: the user sends a call back | [implement.md](implement.md) from **Brief** | Built | `IMPL/SHOW`, the user |
-| Built | an empty decisions log | `go`: the user says go | [implement.md](implement.md) **Send** | Sent | `dv pr` refuses while a call waits |
+| Built | an empty decisions log | `go`: the user says go | [implement.md](implement.md) **Send** | Sent | `design-drafter pr` refuses while a call waits |
 
-The user's "build it", given after seeing the doc, is their agreement: Brief records it with `dv agree`.
+The user's "build it", given after seeing the doc, is their agreement: Brief records it with `design-drafter agree`.
 The implementer never stops to ask. It makes each call the design left open and logs it, so the user reviews every call in one pass at Present.
 
 ## Invariants
 
 1. Proposed parts are orange; nothing else marks them (`BUDGET/COLOUR`, `LINK/PROPOSED`). The inventory's `Status` decides it.
-2. Every other invariant of [design-current](../design-current/SKILL.md) holds: facts from code, one question per diagram, `dv check` exits 0, the newcomer read before showing, the reader's result first.
+2. Every other invariant of [design-current](../design-current/SKILL.md) holds: facts from code, one question per diagram, `design-drafter check` exits 0, the newcomer read before showing, the reader's result first.
 3. Nothing is written while a design is only discussed (`FLOW/DISCUSS`). The sources are written when the user asks to see the design, or says it is agreed.
 4. A command refuses out of state (`FLOW/STATE`).
 
 ## Files of one design
 
-A diff's files sit in the design's folder, `~/.claude/projects/-arch-home-alexey-development-silver/designs/<design>/`. They are written there from the first draw, because implementation often runs in a later session. diff, implement and `dv drift` use that folder by default.
+A diff's files sit in the design's folder, `~/.claude/projects/-arch-home-alexey-development-silver/designs/<design>/`. They are written there from the first draw, because implementation often runs in a later session. diff, implement and `design-drafter drift` use that folder by default.
 A current design stays in the session scratchpad. A current design that becomes a diff's baseline is copied into the design's folder.
 The files sit beside design-current's files of one design, with the same `<design>` prefix.
 
 | File | Role | Written by | Read by |
 | --- | --- | --- | --- |
-| `<design>.design.md` | the inventory: parts with their roles, interfaces with their cargo, lifecycle, decisions, versions | you | `dv` |
-| `<design>.doc.yaml` | title, goals, view order | you | `dv` |
-| `<design>.<view>.view.yaml` | one view: caption, problem/decision (or pairs), Expected, picture | you | `dv` |
-| `base.*` | the current design of what exists, the baseline | `dv current` | `dv` |
-| `built.*` | the current design of the built tree, with the baseline's wording | `dv drift` | `dv` |
-| `<design>.dv.lock` | four receipts: the read, the agreed design, the brief and the drift | `dv explained`, `dv agree`, `dv brief`, `dv drift` | `dv` |
-| `<design>.decisions.yaml` | the decisions log: each call the implementer made that the design left open | the implementer | `dv drift` |
-| `<design>-drift.v1.md` | the built views that differ from the agreed design, differences in orange, with the decisions that touch them | `dv drift` | the user |
-| `<design>-history/v<N>/` | the sources of an earlier version | `dv bump` | `dv check` |
-| `<design>.pr.md` | the doc as a PR body | `dv pr` | the user |
-| `<design>-pr/<design>-<view>.png` | pictures to attach to the PR | `dv pr` | the user |
+| `<design>.design.md` | the inventory: parts with their roles, interfaces with their cargo, lifecycle, decisions, versions | you | `design-drafter` |
+| `<design>.doc.yaml` | title, goals, view order | you | `design-drafter` |
+| `<design>.<view>.view.yaml` | one view: caption, problem/decision (or pairs), Expected, picture | you | `design-drafter` |
+| `base.*` | the current design of what exists, the baseline | `design-drafter draw-from-code` | `design-drafter` |
+| `built.*` | the current design of the built tree, with the baseline's wording | `design-drafter drift` | `design-drafter` |
+| `<design>.drafter.lock` | four receipts: the read, the agreed design, the brief and the drift | `design-drafter explained`, `design-drafter agree`, `design-drafter brief`, `design-drafter drift` | `design-drafter` |
+| `<design>.decisions.yaml` | the decisions log: each call the implementer made that the design left open | the implementer | `design-drafter drift` |
+| `<design>-drift.v1.md` | the built views that differ from the agreed design, differences in orange, with the decisions that touch them | `design-drafter drift` | the user |
+| `<design>-history/v<N>/` | the sources of an earlier version | `design-drafter bump` | `design-drafter check` |
+| `<design>.pr.md` | the doc as a PR body | `design-drafter pr` | the user |
+| `<design>-pr/<design>-<view>.png` | pictures to attach to the PR | `design-drafter pr` | the user |
 
 [inventory.md](inventory.md) gives what a diff's inventory adds to a current design's, the decisions log, and the goals doc spec.
 
@@ -61,20 +61,20 @@ The files sit beside design-current's files of one design, with the same `<desig
 
 | Store | Role | Written by | Read by |
 | --- | --- | --- | --- |
-| the code tree | what the implementer changes | the implementer | `dv current`, `dv drift`, the reviewer |
+| the code tree | what the implementer changes | the implementer | `design-drafter draw-from-code`, `design-drafter drift`, the reviewer |
 
 ## Tooling
 
-[dv](../design-current/dv) is design-current's tool. Beside `dv build`, `dv check`, `dv rename` and `dv explained`, a diff uses:
+[design-drafter](../design-current/design-drafter) is design-current's tool. Beside `design-drafter build`, `design-drafter check`, `design-drafter rename` and `design-drafter explained`, a diff uses:
 
 | Command | Does |
 | --- | --- |
-| `dv bump <design>` | copies the sources to `<design>-history/v<N>/` and adds a `Versions` row stub |
-| `dv agree <design>` | at Brief, after a recorded read: records the agreed design (`IMPL/FROZEN`, `FLOW/STATE`) |
-| `dv brief <design>` | the allowed surface for an implementer: changed Parts, proposed Interfaces, L2 signatures; refuses a design that is not agreed, or that changed since |
-| `dv drift <design> <folder> [--with <folder>]` | draws the current design of a built skill folder into `built` with the baseline's wording, lists where it differs from the agreed inventory and the decisions that cover it, and draws the drift doc |
-| `dv drift <design> --git <repo> <base>..<head>` | the name check: the diff's added `pub` items, fields, spine variants and files that the inventory never names |
-| `dv pr <design> [VIEW=URL…]` | the doc as a PR body with attachment placeholders, plus 2x PNGs to upload; with URLs, fills the placeholders |
+| `design-drafter bump <design>` | copies the sources to `<design>-history/v<N>/` and adds a `Versions` row stub |
+| `design-drafter agree <design>` | at Brief, after a recorded read: records the agreed design (`IMPL/FROZEN`, `FLOW/STATE`) |
+| `design-drafter brief <design>` | the allowed surface for an implementer: changed Parts, proposed Interfaces, L2 signatures; refuses a design that is not agreed, or that changed since |
+| `design-drafter drift <design> <folder> [--with <folder>]` | draws the current design of a built skill folder into `built` with the baseline's wording, lists where it differs from the agreed inventory and the decisions that cover it, and draws the drift doc |
+| `design-drafter drift <design> --git <repo> <base>..<head>` | the name check: the diff's added `pub` items, fields, spine variants and files that the inventory never names |
+| `design-drafter pr <design> [VIEW=URL…]` | the doc as a PR body with attachment placeholders, plus 2x PNGs to upload; with URLs, fills the placeholders |
 
 ## Modes
 
