@@ -407,17 +407,68 @@ fn gloas_context_needs_approval_in_either_arrival_order_and_is_revocable() {
     }
 }
 
+/// The block is persisted once, so its commitments are never cached again.
+/// A stall longer than any wall-clock retention must still validate its
+/// re-fetched columns.
 #[test]
-fn gloas_commitment_capacity_covers_the_retention_window() {
+fn staged_gloas_block_columns_validate_after_a_long_stall() {
+    const SLOT: u64 = 40;
+    let blob = BlockBlob::counting();
+    let block = SynthBlock::gloas(SLOT, SynthBid::new(&blob.commitment)).into_bytes();
+    let block_root = block_root(&block, BodyFork::Gloas);
+    let mut rig = Rig::gloas(CUSTODY_COLUMNS);
+    rig.persist(&block);
+    rig.drain();
+
+    let now = Instant::now();
+    for hour in 1..=64 {
+        rig.tile.validator.rotate(now + Duration::from_secs(hour * 3600));
+    }
+    rig.rpc_sidecar(&blob.gloas_sidecar(3, SLOT, &block_root));
+    rig.turn();
+    assert!(rig.drain().persisted(block_root, 3));
+}
+
+/// Range sync stages blocks far faster than the wall clock advances.
+#[test]
+fn sync_burst_keeps_every_staged_gloas_commitment() {
     let blob = BlockBlob::counting();
     let mut rig = Rig::gloas(CUSTODY_COLUMNS);
-    for slot in 1..=4 * SLOTS_PER_EPOCH {
-        let block = SynthBlock::gloas(slot, SynthBid::new(&blob.commitment)).into_bytes();
-        let root = block_root(&block, BodyFork::Gloas);
-        rig.tile.validator.cache_gloas_commitments(root, &block);
-        rig.tile.validator.note_validated(root, slot);
-        assert_eq!(rig.tile.validator.gloas_commitments(&root), Some(blob.commitment.as_slice()));
+    let roots: Vec<_> = (1..=16 * SLOTS_PER_EPOCH)
+        .map(|slot| {
+            let block = SynthBlock::gloas(slot, SynthBid::new(&blob.commitment)).into_bytes();
+            rig.persist(&block);
+            block_root(&block, BodyFork::Gloas)
+        })
+        .collect();
+    for root in &roots {
+        assert_eq!(rig.tile.validator.gloas_commitments(root), Some(blob.commitment.as_slice()));
     }
+}
+
+#[test]
+fn finalization_keeps_the_checkpoint_and_prunes_older_gloas_commitments() {
+    let blob = BlockBlob::counting();
+    let mut rig = Rig::gloas(CUSTODY_COLUMNS);
+    rig.turn();
+    let boundary = 2 * SLOTS_PER_EPOCH;
+    let [old, checkpoint, kept] = [boundary - 2, boundary - 1, boundary].map(|slot| {
+        let block = SynthBlock::gloas(slot, SynthBid::new(&blob.commitment)).into_bytes();
+        rig.persist(&block);
+        block_root(&block, BodyFork::Gloas)
+    });
+    let mut status = head_status(kept, boundary);
+    if let BeaconStateEvent::Status { ssz, .. } = &mut status {
+        ssz[4..36].copy_from_slice(&checkpoint);
+        ssz[36..44].copy_from_slice(&2u64.to_le_bytes());
+    }
+    rig.inj.produce(status);
+    rig.turn();
+    let old_block = SynthBlock::gloas(boundary - 2, SynthBid::new(&blob.commitment)).into_bytes();
+    rig.persist(&old_block);
+    assert!(rig.tile.validator.gloas_commitments(&old).is_none());
+    assert!(rig.tile.validator.gloas_commitments(&checkpoint).is_some());
+    assert!(rig.tile.validator.gloas_commitments(&kept).is_some());
 }
 
 /// Gossip blocks the beacon state never accepted cannot take the slots an

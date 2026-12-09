@@ -127,7 +127,7 @@ impl ColumnValidator {
         // The published snapshot vouches for its own ancestry and proposer lookahead,
         // not another fork's. Wait rather than rejecting an unresolved parent fork.
         let Some(parent_slot) = parent_slot else {
-            if self.validated_block_roots.contains(parent) {
+            if self.validated_block_roots.contains_key(parent) {
                 return HeaderOutcome::Ignore;
             }
             return HeaderOutcome::AwaitParent { root: *parent, slot: slot.saturating_sub(1) };
