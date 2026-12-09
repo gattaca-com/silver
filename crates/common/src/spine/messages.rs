@@ -1170,6 +1170,9 @@ pub enum PeerControl {
         epoch: u64,
         enr_fork_id: [u8; 16],
     },
+    UpdateEnrAttnets {
+        attnets: [u8; 8],
+    },
     UpdateEnrSyncnets {
         syncnets: u8,
     },

@@ -545,6 +545,16 @@ impl PeerManager {
         self.advertise_syncnets(emit);
     }
 
+    pub fn advertise_attnets(&mut self, attnets: [u8; 8], emit: &mut impl FnMut(PeerControl)) {
+        if MetadataView::attnets(&self.metadata) == &attnets {
+            return;
+        }
+        let seq = MetadataView::seq_number(&self.metadata) + 1;
+        self.metadata[..8].copy_from_slice(&seq.to_le_bytes());
+        self.metadata[8..16].copy_from_slice(&attnets);
+        emit(PeerControl::UpdateEnrAttnets { attnets });
+    }
+
     fn advertise_syncnets(&mut self, emit: &mut impl FnMut(PeerControl)) {
         let syncnets = self.long_lived_syncnets | self.required_syncnets;
         if syncnets == MetadataView::syncnets(&self.metadata) {

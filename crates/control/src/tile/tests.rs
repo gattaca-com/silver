@@ -339,6 +339,64 @@ fn status_published_before_the_first_loop_is_received() {
 }
 
 #[test]
+fn attestation_subnet_rotation_updates_live_topics_metadata_and_enr_during_catchup() {
+    use silver_common::{NodeId, PeerStatus, ssz_view::MetadataView};
+
+    let node = NodeId::new(&[7; 32]);
+    let mut capture = GossipPublications::new(GossipTopic::BeaconAttestation(15), b"attestation");
+    capture.observer.consume(|_: PeerControl, _| {});
+    let configured = 1 << 15;
+    capture.controller.set_attestation_subnet_assignment(node, 2, configured);
+    let mut ticker = SlotTicker::new(0, &capture.controller.spec, Duration::from_secs(3));
+    ticker.set_current_slot(247 * SLOTS_PER_EPOCH);
+    capture.controller.set_gossip_clock(ticker, &[0; 32]);
+    let mut previous = None;
+    for epoch in [247, 248, 249] {
+        // Start following, then fall behind before the assignment rotates at 249.
+        let wall_slot = epoch * SLOTS_PER_EPOCH;
+        let engine = &mut capture.controller.sync_engine;
+        engine.on_local_status(247 * SLOTS_PER_EPOCH, 0, [0; 32], wall_slot);
+        let mut status = [0; STATUS_V2_SIZE];
+        status[44..76].fill(epoch as u8);
+        status[76..84].copy_from_slice(&wall_slot.to_le_bytes());
+        engine.on_peer_event(
+            PeerEvent::P2pPeerStatus { p2p_peer: PEER_1, status_ssz: PeerStatus::V2(status) },
+            None,
+        );
+        capture.controller.gossip_schedule.as_mut().unwrap().ticker.set_current_slot(wall_slot);
+        capture.crank();
+        let target = capture.controller.sync_engine.current_target().unwrap();
+        assert_eq!(target.is_syncing(), epoch != 247);
+        let expected =
+            (u64::from_le_bytes(node.attestation_subnets(epoch, 2)) | configured).to_le_bytes();
+        if epoch == 249 {
+            assert_ne!(previous, Some(expected));
+        }
+        let metadata = capture.controller.peer_manager.metadata();
+        assert_eq!(*MetadataView::attnets(metadata), expected);
+        for subnet in 0..64 {
+            assert_eq!(
+                capture.controller.peer_manager.has_topic(GossipTopic::BeaconAttestation(subnet)),
+                u64::from_le_bytes(expected) & (1 << subnet) != 0,
+                "epoch {epoch}, subnet {subnet}"
+            );
+        }
+        let mut updates = Vec::new();
+        capture.observer.consume(|event: PeerControl, _| {
+            if let PeerControl::UpdateEnrAttnets { attnets } = event {
+                updates.push(attnets);
+            }
+        });
+        if previous == Some(expected) {
+            assert!(updates.is_empty());
+        } else {
+            assert_eq!(updates, [expected]);
+        }
+        previous = Some(expected);
+    }
+}
+
+#[test]
 fn gossip_cutover_uses_clock_despite_delayed_status_and_keeps_old_routing_until_retirement() {
     let topic = GossipTopic::DataColumnSidecar(5);
     let bytes = b"validated gossip frame";
