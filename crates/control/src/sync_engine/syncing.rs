@@ -91,11 +91,7 @@ impl Syncing {
         delivered: bool,
         now: Instant,
     ) {
-        // Silence across a span the peer holds proves it has no blocks, or no
-        // revealed payloads. Beacon state cannot prove this when no child
-        // above the run reports `parent_slot` or `parent_empty`. Column
-        // silence proves nothing: the peer may custody none of ours. A partial
-        // delivery proves nothing either: beacon state settles those slots.
+        // Column silence proves nothing: the peer may custody none of ours.
         let Some((kind, span)) =
             self.ranges.on_terminator(&ctx.peers, request_id, peer, delivered, now)
         else {

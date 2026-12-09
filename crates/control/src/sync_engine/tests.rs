@@ -1888,9 +1888,10 @@ fn empty_parent_owes_no_columns() {
 }
 
 /// A withheld payload's child can sit past the fetch window (the chain went
-/// quiet), so no `parent_empty` ever covers it. A peer holding the span that
-/// serves no envelope proves the payloads withheld, as silence proves blocks
-/// absent; column silence proves nothing, the peer may custody none of ours.
+/// quiet), so no `parent_empty` ever covers it. Two peers holding the span
+/// that serve no envelope prove the payloads withheld, as silence proves
+/// blocks absent; column silence proves nothing, the peer may custody none
+/// of ours.
 #[test]
 fn silent_envelope_range_proves_payloads_withheld() {
     let now = Instant::now();
@@ -1909,9 +1910,30 @@ fn silent_envelope_range_proves_payloads_withheld() {
     drive_all(&mut e, now);
     assert_eq!(tail(&e), 0, "column silence leaves slot 1 owed");
 
-    e.on_terminator(erid, PEER, true, now);
+    silent(&mut e, erid, 200, now);
     drive_all(&mut e, now);
     assert_eq!(tail(&e), 1, "no envelope, so no columns either");
+}
+
+/// The head's payload may not be revealed yet, so a peer's silence settles
+/// only the slots below its head.
+#[test]
+fn silent_envelope_range_leaves_the_peers_head_slot_owed() {
+    let now = Instant::now();
+    let mut e = gloas_engine(0b1, 0);
+    peer_status(&mut e, PEER, HEAD_ROOT, 200);
+    local_status(&mut e, 0, 200);
+    advance(&mut e);
+
+    block_at(&mut e, 1, Some(0));
+    let (erid, estart, ecount) = drive_all(&mut e, now).envelope.expect("envelope range issued");
+    let end = estart + ecount - 1;
+    peer_status(&mut e, PEER, HEAD_ROOT, end);
+    silent(&mut e, erid, end, now);
+
+    let issued = drive_all(&mut e, now);
+    assert_eq!(tail(&e), 0, "slot 1 still owes its envelope");
+    assert_eq!(issued.envelope.map(|(_, start, _)| start), Some(1), "asked for again");
 }
 
 // The peer can answer a contiguous range with silence while we receive an
@@ -1933,7 +1955,7 @@ fn silent_envelope_range_preserves_column_debt_for_delivered_payloads() {
     assert_eq!(start, 1);
     assert!(count >= 5);
     e.on_envelope_covered(3, [3; 32]); // covered with the request in flight
-    e.on_terminator(rid, PEER, true, now);
+    silent(&mut e, rid, 200, now);
     e.on_envelope_covered(4, [4; 32]); // arrives after the terminator
 
     drive_all(&mut e, now);

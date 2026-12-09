@@ -2,8 +2,8 @@ use crate::{
     merkle::B256,
     ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS,
     ssz_view::{
-        BEACON_BLOCK_BODY_FIXED, EXECUTION_PAYLOAD_BID_MIN, EXECUTION_PAYLOAD_FIXED,
-        SIGNED_BEACON_BLOCK_MIN, SIGNED_EXECUTION_PAYLOAD_BID_MIN,
+        BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_BODY_HEZE_FIXED, EXECUTION_PAYLOAD_BID_MIN,
+        EXECUTION_PAYLOAD_FIXED, SIGNED_BEACON_BLOCK_MIN, SIGNED_EXECUTION_PAYLOAD_BID_MIN,
     },
 };
 
@@ -74,6 +74,10 @@ impl SynthBlock {
         Self::around(slot, &gloas_body(bid))
     }
 
+    pub fn heze(slot: u64, bid: SynthBid) -> Self {
+        Self::around(slot, &heze_body(bid))
+    }
+
     pub fn parent_root(mut self, root: B256) -> Self {
         self.0[116..148].copy_from_slice(&root);
         self
@@ -134,6 +138,22 @@ fn gloas_body(bid: SynthBid) -> Vec<u8> {
         write_offset(&mut body, at, FIXED);
     }
     for at in [388usize, 392] {
+        write_offset(&mut body, at, bid_end);
+    }
+    body[FIXED..].copy_from_slice(&signed_bid);
+    body.extend_from_slice(&EMPTY_EXECUTION_REQUESTS);
+    body
+}
+
+fn heze_body(bid: SynthBid) -> Vec<u8> {
+    const FIXED: usize = BEACON_BLOCK_BODY_HEZE_FIXED;
+    let signed_bid = bid.signed();
+    let mut body = vec![0u8; FIXED + signed_bid.len()];
+    let bid_end = body.len();
+    for at in [128usize, 132, 136, 140, 304, 308] {
+        write_offset(&mut body, at, FIXED);
+    }
+    for at in [312usize, 316] {
         write_offset(&mut body, at, bid_end);
     }
     body[FIXED..].copy_from_slice(&signed_bid);

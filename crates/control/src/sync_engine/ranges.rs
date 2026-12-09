@@ -139,9 +139,10 @@ impl Ranges {
         }
     }
 
-    /// Returns a span that peers holding it answered with silence. One
-    /// peer's silence over blocks is not believed: it re-offers the range to
-    /// any other peer. One peer's silence over envelopes is.
+    /// Returns a span that two peers holding it answered with silence. One
+    /// peer's silence is not believed: it re-offers the range to any other
+    /// peer. A peer holds an envelope span only below its head: the head's
+    /// payload may not be revealed yet.
     pub(super) fn on_terminator(
         &mut self,
         peers: &PeerView,
@@ -153,12 +154,15 @@ impl Ranges {
         let (kind, r) = self.inflight_of(request_id)?;
         let (range, served, reported) = (r.range, r.served, r.reported);
         let span = (range.start, range.end());
+        let held_up_to = match kind {
+            DataKind::Envelope => span.1.saturating_add(1),
+            DataKind::Block | DataKind::Columns => span.1,
+        };
         let silent = delivered &&
             served == 0 &&
             kind != DataKind::Columns &&
-            peers.claims_span(peer, span.0..=span.1);
-        let confirmed = silent &&
-            (kind == DataKind::Envelope || r.silent_from.is_some_and(|first| first != peer));
+            peers.claims_span(peer, span.0..=held_up_to);
+        let confirmed = silent && r.silent_from.is_some_and(|first| first != peer);
         // A confirming request that fails, or lands on a peer without the
         // span, must not erase the first silence: the range would go back to
         // the silent peer.

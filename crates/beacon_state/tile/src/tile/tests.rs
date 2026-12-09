@@ -1595,10 +1595,7 @@ fn anchor_child(block_root: B256, state_id: StateId) -> BlockImport {
 
 #[test]
 fn heze_block_reports_empty_or_full_parent_from_its_bid() {
-    use silver_common::{
-        ssz_view::{BEACON_BLOCK_BODY_HEZE_FIXED, BeaconBlockBodyHezeView},
-        test_util::{SynthBid, SynthBlock},
-    };
+    use silver_common::test_util::{SynthBid, SynthBlock};
 
     let (mut tile, _gp, _rp, mut spine, mut adapter) = tile_with_producers(200);
     seed_tile(&mut tile, 4, 10);
@@ -1608,20 +1605,10 @@ fn heze_block_reports_empty_or_full_parent_from_its_bid() {
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     sink.consume(|_: BeaconStateEvent, _| {});
     for (hash, expected) in [(parent_hash, false), ([0xff; 32], true)] {
-        let gloas = SynthBlock::gloas(11, SynthBid::new(&[]).parent_block_hash(hash))
+        let heze = SynthBlock::heze(11, SynthBid::new(&[]).parent_block_hash(hash))
             .parent_root(ANCHOR_ROOT);
-        let offsets = BodyOffsets::new(gloas.body(), BodyFork::Gloas).unwrap();
-        let signed_bid = offsets.signed_bid().unwrap();
-        let mut heze = gloas.bytes()[..SIGNED_BEACON_BLOCK_MIN].to_vec();
-        let mut body = vec![0; BEACON_BLOCK_BODY_HEZE_FIXED];
-        for (i, at) in BeaconBlockBodyHezeView::VARIABLE_OFFSETS.into_iter().enumerate() {
-            let offset = if i <= 5 { body.len() } else { body.len() + signed_bid.len() };
-            body[at..at + 4].copy_from_slice(&(offset as u32).to_le_bytes());
-        }
-        heze.extend_from_slice(&body);
-        heze.extend_from_slice(signed_bid);
         tile.emit_block_received(
-            &heze,
+            heze.bytes(),
             [3; 32],
             BlockStage::Applied,
             BlockSource::Rpc,
