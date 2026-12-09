@@ -82,7 +82,11 @@ impl<T> FileReader<T> {
 
     /// Reaps completions and hands each finished read to `done`. A read that
     /// does not fit in `producer` yet waits for a later step.
-    pub(super) fn step(&mut self, producer: &mut TProducer, mut done: impl FnMut(T, ReadOutcome)) {
+    pub(super) fn step(
+        &mut self,
+        producer: &mut TProducer,
+        mut done: impl FnMut(T, ReadOutcome, &TProducer),
+    ) {
         let reads = &mut self.reads;
         self.disk.poll_with(|event| {
             let file = match &event {
@@ -117,7 +121,7 @@ impl<T> FileReader<T> {
                 self.disk.close(file);
             }
             let State::Done(outcome) = read.state else { unreachable!("matched above") };
-            done(read.tag, outcome);
+            done(read.tag, outcome, producer);
         }
     }
 }

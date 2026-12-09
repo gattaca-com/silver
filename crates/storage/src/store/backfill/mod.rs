@@ -1,16 +1,18 @@
 mod pending;
 
 pub(super) use pending::{Pending, VerifiedColumns, envelope_block_root, sidecar_head};
-use silver_beacon_state_data::{BodyFork, SpecConfig};
+use silver_beacon_state_data::SpecConfig;
 use silver_common::{
     block_root,
+    body_offsets::BodyOffsets,
     merkle::B256,
     ssz_view::{ExecutionPayloadBidView, SignedBeaconBlockView},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PayloadFacts {
-    pub(super) has_blobs: bool,
+    /// None when the block could not establish whether columns exist.
+    pub(super) has_blobs: Option<bool>,
     pub(super) payload_hash: B256,
     pub(super) parent_payload_hash: B256,
 }
@@ -22,24 +24,25 @@ pub(super) struct Needs {
 }
 
 impl PayloadFacts {
-    pub(in crate::store) fn of(block: &[u8], fork: BodyFork) -> Self {
-        if !fork.since_gloas() {
-            let has_blobs = SignedBeaconBlockView::has_data_columns_fulu(block);
-            return Self { has_blobs, ..Self::default() };
+    pub(in crate::store) fn at_slot(block: &[u8], slot: u64, spec: &SpecConfig) -> Self {
+        if !SignedBeaconBlockView::check_size(block) || SignedBeaconBlockView::slot(block) != slot {
+            return Self::default();
         }
-
-        let Some(bid) = SignedBeaconBlockView::gloas_bid(block, fork) else {
-            silver_log::error!(
-                slot = SignedBeaconBlockView::slot(block),
-                "gloas block bid out of bounds; taken as missing nothing"
-            );
+        let fork = spec.body_fork_at_slot(slot);
+        let Ok(body) = BodyOffsets::new(SignedBeaconBlockView::body(block), fork) else {
             return Self::default();
         };
-        Self {
-            has_blobs: !ExecutionPayloadBidView::blob_kzg_commitments(bid).is_empty(),
-            payload_hash: *ExecutionPayloadBidView::block_hash(bid),
-            parent_payload_hash: *ExecutionPayloadBidView::parent_block_hash(bid),
+        let has_blobs = body.blob_commitments().map(|commitments| !commitments.is_empty());
+        let mut facts = Self { has_blobs, ..Self::default() };
+        if fork.since_gloas() {
+            let Some(bid) = body.bid() else {
+                silver_log::error!(slot, "block bid out of bounds; taken as missing nothing");
+                return facts;
+            };
+            facts.payload_hash = *ExecutionPayloadBidView::block_hash(bid);
+            facts.parent_payload_hash = *ExecutionPayloadBidView::parent_block_hash(bid);
         }
+        facts
     }
 
     pub(in crate::store) fn needs(
@@ -49,7 +52,7 @@ impl PayloadFacts {
     ) -> Needs {
         let revealed =
             !is_gloas || child_payload_parent.is_none_or(|parent| parent == self.payload_hash);
-        Needs { columns: self.has_blobs && revealed, envelope: is_gloas && revealed }
+        Needs { columns: self.has_blobs == Some(true) && revealed, envelope: is_gloas && revealed }
     }
 }
 
@@ -80,7 +83,7 @@ impl BlockFacts {
             slot,
             block_root: block_root(buffer, fork),
             parent_root: *SignedBeaconBlockView::parent_root(buffer),
-            payload: PayloadFacts::of(buffer, fork),
+            payload: PayloadFacts::at_slot(buffer, slot, spec),
         })
     }
 
@@ -284,10 +287,13 @@ mod tests {
     #[test]
     fn withheld_payload_needs_neither_envelope_nor_columns() {
         let commitments = [0x11u8; 48];
-        let facts =
-            PayloadFacts::of(&gloas_block_bytes(GLOAS_FORK_SLOT, &commitments), BodyFork::Gloas);
+        let facts = PayloadFacts::at_slot(
+            &gloas_block_bytes(GLOAS_FORK_SLOT, &commitments),
+            GLOAS_FORK_SLOT,
+            &fixtures::spec(),
+        );
         assert_eq!(facts.payload_hash, BID_BLOCK_HASH);
-        assert!(facts.has_blobs);
+        assert_eq!(facts.has_blobs, Some(true));
 
         let revealed = Needs { columns: true, envelope: true };
         let withheld = Needs { columns: false, envelope: false };
@@ -295,7 +301,7 @@ mod tests {
         assert_eq!(facts.needs(true, Some([0xFF; 32])), withheld, "the child builds past it");
         assert_eq!(facts.needs(true, None), revealed, "no child to ask");
 
-        let fulu = PayloadFacts::of(&block_bytes(1, [0; 32]), BodyFork::Fulu);
+        let fulu = PayloadFacts::at_slot(&block_bytes(1, [0; 32]), 1, &fixtures::spec());
         assert!(!fulu.needs(false, None).envelope, "no envelopes before the fork");
     }
 }

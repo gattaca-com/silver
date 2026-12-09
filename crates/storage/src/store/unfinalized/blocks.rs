@@ -2,7 +2,7 @@ use std::{io::Error, path::Path};
 
 use fxhash::FxHashMap;
 use silver_beacon_state_data::SpecConfig;
-use silver_common::{merkle::B256, ssz_view::SignedBeaconBlockView};
+use silver_common::merkle::B256;
 
 use super::{PayloadKey, read_unfinalized_dir};
 use crate::store::{Head, PendingWrite, WriteQueue, backfill::PayloadFacts, io};
@@ -32,9 +32,7 @@ impl UnfinalizedBlocks {
         read_unfinalized_dir(&dir, |name| {
             if let Some((block_root, slot, parent_root)) = io::parse_unfinalized_name(name) {
                 let facts = match std::fs::read(dir.join(name)) {
-                    Ok(ssz) if SignedBeaconBlockView::check_size(&ssz) => {
-                        PayloadFacts::of(&ssz, spec.body_fork_at_slot(slot))
-                    }
+                    Ok(ssz) => PayloadFacts::at_slot(&ssz, slot, spec),
                     _ => PayloadFacts::default(),
                 };
                 map.insert(block_root, UnfinalizedBlock {
@@ -63,6 +61,10 @@ impl UnfinalizedBlocks {
     /// (slot, parent_root) of an unfinalized block, if present.
     pub(crate) fn get(&self, root: &[u8; 32]) -> Option<(u64, [u8; 32])> {
         self.0.get(root).map(|b| (b.slot, b.parent_root))
+    }
+
+    pub(crate) fn has_blobs(&self, root: &B256) -> Option<bool> {
+        self.0.get(root)?.payload_facts.has_blobs
     }
 
     pub(crate) fn insert(
@@ -191,7 +193,7 @@ mod tests {
 
     fn facts(payload: u8, parent_payload: u8) -> PayloadFacts {
         PayloadFacts {
-            has_blobs: false,
+            has_blobs: Some(false),
             payload_hash: [payload; 32],
             parent_payload_hash: [parent_payload; 32],
         }

@@ -21,7 +21,6 @@ use silver_common::{
         DataColumnSidecarsByRangeRequestView, DataColumnsByRootIdentifierView,
         DataColumnsByRootRequestView, ExecutionPayloadEnvelopesByRangeRequestView,
         ExecutionPayloadEnvelopesByRootRequestView, MAX_REQUEST_BLOCKS_DENEB,
-        SignedBeaconBlockView,
     },
 };
 
@@ -327,13 +326,14 @@ impl WriteQueue {
     }
 }
 
-/// One served file = one response chunk. The unit's resolution (canonical
+/// One file read for a query. The unit's resolution (canonical
 /// vs flat store) is decided up-front in `rpc_request`.
 #[derive(Clone, Copy, Debug)]
 enum QueryUnit {
     Block { slot: u64 },
     UnfinalizedBlock { slot: u64, parent_root: [u8; 32], block_root: [u8; 32] },
-    Column { slot: u64, column: u64 },
+    Column { slot: u64, column: u64, check_block_on_miss: bool },
+    CheckColumnCommitments { slot: u64 },
     UnfinalizedColumn { slot: u64, block_root: [u8; 32], column: u64 },
     Envelope { slot: u64 },
     UnfinalizedEnvelope { slot: u64, block_root: [u8; 32] },
@@ -344,6 +344,7 @@ impl QueryUnit {
         match self {
             QueryUnit::Block { slot } |
             QueryUnit::UnfinalizedBlock { slot, .. } |
+            QueryUnit::CheckColumnCommitments { slot } |
             QueryUnit::Column { slot, .. } |
             QueryUnit::UnfinalizedColumn { slot, .. } |
             QueryUnit::Envelope { slot } |
@@ -358,7 +359,10 @@ impl QueryUnit {
     fn is_finalized(&self) -> bool {
         matches!(
             self,
-            QueryUnit::Block { .. } | QueryUnit::Column { .. } | QueryUnit::Envelope { .. }
+            QueryUnit::Block { .. } |
+                QueryUnit::Column { .. } |
+                QueryUnit::CheckColumnCommitments { .. } |
+                QueryUnit::Envelope { .. }
         )
     }
 }
@@ -419,6 +423,7 @@ impl PendingQuery {
         match self.source {
             RequestSource::Peer(stream_id) => {
                 let response = match unit {
+                    QueryUnit::CheckColumnCommitments { .. } => unreachable!("internal block read"),
                     QueryUnit::Block { .. } | QueryUnit::UnfinalizedBlock { .. } => {
                         RpcResponse::BeaconBlock { fork_digest, ssz }
                     }
@@ -696,9 +701,7 @@ impl Store {
             return;
         }
         let facts = match block_ssz.buffer() {
-            Ok((buffer, _)) if SignedBeaconBlockView::check_size(buffer) => {
-                PayloadFacts::of(buffer, self.spec.body_fork_at_slot(slot))
-            }
+            Ok((buffer, _)) => PayloadFacts::at_slot(buffer, slot, &self.spec),
             _ => PayloadFacts::default(),
         };
         self.unfinalized.insert(block_root, slot, parent_root, facts);
@@ -891,11 +894,6 @@ impl Store {
         // flat decided against the head snapshot). `file_io` then serves them
         // one at a time, interleaved fairly with other requests.
 
-        // TODO queries assume we have all data that we should - i.e. if there is no
-        // block for a slot is was a missed slot, if no data column then block
-        // had none - need to check that responses are not misreporting missing
-        // data.
-
         let mut units = VecDeque::new();
         match request.request {
             silver_common::RpcRequest::DataColumnsByRange { ssz, len } => {
@@ -919,12 +917,19 @@ impl Store {
                     // `(slot, column)` order per fulu p2p-interface: outer slot,
                     // inner column.
                     self.resolve_canonical_range(start, end, |slot, canonical| {
+                        if let Some((_, root)) = canonical &&
+                            self.unfinalized.has_blobs(&root) == Some(false)
+                        {
+                            return;
+                        }
                         for &column in &columns {
                             units.push_back(match canonical {
                                 Some((_parent_root, block_root)) => {
                                     QueryUnit::UnfinalizedColumn { slot, block_root, column }
                                 }
-                                None => QueryUnit::Column { slot, column },
+                                None => {
+                                    QueryUnit::Column { slot, column, check_block_on_miss: true }
+                                }
                             });
                         }
                     });
@@ -959,7 +964,11 @@ impl Store {
                                 }
                             } else if let Some(slot) = self.finalized.slot_of(root) {
                                 for column in request_columns {
-                                    units.push_back(QueryUnit::Column { slot, column });
+                                    units.push_back(QueryUnit::Column {
+                                        slot,
+                                        column,
+                                        check_block_on_miss: false,
+                                    });
                                 }
                             }
                         }

@@ -1316,7 +1316,10 @@ fn write_waits_for_a_read_of_its_file() {
 
     let source = super::RequestSource::Api { request_id: 0, root: [0; 32], canonical: true };
     let query = super::PendingQuery::new(source, std::collections::VecDeque::new());
-    store.reader.start(path.clone(), (query, super::QueryUnit::Column { slot, column }));
+    store.reader.start(
+        path.clone(),
+        (query, super::QueryUnit::Column { slot, column, check_block_on_miss: false }),
+    );
     store.write_queue.push_back(super::PendingWrite::Column {
         slot,
         column,
@@ -2015,6 +2018,78 @@ fn columns_by_range_are_served_once_in_column_order() {
         .collect();
     assert_eq!(served, [3, 5], "columns 3 then 5, once each: {sent:?}");
     assert_eq!(tally(&sent), [0, 2, 1, 0]);
+}
+
+#[test]
+fn columns_by_range_skips_only_proven_blobless_blocks() {
+    use silver_common::{StreamProtocol, TCache, TCacheProducer};
+
+    let empty = bare_block(41, [0x31; 32]);
+    let empty_root = block_root_fulu(&empty);
+    let blob = blob_block(42, empty_root);
+    let blob_root = block_root_fulu(&blob);
+    let mut first = stage("range_empty", &empty, 1);
+    let mut second = stage("range_blob", &blob, 1);
+    let mut column = stage("range_sidecar", &[0x03; 64], 1);
+    let mut requests = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
+    let mut consumer =
+        TCacheReader::single(requests.cache_ref(), "range_req", TReadMode::Sliding).unwrap();
+    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
+    let dir = TempDir::new().unwrap();
+    let mut store = load_fulu(dir.path().to_str().unwrap().to_owned());
+    store.sync_update(SyncUpdate::Following);
+    store.add_block(empty_root, first.consumer.acquire(first.reads[0]), 41, [0x31; 32]);
+    store.add_block(blob_root, second.consumer.acquire(second.reads[0]), 42, empty_root);
+    store.add_data_column(blob_root, 3, column.consumer.acquire(column.reads[0]), 42, false);
+
+    let mut range = |store: &mut super::Store, start, count, columns: &[u64]| {
+        request(
+            store,
+            &mut consumer,
+            PeerConnectionId::new(1, 0),
+            StreamProtocol::DataColumnSidecarsByRange,
+            columns_by_range(start, count, columns),
+        );
+        let sent = serve_peers(store, |_| [0; 4], &mut producer);
+        for message in &sent {
+            if let silver_common::P2pSend::Rpc(silver_common::RpcOutbound::Response(response)) =
+                message &&
+                let silver_common::RpcResponse::Error { error, .. } = response.response
+            {
+                assert_eq!(error, 3, "ResourceUnavailable");
+            }
+        }
+        tally(&sent)
+    };
+    for (finalized_slot, finalized_root) in [(0, [0; 32]), (42, blob_root)] {
+        store.update_head(42, blob_root, PayloadResolution::Full, finalized_slot, finalized_root);
+        drain(&mut store).unwrap();
+        assert_eq!(range(&mut store, 41, 2, &[3]), [0, 1, 1, 0]);
+        assert_eq!(range(&mut store, 41, 1, &[3, 4]), [0, 0, 1, 0]);
+        assert_eq!(range(&mut store, 42, 1, &[3, 4]), [0, 1, 0, 1]);
+    }
+
+    let path = super::block_path(dir.path().to_str().unwrap(), 41);
+    std::fs::write(&path, bare_block(40, [0; 32])).unwrap();
+    assert_eq!(range(&mut store, 41, 1, &[3]), [0, 0, 0, 1]);
+    std::fs::write(&path, [0u8; 64]).unwrap();
+    assert_eq!(range(&mut store, 41, 1, &[3]), [0, 0, 0, 1]);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(range(&mut store, 41, 1, &[3]), [0, 0, 0, 1]);
+
+    std::fs::write(path, empty).unwrap();
+    let by_root =
+        silver_common::RpcRequest::data_columns_by_root(&mut requests, &empty_root, 1 << 3)
+            .unwrap();
+    request(
+        &mut store,
+        &mut consumer,
+        PeerConnectionId::new(1, 0),
+        StreamProtocol::DataColumnSidecarsByRoot,
+        silver_common::RpcRequest::DataColumnsByRoot(by_root),
+    );
+    let sent = serve_peers(&mut store, |_| [0; 4], &mut producer);
+    assert_eq!(tally(&sent), [0, 0, 0, 1], "by-root requests require the named sidecar");
 }
 
 /// Promotions land in any order: columns down before their block still
