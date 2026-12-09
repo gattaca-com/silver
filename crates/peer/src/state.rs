@@ -20,6 +20,10 @@ use silver_common::{
 
 use crate::scoring::{self, ScoreBreakdown};
 
+/// A gossip wire topic: each fork digest of a topic is a distinct topic on
+/// the wire.
+pub type TopicKey = ([u8; 4], GossipTopic);
+
 /// Initial capacity hint; peers with larger custody sets may grow beyond it.
 pub(crate) const TOPICS_PER_PEER_CAP: usize = 96;
 
@@ -43,7 +47,7 @@ pub(crate) struct PeerState {
     pub user_agent: AgentString,
 
     // Subscriptions observed from the peer's SUBSCRIBE frames.
-    pub subscriptions: FxHashMap<([u8; 4], GossipTopic), PartialCapabilities>,
+    pub subscriptions: FxHashMap<TopicKey, PartialCapabilities>,
 
     // Stream-wide gossipsub 1.3 extension announcement.
     pub partial_extensions: bool,
@@ -80,13 +84,13 @@ pub(crate) struct PeerState {
     // Outbound requests in flight count per protocol
     pub outbound_in_flight: [u32; N_STREAM_PROTOCOLS],
 
-    // Prune backoff deadlines per topic
-    pub backoffs: FxHashMap<GossipTopic, Instant>,
+    // Prune backoff deadlines per wire topic
+    pub backoffs: FxHashMap<TopicKey, Instant>,
 
     // Backoff deadlines we sent this peer in our PRUNEs. Only a GRAFT before
     // one of these breaks the protocol; `backoffs` also holds our own,
     // escalated waits after the peer pruned us.
-    pub advertised_backoffs: FxHashMap<GossipTopic, Instant>,
+    pub advertised_backoffs: FxHashMap<TopicKey, Instant>,
 
     // Cached score value + recomputation timestamp. `last_breakdown.total ==
     // cached_score`; both refreshed together by `rescore_all` so decisions

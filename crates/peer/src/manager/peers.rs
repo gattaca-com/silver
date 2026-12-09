@@ -19,7 +19,11 @@ use super::{
     PeerManager, SHORT_LIVED_CONNECTION, SHORT_LIVED_DIAL_BACKOFF, TRANSPORT_DISCONNECT,
     build_subnet_masks, mesh, sweep::SubscriptionChange,
 };
-use crate::{database::PeerRecord, scoring, state::ArchivedState};
+use crate::{
+    database::PeerRecord,
+    scoring,
+    state::{ArchivedState, TopicKey},
+};
 
 /// Remote prune this soon after graft = their heartbeat trimming an
 /// oversubscribed mesh; re-grafting on the base backoff is futile.
@@ -689,7 +693,7 @@ impl PeerManager {
             (is_trusted ||
                 (mesh_size < self.params.d_low as usize &&
                     score >= 0.0 &&
-                    !self.is_backed_off(conn, topic, now)))
+                    !self.is_backed_off(conn, (digest, topic), now)))
         {
             self.do_graft(conn, peer_id, topic, digest, now, false, emit);
         }
@@ -755,7 +759,8 @@ impl PeerManager {
         // meshes (no first-delivery score → pruned as excess). Reference
         // gossipsub accepts and lets the heartbeat trim past d_high.
         let accept = self.our_topics.contains(&topic) &&
-            (peer.is_trusted || (score >= 0.0 && !self.is_backed_off(conn, topic, now)));
+            (peer.is_trusted ||
+                (score >= 0.0 && !self.is_backed_off(conn, (digest, topic), now)));
         if accept {
             crate::PeerCounters::MeshGraftAcceptedByUs.inc();
             self.do_graft(conn, peer_id, topic, digest, now, false, emit);
@@ -764,7 +769,8 @@ impl PeerManager {
             crate::PeerCounters::MeshGraftRefusedByUs.inc();
             // Violation is judged against the deadline we advertised, not
             // `is_backed_off`'s slack or our own wait after the peer pruned us.
-            if self.advertised_backoff(conn, topic).is_some_and(|deadline| now < deadline) {
+            if self.advertised_backoff(conn, (digest, topic)).is_some_and(|deadline| now < deadline)
+            {
                 crate::PeerCounters::MeshGraftBackoffViolation.inc();
                 self.add_behaviour_penalty(conn, 1.0, "graft during prune backoff");
             }
@@ -830,7 +836,7 @@ impl PeerManager {
         // Futility escalation — longer-than-requested backoff is spec-legal
         // and stops the 61s graft/trim cycle against saturated meshes.
         let backoff = backoff.checked_mul(1 << quick_prunes).unwrap_or(backoff);
-        self.set_backoff(conn, topic, now, backoff);
+        self.set_backoff(conn, (digest, topic), now, backoff);
         if was_in_mesh {
             crate::PeerCounters::MeshPrunedByRemote.inc();
         }
@@ -875,21 +881,21 @@ impl PeerManager {
     /// Instant our backoff for this topic expires, if one is recorded. This
     /// is the value we advertise; `is_backed_off` enforces it with a
     /// heartbeat of slack on top.
-    fn backoff_deadline(&self, conn: PeerConnectionId, topic: GossipTopic) -> Option<Instant> {
-        self.peers.get(&conn).and_then(|p| p.backoffs.get(&topic)).copied()
+    fn backoff_deadline(&self, conn: PeerConnectionId, key: TopicKey) -> Option<Instant> {
+        self.peers.get(&conn).and_then(|p| p.backoffs.get(&key)).copied()
     }
 
-    fn advertised_backoff(&self, conn: PeerConnectionId, topic: GossipTopic) -> Option<Instant> {
-        self.peers.get(&conn).and_then(|p| p.advertised_backoffs.get(&topic)).copied()
+    fn advertised_backoff(&self, conn: PeerConnectionId, key: TopicKey) -> Option<Instant> {
+        self.peers.get(&conn).and_then(|p| p.advertised_backoffs.get(&key)).copied()
     }
 
     pub(crate) fn is_backed_off(
         &self,
         conn: PeerConnectionId,
-        topic: GossipTopic,
+        key: TopicKey,
         now: Instant,
     ) -> bool {
-        let Some(deadline) = self.backoff_deadline(conn, topic) else {
+        let Some(deadline) = self.backoff_deadline(conn, key) else {
             return false;
         };
         deadline
@@ -900,14 +906,14 @@ impl PeerManager {
     fn set_backoff(
         &mut self,
         conn: PeerConnectionId,
-        topic: GossipTopic,
+        key: TopicKey,
         now: Instant,
         backoff: Duration,
     ) {
         let Some(deadline) = now.checked_add(backoff) else {
             silver_log::warn!(
                 p2p_peer = ?conn,
-                ?topic,
+                ?key,
                 ?backoff,
                 "ignoring oversized prune backoff"
             );
@@ -915,7 +921,7 @@ impl PeerManager {
         };
         let Some(peer) = self.peers.get_mut(&conn) else { return };
         peer.backoffs
-            .entry(topic)
+            .entry(key)
             .and_modify(|current| *current = (*current).max(deadline))
             .or_insert(deadline);
     }
@@ -972,12 +978,12 @@ impl PeerManager {
             .and_then(|p| p.topic_stats.get(&topic))
             .and_then(|t| t.meshed_since);
         let was_in_mesh = self.leave_mesh_digest(conn, topic, digest);
-        self.set_backoff(conn, topic, now, backoff);
+        self.set_backoff(conn, (digest, topic), now, backoff);
         // Advertise what we will actually enforce, not the nominal param:
         // `set_backoff` keeps any longer deadline already recorded, and a
         // shorter advertisement would invite a re-GRAFT we then penalise.
         // Round up so the advertised instant never precedes ours.
-        let backoff_seconds = self.backoff_deadline(conn, topic).map(|deadline| {
+        let backoff_seconds = self.backoff_deadline(conn, (digest, topic)).map(|deadline| {
             let remaining = deadline.saturating_duration_since(now);
             remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
         });
@@ -988,7 +994,7 @@ impl PeerManager {
             let Some(peer) = self.peers.get_mut(&conn)
         {
             peer.advertised_backoffs
-                .entry(topic)
+                .entry((digest, topic))
                 .and_modify(|current| *current = (*current).max(advertised))
                 .or_insert(advertised);
         }
@@ -1202,7 +1208,9 @@ impl PeerManager {
                     .get(&topic)
                     .and_then(|m| m.get(digest))
                     .is_some_and(|m| m.peers.contains(conn));
-                !meshed && peer.cached_score >= 0.0 && !self.is_backed_off(*conn, topic, now)
+                !meshed &&
+                    peer.cached_score >= 0.0 &&
+                    !self.is_backed_off(*conn, (digest, topic), now)
             })
             .collect();
         candidates.shuffle(&mut rand::thread_rng());
@@ -1380,7 +1388,7 @@ impl PeerManager {
                 let Some(peer) = self.peers.get(conn) else { return false };
                 !mesh_peers.contains(conn) &&
                     scoring::candidate_score(peer) > bar &&
-                    !self.is_backed_off(*conn, topic, now)
+                    !self.is_backed_off(*conn, (digest, topic), now)
             })
             .collect();
         candidates.shuffle(&mut rand::thread_rng());
@@ -1867,7 +1875,7 @@ mod tests {
             mgr.peers.get_mut(&connection_id(conn)).unwrap().cached_score = conn as f64;
         }
         mgr.peers.get_mut(&connection_id(1)).unwrap().cached_score = -0.1;
-        mgr.set_backoff(connection_id(2), topic, now, Duration::from_secs(60));
+        mgr.set_backoff(connection_id(2), ([0; 4], topic), now, Duration::from_secs(60));
 
         mgr.ensure_mesh_filled(topic, [0; 4], now, &mut |event| cap.0.push(event));
 
@@ -2096,6 +2104,66 @@ mod tests {
     }
 
     #[test]
+    fn prune_backs_off_only_its_own_digest() {
+        let now = Instant::now();
+        let topic = GossipTopic::BeaconBlock;
+        let (old, new) = ([0; 4], [1; 4]);
+        let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
+        mgr.set_active_domains(old, Some(new), &mut |_| {});
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
+        mgr.do_prune(
+            connection_id(1),
+            peer_id(1),
+            topic,
+            old,
+            now,
+            mgr.params.prune_backoff,
+            "test",
+            &mut |event| cap.0.push(event),
+        );
+
+        for digest in [new, old] {
+            mgr.handle_event(
+                PeerEvent::P2pGossipTopicGraft { p2p_peer: connection_id(1), topic, digest },
+                now + Duration::from_secs(1),
+                &mut |event| cap.0.push(event),
+            );
+        }
+        let meshes = &mgr.mesh[&topic];
+        assert_eq!(meshes.get(new).unwrap().peers, [connection_id(1)]);
+        assert!(meshes.get(old).unwrap().peers.is_empty());
+        assert_eq!(mgr.peers[&connection_id(1)].behaviour_penalty, 1.0);
+    }
+
+    #[test]
+    fn retired_digest_drops_its_backoffs() {
+        let now = Instant::now();
+        let topic = GossipTopic::BeaconBlock;
+        let (old, new) = ([0; 4], [1; 4]);
+        let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
+        mgr.set_active_domains(old, Some(new), &mut |_| {});
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
+        for digest in [old, new] {
+            mgr.do_prune(
+                connection_id(1),
+                peer_id(1),
+                topic,
+                digest,
+                now,
+                mgr.params.prune_backoff,
+                "test",
+                &mut |event| cap.0.push(event),
+            );
+        }
+
+        mgr.set_active_domains(new, None, &mut |_| {});
+        mgr.run_sweep(now, &mut |_| {});
+        let peer = &mgr.peers[&connection_id(1)];
+        assert_eq!(peer.backoffs.keys().collect::<Vec<_>>(), [&(new, topic)]);
+        assert_eq!(peer.advertised_backoffs.keys().collect::<Vec<_>>(), [&(new, topic)]);
+    }
+
+    #[test]
     /// After the remote prunes us, our own wait may be escalated past theirs;
     /// its GRAFT once its own backoff ends is legal and must not earn P7.
     fn regraft_after_their_prune_is_not_a_violation() {
@@ -2118,7 +2186,7 @@ mod tests {
             &mut |event| cap.0.push(event),
         );
         assert_eq!(
-            mgr.peers[&connection_id(1)].backoffs[&topic],
+            mgr.peers[&connection_id(1)].backoffs[&([0; 4], topic)],
             pruned_at + Duration::from_secs(120)
         );
 
@@ -2334,7 +2402,7 @@ mod tests {
         );
         assert_eq!(mgr.peers[&connection_id(1)].topic_stats[&topic].quick_prunes, 1);
         assert_eq!(
-            mgr.peers[&connection_id(1)].backoffs[&topic],
+            mgr.peers[&connection_id(1)].backoffs[&([0; 4], topic)],
             pruned_at + Duration::from_secs(120)
         );
 
@@ -2356,7 +2424,7 @@ mod tests {
         );
         assert_eq!(mgr.peers[&connection_id(1)].topic_stats[&topic].quick_prunes, 2);
         assert_eq!(
-            mgr.peers[&connection_id(1)].backoffs[&topic],
+            mgr.peers[&connection_id(1)].backoffs[&([0; 4], topic)],
             pruned_again + Duration::from_secs(240)
         );
 
@@ -2384,7 +2452,7 @@ mod tests {
         );
         assert_eq!(mgr.peers[&connection_id(1)].topic_stats[&topic].quick_prunes, 0);
         assert_eq!(
-            mgr.peers[&connection_id(1)].backoffs[&topic],
+            mgr.peers[&connection_id(1)].backoffs[&([0; 4], topic)],
             pruned_late + Duration::from_secs(60)
         );
     }
@@ -2407,7 +2475,7 @@ mod tests {
             now,
             &mut |event| cap.0.push(event),
         );
-        let original_deadline = mgr.peers[&connection_id(1)].backoffs[&topic];
+        let original_deadline = mgr.peers[&connection_id(1)].backoffs[&([0; 4], topic)];
 
         mgr.handle_event(
             PeerEvent::P2pGossipTopicPrune {
@@ -2420,14 +2488,14 @@ mod tests {
             &mut |event| cap.0.push(event),
         );
 
-        assert_eq!(mgr.peers[&connection_id(1)].backoffs[&topic], original_deadline);
+        assert_eq!(mgr.peers[&connection_id(1)].backoffs[&([0; 4], topic)], original_deadline);
         let end_with_slack = now + Duration::from_secs(7200) + heartbeat;
         assert!(mgr.is_backed_off(
             connection_id(1),
-            topic,
+            ([0; 4], topic),
             end_with_slack - Duration::from_nanos(1)
         ));
-        assert!(!mgr.is_backed_off(connection_id(1), topic, end_with_slack));
+        assert!(!mgr.is_backed_off(connection_id(1), ([0; 4], topic), end_with_slack));
 
         connect(&mut mgr, &mut cap, connection_id(2), 2, now);
         mgr.handle_event(
@@ -2440,7 +2508,7 @@ mod tests {
             now,
             &mut |event| cap.0.push(event),
         );
-        assert!(!mgr.peers[&connection_id(2)].backoffs.contains_key(&topic));
+        assert!(!mgr.peers[&connection_id(2)].backoffs.contains_key(&([0; 4], topic)));
     }
 
     #[test]
@@ -2468,7 +2536,7 @@ mod tests {
             now,
             &mut |event| cap.0.push(event),
         );
-        assert!(mgr.peers[&connection_id(1)].backoffs.contains_key(&topic));
+        assert!(mgr.peers[&connection_id(1)].backoffs.contains_key(&([0; 4], topic)));
 
         let later = now + Duration::from_nanos(1);
         let backoff = mgr.params.prune_backoff;
