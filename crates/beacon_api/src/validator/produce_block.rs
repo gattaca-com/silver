@@ -22,6 +22,9 @@ pub(crate) fn produce_block_v3(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Respo
     if ctx.spec.gloas_active_at_slot(slot) {
         return resp.error(400, "produceBlockV3 serves forks through Fulu; use produceBlockV4");
     }
+    if ctx.node_status.execution_optimistic() {
+        return resp.error(503, "the head is optimistic, and validators must not propose on it");
+    }
     let Some((randao_reveal, graffiti)) = proposal_query(req, resp) else {
         return;
     };
@@ -49,6 +52,9 @@ pub(crate) fn produce_block_v4(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Respo
     };
     if !ctx.spec.gloas_active_at_slot(slot) {
         return resp.error(400, "produceBlockV4 serves Gloas onward; use produceBlockV3");
+    }
+    if ctx.node_status.execution_optimistic() {
+        return resp.error(503, "the head is optimistic, and validators must not propose on it");
     }
     if req.eth_consensus_version != Some(ctx.spec.fork_at_slot(slot).name()) {
         return resp.error(400, "Eth-Consensus-Version must name the slot's fork");

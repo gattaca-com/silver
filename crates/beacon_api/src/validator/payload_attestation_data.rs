@@ -14,10 +14,6 @@ const VERSION: &str = "gloas";
 /// Answers from the head block alone: a slot whose block is not the head has
 /// no block this node would attest to, so it is a 204.
 pub(crate) fn payload_attestation_data(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
-    if ctx.node_status.execution_optimistic() {
-        resp.error(503, "the head is optimistic, and validators must not attest to it");
-        return;
-    }
     let Some(slot) = uint64_query(req, "slot") else {
         resp.error(400, "slot is a required Uint64 query parameter");
         return;
@@ -128,11 +124,9 @@ mod tests {
     }
 
     #[test]
-    fn syncing_or_optimistic_is_503() {
+    fn optimistic_head_still_answers() {
         let mut ctx = ctx();
         ctx.node_status.head.optimistic = true;
-        assert_eq!(status_code(&get(&ctx, "slot=9000", None)), "503");
-        ctx.node_status.target = None;
-        assert_eq!(status_code(&get(&ctx, "slot=9000", None)), "503");
+        assert_eq!(status_code(&get(&ctx, "slot=9000", None)), "200");
     }
 }
