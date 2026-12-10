@@ -42,7 +42,7 @@ use super::block_production::Operations;
 use super::{
     block::{ParsedBlock, StagedBlock, lookahead_proposer},
     block_production::Proposal,
-    pending_blocks::{BlockArrival, BlockBlocker, ORPHAN_TIMEOUT_SLOTS},
+    pending_blocks::{BlockArrival, BlockBlocker, ORPHAN_TIMEOUT_SLOTS, ProposerSlot},
     pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     shuffling_cache::ShufflingRequest,
     *,
@@ -2183,18 +2183,28 @@ fn buffer_orphan_idx(
     producers: &mut Producers,
     idx: u64,
 ) {
-    let parent = root_with(idx, 0x00);
-    let block_root = root_with(idx, 0xFF);
     let slot = tile.head_state_slot() + 1;
-    let msg = gossip_pending(tile, gp, slot);
-    tile.buffer_orphan(parent, block_root, msg, slot, producers);
+    park_orphan_idx(tile, gp, producers, idx, unscheduled(slot, idx));
+}
+
+fn park_orphan_idx(
+    tile: &mut BeaconStateTile,
+    gp: &mut TProducer,
+    producers: &mut Producers,
+    idx: u64,
+    proposer_slot: ProposerSlot,
+) -> bool {
+    let msg = gossip_pending(tile, gp, proposer_slot.slot);
+    tile.buffer_orphan(root_with(idx, 0x00), root_with(idx, 0xFF), msg, proposer_slot, producers)
 }
 
 /// Signed block just well-formed enough to reach the parent lookup: the
-/// message's slot sits at [100..108) and its parent root at [116..148).
-fn empty_block_at(slot: u64, parent_root: B256) -> Vec<u8> {
+/// message's slot sits at [100..108), its proposer at [108..116) and its
+/// parent root at [116..148).
+fn empty_block_at(slot: u64, proposer_index: u64, parent_root: B256) -> Vec<u8> {
     let mut bytes = empty_block();
     bytes[100..108].copy_from_slice(&slot.to_le_bytes());
+    bytes[108..116].copy_from_slice(&proposer_index.to_le_bytes());
     bytes[116..148].copy_from_slice(&parent_root);
     sign_block(&mut bytes);
     bytes
@@ -2241,7 +2251,7 @@ fn orphan_parks_only_with_its_proposers_signature() {
         )
     };
 
-    let signed = empty_block_at(11, [0xFF; 32]);
+    let signed = empty_block_at(11, 0, [0xFF; 32]);
     let mut unsigned = signed.clone();
     unsigned[4..100].fill(0);
     let feedback = apply(&mut tile, &unsigned);
@@ -2258,7 +2268,7 @@ fn orphan_parks_only_with_its_proposers_signature() {
 }
 
 fn rpc_block(producer: &mut TProducer, slot: u64, parent_root: B256) -> TCacheRead {
-    publish_block_bytes(producer, &empty_block_at(slot, parent_root)).1
+    publish_block_bytes(producer, &empty_block_at(slot, 0, parent_root)).1
 }
 
 fn live_block_response(ssz: TCacheRead) -> RpcInbound {
@@ -2291,7 +2301,7 @@ fn parked_orphan_pins_its_bytes_until_replay() {
     sink.consume(|_: SyncNeed, _| {});
 
     let parent_root = [0xAAu8; 32];
-    let child = empty_block_at(11, parent_root);
+    let child = empty_block_at(11, 0, parent_root);
     let (_, ssz) = publish_block_bytes(&mut rp, &child);
     tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
     assert_eq!(missing_blocks(&mut sink), [(parent_root, 11)], "the child chases its parent");
@@ -2326,7 +2336,7 @@ fn lapped_orphan_is_requested_at_its_parents_import() {
     seed_tile_with_keys(&mut tile, 4, 10);
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     let parent_root = [0xAAu8; 32];
-    let child = empty_block_at(11, parent_root);
+    let child = empty_block_at(11, 0, parent_root);
     let (_, ssz) = publish_block_bytes(&mut rp, &child);
     tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
 
@@ -2351,7 +2361,7 @@ fn fetched_copy_replaces_a_lapped_orphan() {
     seed_tile_with_keys(&mut tile, 4, 10);
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     let parent_root = [0xAAu8; 32];
-    let child = empty_block_at(11, parent_root);
+    let child = empty_block_at(11, 0, parent_root);
     let child_root = silver_common::block_root_fulu(&child);
     let (_, ssz) = publish_block_bytes(&mut rp, &child);
     tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
@@ -2384,7 +2394,7 @@ fn orphans_expire_while_following() {
     let (parent, block_root) = (root_with(0, 0x00), root_with(0, 0xFF));
     let slot = tile.head_state_slot() + 1;
     let msg = gossip_pending(&mut tile, &mut gp, slot);
-    tile.buffer_orphan(parent, block_root, msg, slot, &mut adapter.producers);
+    tile.buffer_orphan(parent, block_root, msg, unscheduled(slot, 0), &mut adapter.producers);
     assert_eq!(missing_blocks(&mut sink), [(parent, slot)]);
     let parked_at = tile.ticker.current_slot();
 
@@ -2395,6 +2405,156 @@ fn orphans_expire_while_following() {
     tile.expire_orphans(parked_at + ORPHAN_TIMEOUT_SLOTS + 1, &mut adapter.producers);
     assert_eq!(tile.pending_blocks.orphan_parents(), 0, "dropped after the timeout");
     assert_eq!(missing_blocks(&mut sink), [(parent, slot)], "the parent is requested again");
+}
+
+fn unscheduled(slot: Slot, proposer_index: u64) -> ProposerSlot {
+    ProposerSlot { slot, proposer_index, scheduled: false }
+}
+
+fn scheduled(slot: Slot, proposer_index: u64) -> ProposerSlot {
+    ProposerSlot { slot, proposer_index, scheduled: true }
+}
+
+/// Any registered key can sign orphans the head cannot check. Once old ones
+/// fill the pool, a fresh child of a missed parent still parks and asks for
+/// its parent, scheduled or not: after a partition heals, the canonical
+/// branch's schedule differs from the head's.
+#[test]
+fn old_orphans_make_room_for_fresh_ones() {
+    let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(81);
+    seed_tile_with_keys(&mut tile, 3, 80);
+    tile.sync_target = SyncUpdate::Following;
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    sink.consume(|_: SyncNeed, _| {});
+    let mut gossip = |tile: &mut BeaconStateTile, bytes: &[u8]| {
+        let msg = gossip_msg(&mut gp, bytes, GossipTopic::BeaconBlock);
+        assert!(tile.handle_gossip(msg.ssz, msg, false, &mut adapter.producers));
+    };
+
+    let cap = tile.pending_bounds.max_parents as u64;
+    for idx in 0..cap {
+        let (slot, proposer_index) = (1 + idx / 3, idx % 3);
+        gossip(&mut tile, &empty_block_at(slot, proposer_index, root_with(idx, 0xAB)));
+    }
+    assert_eq!(tile.pending_blocks.orphan_parents() as u64, cap);
+    assert_eq!(missing_blocks(&mut sink).len() as u64, cap);
+
+    let child_slot = 81;
+    let expected = lookahead_proposer(&tile.state.read_view(tile.last_applied), child_slot)
+        .expect("the head's lookahead covers the next slot");
+    for (proposer_index, parent) in [(expected, [0x5A; 32]), ((expected + 1) % 3, [0x5B; 32])] {
+        let child = empty_block_at(child_slot, proposer_index, parent);
+        gossip(&mut tile, &child);
+        assert!(tile.pending_blocks.holds(&block_root_fulu(&child)), "proposer {proposer_index}");
+        assert_eq!(missing_blocks(&mut sink), [(parent, child_slot)]);
+    }
+    assert_eq!(tile.pending_blocks.orphan_parents() as u64, cap);
+    let oldest_held = (0..3).filter(|&idx| {
+        tile.pending_blocks.len_of(BlockBlocker::ParentImported(root_with(idx, 0xAB))) > 0
+    });
+    assert_eq!(oldest_held.count(), 1, "two parents of the oldest slot are evicted");
+}
+
+/// A newcomer evicts only an entry it outranks: a fresher slot, or a
+/// scheduled orphan over an unscheduled one. Scheduled orphans are never
+/// evicted for unscheduled ones.
+#[test]
+fn full_pool_evicts_only_lower_ranked_orphans() {
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
+    seed_tile(&mut tile, 4, 10);
+    let (gp, producers) = (&mut gp, &mut adapter.producers);
+    let slot = tile.head_state_slot() + 1;
+    let cap = tile.pending_bounds.max_parents as u64;
+    assert!(park_orphan_idx(&mut tile, gp, producers, 0, scheduled(slot, 0)));
+    for idx in 1..cap {
+        assert!(park_orphan_idx(&mut tile, gp, producers, idx, unscheduled(slot, idx)));
+    }
+
+    assert!(!park_orphan_idx(&mut tile, gp, producers, cap, unscheduled(slot, cap)), "same rank");
+    let fresher = unscheduled(slot + 1, cap + 1);
+    assert!(park_orphan_idx(&mut tile, gp, producers, cap + 1, fresher), "fresher slot");
+    let older_scheduled = scheduled(slot - 1, cap + 2);
+    assert!(park_orphan_idx(&mut tile, gp, producers, cap + 2, older_scheduled), "scheduled");
+    assert_eq!(tile.pending_blocks.orphan_parents() as u64, cap);
+
+    let fresh = cap + 3;
+    for idx in fresh..fresh + cap - 2 {
+        assert!(park_orphan_idx(&mut tile, gp, producers, idx, unscheduled(slot + 2, idx)));
+    }
+    let late = unscheduled(slot + 2, fresh + cap);
+    assert!(!park_orphan_idx(&mut tile, gp, producers, fresh + cap, late), "scheduled stay");
+    assert!(tile.pending_blocks.holds(&root_with(0, 0xFF)));
+    assert!(tile.pending_blocks.holds(&root_with(cap + 2, 0xFF)));
+}
+
+/// An ancestor fetched by root ranks as fresh as the orphan waiting on it, so
+/// a full pool of fresher fakes does not break the walk.
+#[test]
+fn ancestor_ranks_as_its_waiting_orphan() {
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
+    seed_tile(&mut tile, 4, 10);
+    let (gp, producers) = (&mut gp, &mut adapter.producers);
+    let slot = tile.head_state_slot() + 2;
+    let cap = tile.pending_bounds.max_parents as u64;
+    assert!(park_orphan_idx(&mut tile, gp, producers, 0, unscheduled(slot + 1, 0)));
+    for idx in 1..cap {
+        assert!(park_orphan_idx(&mut tile, gp, producers, idx, unscheduled(slot, idx)));
+    }
+
+    let ancestor = unscheduled(slot - 1, cap);
+    let msg = gossip_pending(&mut tile, gp, ancestor.slot);
+    let (grandparent, parent) = (root_with(cap, 0x00), root_with(0, 0x00));
+    assert!(tile.buffer_orphan(grandparent, parent, msg, ancestor, producers));
+    assert_eq!(tile.pending_blocks.orphan_parents() as u64, cap);
+}
+
+/// Spec `beacon_block` gossip IGNOREs all but the first block of a proposer
+/// at a slot, parked or not. A block fetched by root is wanted, so RPC parks
+/// it anyway.
+#[test]
+fn proposer_parks_one_gossip_orphan_per_slot() {
+    let (mut tile, mut gp, mut rp, mut spine, mut adapter) = tile_with_producers(81);
+    seed_tile_with_keys(&mut tile, 3, 80);
+    tile.sync_target = SyncUpdate::Following;
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    sink.consume(|_: SyncNeed, _| {});
+    let mut gossip = |tile: &mut BeaconStateTile, bytes: &[u8]| {
+        let msg = gossip_msg(&mut gp, bytes, GossipTopic::BeaconBlock);
+        assert!(tile.handle_gossip(msg.ssz, msg, false, &mut adapter.producers));
+        tile.pending_blocks.holds(&block_root_fulu(bytes))
+    };
+
+    assert!(gossip(&mut tile, &empty_block_at(81, 1, [0x5A; 32])));
+    let second = empty_block_at(81, 1, [0x5B; 32]);
+    assert!(!gossip(&mut tile, &second), "second orphan of the proposer and slot");
+    assert!(gossip(&mut tile, &empty_block_at(79, 1, [0x5C; 32])), "another slot");
+    assert!(gossip(&mut tile, &empty_block_at(81, 2, [0x5D; 32])), "another proposer");
+
+    let (_, ssz) = publish_block_bytes(&mut rp, &second);
+    tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
+    assert!(tile.pending_blocks.holds(&block_root_fulu(&second)), "fetched by root");
+}
+
+/// The per-parent cap yields the same way: anyone may sign siblings under a
+/// parent the node is missing.
+#[test]
+fn scheduled_orphan_evicts_an_unscheduled_sibling() {
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
+    seed_tile(&mut tile, 4, 10);
+    let slot = tile.head_state_slot() + 1;
+    let parent = root_with(0, 0x00);
+    let mut park = |tile: &mut BeaconStateTile, idx: u64, proposer_slot: ProposerSlot| {
+        let msg = gossip_pending(tile, &mut gp, slot);
+        tile.buffer_orphan(parent, root_with(idx, 0xFF), msg, proposer_slot, &mut adapter.producers)
+    };
+    let mut idx = 0;
+    while park(&mut tile, idx, unscheduled(slot, idx)) {
+        idx += 1;
+    }
+
+    assert!(park(&mut tile, idx + 1, scheduled(slot, idx + 1)));
+    assert!(tile.pending_blocks.holds(&root_with(idx + 1, 0xFF)));
+    assert_eq!(tile.pending_blocks.len_of(BlockBlocker::ParentImported(parent)) as u64, idx);
 }
 
 /// Signed envelope just well-formed enough to reach the block lookup: the
@@ -2533,13 +2693,25 @@ fn orphan_too_far_ahead_falls_back_to_syncing() {
     // At the edge of the gap: still buffered (by-root backtrack).
     let edge = head + limit;
     let msg = gossip_pending(&mut tile, &mut gp, edge);
-    tile.buffer_orphan(root_with(0, 0x00), root_with(0, 0xFF), msg, edge, &mut adapter.producers);
+    tile.buffer_orphan(
+        root_with(0, 0x00),
+        root_with(0, 0xFF),
+        msg,
+        unscheduled(edge, 0),
+        &mut adapter.producers,
+    );
     assert_eq!(tile.pending_blocks.orphan_parents(), 1, "edge orphan buffered");
 
     // One slot past the gap: refused before insert, syncing takes over.
     let beyond = head + limit + 1;
     let msg = gossip_pending(&mut tile, &mut gp, beyond);
-    tile.buffer_orphan(root_with(1, 0x00), root_with(1, 0xFF), msg, beyond, &mut adapter.producers);
+    tile.buffer_orphan(
+        root_with(1, 0x00),
+        root_with(1, 0xFF),
+        msg,
+        unscheduled(beyond, 0),
+        &mut adapter.producers,
+    );
     assert_eq!(tile.pending_blocks.orphan_parents(), 1, "too-far orphan not buffered");
 }
 
@@ -2554,7 +2726,13 @@ fn orphan_too_far_ahead_is_refused_while_syncing_too() {
     let beyond = tile.head_state_slot() + tile.pending_bounds.max_chain_len as u64 + 1;
 
     let msg = gossip_pending(&mut tile, &mut gp, beyond);
-    tile.buffer_orphan(root_with(1, 0x00), root_with(1, 0xFF), msg, beyond, &mut adapter.producers);
+    tile.buffer_orphan(
+        root_with(1, 0x00),
+        root_with(1, 0xFF),
+        msg,
+        unscheduled(beyond, 0),
+        &mut adapter.producers,
+    );
 
     assert!(
         tile.pending_blocks.orphan_parents() == 0,
@@ -2570,7 +2748,7 @@ fn duplicate_orphan_not_rebuffered() {
     let slot = tile.head_state_slot() + 1;
     let buffer = |tile: &mut BeaconStateTile, gp: &mut TProducer, prods: &mut Producers| {
         let msg = gossip_pending(tile, gp, slot);
-        tile.buffer_orphan(parent, block_root, msg, slot, prods);
+        tile.buffer_orphan(parent, block_root, msg, unscheduled(slot, 0), prods);
     };
     buffer(&mut tile, &mut gp, &mut adapter.producers);
     buffer(&mut tile, &mut gp, &mut adapter.producers);
@@ -2593,7 +2771,13 @@ fn duplicate_payload_orphan_not_rebuffered() {
     let slot = tile.head_state_slot() + 1;
     for _ in 0..2 {
         let pending = gossip_pending(&mut tile, &mut gp, slot);
-        tile.buffer_awaiting_payload(parent, block_root, slot, pending, &mut adapter.producers);
+        tile.buffer_awaiting_payload(
+            parent,
+            block_root,
+            pending,
+            unscheduled(slot, 0),
+            &mut adapter.producers,
+        );
     }
     assert_eq!(
         tile.pending_blocks.len_of(BlockBlocker::ParentPayloadVerified(parent)),
@@ -2617,7 +2801,13 @@ fn payload_waiters_are_not_crowded_out_by_orphans() {
     let slot = tile.head_state_slot() + 1;
     let pending = gossip_pending(&mut tile, &mut gp, slot);
     let producers = &mut adapter.producers;
-    assert!(tile.buffer_awaiting_payload(parent, block_root, slot, pending, producers));
+    assert!(tile.buffer_awaiting_payload(
+        parent,
+        block_root,
+        pending,
+        unscheduled(slot, 0),
+        producers
+    ));
 }
 
 // ── gossip handlers ──
@@ -5794,7 +5984,8 @@ fn el_invalid_staged_block_is_remembered_as_rejected() {
     });
     forks.tile.handle_engine_response(verdict, &mut adapter.producers);
 
-    let child = empty_block_at(4, S_ROOT);
+    forks.tile.ticker.set_since_genesis_ms(4 * 12_000);
+    let child = empty_block_at(4, 0, S_ROOT);
     let Err(err) = forks.tile.parse_and_verify_block(&child, false) else {
         panic!("a child of the rejected block is not parked");
     };
@@ -5815,7 +6006,8 @@ fn child_of_transition_failed_block_is_rejected() {
     let mut forks = ThreeForks::new();
     forks.tile.pending_blocks.reject(X_ROOT, 3, RejectReason::FailedTransition);
 
-    let child = empty_block_at(4, X_ROOT);
+    forks.tile.ticker.set_since_genesis_ms(4 * 12_000);
+    let child = empty_block_at(4, 0, X_ROOT);
     let Err(err) = forks.tile.parse_and_verify_block(&child, false) else {
         panic!("a child of the rejected block is not parked");
     };
@@ -5860,7 +6052,13 @@ fn pruned_staged_block_takes_its_children() {
     let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
     forks.stage(&mut producer, S2_ROOT, F2_ROOT, forks.f2_id, 2);
     let child = gossip_pending(&mut forks.tile, &mut producer, 3);
-    let parked = forks.tile.buffer_orphan(S2_ROOT, [0x53; 32], child, 3, &mut adapter.producers);
+    let parked = forks.tile.buffer_orphan(
+        S2_ROOT,
+        [0x53; 32],
+        child,
+        unscheduled(3, 0),
+        &mut adapter.producers,
+    );
     assert!(parked, "child parked on S2");
 
     forks.tile.maybe_finalize();

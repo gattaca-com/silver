@@ -667,7 +667,7 @@ fn block_beyond_the_lookahead_takes_the_place() {
     let slot = (SignedBeaconBlockView::slot(&block_ssz) / SLOTS_PER_EPOCH + 2) * SLOTS_PER_EPOCH;
     let mut rig = BlockPublications::at_wall_slot(&pre_ssz, slot + 1, SyncUpdate::Following);
 
-    let mut unrelayable = empty_block_at(slot, *SignedBeaconBlockView::parent_root(&block_ssz));
+    let mut unrelayable = empty_block_at(slot, 0, *SignedBeaconBlockView::parent_root(&block_ssz));
     let payload = BODY + BEACON_BLOCK_BODY_FIXED;
     let genesis_time = rig.tile.state.state().immutable.genesis_time;
     let timestamp = genesis_time + slot * rig.tile.spec.seconds_per_slot();

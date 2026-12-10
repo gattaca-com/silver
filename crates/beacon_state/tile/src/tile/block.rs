@@ -777,6 +777,13 @@ impl BeaconStateTile {
             return Err(PrecheckError::PreFinalized { block_slot, finalized_slot });
         }
 
+        if block_slot > self.ticker.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
+            return Err(PrecheckError::FutureSlot {
+                block_slot,
+                wall_slot: self.ticker.current_slot(),
+            });
+        }
+
         if let Some(reason) = self.pending_blocks.rejected_reason(&parent_root) {
             let payload_processed = self.pending_blocks.payload_processed(&parent_root);
             return Err(PrecheckError::ParentRejected {
@@ -793,6 +800,7 @@ impl BeaconStateTile {
                 block_root,
                 last_applied_slot,
                 block_slot,
+                scheduled: false,
             });
         };
 
@@ -830,13 +838,6 @@ impl BeaconStateTile {
         // A block must strictly extend its parent's slot.
         if block_slot <= parent_slot {
             return Err(PrecheckError::PastSlot { block_slot, parent_slot });
-        }
-
-        if block_slot > self.ticker.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
-            return Err(PrecheckError::FutureSlot {
-                block_slot,
-                wall_slot: self.ticker.current_slot(),
-            });
         }
 
         if let Some(expected) = lookahead_proposer(&rv, block_slot) &&
@@ -924,9 +925,9 @@ impl BeaconStateTile {
     /// the registry, which is the same up to recent deposits. Its lookahead is
     /// not: a block on another branch has the seed of that branch, so a
     /// mismatch there would drop the very block that leads to the other head.
-    fn check_parking_proposer(&self, data: &[u8], err: PrecheckError) -> PrecheckError {
-        let (PrecheckError::ParentMissing { block_root, .. } |
-        PrecheckError::UnverifiedParentPayload { block_root, .. }) = err
+    fn check_parking_proposer(&self, data: &[u8], mut err: PrecheckError) -> PrecheckError {
+        let (PrecheckError::ParentMissing { block_root, ref mut scheduled, .. } |
+        PrecheckError::UnverifiedParentPayload { block_root, ref mut scheduled, .. }) = err
         else {
             return err;
         };
@@ -944,9 +945,8 @@ impl BeaconStateTile {
         if proposer_index as usize >= rv.validators.count() {
             return unconfirmed;
         }
-        if parent_state_id.is_some() &&
-            lookahead_proposer(&rv, block_slot)
-                .is_some_and(|expected| expected != proposer_index)
+        let expected = lookahead_proposer(&rv, block_slot);
+        if parent_state_id.is_some() && expected.is_some_and(|expected| expected != proposer_index)
         {
             return unconfirmed;
         }
@@ -954,6 +954,7 @@ impl BeaconStateTile {
         if !self.verify_block_signature(data, state_id, &block_root) {
             return PrecheckError::InvalidSignature { block_root };
         }
+        *scheduled = expected == Some(proposer_index);
         err
     }
 
@@ -987,7 +988,11 @@ impl BeaconStateTile {
         let parent_block_hash = *ssz_view::ExecutionPayloadBidView::parent_block_hash(bid);
         let full = parent_block_hash == parent_node.payload.bid_block_hash;
         if full && !parent_node.payload.verified {
-            return Err(PrecheckError::UnverifiedParentPayload { parent_root, block_root });
+            return Err(PrecheckError::UnverifiedParentPayload {
+                parent_root,
+                block_root,
+                scheduled: false,
+            });
         }
         if !full && parent_block_hash != rv.slot.state().latest_block_hash {
             return Err(PrecheckError::BidNotOnExecutionHead { block_root });

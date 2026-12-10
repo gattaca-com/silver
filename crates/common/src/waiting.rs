@@ -55,7 +55,7 @@ impl<Blocker: Copy + Eq + Hash, Meta> Waiting<Blocker, Meta> {
 
     /// False when a new blocker would pass `max_keys`.
     pub fn park(&mut self, blocker: Blocker, pending: Pending<Meta>) -> bool {
-        if self.blocked_on.len() >= self.max_keys && !self.blocked_on.contains_key(&blocker) {
+        if self.is_full() && !self.blocked_on.contains_key(&blocker) {
             return false;
         }
         let spare = &mut self.spare;
@@ -102,6 +102,11 @@ impl<Blocker: Copy + Eq + Hash, Meta> Waiting<Blocker, Meta> {
 
     pub fn is_empty(&self) -> bool {
         self.blocked_on.is_empty()
+    }
+
+    /// A new blocker would pass `max_keys`.
+    pub fn is_full(&self) -> bool {
+        self.blocked_on.len() >= self.max_keys
     }
 
     pub fn waiting_on(&self, blocker: &Blocker) -> &[Pending<Meta>] {
