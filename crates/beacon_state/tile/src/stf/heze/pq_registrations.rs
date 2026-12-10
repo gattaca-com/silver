@@ -6,7 +6,7 @@ use silver_common::ssz_view::{
     VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, ValidatorPqRegistrationRequestView,
 };
 
-pub(super) fn process_validator_pq_registration_requests(view: &mut StateWriterView, data: &[u8]) {
+pub(crate) fn process_validator_pq_registration_requests(view: &mut StateWriterView, data: &[u8]) {
     for request in data.chunks_exact(VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE) {
         let request = request.try_into().expect("VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE bytes");
         process_validator_pq_registration_request(view, request);
@@ -40,7 +40,7 @@ fn process_validator_pq_registration_request(
     });
 }
 
-pub(super) fn process_builder_pq_registration_requests(view: &mut StateWriterView, data: &[u8]) {
+pub(crate) fn process_builder_pq_registration_requests(view: &mut StateWriterView, data: &[u8]) {
     for request in data.chunks_exact(BUILDER_PQ_REGISTRATION_REQUEST_SIZE) {
         let request = request.try_into().expect("BUILDER_PQ_REGISTRATION_REQUEST_SIZE bytes");
         process_builder_pq_registration_request(view, request);
@@ -79,7 +79,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        stf::{gloas::builders::process_builder_exit_request, validator::initiate_validator_exit},
+        stf::{gloas::process_builder_exit_request, validator::initiate_validator_exit},
         test_state::TestState,
     };
 

@@ -5,6 +5,7 @@ mod epoch;
 mod epoch_shuffling;
 mod fork_transition;
 mod gloas;
+mod heze;
 mod operations;
 mod slashings;
 mod sync_aggregate;

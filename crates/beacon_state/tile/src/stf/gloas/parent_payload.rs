@@ -7,18 +7,18 @@ use silver_common::{
     ssz_view::ExecutionPayloadBidView,
 };
 
-use super::{
-    builders::{
-        BUILDER_DEPOSIT_SSZ, BUILDER_EXIT_SSZ, process_builder_deposit_request,
-        process_builder_exit_request, settle_builder_payment,
-    },
-    pq_registrations::{
-        process_builder_pq_registration_requests, process_validator_pq_registration_requests,
-    },
+use super::builders::{
+    BUILDER_DEPOSIT_SSZ, BUILDER_EXIT_SSZ, process_builder_deposit_request,
+    process_builder_exit_request, settle_builder_payment,
 };
 use crate::{
     error::ParentExecutionPayloadError as E,
-    stf::{process_consolidation_requests, process_deposit_requests, process_withdrawal_requests},
+    stf::{
+        heze::{
+            process_builder_pq_registration_requests, process_validator_pq_registration_requests,
+        },
+        process_consolidation_requests, process_deposit_requests, process_withdrawal_requests,
+    },
 };
 
 const SPE: usize = SLOTS_PER_EPOCH as usize;
