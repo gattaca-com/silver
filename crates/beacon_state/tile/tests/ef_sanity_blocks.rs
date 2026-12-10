@@ -26,7 +26,6 @@ fn gloas_sanity_blocks() {
 }
 
 #[test]
-#[ignore = "v1.7.0-beta.5 Heze vectors predate EIP-7805's removal (consensus-specs #5927)"]
 fn heze_sanity_blocks() {
     let mut cfg = SpecConfig::reference();
     cfg.gloas_fork_epoch = 0;

@@ -1,14 +1,13 @@
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, Checkpoint, SLOTS_PER_EPOCH, StateId,
+    B256, BodyFork, BodyOffsets, Checkpoint, SLOTS_PER_EPOCH, StateId,
     bls::{self, CheckedSignature},
 };
 use silver_common::{
     BeaconStateEvent, PayloadValidationStatus, hex32,
     ssz_view::{
-        BeaconBlockBodyGloasView as BlockBodyGloas, PAYLOAD_ATTESTATION_SIZE,
-        PayloadAttestationDataView as PayloadAttestationData,
+        PAYLOAD_ATTESTATION_SIZE, PayloadAttestationDataView as PayloadAttestationData,
         PayloadAttestationMessageView as PayloadAttestationMessage,
         PayloadAttestationView as PayloadAttestation, SignedBeaconBlockView,
     },
@@ -252,11 +251,11 @@ impl BeaconStateTile {
         );
     }
 
-    pub(super) fn notify_ptc_from_block(&mut self, block_data: &[u8]) {
+    pub(super) fn notify_ptc_from_block(&mut self, block_data: &[u8], body_fork: BodyFork) {
         let body = SignedBeaconBlockView::body(block_data);
-        let start = BlockBodyGloas::payload_attestations_offset(body) as usize;
-        let end = BlockBodyGloas::parent_execution_requests_offset(body) as usize;
-        let Some(section) = body.get(start..end) else {
+        let Some(section) =
+            BodyOffsets::new(body, body_fork).ok().and_then(|body| body.payload_attestations())
+        else {
             return;
         };
 

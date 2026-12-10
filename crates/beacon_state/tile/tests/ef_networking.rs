@@ -10,7 +10,16 @@ use silver_ssz::ssz_view::NUMBER_OF_COLUMNS;
 
 #[test]
 fn fulu_get_custody_groups() {
-    let base = preset_tests_dir().join("fulu/networking/get_custody_groups/pyspec_tests");
+    get_custody_groups("fulu");
+}
+
+#[test]
+fn heze_get_custody_groups() {
+    get_custody_groups("heze");
+}
+
+fn get_custody_groups(fork: &str) {
+    let base = preset_tests_dir().join(fork).join("networking/get_custody_groups/pyspec_tests");
     let Ok(cases) = fs::read_dir(&base) else {
         eprintln!("get_custody_groups: no test cases, skipping");
         return;
@@ -50,8 +59,18 @@ fn fulu_get_custody_groups() {
 
 #[test]
 fn fulu_compute_columns_for_custody_group() {
-    let base =
-        preset_tests_dir().join("fulu/networking/compute_columns_for_custody_group/pyspec_tests");
+    compute_columns_for_custody_group("fulu");
+}
+
+#[test]
+fn heze_compute_columns_for_custody_group() {
+    compute_columns_for_custody_group("heze");
+}
+
+fn compute_columns_for_custody_group(fork: &str) {
+    let base = preset_tests_dir()
+        .join(fork)
+        .join("networking/compute_columns_for_custody_group/pyspec_tests");
     let Ok(cases) = fs::read_dir(&base) else {
         eprintln!("compute_columns_for_custody_group: no test cases, skipping");
         return;

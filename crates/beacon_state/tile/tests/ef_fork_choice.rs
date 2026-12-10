@@ -218,3 +218,43 @@ fn gloas_fork_choice_on_block() {
 fn gloas_fork_choice_on_execution_payload_envelope() {
     run_handler("gloas", "on_execution_payload_envelope");
 }
+
+#[test]
+fn heze_fork_choice_ex_ante() {
+    run_handler("heze", "ex_ante");
+}
+
+#[test]
+fn heze_fork_choice_get_head() {
+    run_handler("heze", "get_head");
+}
+
+#[test]
+fn heze_fork_choice_on_block() {
+    run_handler("heze", "on_block");
+}
+
+#[test]
+fn heze_fork_choice_on_execution_payload_envelope() {
+    run_handler("heze", "on_execution_payload_envelope");
+}
+
+#[test]
+fn heze_fork_choice_get_parent_payload_status() {
+    run_handler("heze", "get_parent_payload_status");
+}
+
+#[test]
+fn heze_fork_choice_on_attestation() {
+    run_handler("heze", "on_attestation");
+}
+
+#[test]
+fn heze_fork_choice_payload_data_availability() {
+    run_handler("heze", "payload_data_availability");
+}
+
+#[test]
+fn heze_fork_choice_payload_timeliness() {
+    run_handler("heze", "payload_timeliness");
+}

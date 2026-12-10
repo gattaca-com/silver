@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 mod ef_common;
 
 use ef_common::{
-    LoadedState, compare_states, iter_test_cases, load_state, load_state_gloas, preset_tests_dir,
+    LoadedState, compare_states, iter_test_cases, load_state, loader_for, preset_tests_dir,
     snappy_decode,
 };
 use silver_beacon_state::{
@@ -40,10 +40,27 @@ fn config_u64(dir: &Path, key: &str) -> Option<u64> {
         .and_then(|value| value.trim().parse().ok())
 }
 
-fn gloas_cfg() -> silver_beacon_state_data::SpecConfig {
+/// Mainnet with `fork` active from genesis.
+fn fork_cfg(fork: &str) -> SpecConfig {
     let mut cfg = SpecConfig::reference();
-    cfg.gloas_fork_epoch = 0;
+    match fork {
+        "fulu" => {}
+        "gloas" => cfg.gloas_fork_epoch = 0,
+        "heze" => {
+            cfg.gloas_fork_epoch = 0;
+            cfg.heze_fork_epoch = 0;
+        }
+        _ => panic!("no config for {fork}"),
+    }
     cfg
+}
+
+fn body_fork(fork: &str) -> BodyFork {
+    match fork {
+        "gloas" => BodyFork::Gloas,
+        "heze" => BodyFork::Heze,
+        _ => panic!("no body layout for {fork}"),
+    }
 }
 
 fn operations_handler_fork(
@@ -59,7 +76,7 @@ fn operations_handler_fork(
 }
 
 /// `run` also gets the case directory, for cases whose `config.yaml` departs
-/// from `gloas_cfg`.
+/// from `fork_cfg`.
 fn operations_handler_cases(
     fork: &str,
     handler_name: &str,
@@ -68,7 +85,7 @@ fn operations_handler_cases(
     run: impl Fn(&Path, &mut LoadedState, &[u8]) -> bool,
 ) {
     let base = preset_tests_dir().join(fork).join("operations").join(handler_name);
-    let loader = if fork == "gloas" { load_state_gloas } else { load_state };
+    let loader = loader_for(fork);
     let cases = iter_test_cases(&base);
     if cases.is_empty() {
         eprintln!("{handler_name}: no test cases, skipping");
@@ -139,7 +156,7 @@ fn operations_handler_cases(
     assert_eq!(fail, 0, "{handler_name}: {fail} test(s) failed");
 }
 
-fn run_proposer_slashing(s: &mut LoadedState, op: &[u8]) -> bool {
+fn run_proposer_slashing(cfg: &SpecConfig, s: &mut LoadedState, op: &[u8]) -> bool {
     let mut batch = SigBatch::new();
     let sid = s.state_id;
     {
@@ -151,34 +168,49 @@ fn run_proposer_slashing(s: &mut LoadedState, op: &[u8]) -> bool {
             return false;
         }
     }
-    // A Gloas vector's churn follows EIP-8061, which only an active Gloas fork
-    // selects.
-    let cfg = if s.bs.is_finalized_post_gloas() { gloas_cfg() } else { SpecConfig::reference() };
     if !batch.verify_all() {
         return false;
     }
-    s.with_view_and_epoch(|view, e| stf::process_proposer_slashings(view, *e, &cfg, op).is_ok())
+    s.with_view_and_epoch(|view, e| stf::process_proposer_slashings(view, *e, cfg, op).is_ok())
+}
+
+/// A Gloas vector's churn follows EIP-8061, which only an active Gloas fork
+/// selects.
+fn proposer_slashing(fork: &str) {
+    let cfg = fork_cfg(fork);
+    operations_handler_fork(fork, "proposer_slashing", "proposer_slashing", true, |s, op| {
+        run_proposer_slashing(&cfg, s, op)
+    });
 }
 
 #[test]
 fn fulu_proposer_slashing() {
-    operations_handler("proposer_slashing", "proposer_slashing", true, run_proposer_slashing);
+    proposer_slashing("fulu");
 }
 
 #[test]
 fn gloas_proposer_slashing() {
-    operations_handler_fork(
-        "gloas",
-        "proposer_slashing",
-        "proposer_slashing",
-        true,
-        run_proposer_slashing,
-    );
+    proposer_slashing("gloas");
+}
+
+#[test]
+fn heze_proposer_slashing() {
+    proposer_slashing("heze");
 }
 
 #[test]
 fn fulu_attester_slashing() {
-    operations_handler("attester_slashing", "attester_slashing", true, move |s, op| {
+    attester_slashing("fulu");
+}
+
+#[test]
+fn heze_attester_slashing() {
+    attester_slashing("heze");
+}
+
+fn attester_slashing(fork: &str) {
+    let cfg = fork_cfg(fork);
+    operations_handler_fork(fork, "attester_slashing", "attester_slashing", true, |s, op| {
         // The op SSZ here is a single AttesterSlashing; wrap as a List[1].
         let mut list = Vec::with_capacity(4 + op.len());
         list.extend_from_slice(&4u32.to_le_bytes());
@@ -202,7 +234,6 @@ fn fulu_attester_slashing() {
                 return false;
             }
         }
-        let cfg = SpecConfig::reference();
         if !batch.verify_all() {
             return false;
         }
@@ -274,14 +305,33 @@ fn gloas_attestation() {
 }
 
 #[test]
+fn heze_attestation() {
+    operations_handler_fork("heze", "attestation", "attestation", true, run_attestation);
+}
+
+#[test]
 fn fulu_voluntary_exit() {
-    operations_handler("voluntary_exit", "voluntary_exit", true, move |s, op| {
+    voluntary_exit("fulu", "voluntary_exit");
+}
+
+#[test]
+fn heze_voluntary_exit() {
+    voluntary_exit("heze", "voluntary_exit");
+}
+
+#[test]
+fn heze_voluntary_exit_churn() {
+    voluntary_exit("heze", "voluntary_exit_churn");
+}
+
+fn voluntary_exit(fork: &str, handler: &str) {
+    let cfg = fork_cfg(fork);
+    operations_handler_fork(fork, handler, "voluntary_exit", true, |s, op| {
         let mut batch = SigBatch::new();
         {
             let (p, _, _) = s.view();
             stf::collect_sigs_voluntary_exits(p.imm, &p.validators.reader(), op, &mut batch);
         }
-        let cfg = SpecConfig::reference();
         if !batch.verify_all() {
             return false;
         }
@@ -291,7 +341,16 @@ fn fulu_voluntary_exit() {
 
 #[test]
 fn fulu_bls_to_execution_change() {
-    operations_handler("bls_to_execution_change", "address_change", true, move |s, op| {
+    bls_to_execution_change("fulu");
+}
+
+#[test]
+fn heze_bls_to_execution_change() {
+    bls_to_execution_change("heze");
+}
+
+fn bls_to_execution_change(fork: &str) {
+    operations_handler_fork(fork, "bls_to_execution_change", "address_change", true, |s, op| {
         let mut batch = SigBatch::new();
         {
             let (p, _, _) = s.view();
@@ -315,7 +374,16 @@ fn fulu_bls_to_execution_change() {
 
 #[test]
 fn fulu_sync_aggregate() {
-    operations_handler("sync_aggregate", "sync_aggregate", true, move |s, op| {
+    sync_aggregate("fulu");
+}
+
+#[test]
+fn heze_sync_aggregate() {
+    sync_aggregate("heze");
+}
+
+fn sync_aggregate(fork: &str) {
+    operations_handler_fork(fork, "sync_aggregate", "sync_aggregate", true, |s, op| {
         let block_slot = s.slot();
         let proposer_index;
         let mut active_scratch = Vec::new();
@@ -342,7 +410,16 @@ fn fulu_sync_aggregate() {
 
 #[test]
 fn fulu_deposit_request() {
-    operations_handler("deposit_request", "deposit_request", false, |s, op| {
+    deposit_request("fulu");
+}
+
+#[test]
+fn heze_deposit_request() {
+    deposit_request("heze");
+}
+
+fn deposit_request(fork: &str) {
+    operations_handler_fork(fork, "deposit_request", "deposit_request", false, |s, op| {
         s.with_view(|view| stf::process_deposit_requests(view, op));
         true
     });
@@ -350,8 +427,17 @@ fn fulu_deposit_request() {
 
 #[test]
 fn fulu_withdrawal_request() {
-    let cfg = SpecConfig::reference();
-    operations_handler("withdrawal_request", "withdrawal_request", false, move |s, op| {
+    withdrawal_request("fulu");
+}
+
+#[test]
+fn heze_withdrawal_request() {
+    withdrawal_request("heze");
+}
+
+fn withdrawal_request(fork: &str) {
+    let cfg = fork_cfg(fork);
+    operations_handler_fork(fork, "withdrawal_request", "withdrawal_request", false, |s, op| {
         s.with_view(|view| stf::process_withdrawal_requests(view, &cfg, op));
         true
     });
@@ -359,11 +445,26 @@ fn fulu_withdrawal_request() {
 
 #[test]
 fn fulu_consolidation_request() {
-    let cfg = SpecConfig::reference();
-    operations_handler("consolidation_request", "consolidation_request", false, move |s, op| {
-        s.with_view(|view| stf::process_consolidation_requests(view, &cfg, op));
-        true
-    });
+    consolidation_request("fulu");
+}
+
+#[test]
+fn heze_consolidation_request() {
+    consolidation_request("heze");
+}
+
+fn consolidation_request(fork: &str) {
+    let cfg = fork_cfg(fork);
+    operations_handler_fork(
+        fork,
+        "consolidation_request",
+        "consolidation_request",
+        false,
+        |s, op| {
+            s.with_view(|view| stf::process_consolidation_requests(view, &cfg, op));
+            true
+        },
+    );
 }
 
 #[test]
@@ -441,15 +542,14 @@ fn fulu_first_payload_with_bad_parent_hash_is_rejected() {
     assert!(result.is_err());
 }
 
-#[test]
-fn gloas_builder_deposit_request() {
+fn builder_deposit_request(fork: &str) {
+    let cfg = fork_cfg(fork);
     operations_handler_fork(
-        "gloas",
+        fork,
         "builder_deposit_request",
         "builder_deposit_request",
         false,
         |s, op| {
-            let cfg = gloas_cfg();
             s.with_view(|view| stf::process_builder_deposit_request(view, &cfg, op));
             true
         },
@@ -457,9 +557,19 @@ fn gloas_builder_deposit_request() {
 }
 
 #[test]
-fn gloas_builder_exit_request() {
+fn gloas_builder_deposit_request() {
+    builder_deposit_request("gloas");
+}
+
+#[test]
+fn heze_builder_deposit_request() {
+    builder_deposit_request("heze");
+}
+
+fn builder_exit_request(fork: &str) {
+    let cfg = fork_cfg(fork);
     operations_handler_fork(
-        "gloas",
+        fork,
         "builder_exit_request",
         "builder_exit_request",
         false,
@@ -469,7 +579,6 @@ fn gloas_builder_exit_request() {
                 let (_, epoch, _) = s.view();
                 epoch.view_opt(sid.epoch_idx).state().finalized_checkpoint.epoch
             };
-            let cfg = gloas_cfg();
             s.with_view(|view| stf::process_builder_exit_request(view, &cfg, finalized_epoch, op));
             true
         },
@@ -477,10 +586,57 @@ fn gloas_builder_exit_request() {
 }
 
 #[test]
+fn gloas_builder_exit_request() {
+    builder_exit_request("gloas");
+}
+
+#[test]
+fn heze_builder_exit_request() {
+    builder_exit_request("heze");
+}
+
+#[test]
+fn heze_validator_pq_registration_request() {
+    operations_handler_fork(
+        "heze",
+        "validator_pq_registration_request",
+        "validator_pq_registration_request",
+        false,
+        |s, op| {
+            s.with_view(|view| stf::process_validator_pq_registration_requests(view, op));
+            true
+        },
+    );
+}
+
+#[test]
+fn heze_builder_pq_registration_request() {
+    operations_handler_fork(
+        "heze",
+        "builder_pq_registration_request",
+        "builder_pq_registration_request",
+        false,
+        |s, op| {
+            s.with_view(|view| stf::process_builder_pq_registration_requests(view, op));
+            true
+        },
+    );
+}
+
+#[test]
 fn gloas_execution_payload_bid() {
+    execution_payload_bid("gloas");
+}
+
+#[test]
+fn heze_execution_payload_bid() {
+    execution_payload_bid("heze");
+}
+
+fn execution_payload_bid(fork: &str) {
     let cfg = SpecConfig::reference();
     operations_handler_fork(
-        "gloas",
+        fork,
         "execution_payload_bid",
         "execution_payload_bid",
         true,
@@ -530,12 +686,22 @@ fn gloas_execution_payload_bid() {
 
 #[test]
 fn gloas_withdrawals() {
+    withdrawals("gloas");
+}
+
+#[test]
+fn heze_withdrawals() {
+    withdrawals("heze");
+}
+
+fn withdrawals(fork: &str) {
     // Gloas `process_withdrawals` is deterministic (no payload); the EF case
     // carries only pre/post, so this runs like an epoch handler.
-    let base = preset_tests_dir().join("gloas/operations/withdrawals");
+    let base = preset_tests_dir().join(fork).join("operations/withdrawals");
+    let loader = loader_for(fork);
     let cases = iter_test_cases(&base);
     if cases.is_empty() {
-        eprintln!("gloas withdrawals: no test cases, skipping");
+        eprintln!("{fork} withdrawals: no test cases, skipping");
         return;
     }
     let mut fail = 0;
@@ -544,9 +710,9 @@ fn gloas_withdrawals() {
         if !post_path.exists() {
             continue;
         }
-        let mut pre = load_state_gloas(&dir.join("pre.ssz_snappy"));
+        let mut pre = loader(&dir.join("pre.ssz_snappy"));
         pre.with_view(|view| stf::process_withdrawals_gloas(view));
-        let mut post = load_state_gloas(&post_path);
+        let mut post = loader(&post_path);
         let diffs = compare_states(name, &mut pre, &mut post);
         if !diffs.is_empty() {
             fail += 1;
@@ -555,13 +721,22 @@ fn gloas_withdrawals() {
             }
         }
     }
-    assert_eq!(fail, 0, "gloas withdrawals: {fail} test(s) failed");
+    assert_eq!(fail, 0, "{fork} withdrawals: {fail} test(s) failed");
 }
 
 #[test]
 fn gloas_parent_execution_payload() {
-    let cfg = gloas_cfg();
-    operations_handler_fork("gloas", "parent_execution_payload", "block", true, move |s, op| {
+    parent_execution_payload("gloas");
+}
+
+#[test]
+fn heze_parent_execution_payload() {
+    parent_execution_payload("heze");
+}
+
+fn parent_execution_payload(fork: &str) {
+    let cfg = fork_cfg(fork);
+    operations_handler_fork(fork, "parent_execution_payload", "block", true, |s, op| {
         // op is a BeaconBlock: the body offset sits at [80..84).
         if op.len() < 84 {
             return false;
@@ -570,7 +745,7 @@ fn gloas_parent_execution_payload() {
         if body_off > op.len() {
             return false;
         }
-        let Ok(body) = BodyOffsets::new(&op[body_off..], BodyFork::Gloas) else {
+        let Ok(body) = BodyOffsets::new(&op[body_off..], body_fork(fork)) else {
             return false;
         };
         s.with_view_and_epoch(|view, e| {
@@ -582,8 +757,17 @@ fn gloas_parent_execution_payload() {
 
 #[test]
 fn gloas_payload_attestation() {
+    payload_attestation("gloas");
+}
+
+#[test]
+fn heze_payload_attestation() {
+    payload_attestation("heze");
+}
+
+fn payload_attestation(fork: &str) {
     operations_handler_cases(
-        "gloas",
+        fork,
         "payload_attestation",
         "payload_attestation",
         true,
@@ -628,7 +812,7 @@ fn gloas_payload_attestation_rejects_max_slot() {
         eprintln!("gloas_payload_attestation_rejects_max_slot: no vector, skipping");
         return;
     }
-    let mut s = load_state_gloas(&dir.join("pre.ssz_snappy"));
+    let mut s = loader_for("gloas")(&dir.join("pre.ssz_snappy"));
     let mut op = snappy_decode(&dir.join("payload_attestation.ssz_snappy"));
     let slot_at = PTC_AGGREGATION_BITS_SIZE + 32;
     op[slot_at..slot_at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
@@ -638,7 +822,16 @@ fn gloas_payload_attestation_rejects_max_slot() {
 
 #[test]
 fn fulu_block_header() {
-    operations_handler("block_header", "block", true, move |s, op| {
+    block_header("fulu", BodyFork::Fulu);
+}
+
+#[test]
+fn heze_block_header() {
+    block_header("heze", BodyFork::Heze);
+}
+
+fn block_header(fork: &str, body_fork: BodyFork) {
+    operations_handler_fork(fork, "block_header", "block", true, |s, op| {
         // op is a BeaconBlock SSZ: slot(8) + proposer_index(8) + parent_root(32) +
         // state_root(32) + body_offset(4) + body(...)
         if op.len() < 84 {
@@ -649,7 +842,7 @@ fn fulu_block_header() {
         let parent_root = op[16..48].try_into().unwrap();
         let body_off = u32::from_le_bytes(op[80..84].try_into().unwrap()) as usize;
         let body = if body_off <= op.len() { &op[body_off..] } else { &[] };
-        let body_root = silver_beacon_state::ssz_hash::hash_tree_root_body_fulu(body);
+        let body_root = silver_beacon_state::ssz_hash::hash_tree_root_body(body, body_fork);
         let header = BeaconBlockHeader {
             slot,
             proposer_index,

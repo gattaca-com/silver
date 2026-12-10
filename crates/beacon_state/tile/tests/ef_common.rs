@@ -465,6 +465,9 @@ pub fn ef_tile(state: silver_beacon_state_data::BeaconState) -> BeaconStateTile 
     if state.is_finalized_post_gloas() {
         spec.gloas_fork_epoch = 0;
     }
+    if state.finalized_fork().since_heze() {
+        spec.heze_fork_epoch = 0;
+    }
     ef_tile_with_spec(state, spec)
 }
 
