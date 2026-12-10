@@ -22,7 +22,6 @@ impl DepositSignatures {
     /// 2^18 verifications at 0.64 ms take 168 s, well inside 8 epochs.
     const WINDOW_EPOCHS: Epoch = 8;
     const SCAN_PER_SLICE: usize = 1024;
-    const VERIFY_PER_SLICE: usize = 1;
 
     pub fn is_valid(
         &mut self,
@@ -85,11 +84,7 @@ impl DepositSignatures {
         }
 
         let end = queue.len().min(self.cursor + Self::SCAN_PER_SLICE);
-        let mut verified = 0;
-        while self.cursor < end &&
-            verified < Self::VERIFY_PER_SLICE &&
-            self.verdicts.len() < Self::CAPACITY
-        {
+        while self.cursor < end && self.verdicts.len() < Self::CAPACITY {
             let ix = self.cursor;
             self.cursor += 1;
             let deposit = queue.get(ix);
@@ -101,7 +96,7 @@ impl DepositSignatures {
                 continue;
             }
             self.verdicts.insert(leaf, verify(genesis_fork_version, deposit));
-            verified += 1;
+            break;
         }
         self.cursor < queue.len() && self.verdicts.len() < Self::CAPACITY
     }

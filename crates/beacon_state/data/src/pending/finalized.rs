@@ -193,6 +193,13 @@ impl<Q: QueueItem> Queue<Q> {
         leaf
     }
 
+    #[inline]
+    pub(super) fn push_with_leaf(&mut self, e: Q, leaf: B256) {
+        debug_assert!(leaf == e.leaf());
+        self.entries.push(e);
+        self.leaves.push(leaf);
+    }
+
     /// Pop `n` off the front (drain).
     pub(super) fn drain_front(&mut self, n: usize) {
         self.entries.drain(..n);
