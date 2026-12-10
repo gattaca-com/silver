@@ -55,6 +55,8 @@ use unfinalized::{PayloadKey, UnfinalizedBlocks, UnfinalizedColumns, Unfinalized
 /// (16384), i.e. `count <= MAX_REQUEST_BLOCKS_DENEB`.
 const MAX_REQUEST_BLOCKS: u64 = MAX_REQUEST_BLOCKS_DENEB as u64;
 
+const GENESIS_SLOT: u64 = 0;
+
 /// Cap on concurrent in-flight read requests. Past this, a new request is
 /// answered with a rate-limited error — sheds load under a peer flood and
 /// bounds the count of unit-bearing `query_queue` entries (each entry's
@@ -1140,6 +1142,7 @@ impl Store {
         for slot in start..end {
             match canonical.get(&slot) {
                 Some(&roots) => push(slot, Some(roots)),
+                None if slot == GENESIS_SLOT => {}
                 None if slot <= self.head.finalized_slot && !self.finalized.skipped(slot) => {
                     push(slot, None)
                 }
