@@ -675,19 +675,14 @@ def check_doc(report, design, specs, pictures):
             report.fail(f"TEXT/SENTENCE {where}: a sentence has {count} words, at most {SENTENCE_WORDS}: {sentence[:60]!r}…")
         for name in unexplained(text, known):
             report.fail(f"GOAL/FIRST_USE {where}: {name} is no spec term, no silver term and in no picture; say what it is where it first appears, or replace it")
-        if is_current(doc):
-            concrete(where, text)
 
     def concrete(where, problem):
         for word in abstractions(problem):
-            report.fail(f"TEXT/PLAIN {where}: it says {word!r}; name the concrete thing, such as a block, an envelope or a code name")
+            report.fail(f"TEXT/PLAIN {where}: the problem says {word!r}; name the concrete thing, such as a block, an envelope or a code name")
 
     for spec in specs:
         for row in spec["lines"].get("parts", []):
             prose(f"{spec['view']} purpose of {row['name']}", row["purpose"])
-    if is_current(doc) and design.inventory:
-        for part in design.inventory.parts:
-            concrete(f"role of {part['Part']}", part.get("Role", ""))
     if is_current(doc) or is_drift(doc):
         check_current_doc(report, design, specs, pictures, prose)
         return

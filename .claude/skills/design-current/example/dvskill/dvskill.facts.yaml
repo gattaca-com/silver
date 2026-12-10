@@ -239,7 +239,7 @@ nodes:
   kind: part
   name: Word
   source: design-current/current.md:25
-  seen: 30cab7d189a4
+  seen: 79ff4afd09be
   owner: part:Agent.current
   form: step
   order: 1
@@ -261,7 +261,6 @@ nodes:
   - CURRENT/LINES
   - SYSTEM/BOUNDARY
   - TEXT/SENTENCE
-  - TEXT/PLAIN
   - NOTES/KEY
   - DOC/BUDGET
   checkers:
@@ -564,7 +563,7 @@ nodes:
   kind: part
   name: check.py
   source: design-current/drafterlib/check.py:1
-  seen: 6e4d089c65a2
+  seen: 4762d767d5ba
   owner: process:design-drafter
   form: module
 - id: part:design-drafter.cli.py

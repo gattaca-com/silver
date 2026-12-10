@@ -40,7 +40,6 @@ Two steps form a loop. Draw reads the code and the notes, and lists every gap in
    | `shows.<view>` | at most two sentences | `CURRENT/LINES` |
    | `names.<group>` | the name of a group of files | `SYSTEM/BOUNDARY` |
    | every sentence | at most 25 words | `TEXT/SENTENCE` |
-   | every role and sentence | the concrete thing, never "item", "holder" or "thing" | `TEXT/PLAIN` |
 
    - `terms`: the few words of the system a reader cannot avoid. First try to define a word where it first appears, in a role, a cargo or a `shows` line. The terms left go into a collapsed section at the end of the doc.
    - `roles.text` is drawn in the box. Never name who does the work: the stub says who. Deny a side effect a reader could assume, such as "changes none". Write the `purpose` first, then cut it down to the role.

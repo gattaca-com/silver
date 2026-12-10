@@ -30,7 +30,7 @@ roles:
     purpose: Gets an agreed design built, and shows the user where the code differs.
   part:design-drafter.check.py:
     text: tests every rule a program can
-    seen: 6e4d089c65a2
+    seen: 4762d767d5ba
     purpose: 'Catches mistakes before a person sees them: missing text, overlapping lines, crowded pictures and unexplained names.'
   part:design-drafter.cli.py:
     text: runs the requested command
@@ -90,7 +90,7 @@ roles:
     seen: 544f30045a33
   part:Agent.current.Word:
     text: fills each gap, in its format
-    seen: 30cab7d189a4
+    seen: 79ff4afd09be
     purpose: 'Adds what code cannot say: what each box is for and what each arrow carries.'
   part:design-drafter.scope.py:
     text: finds what a change touches
@@ -205,7 +205,7 @@ cargo:
     seen: 6eb105e4f174
   back:part:Agent.current.Word:
     text: Agent filled the gaps
-    seen: 30cab7d189a4
+    seen: 79ff4afd09be
   fail:part:Agent.current.Draw:
     text: gaps
     seen: 544f30045a33
