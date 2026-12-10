@@ -180,6 +180,18 @@ impl<'a, Q: QueueItem> QueueView<'a, Q> {
         }
     }
 
+    /// The cached `hash_tree_root` of [`get(ix)`](Self::get).
+    #[inline]
+    pub fn leaf(&self, ix: usize) -> B256 {
+        let drain = self.delta.drain_offset as usize;
+        let remaining = self.base.len().saturating_sub(drain);
+        if ix < remaining {
+            self.base.leaves()[drain + ix]
+        } else {
+            self.delta.appended.leaves()[ix - remaining]
+        }
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.base.len().saturating_sub(self.delta.drain_offset as usize) + self.delta.appended.len()

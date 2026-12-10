@@ -57,7 +57,9 @@ fn fork_upgrade(
 
 #[test]
 fn gloas_fork() {
-    fork_upgrade("fulu", "gloas", stf::upgrade_to_gloas);
+    fork_upgrade("fulu", "gloas", |view, epoch| {
+        stf::upgrade_to_gloas(view, epoch, &mut stf::DepositSignatures::default())
+    });
 }
 
 #[test]

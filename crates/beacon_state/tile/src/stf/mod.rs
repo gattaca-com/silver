@@ -1,6 +1,7 @@
 mod attestation;
 mod block;
 mod common;
+mod deposit_signatures;
 mod epoch;
 mod epoch_shuffling;
 mod fork_transition;
@@ -25,6 +26,7 @@ pub use block::{
 };
 pub use common::{BlockVote, BlockVotes, StfScratch, VoteBatch, VoteTarget};
 pub(crate) use common::{MIN_ACTIVATION_BALANCE, for_each_ssz_list_item};
+pub use deposit_signatures::DepositSignatures;
 pub use epoch::*;
 pub(crate) use epoch::{
     BASE_REWARD_FACTOR, EFFECTIVE_BALANCE_INCREMENT, PROPOSER_WEIGHT, WEIGHT_DENOMINATOR,
