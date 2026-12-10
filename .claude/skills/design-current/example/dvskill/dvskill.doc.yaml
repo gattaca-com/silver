@@ -2,7 +2,7 @@ title: design-current + design-diff · current design
 current:
   overview: Two skill folders give an AI agent four skills. design-current draws how existing code works, with `current` and `show`. design-diff draws a proposed change with `diff`, and builds it into a
     pull request with `implement`.
-  source: facts df2ea98b7ff8, extracted from `design-current, design-diff`
+  source: facts a31bbcb245e5, extracted from `design-current, design-diff`
   levels:
   - level: L0
     name: who
