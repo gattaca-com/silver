@@ -280,7 +280,7 @@ impl Peer {
         }
     }
 
-    fn gossip_queue(&self) -> Option<&OutBuffer<OutboundGossip>> {
+    fn gossip_queue(&self) -> Option<&TrackedOutBuffer<OutboundGossip>> {
         let stream = self.outbound_gossip.and_then(|id| self.streams.get(&id))?;
         match &stream.out_buffer {
             OutboundBuffer::Gossip(queue) => Some(queue),
@@ -479,10 +479,7 @@ impl Peer {
                     .open_stream(req.request.protocol())
                     .and_then(|id| self.streams.get_mut(&id))
                 {
-                    Some(stream) => {
-                        stream.outbound_app_id = Some(req.application_id);
-                        stream
-                    }
+                    Some(stream) => stream,
                     None => return SendResult::StreamCreationError,
                 }
             }
@@ -505,42 +502,6 @@ impl Peer {
             return dropped.map_or(SendResult::Ok, |msg| SendResult::Dropped(Some(msg)));
         }
         SendResult::StreamCreationError
-    }
-
-    /// Resets a live outbound RPC stream initiated for `(application_id,
-    /// protocol)`. Emits no `NetEvent::StreamClosed`: the caller already
-    /// abandoned the request.
-    pub(crate) fn cancel_rpc(
-        &mut self,
-        application_id: u64,
-        protocol: StreamProtocol,
-        rpc_codec_pool: &mut RpcCodecPool,
-    ) -> bool {
-        let Some((&id, _)) = self.streams.iter().find(|(_, s)| {
-            !s.p2p_id.is_incoming() &&
-                s.p2p_id.protocol() == protocol &&
-                s.outbound_app_id == Some(application_id)
-        }) else {
-            return false;
-        };
-        silver_log::debug!(
-            id = ?self.id,
-            ?protocol,
-            application_id,
-            stream = ?id,
-            "resetting stalled outbound rpc stream"
-        );
-        self.dirty = true;
-        let _ = self
-            .connection
-            .send_stream(id)
-            .reset(VarInt::from_u32(STREAM_ERR_CODE_RESPONSE_TIMEOUT));
-        let _ = self
-            .connection
-            .recv_stream(id)
-            .stop(VarInt::from_u32(STREAM_ERR_CODE_RESPONSE_TIMEOUT));
-        self.remove_stream(id, rpc_codec_pool);
-        true
     }
 
     pub(crate) fn send_identify(&mut self) -> SendResult {
@@ -691,7 +652,6 @@ impl Peer {
             p2p_id,
             state: Cell::new(stream),
             rpc_codec: None,
-            outbound_app_id: None,
             out_buffer,
             needs_spin: true,
             setup_deadline: None,
@@ -747,8 +707,6 @@ impl Peer {
             return;
         }
 
-        let mut writable: ArrayVec<StreamId, 64> = ArrayVec::new();
-        let mut gossip_ready = false;
         while let Some(event) = self.connection.poll() {
             match event {
                 quinn_proto::Event::Connected => {
@@ -818,46 +776,11 @@ impl Peer {
                     );
                     self.clear_streams(rpc_codec_pool);
                 }
-                quinn_proto::Event::Stream(quinn_proto::StreamEvent::Writable { id }) => {
-                    // Collect blocked streams before writing. Quinn pops
-                    // `connection_blocked` LIFO, so spinning inline lets gossip
-                    // starve waiting RPC streams.
-                    if let Some(stream) = self.streams.get_mut(&id) {
-                        stream.last_activity = now;
-                        if self.outbound_gossip == Some(id) {
-                            gossip_ready = true;
-                        } else if writable.is_full() {
-                            stream.needs_spin = true;
-                        } else {
-                            writable.push(id);
-                        }
-                    }
-                }
-                quinn_proto::Event::Stream(quinn_proto::StreamEvent::Readable { id })
-                    if self.outbound_gossip == Some(id) =>
-                {
-                    if let Some(stream) = self.streams.get_mut(&id) {
-                        stream.last_activity = now;
-                        gossip_ready = true;
-                    }
-                }
                 quinn_proto::Event::Stream(stream_event) => {
                     self.handle_stream_event(stream_event, now, context, rpc_codec_pool, on_event);
                 }
                 _ => {}
             }
-        }
-
-        // Spin waiting non-gossip streams before letting outbound gossip
-        // refill the shared send window.
-        for &id in &writable {
-            self.spin_stream(id, now, context, rpc_codec_pool, on_event);
-        }
-        if gossip_ready &&
-            let Some(id) = self.outbound_gossip &&
-            let Some(stream) = self.streams.get_mut(&id)
-        {
-            stream.needs_spin = false;
         }
 
         while let Some(ep_event) = self.connection.poll_endpoint_events() {
@@ -867,7 +790,7 @@ impl Peer {
         }
 
         // Drive only streams flagged for non-event work; quinn-I/O parks are
-        // re-driven by Readable/Writable.
+        // re-driven by Readable/Writable via `handle_stream_event`.
         let (to_remove, disconnect) = spin_streams(
             now,
             &mut self.connection,
@@ -885,10 +808,6 @@ impl Peer {
         }
         if disconnect {
             self.disconnect_on_gossip_failure(now, rpc_codec_pool);
-        }
-
-        if gossip_ready && let Some(id) = self.outbound_gossip {
-            self.spin_stream(id, now, context, rpc_codec_pool, on_event);
         }
 
         // Read-response timeouts only fire inside a spin; sweep everything
@@ -1009,7 +928,6 @@ impl Peer {
                         p2p_id,
                         state: Cell::new(StreamState::new_inbound()),
                         rpc_codec: None,
-                        outbound_app_id: None,
                         out_buffer: OutboundBuffer::Unset,
                         needs_spin: true,
                         setup_deadline: None,
@@ -1020,7 +938,8 @@ impl Peer {
                     silver_log::debug!(?p2p_id, "stream open");
                 }
             }
-            quinn_proto::StreamEvent::Readable { id } => {
+            quinn_proto::StreamEvent::Readable { id } |
+            quinn_proto::StreamEvent::Writable { id } => {
                 if let Some(stream) = self.streams.get_mut(&id) {
                     stream.last_activity = now;
                 }
@@ -1073,13 +992,12 @@ impl Peer {
                         // peer has asked to stop receiving gossip
                         self.remove_stream(id, rpc_codec_pool);
                         self.outbound_gossip.take();
-                        on_event(NetEvent::StreamClosed { stream: p2p_id, application_id: None })
+                        on_event(NetEvent::StreamClosed { stream: p2p_id })
                     } else if ended {
                         self.end_stream(id, now, rpc_codec_pool);
                     }
                 }
             }
-            quinn_proto::StreamEvent::Writable { .. } |
             quinn_proto::StreamEvent::Available { dir: _ } => {}
         }
     }
@@ -1228,10 +1146,10 @@ fn id_from_connection(conn: &Connection) -> Option<PeerId> {
 fn out_buffer(id: &P2pStreamId, incoming: bool) -> OutboundBuffer {
     match id.protocol() {
         StreamProtocol::GossipSub | StreamProtocol::GossipSubV13 if incoming => {
-            OutboundBuffer::Gossip(OutBuffer::new(8))
+            OutboundBuffer::Gossip(TrackedOutBuffer::new(8))
         }
         StreamProtocol::GossipSub | StreamProtocol::GossipSubV13 => {
-            OutboundBuffer::Gossip(OutBuffer::new(8 * 1024))
+            OutboundBuffer::Gossip(TrackedOutBuffer::new(8 * 1024))
         }
         StreamProtocol::Cluster => OutboundBuffer::Cluster(OutBuffer::new(128)),
         StreamProtocol::BeaconBlocksByRange |
@@ -1252,7 +1170,6 @@ struct Stream {
     p2p_id: P2pStreamId,
     state: Cell<StreamState>,
     rpc_codec: Option<Box<RpcCodec>>,
-    outbound_app_id: Option<u64>,
     out_buffer: OutboundBuffer,
     /// Has work no quinn event re-drives: yielded input, or queued
     /// outbound msgs with the write side idle (mid-write parks are
@@ -1436,10 +1353,7 @@ impl Stream {
                 let _ = connection.recv_stream(id).stop(VarInt::from_u32(code));
 
                 // TODO error info.
-                on_event(NetEvent::StreamClosed {
-                    stream: self.p2p_id,
-                    application_id: self.outbound_app_id,
-                });
+                on_event(NetEvent::StreamClosed { stream: self.p2p_id });
                 match e {
                     StreamError::ReadStall => {
                         NetworkCounters::GossipStallDisconnect.inc();
@@ -1477,10 +1391,7 @@ impl Stream {
         let _ =
             connection.send_stream(id).reset(VarInt::from_u32(STREAM_ERR_CODE_RESPONSE_TIMEOUT));
         let _ = connection.recv_stream(id).stop(VarInt::from_u32(STREAM_ERR_CODE_RESPONSE_TIMEOUT));
-        on_event(NetEvent::StreamClosed {
-            stream: self.p2p_id,
-            application_id: self.outbound_app_id,
-        });
+        on_event(NetEvent::StreamClosed { stream: self.p2p_id });
 
         SpinResult::End
     }
@@ -1538,10 +1449,7 @@ impl Stream {
             state = ?self.state.get_mut(),
             "Stop send called in non-receive only state."
         );
-        on_event(NetEvent::StreamClosed {
-            stream: self.p2p_id,
-            application_id: self.outbound_app_id,
-        });
+        on_event(NetEvent::StreamClosed { stream: self.p2p_id });
         SpinResult::End
     }
 
@@ -1562,7 +1470,7 @@ impl Stream {
 
 pub(super) enum OutboundBuffer {
     Unset,
-    Gossip(OutBuffer<OutboundGossip>),
+    Gossip(TrackedOutBuffer<OutboundGossip>),
     Rpc(OutBuffer<AcquiredRpcOutbound>),
     Cluster(OutBuffer<Leased<TRead>>),
 }
@@ -1589,13 +1497,6 @@ impl OutboundBuffer {
 
 pub(super) struct OutBuffer<T> {
     msgs: Box<[Option<T>]>,
-    /// The size each message was queued with, and their sum.
-    sizes: Box<[u32]>,
-    pub(super) bytes: usize,
-    /// When each message was queued, and when the one taken last was: that
-    /// one is being written until the next is asked for.
-    queued_at: Box<[Option<Instant>]>,
-    in_hand: Option<Instant>,
     len: usize,
     head: usize,
     tail: usize,
@@ -1605,16 +1506,7 @@ impl<T> OutBuffer<T> {
     fn new(len: usize) -> Self {
         assert!(len.is_power_of_two());
         let msgs = std::iter::repeat_with(|| None).take(len).collect();
-        Self {
-            msgs,
-            sizes: vec![0; len].into(),
-            bytes: 0,
-            queued_at: vec![None; len].into(),
-            in_hand: None,
-            len,
-            head: 0,
-            tail: 0,
-        }
+        Self { msgs, len, head: 0, tail: 0 }
     }
 
     fn pos(&self, seq: usize) -> usize {
@@ -1622,22 +1514,6 @@ impl<T> OutBuffer<T> {
     }
 
     fn add_msg(&mut self, msg: T) -> Option<T> {
-        self.add_at(msg, 0, None)
-    }
-
-    /// `add_msg` for a message of `size` bytes queued at `now`: counted in
-    /// `bytes`, and its wait followed, while it is queued.
-    fn add_sized(&mut self, msg: T, size: usize, now: Instant) -> Option<T> {
-        self.add_at(msg, size, Some(now))
-    }
-
-    /// When the oldest message not yet written whole was queued: the one
-    /// being written, else the next to be.
-    pub(super) fn oldest(&self) -> Option<Instant> {
-        self.in_hand.or(self.queued_at[self.pos(self.tail)].filter(|_| !self.is_empty()))
-    }
-
-    fn add_at(&mut self, msg: T, size: usize, queued: Option<Instant>) -> Option<T> {
         if self.head - self.tail == self.msgs.len() {
             // Full: pos(head) == pos(tail), so the overwrite below replaces
             // the oldest message. Advance tail with it — otherwise head/tail
@@ -1647,9 +1523,6 @@ impl<T> OutBuffer<T> {
         }
         let at = self.pos(self.head);
         let dropped = self.msgs[at].replace(msg);
-        self.bytes = self.bytes - self.sizes[at] as usize + size;
-        self.sizes[at] = size as u32;
-        self.queued_at[at] = queued;
         self.head += 1;
         dropped
     }
@@ -1657,12 +1530,8 @@ impl<T> OutBuffer<T> {
     /// Called when the current read is complete.
     pub(super) fn pop(&mut self) -> Option<T> {
         let at = self.pos(self.tail);
-        // The message taken before is written: this one is in hand now.
-        self.in_hand = None;
         match self.msgs[at].take() {
             Some(msg) => {
-                self.bytes -= std::mem::take(&mut self.sizes[at]) as usize;
-                self.in_hand = self.queued_at[at].take();
                 self.tail += 1;
                 Some(msg)
             }
@@ -1671,6 +1540,10 @@ impl<T> OutBuffer<T> {
                 None
             }
         }
+    }
+
+    fn peek(&self) -> Option<&T> {
+        self.msgs[self.pos(self.tail)].as_ref()
     }
 
     pub(super) fn len(&self) -> usize {
@@ -1682,6 +1555,59 @@ impl<T> OutBuffer<T> {
     }
 }
 
+struct TimedMsg<T> {
+    msg: T,
+    size: u32,
+    queued_at: Instant,
+}
+
+pub(super) struct TrackedOutBuffer<T> {
+    queue: OutBuffer<TimedMsg<T>>,
+    pub(super) bytes: usize,
+    /// When the message taken last was queued: it is being written until the
+    /// next is asked for.
+    in_hand: Option<Instant>,
+}
+
+impl<T> TrackedOutBuffer<T> {
+    fn new(len: usize) -> Self {
+        Self { queue: OutBuffer::new(len), bytes: 0, in_hand: None }
+    }
+
+    /// Enqueue `msg` of `size` bytes at `now`, tracking queued bytes and wait.
+    fn add_sized(&mut self, msg: T, size: usize, now: Instant) -> Option<T> {
+        let size = size as u32;
+        let dropped = self.queue.add_msg(TimedMsg { msg, size, queued_at: now });
+        self.bytes += size as usize;
+        dropped.map(|old| {
+            self.bytes -= old.size as usize;
+            old.msg
+        })
+    }
+
+    /// When the oldest message not yet written whole was queued.
+    pub(super) fn oldest(&self) -> Option<Instant> {
+        self.in_hand.or_else(|| self.queue.peek().map(|entry| entry.queued_at))
+    }
+
+    /// Called when the current read is complete.
+    pub(super) fn pop(&mut self) -> Option<T> {
+        self.in_hand = None;
+        let entry = self.queue.pop()?;
+        self.bytes -= entry.size as usize;
+        self.in_hand = Some(entry.queued_at);
+        Some(entry.msg)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod backlog_tests {
     use super::*;
@@ -1690,7 +1616,7 @@ mod backlog_tests {
     fn the_queue_counts_its_bytes_and_knows_its_oldest() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        let mut queue = OutBuffer::new(2);
+        let mut queue = TrackedOutBuffer::new(2);
         assert_eq!(queue.oldest(), None);
         assert_eq!(queue.add_sized('a', 100, at(1)), None);
         assert_eq!(queue.add_sized('b', 20, at(2)), None);
@@ -3254,7 +3180,8 @@ mod tests {
             SendResult::Ok
         ));
         let id = peer.outbound_gossip.unwrap();
-        peer.streams.get_mut(&id).unwrap().out_buffer = OutboundBuffer::Gossip(OutBuffer::new(1));
+        peer.streams.get_mut(&id).unwrap().out_buffer =
+            OutboundBuffer::Gossip(TrackedOutBuffer::new(1));
         assert_eq!(peer.outbound_lease_wheel.active_count(), 0);
         let mut previous = frame;
         for i in 0..3 {
@@ -3368,7 +3295,7 @@ mod tests {
         let stream = peer.open_stream(StreamProtocol::GossipSubV13).unwrap();
         peer.outbound_gossip = Some(stream);
         peer.streams.get_mut(&stream).unwrap().out_buffer =
-            OutboundBuffer::Gossip(OutBuffer::new(1));
+            OutboundBuffer::Gossip(TrackedOutBuffer::new(1));
 
         let mut reservation = h.gossip_out_producer.reserve(5, true).unwrap();
         reservation.write_all(b"first").unwrap();
@@ -3853,82 +3780,6 @@ mod tests {
         assert_eq!(server_h.rpc_codec_pool.idle_len(), 1);
     }
 
-    /// Cancelling a stalled outbound RPC resets the wire stream so the
-    /// responder tears it down, releases the codec, and emits no local
-    /// `StreamClosed`.
-    #[test]
-    fn cancel_rpc_resets_live_outbound_stream_without_stream_closed_event() {
-        use silver_common::{
-            RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound, ssz_view::STATUS_V2_SIZE,
-        };
-
-        let mut client_h = PeerHarness::new();
-        let mut server_h = PeerHarness::new();
-        let now = Instant::now();
-        let mut pair = PeerPair::new();
-
-        let request = RpcOutbound::Request(RpcRequestOutbound {
-            application_id: 42,
-            peer: pair.client_peer.id.connection,
-            request: RpcRequest::StatusV2([1u8; STATUS_V2_SIZE]),
-        });
-        let msg = AcquiredRpcOutbound::from((request, &mut client_h.context.reader));
-        assert!(matches!(pair.client_peer.send_rpc(msg), SendResult::Ok));
-
-        let mut server_got_request = false;
-        for _ in 0..300 {
-            let mut ccb = |_: NetEvent| {};
-            let mut scb = |e: NetEvent| {
-                if matches!(e, NetEvent::RpcInbound(RpcInbound::Request(_))) {
-                    server_got_request = true;
-                }
-            };
-            pair.step(now, &mut client_h, &mut server_h, &mut ccb, &mut scb);
-            if server_got_request {
-                break;
-            }
-        }
-        assert!(server_got_request, "server never received the request");
-        assert_eq!(pair.client_peer.streams.len(), 1);
-        assert_eq!(pair.server_peer.streams.len(), 1);
-
-        assert!(pair.client_peer.cancel_rpc(
-            42,
-            StreamProtocol::StatusV2,
-            &mut client_h.rpc_codec_pool
-        ));
-        assert!(
-            !pair.client_peer.cancel_rpc(
-                42,
-                StreamProtocol::StatusV2,
-                &mut client_h.rpc_codec_pool
-            ),
-            "second cancel is a no-op"
-        );
-        assert!(pair.client_peer.streams.is_empty());
-        assert_eq!(client_h.rpc_codec_pool.idle_len(), 1);
-
-        let mut client_closed = false;
-        for _ in 0..100 {
-            let mut ccb = |e: NetEvent| {
-                if matches!(e, NetEvent::StreamClosed { .. }) {
-                    client_closed = true;
-                }
-            };
-            let mut scb = |_: NetEvent| {};
-            pair.step(now, &mut client_h, &mut server_h, &mut ccb, &mut scb);
-            if pair.server_peer.streams.is_empty() {
-                break;
-            }
-        }
-        assert!(!client_closed, "local cancel must not emit StreamClosed");
-        assert!(
-            pair.server_peer.streams.is_empty(),
-            "remote responder must tear down the reset stream"
-        );
-        assert_eq!(server_h.rpc_codec_pool.idle_len(), 1);
-    }
-
     /// Warm up the client's outbound gossip stream and queue 4 KiB frames until
     /// the send window fills and messages park in the gossip queue.
     fn fill_outbound_gossip(
@@ -3937,7 +3788,7 @@ mod tests {
         server_h: &mut PeerHarness,
         t0: Instant,
         fill_byte: u8,
-    ) -> silver_common::TCacheRead {
+    ) {
         let sid = P2pStreamId::new(
             pair.client_peer.id.connection,
             0,
@@ -3977,7 +3828,6 @@ mod tests {
                 break;
             }
         }
-        frame_ref
     }
 
     /// A parked gossip queue arms `wake_at` for its high mark and reports the
@@ -3993,7 +3843,7 @@ mod tests {
             low: Duration::from_millis(10),
         });
 
-        let _ = fill_outbound_gossip(&mut pair, &mut client_h, &mut server_h, t0, 0xAB);
+        fill_outbound_gossip(&mut pair, &mut client_h, &mut server_h, t0, 0xAB);
         pair.client_peer.settle(false);
         assert!(
             pair.client_peer.gossip_backlog_deadline().is_some(),
@@ -4061,7 +3911,7 @@ mod tests {
             low: Duration::from_millis(10),
         });
 
-        let _ = fill_outbound_gossip(&mut pair, &mut client_h, &mut server_h, t0, 0xCD);
+        fill_outbound_gossip(&mut pair, &mut client_h, &mut server_h, t0, 0xCD);
         let high_at = pair.client_peer.gossip_backlog_deadline().expect("queued gossip");
         let mut ep_cb = |h, e| pair.client_ep.handle_event(h, e);
         let mut saw_high = false;
@@ -4098,67 +3948,5 @@ mod tests {
             }
         }
         assert!(saw_low, "stopping the gossip stream must clear the active backlog");
-    }
-
-    /// Sustained outbound gossip must not starve a waiting outbound RPC stream
-    /// when both block on the shared send window.
-    #[test]
-    fn sustained_gossip_does_not_starve_outbound_rpc() {
-        use silver_common::{
-            RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound, ssz_view::STATUS_V2_SIZE,
-        };
-
-        let mut client_h = PeerHarness::new();
-        let mut server_h = PeerHarness::new();
-        let t0 = Instant::now();
-        let mut pair = PeerPair::new();
-
-        let frame_ref = fill_outbound_gossip(&mut pair, &mut client_h, &mut server_h, t0, 0xEF);
-        assert!(pair.client_peer.gossip_backlog_deadline().is_some(), "gossip must be backlogged");
-
-        // Queue an outbound RPC while the send window is full. Gossip stays on
-        // top of quinn's LIFO blocked list.
-        let mut ep_cb = |h, e| pair.client_ep.handle_event(h, e);
-        let request = RpcOutbound::Request(RpcRequestOutbound {
-            application_id: 77,
-            peer: pair.client_peer.id.connection,
-            request: RpcRequest::StatusV2([3u8; STATUS_V2_SIZE]),
-        });
-        let msg = AcquiredRpcOutbound::from((request, &mut client_h.context.reader));
-        assert!(matches!(pair.client_peer.send_rpc(msg), SendResult::Ok));
-        pair.client_peer.spin(
-            t0,
-            &mut ep_cb,
-            &mut client_h.context,
-            &mut |_| {},
-            &FxHashSet::default(),
-            &mut client_h.rpc_codec_pool,
-        );
-
-        // Pump while continuously feeding more gossip each step.
-        let mut server_got_rpc = false;
-        let mut now = t0;
-        for _ in 0..200 {
-            let read = client_h.context.reader.acquire(frame_ref);
-            pair.client_peer.send_gossip(
-                read,
-                GossipTraffic::CONTROL,
-                &mut client_h.rpc_codec_pool,
-                now,
-            );
-            let mut ccb = |_: NetEvent| {};
-            let mut scb = |e: NetEvent| {
-                if matches!(e, NetEvent::RpcInbound(RpcInbound::Request(_))) {
-                    server_got_rpc = true;
-                }
-            };
-            pair.step(now, &mut client_h, &mut server_h, &mut ccb, &mut scb);
-            server_h.drain_inbound();
-            now += Duration::from_millis(1);
-            if server_got_rpc {
-                break;
-            }
-        }
-        assert!(server_got_rpc, "waiting RPC must make progress under sustained gossip");
     }
 }

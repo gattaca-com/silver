@@ -39,7 +39,7 @@ impl Range {
                 scope: Scope::Range { start: self.start, count: self.count },
                 columns,
             },
-            exclude: exclude.into_iter().collect(),
+            exclude,
         }
     }
 }
@@ -185,7 +185,6 @@ impl Ranges {
 
     pub(super) fn reoffer_unplaced(
         &mut self,
-        next_id: &mut u64,
         now: Instant,
         emit: &mut impl FnMut(SyncAction) -> bool,
     ) {
@@ -194,7 +193,6 @@ impl Ranges {
             if !r.placement.needs_reoffer(now) {
                 continue;
             }
-            r.range.request_id = RequestId::next(kind, self.origin, next_id);
             let placed = emit(r.range.action(kind, self.origin, self.columns, r.silent_from));
             r.placement = Placement::after_emit(placed, now);
             self.ranges[kind.index()] = RangeState::WithPeers(r);

@@ -40,9 +40,9 @@ pub(super) const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const BACKFILL_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub enum SyncAction {
-    /// Ask the peer manager to place this, with any peer not in `exclude`. It
+    /// Ask the peer manager to place this, with any peer but `exclude`. It
     /// answers whether any peer took it.
-    Request { request_id: u64, request: SyncRequest, exclude: Vec<PeerConnectionId> },
+    Request { request_id: u64, request: SyncRequest, exclude: Option<PeerConnectionId> },
     /// Nobody can serve what we need; go looking for peers who can.
     DiscoverPeers,
 }
@@ -485,10 +485,6 @@ impl SyncEngine {
         self.mark_dirty();
     }
 
-    pub fn on_empty_attempt(&mut self, request_id: u64, peer: PeerConnectionId, now: Instant) {
-        self.ctx.root_requests.on_empty_attempt(request_id, peer, now);
-    }
-
     pub fn on_terminator(
         &mut self,
         request_id: u64,
@@ -496,7 +492,6 @@ impl SyncEngine {
         delivered: bool,
         now: Instant,
     ) {
-        self.ctx.root_requests.on_terminator(request_id, delivered, now);
         self.ctx.backfill.on_terminator(
             &self.ctx.peers,
             &mut self.ctx.root_requests,
@@ -509,7 +504,6 @@ impl SyncEngine {
     }
 
     pub fn on_msg_served(&mut self, request_id: u64) {
-        self.ctx.root_requests.on_msg_served(request_id);
         self.ctx.backfill.on_msg_served(request_id);
         if let Phase::Syncing(s) = &mut self.phase {
             s.on_msg_served(request_id);

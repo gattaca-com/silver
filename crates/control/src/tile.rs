@@ -863,12 +863,7 @@ impl Tile<SilverSpine> for Controller {
             self.peer_manager.fan_out_subscriptions();
         }
 
-        // Drain empty attempts before terminators so `in_flight` still maps
-        // `request_id` when recording an empty peer.
         let sync_engine = &mut self.sync_engine;
-        for (request_id, peer) in self.peer_manager.drain_empty_attempts() {
-            sync_engine.on_empty_attempt(request_id, peer, now);
-        }
         for (request_id, peer, delivered) in self.peer_manager.drain_finished_requests() {
             sync_engine.on_terminator(request_id, peer, delivered, now);
         }
@@ -1102,7 +1097,7 @@ fn handle_sync_action(
 ) -> bool {
     match action {
         SyncAction::Request { request_id, request, exclude } => {
-            peer_manager.place(request, request_id, &exclude, now, emit)
+            peer_manager.place(request, request_id, exclude, now, emit)
         }
         SyncAction::DiscoverPeers => {
             emit(PeerControl::DiscoverNodes);

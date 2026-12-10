@@ -9,10 +9,7 @@ use silver_common::{
     ssz_view::{MetadataView, StatusView},
 };
 
-use crate::{
-    PeerManager,
-    manager::attempts::{OutboundAttempt, is_tracked_sync_protocol},
-};
+use crate::{PeerManager, manager::attempts::OutboundAttempt};
 
 /// Per-peer cap on outstanding RPC requests per protocol. Bounds load on any
 /// single peer and keeps fan-out useful when many ranges are pending.
@@ -170,12 +167,7 @@ impl PeerManager {
     /// Peers that advertise the protocol, hold the slots asked for, and custody
     /// some of `request.columns`. These do not change while one request is
     /// placed, so they are gathered once.
-    fn collect_column_candidates(
-        &self,
-        request: &SyncRequest,
-        exclude: &[PeerConnectionId],
-        out: &mut Vec<ColumnCandidate>,
-    ) {
+    fn collect_column_candidates(&self, request: &SyncRequest, out: &mut Vec<ColumnCandidate>) {
         // By-range only: a peer whose claimed head is below the range start
         // could not cover one requested slot, so its `Complete` proves nothing.
         let min_head = match request.scope {
@@ -184,9 +176,6 @@ impl PeerManager {
         };
         out.clear();
         out.extend(self.database.live_peers_supporting(request.protocol()).filter_map(|p| {
-            if exclude.contains(&p) {
-                return None;
-            }
             if min_head > 0 &&
                 self.database.peer_status_bytes(p).map(StatusView::head_slot).unwrap_or(0) <
                     min_head
@@ -454,20 +443,11 @@ impl PeerManager {
                             "rpc error response"
                         );
 
-                        let protocol = stream_id.protocol();
-                        let stale_tracked = is_tracked_sync_protocol(protocol) &&
-                            !self.has_outbound_attempt(
-                                application_id,
-                                stream_id.peer(),
-                                protocol,
-                            );
-                        if !stale_tracked &&
-                            let Some(severity) = severity_for_error_response(
-                                error,
-                                protocol,
-                                self.owed_the_request(stream_id.peer(), application_id),
-                            )
-                        {
+                        if let Some(severity) = severity_for_error_response(
+                            error,
+                            stream_id.protocol(),
+                            self.owed_the_request(stream_id.peer(), application_id),
+                        ) {
                             self.handle_event(
                                 PeerEvent::RpcMisbehaviour {
                                     p2p_peer: stream_id.peer(),
@@ -485,19 +465,17 @@ impl PeerManager {
                     _ => {}
                 }
                 if let Some(protocol) = terminal_protocol {
-                    let release = if is_tracked_sync_protocol(protocol) {
-                        self.finish_attempt(
-                            application_id,
-                            stream_id.peer(),
-                            protocol,
-                            completed_ok,
-                        )
-                    } else {
-                        true
-                    };
-                    if release {
-                        self.release_outbound_in_flight(stream_id.peer(), protocol);
+                    if let Some(peer) = self.peers.get_mut(&stream_id.peer()) {
+                        peer.outbound_in_flight[protocol.ordinal() as usize] =
+                            peer.outbound_in_flight[protocol.ordinal() as usize].saturating_sub(1);
+
+                        silver_log::debug!(
+                            ?stream_id,
+                            "peer in-flight count is now: {}",
+                            peer.outbound_in_flight[protocol.ordinal() as usize]
+                        );
                     }
+                    self.finish_attempt(application_id, stream_id.peer(), protocol, completed_ok);
                 }
                 if let Some(protocol) = progress_protocol {
                     self.progress_outbound_attempt(application_id, stream_id.peer(), protocol, now);
@@ -558,7 +536,6 @@ impl PeerManager {
             request,
             last_progress_at: now,
             siblings_clean: true,
-            served: false,
         });
         true
     }
@@ -568,7 +545,7 @@ impl PeerManager {
         &mut self,
         request: SyncRequest,
         request_id: u64,
-        exclude: &[PeerConnectionId],
+        exclude: Option<PeerConnectionId>,
         now: Instant,
         emit: &mut impl FnMut(PeerControl),
     ) -> bool {
@@ -576,7 +553,7 @@ impl PeerManager {
             return false;
         }
         match request.kind {
-            DataKind::Columns => self.place_across_custody(request, request_id, exclude, now, emit),
+            DataKind::Columns => self.place_across_custody(request, request_id, now, emit),
             DataKind::Block | DataKind::Envelope => {
                 self.place_with_one(request, request_id, exclude, now, emit)
             }
@@ -617,7 +594,7 @@ impl PeerManager {
         &mut self,
         request: SyncRequest,
         request_id: u64,
-        exclude: &[PeerConnectionId],
+        exclude: Option<PeerConnectionId>,
         now: Instant,
         emit: &mut impl FnMut(PeerControl),
     ) -> bool {
@@ -629,7 +606,7 @@ impl PeerManager {
                 self.pick_sync_peer(start, count, exclude, now)
             }
             _ => self.best_peer_for(protocol, |i| {
-                !exclude.contains(&i) &&
+                Some(i) != exclude &&
                     self.serves(i, &request) &&
                     self.outbound_has_capacity(
                         i,
@@ -652,14 +629,13 @@ impl PeerManager {
         &mut self,
         request: SyncRequest,
         request_id: u64,
-        exclude: &[PeerConnectionId],
         now: Instant,
         emit: &mut impl FnMut(PeerControl),
     ) -> bool {
         let mut remaining = request.columns;
         let mut placed = false;
         let mut candidates = mem::take(&mut self.column_candidates);
-        self.collect_column_candidates(&request, exclude, &mut candidates);
+        self.collect_column_candidates(&request, &mut candidates);
 
         while remaining != 0 {
             let Some((index, overlap)) =
@@ -688,7 +664,7 @@ impl PeerManager {
         &self,
         start: u64,
         count: u64,
-        exclude: &[PeerConnectionId],
+        exclude: Option<PeerConnectionId>,
         now: Instant,
     ) -> Option<PeerConnectionId> {
         let target = self.current_sync_target();
@@ -698,7 +674,7 @@ impl PeerManager {
 
         let mut best: Option<(PeerConnectionId, f64)> = None;
         for (peer, ssz) in self.database.iter_live_status_bytes() {
-            if exclude.contains(&peer) || !self.holds_slots_from(peer, start) {
+            if Some(peer) == exclude || !self.holds_slots_from(peer, start) {
                 continue;
             }
             if !target.is_served_by(ssz) {
@@ -1019,7 +995,7 @@ mod tests {
                 columns,
             };
             let id = RequestId::next(DataKind::Columns, origin, &mut seq);
-            mgr.place(request, id, &[], now, &mut |c| cap.0.push(c));
+            mgr.place(request, id, None, now, &mut |c| cap.0.push(c));
         };
         let in_flight =
             |mgr: &PeerManager, peer| mgr.peers.get(&peer).unwrap().outbound_in_flight[dcbr];
@@ -1073,13 +1049,12 @@ mod tests {
                 request: column_root([seq as u8; 32]),
                 last_progress_at: now,
                 siblings_clean: true,
-                served: false,
             });
         }
 
         let id = u64::from(RequestId { kind: DataKind::Columns, origin: Origin::Live, seq: 99 });
         assert!(
-            !mgr.place(column_root([0xEE; 32]), id, &[], now, &mut |c| cap.0.push(c)),
+            !mgr.place(column_root([0xEE; 32]), id, None, now, &mut |c| cap.0.push(c)),
             "refused at the cap, not queued"
         );
     }
@@ -1101,16 +1076,15 @@ mod tests {
             request: column_root(ROOT),
             last_progress_at: now,
             siblings_clean: true,
-            served: false,
         });
 
         let second = u64::from(RequestId { kind: DataKind::Columns, origin: Origin::Live, seq: 2 });
         assert!(
-            !mgr.place(column_root(ROOT), second, &[], now, &mut |c| cap.0.push(c)),
+            !mgr.place(column_root(ROOT), second, None, now, &mut |c| cap.0.push(c)),
             "already out there"
         );
         assert!(
-            mgr.place(column_root([0xCD; 32]), second, &[], now, &mut |c| cap.0.push(c)) ||
+            mgr.place(column_root([0xCD; 32]), second, None, now, &mut |c| cap.0.push(c)) ||
                 mgr.outbound_attempts.len() == 1,
             "another root is not blocked by it"
         );
@@ -1176,7 +1150,7 @@ mod tests {
         cap.0.clear();
 
         assert!(
-            !mgr.place(backfill_column_range(10), 1, &[], now, &mut |c| cap.0.push(c)),
+            !mgr.place(backfill_column_range(10), 1, None, now, &mut |c| cap.0.push(c)),
             "a peer that pruned slot 10 cannot serve it"
         );
         assert!(mgr.outbound_attempts.is_empty(), "and nothing goes out to be penalised for");
@@ -1193,7 +1167,7 @@ mod tests {
         cap.0.clear();
 
         assert!(
-            mgr.place(backfill_column_range(200), 2, &[], now, &mut |c| cap.0.push(c)),
+            mgr.place(backfill_column_range(200), 2, None, now, &mut |c| cap.0.push(c)),
             "slot 200 is above the peer's floor"
         );
         assert_eq!(mgr.outbound_attempts.len(), 1);
@@ -1223,7 +1197,7 @@ mod tests {
             scope: Scope::Root([3; 32]),
             columns: 0b11,
         };
-        assert!(!mgr.place(request, 1, &[], now, &mut |c| cap.0.push(c)), "nothing goes out");
+        assert!(!mgr.place(request, 1, None, now, &mut |c| cap.0.push(c)), "nothing goes out");
         assert!(mgr.outbound_attempts.is_empty());
     }
 
@@ -1252,7 +1226,7 @@ mod tests {
             scope: Scope::Root([3; 32]),
             columns: 0,
         };
-        assert!(mgr.place(request, 1, &[], now, &mut |c| cap.0.push(c)), "chase placed");
+        assert!(mgr.place(request, 1, None, now, &mut |c| cap.0.push(c)), "chase placed");
     }
 
     /// A column range, for tests that build attempts directly.
@@ -1281,7 +1255,7 @@ mod tests {
             scope: Scope::Root([3; 32]),
             columns: 0,
         };
-        assert!(mgr.place(request, request_id, &[], now, &mut |c| cap.0.push(c)), "chase placed");
+        assert!(mgr.place(request, request_id, None, now, &mut |c| cap.0.push(c)), "chase placed");
         assert_eq!(mgr.outbound_attempts.len(), 1, "tracked like a range");
     }
 
@@ -1304,7 +1278,6 @@ mod tests {
                     StreamProtocol::BeaconBlocksByRoot,
                     false,
                 ),
-                application_id: Some(id),
             },
             now,
             &mut |c| cap.0.push(c),
@@ -1333,14 +1306,6 @@ mod tests {
 
         assert!(mgr.outbound_attempts.is_empty());
         assert_eq!(mgr.drain_finished_requests().next(), Some((id, connection_id(1), false)));
-        assert!(cap.0.iter().any(|c| matches!(
-            c,
-            PeerControl::P2pSend(P2pSend::CancelRpc {
-                peer,
-                application_id,
-                protocol: StreamProtocol::BeaconBlocksByRoot,
-            }) if *peer == connection_id(1) && *application_id == id
-        )));
     }
 
     /// Setup shared by the backfill-range tests: one identified peer and one
@@ -1367,7 +1332,7 @@ mod tests {
             scope: Scope::Range { start, count },
             columns: 0,
         };
-        assert!(mgr.place(request, request_id, &[], now, &mut |c| cap.0.push(c)), "range placed");
+        assert!(mgr.place(request, request_id, None, now, &mut |c| cap.0.push(c)), "range placed");
         assert_eq!(mgr.outbound_attempts.len(), 1);
         assert_eq!(mgr.outbound_attempts[0].request_id, request_id);
     }
@@ -1391,40 +1356,11 @@ mod tests {
             columns: 0,
         };
         assert!(
-            !mgr.place(request, 1, &[connection_id(1)], now, &mut |c| cap.0.push(c)),
+            !mgr.place(request, 1, Some(connection_id(1)), now, &mut |c| cap.0.push(c)),
             "only peer excluded"
         );
         assert!(mgr.outbound_attempts.is_empty());
-        assert!(mgr.place(request, 1, &[], now, &mut |c| cap.0.push(c)), "placed without it");
-    }
-
-    #[test]
-    fn excluded_peers_are_skipped_for_by_root() {
-        let now = Instant::now();
-        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        for i in 1..=2 {
-            connect(&mut mgr, &mut cap, connection_id(i), i as u8, now);
-            let mut identify = Identify::default();
-            identify.protocols |= 1 << StreamProtocol::BeaconBlocksByRoot.ordinal();
-            mgr.handle_event(
-                PeerEvent::P2pPeerIdentity { p2p_peer: connection_id(i), identify },
-                now,
-                &mut |c| cap.0.push(c),
-            );
-        }
-        let request = SyncRequest {
-            kind: DataKind::Block,
-            origin: Origin::Live,
-            scope: Scope::Root([9; 32]),
-            columns: 0,
-        };
-        assert!(mgr.place(request, 1, &[connection_id(1)], now, &mut |c| cap.0.push(c)));
-        assert_eq!(mgr.outbound_attempts.last().unwrap().peer_id, connection_id(2));
-        assert!(
-            !mgr.place(request, 2, &[connection_id(1), connection_id(2)], now, &mut |c| cap
-                .0
-                .push(c))
-        );
+        assert!(mgr.place(request, 1, None, now, &mut |c| cap.0.push(c)), "placed without it");
     }
 
     #[test]
@@ -1511,14 +1447,6 @@ mod tests {
             connection_id(1),
             false
         )]);
-        assert!(cap.0.iter().any(|c| matches!(
-            c,
-            PeerControl::P2pSend(P2pSend::CancelRpc {
-                peer,
-                application_id,
-                protocol: StreamProtocol::BeaconBlocksByRange,
-            }) if *peer == connection_id(1) && *application_id == id
-        )));
     }
 
     /// PM is the engine's only liveness signal, so a request fanned across
@@ -1540,7 +1468,6 @@ mod tests {
                 request,
                 last_progress_at: now,
                 siblings_clean: true,
-                served: false,
             });
         }
 
@@ -1578,7 +1505,6 @@ mod tests {
                 request,
                 last_progress_at: now,
                 siblings_clean: true,
-                served: false,
             });
         }
 
@@ -1620,7 +1546,6 @@ mod tests {
                 },
                 last_progress_at: now,
                 siblings_clean: true,
-                served: false,
             });
         }
 
@@ -1631,177 +1556,5 @@ mod tests {
         assert_eq!(reported, vec![mine[0], mine[1]], "both of the peer's requests, and only those");
         assert_eq!(mgr.outbound_attempts.len(), 1, "the other peer's attempt is untouched");
         assert_eq!(mgr.outbound_attempts[0].request_id, theirs);
-    }
-
-    /// In a fanned-out column chase, one peer may serve while another returns
-    /// empty. Only the empty peer is reported in `drain_empty_attempts`, while
-    /// `drain_finished_requests` fires once when the last attempt ends.
-    #[test]
-    fn fanned_out_by_root_reports_empty_attempt_per_peer() {
-        let now = Instant::now();
-        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        let id = u64::from(RequestId { kind: DataKind::Columns, origin: Origin::Live, seq: 30 });
-        let request = column_root([0x55; 32]);
-        let protocol = request.protocol();
-
-        for peer in 1..=2usize {
-            connect(&mut mgr, &mut cap, connection_id(peer), peer as u8, now);
-            mgr.track_outbound_attempt(OutboundAttempt {
-                request_id: id,
-                peer_id: connection_id(peer),
-                request,
-                last_progress_at: now,
-                siblings_clean: true,
-                served: false,
-            });
-        }
-
-        // Peer 1 serves a column chunk, then completes.
-        mgr.progress_outbound_attempt(id, connection_id(1), protocol, now);
-        mgr.finish_attempt(id, connection_id(1), protocol, true);
-        assert!(mgr.drain_empty_attempts().next().is_none(), "peer 1 served data");
-        assert!(mgr.drain_finished_requests().next().is_none(), "peer 2 still in flight");
-
-        // Peer 2 completes cleanly with no chunks.
-        mgr.finish_attempt(id, connection_id(2), protocol, true);
-        assert_eq!(
-            mgr.drain_empty_attempts().collect::<Vec<_>>(),
-            vec![(id, connection_id(2))],
-            "only peer 2 answered empty"
-        );
-        assert_eq!(
-            mgr.drain_finished_requests().collect::<Vec<_>>(),
-            vec![(id, connection_id(2), true)],
-            "aggregate terminator fires once on the last sibling"
-        );
-    }
-
-    /// A late outcome for a swept attempt leaves newer requests intact.
-    /// In-flight capacity, tracked attempts, and peer score stay unchanged.
-    #[test]
-    fn late_outcome_after_stall_sweep_leaves_newer_attempt_intact() {
-        let now = Instant::now();
-        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        let id1 = u64::from(RequestId { kind: DataKind::Block, origin: Origin::Live, seq: 40 });
-        let id2 = u64::from(RequestId { kind: DataKind::Block, origin: Origin::Live, seq: 41 });
-        issue_by_root(&mut mgr, &mut cap, id1, now);
-
-        // Sweep id1 as stalled and immediately place id2 on the same peer.
-        let later = now +
-            Duration::from_millis(mgr.syncing.inflight_progress_timeout_ms) +
-            Duration::from_millis(1);
-        mgr.sweep_stalled_attempts(later, &mut |c| cap.0.push(c));
-        let _ = mgr.drain_finished_requests().count();
-
-        let req2 = SyncRequest {
-            kind: DataKind::Block,
-            origin: Origin::Live,
-            scope: Scope::Root([4; 32]),
-            columns: 0,
-        };
-        assert!(mgr.place(req2, id2, &[], later, &mut |c| cap.0.push(c)));
-        let ord = StreamProtocol::BeaconBlocksByRoot.ordinal() as usize;
-        assert_eq!(mgr.peers[&connection_id(1)].outbound_in_flight[ord], 1);
-
-        // Late Complete for swept id1 must not steal id2's in-flight slot.
-        mgr.on_rpc_inbound(
-            RpcInbound::Response(RpcResponseInbound {
-                application_id: id1,
-                stream_id: P2pStreamId::new(
-                    connection_id(1),
-                    11,
-                    StreamProtocol::BeaconBlocksByRoot,
-                    false,
-                ),
-                response: RpcResponse::Complete,
-            }),
-            later,
-            &mut |c| cap.0.push(c),
-        );
-        assert_eq!(mgr.peers[&connection_id(1)].outbound_in_flight[ord], 1);
-        assert_eq!(mgr.outbound_attempts.len(), 1);
-        assert_eq!(mgr.outbound_attempts[0].request_id, id2);
-
-        // Late ResourceUnavailable for swept id1 must not ban the peer.
-        let score_before = mgr.score(connection_id(1));
-        mgr.on_rpc_inbound(
-            RpcInbound::Response(RpcResponseInbound {
-                application_id: id1,
-                stream_id: P2pStreamId::new(
-                    connection_id(1),
-                    11,
-                    StreamProtocol::BeaconBlocksByRoot,
-                    false,
-                ),
-                response: RpcResponse::Error {
-                    error: RPC_ERR_RESOURCE_UNAVAILABLE,
-                    msg: [0; 256],
-                    len: 0,
-                },
-            }),
-            later,
-            &mut |c| cap.0.push(c),
-        );
-        assert_eq!(mgr.score(connection_id(1)), score_before, "stale error not scored");
-        assert_eq!(mgr.peers[&connection_id(1)].outbound_in_flight[ord], 1);
-
-        // Late P2pStreamClosed for swept id1 must not fail id2 or steal its slot.
-        mgr.handle_event(
-            PeerEvent::P2pStreamClosed {
-                stream_id: P2pStreamId::new(
-                    connection_id(1),
-                    11,
-                    StreamProtocol::BeaconBlocksByRoot,
-                    false,
-                ),
-                application_id: Some(id1),
-            },
-            later,
-            &mut |c| cap.0.push(c),
-        );
-        assert_eq!(mgr.peers[&connection_id(1)].outbound_in_flight[ord], 1);
-        assert_eq!(mgr.outbound_attempts.len(), 1);
-        assert_eq!(mgr.outbound_attempts[0].request_id, id2);
-        assert!(mgr.drain_finished_requests().next().is_none());
-    }
-
-    /// A dropped sync request finishes its tracked attempt immediately.
-    /// The stall sweep then has nothing left to double-release or penalize.
-    #[test]
-    fn dropped_sync_request_finishes_attempt_and_skips_stall_sweep() {
-        let now = Instant::now();
-        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        let id = u64::from(RequestId { kind: DataKind::Block, origin: Origin::Backfill, seq: 50 });
-        issue_backfill_range(&mut mgr, &mut cap, id, 0, 8, now);
-        let ord = StreamProtocol::BeaconBlocksByRange.ordinal() as usize;
-        assert_eq!(mgr.peers[&connection_id(1)].outbound_in_flight[ord], 1);
-
-        mgr.handle_event(
-            PeerEvent::P2pOutboundMessageDropped {
-                p2p_peer: connection_id(1),
-                protocol: StreamProtocol::BeaconBlocksByRange,
-                msg: P2pSend::Rpc(RpcOutbound::Request(RpcRequestOutbound {
-                    application_id: id,
-                    peer: connection_id(1),
-                    request: RpcRequest::blocks_by_range(0, 8),
-                })),
-            },
-            now,
-            &mut |c| cap.0.push(c),
-        );
-        assert_eq!(mgr.peers[&connection_id(1)].outbound_in_flight[ord], 0);
-        assert!(mgr.outbound_attempts.is_empty());
-        assert_eq!(mgr.drain_finished_requests().collect::<Vec<_>>(), vec![(
-            id,
-            connection_id(1),
-            false
-        )]);
-
-        let later = now +
-            Duration::from_millis(mgr.syncing.inflight_progress_timeout_ms) +
-            Duration::from_millis(1);
-        cap.0.clear();
-        mgr.sweep_stalled_attempts(later, &mut |c| cap.0.push(c));
-        assert!(cap.0.is_empty(), "no cancel or penalty after drop");
     }
 }

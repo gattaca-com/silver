@@ -37,9 +37,7 @@ pub struct SyncingConfig {
     /// it, and at least one peer.
     #[serde(default = "default_u64::<8>")]
     pub target_backing_divisor: u64,
-    /// Matches the 10 s RPC response budget so high-RTT responses are not
-    /// swept prematurely.
-    #[serde(default = "default_u64::<10_000>")]
+    #[serde(default = "default_u64::<2000>")]
     pub inflight_progress_timeout_ms: u64,
     /// Beacon-state pending-block buffer bounds.
     #[serde(default)]
@@ -55,7 +53,7 @@ impl Default for SyncingConfig {
             wall_clock_tolerance_slots: 32,
             head_clock_tolerance_slots: 2,
             target_backing_divisor: 8,
-            inflight_progress_timeout_ms: 10_000,
+            inflight_progress_timeout_ms: 2_000,
             pending: PendingBounds::default(),
         }
     }

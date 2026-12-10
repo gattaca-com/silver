@@ -66,8 +66,9 @@ const C: f64 = 0.4;
 const LOSS_TOLERANCE: f64 = 0.02;
 /// The packets a flight may lose with no cut, where that share is fewer.
 const LOSS_FLOOR_PACKETS: u64 = 3;
-/// quinn-proto's initial window.
+/// quinn-proto's initial and max window.
 const INITIAL_WINDOW: u64 = 32_000;
+const MAX_WINDOW: u64 = 1_000_000;
 /// Smoothed RTT past this multiple of the minimum is queueing, not jitter.
 const DELAY_THRESHOLD: f64 = 1.25;
 /// Under this share of the threshold the path is clear.
@@ -286,6 +287,7 @@ impl TolerantCubic {
         if self.over == 0 && self.common_over == 0 {
             if !self.held {
                 self.window += DELAY_STEP_UP;
+                self.window = self.window.min(MAX_WINDOW);
             }
             return;
         }
