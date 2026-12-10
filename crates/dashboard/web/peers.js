@@ -1,4 +1,4 @@
-import { escape, fixed, fmtSecs, instanceTabs, shortId } from './view.js';
+import { escape, fixed, fmtBytes, fmtSecs, instanceTabs, shortId } from './view.js';
 
 const dash = '·';
 const num = (v) => (v === null || v === undefined ? dash : String(v));
@@ -21,6 +21,12 @@ const COLUMNS = [
   ['addr', (r) => r.p2p?.addr, (r) => escape(r.p2p?.addr ?? dash)],
   ['age', (r) => r.p2p?.connectedMs, (r) => (r.p2p ? fmtSecs(r.p2p.connectedMs / 1000) : dash)],
   ['rtt', (r) => r.p2p?.rttUs, (r) => (r.p2p ? `${(r.p2p.rttUs / 1000).toFixed(1)}ms` : dash)],
+  [
+    'cwnd',
+    (r) => r.p2p?.cwnd,
+    (r) => (r.p2p?.cwnd === null || r.p2p?.cwnd === undefined ? dash : fmtBytes(r.p2p.cwnd)),
+    'QUIC congestion window: maximum bytes allowed in flight to this peer.',
+  ],
   ['lost', (r) => r.p2p?.lostPackets, (r) => num(r.p2p?.lostPackets)],
   ['rxdg', (r) => r.p2p?.rxDatagrams, (r) => num(r.p2p?.rxDatagrams)],
   ['txdg', (r) => r.p2p?.txDatagrams, (r) => num(r.p2p?.txDatagrams)],
