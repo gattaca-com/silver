@@ -23,7 +23,13 @@ pub enum PrecheckError {
          block_slot={block_slot}",
         b256_hex(parent_root)
     )]
-    ParentMissing { parent_root: B256, block_root: B256, last_applied_slot: Slot, block_slot: Slot },
+    ParentMissing {
+        parent_root: B256,
+        block_root: B256,
+        last_applied_slot: Slot,
+        block_slot: Slot,
+        scheduled: bool,
+    },
     #[error(
         "block parent rejected: parent_root=0x{} block_root=0x{} reason={reason:?} \
          payload_processed={payload_processed}",
@@ -69,7 +75,7 @@ pub enum PrecheckError {
         b256_hex(parent_root),
         b256_hex(block_root)
     )]
-    UnverifiedParentPayload { parent_root: B256, block_root: B256 },
+    UnverifiedParentPayload { parent_root: B256, block_root: B256, scheduled: bool },
     #[error(
         "block execution payload timestamp precheck failed: expected={expected} got={got} \
          block_root=0x{}",
@@ -112,8 +118,8 @@ impl PrecheckError {
             Self::SizeMismatch { .. } => Feedback::reject("block size mismatch"),
             Self::NonCanonicalBody { .. } => Feedback::reject("block body not canonical"),
             Self::BodyOverLimits { .. } => Feedback::reject("block body over limits"),
-            Self::ParentMissing { parent_root, block_root, .. } => {
-                Feedback::RequestParent { parent_root, block_root }
+            Self::ParentMissing { parent_root, block_root, scheduled, .. } => {
+                Feedback::RequestParent { parent_root, block_root, scheduled }
             }
             Self::PreFinalized { .. } |
             Self::FutureSlot { .. } |
@@ -125,8 +131,8 @@ impl PrecheckError {
             Self::PastSlot { .. } => Feedback::reject("block slot not after parent"),
             Self::BlockKnown { block_root } => Feedback::BlockKnown(block_root),
             Self::SlashableProposal { .. } => Feedback::Slashable(Offence::DoubleProposal),
-            Self::UnverifiedParentPayload { parent_root, block_root } => {
-                Feedback::AwaitParentPayload { parent_root, block_root }
+            Self::UnverifiedParentPayload { parent_root, block_root, scheduled } => {
+                Feedback::AwaitParentPayload { parent_root, block_root, scheduled }
             }
             Self::Rejected { block_root, reason: RejectReason::FailedTransition } => {
                 Feedback::reject_block(block_root, "block already rejected")

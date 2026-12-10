@@ -108,11 +108,13 @@ pub enum Feedback {
     RequestParent {
         parent_root: B256,
         block_root: B256,
+        scheduled: bool,
     },
     AwaitData(B256),
     AwaitParentPayload {
         parent_root: B256,
         block_root: B256,
+        scheduled: bool,
     },
     Request(SyncNeed),
     Ignore,
@@ -139,14 +141,14 @@ impl Debug for Feedback {
                 write!(f, "Reject(0x{}, {reason})", hex32(r))
             }
             Self::Reject { block_root: None, reason } => write!(f, "Reject({reason})"),
-            Self::RequestParent { parent_root, block_root } => write!(
+            Self::RequestParent { parent_root, block_root, .. } => write!(
                 f,
                 "RequestParent(parent=0x{}, block=0x{})",
                 hex32(parent_root),
                 hex32(block_root)
             ),
             Self::AwaitData(r) => write!(f, "AwaitData(0x{})", hex32(r)),
-            Self::AwaitParentPayload { parent_root, block_root } => write!(
+            Self::AwaitParentPayload { parent_root, block_root, .. } => write!(
                 f,
                 "AwaitPayload(parent=0x{}, block=0x{})",
                 hex32(parent_root),

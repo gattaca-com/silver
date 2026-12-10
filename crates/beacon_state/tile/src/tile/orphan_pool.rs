@@ -9,7 +9,7 @@ use silver_common::{
 
 use super::{
     BeaconStateTile, Feedback, Producers,
-    pending_blocks::{BlockArrival, BlockBlocker, BlockMeta},
+    pending_blocks::{BlockArrival, BlockBlocker, BlockMeta, ProposerSlot},
 };
 
 impl BeaconStateTile {
@@ -39,9 +39,10 @@ impl BeaconStateTile {
         parent_root: B256,
         block_root: B256,
         block: Pending<BlockArrival>,
-        block_slot: Slot,
+        proposer_slot: ProposerSlot,
         producers: &mut Producers,
     ) -> bool {
+        let block_slot = proposer_slot.slot;
         if !self.within_pending_window(block_slot) {
             silver_log::debug!(
                 block_slot,
@@ -64,7 +65,8 @@ impl BeaconStateTile {
 
         let blocker = BlockBlocker::ParentImported(parent_root);
         debug_assert!(!self.met(blocker));
-        if !self.pending_blocks.park(blocker, self.pending_block(block_root, block_slot, block)) {
+        if !self.pending_blocks.park(blocker, self.pending_block(block_root, proposer_slot, block))
+        {
             return false;
         }
         if !self.pending_blocks.holds(&parent_root) {
@@ -99,28 +101,29 @@ impl BeaconStateTile {
     fn pending_block(
         &self,
         root: B256,
-        slot: Slot,
+        proposer_slot: ProposerSlot,
         block: Pending<BlockArrival>,
     ) -> Pending<BlockMeta> {
         let Pending { read, meta: arrival } = block;
         let parked_at = self.ticker.current_slot();
-        Pending { read, meta: BlockMeta { root, slot, arrival, parked_at } }
+        Pending { read, meta: BlockMeta::new(root, proposer_slot, arrival, parked_at) }
     }
 
     pub(super) fn buffer_awaiting_payload(
         &mut self,
         parent_root: B256,
         block_root: B256,
-        block_slot: Slot,
         block: Pending<BlockArrival>,
+        proposer_slot: ProposerSlot,
         producers: &mut Producers,
     ) -> bool {
         let blocker = BlockBlocker::ParentPayloadVerified(parent_root);
         debug_assert!(!self.met(blocker));
-        if !self.pending_blocks.park(blocker, self.pending_block(block_root, block_slot, block)) {
+        if !self.pending_blocks.park(blocker, self.pending_block(block_root, proposer_slot, block))
+        {
             return false;
         }
-        self.pending_envelopes.request(parent_root, block_slot, producers);
+        self.pending_envelopes.request(parent_root, proposer_slot.slot, producers);
         true
     }
 
@@ -176,29 +179,35 @@ impl BeaconStateTile {
         data: &[u8],
         producers: &mut Producers,
     ) {
+        let (Feedback::RequestParent { parent_root, block_root, scheduled } |
+        Feedback::AwaitParentPayload { parent_root, block_root, scheduled }) = feedback
+        else {
+            debug_assert!(false, "park_block: unexpected feedback {feedback:?}");
+            return;
+        };
+        let slot = SignedBeaconBlockView::slot(data);
+        let proposer_index = SignedBeaconBlockView::proposer_index(data);
+        if matches!(block.meta, BlockArrival::Gossip(_)) &&
+            self.pending_blocks.holds_other_proposal(slot, proposer_index, &block_root)
+        {
+            silver_log::debug!(
+                block = hex32(&block_root),
+                slot,
+                proposer_index,
+                "gossip orphan equivocates a held block; dropping orphan"
+            );
+            return;
+        }
+
         let block_source = block.meta.source();
-        let admitted = match feedback {
-            Feedback::RequestParent { parent_root, block_root } => {
-                let block_slot = SignedBeaconBlockView::slot(data);
-                self.buffer_orphan(parent_root, block_root, block, block_slot, producers)
-                    .then_some(block_root)
-            }
-            Feedback::AwaitParentPayload { parent_root, block_root } => self
-                .buffer_awaiting_payload(
-                    parent_root,
-                    block_root,
-                    SignedBeaconBlockView::slot(data),
-                    block,
-                    producers,
-                )
-                .then_some(block_root),
-            _ => {
-                debug_assert!(false, "park_block: unexpected feedback {feedback:?}");
-                None
-            }
+        let proposer_slot = ProposerSlot { slot, proposer_index, scheduled };
+        let parked = if matches!(feedback, Feedback::RequestParent { .. }) {
+            self.buffer_orphan(parent_root, block_root, block, proposer_slot, producers)
+        } else {
+            self.buffer_awaiting_payload(parent_root, block_root, block, proposer_slot, producers)
         };
 
-        if let Some(block_root) = admitted {
+        if parked {
             self.emit_block_received(
                 data,
                 block_root,

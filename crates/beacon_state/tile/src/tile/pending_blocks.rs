@@ -30,14 +30,41 @@ impl BlockBlocker {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProposerSlot {
+    pub(super) slot: Slot,
+    pub(super) proposer_index: u64,
+    pub(super) scheduled: bool,
+}
+
+/// Eviction order: unscheduled before scheduled, then oldest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    scheduled: bool,
+    slot: Slot,
+}
+
 pub(super) struct BlockMeta {
     pub(super) root: B256,
     pub(super) slot: Slot,
+    proposer_index: u64,
+    rank: Rank,
     pub(super) arrival: BlockArrival,
     pub(super) parked_at: Slot,
 }
 
 impl BlockMeta {
+    pub(super) fn new(
+        root: B256,
+        proposer_slot: ProposerSlot,
+        arrival: BlockArrival,
+        parked_at: Slot,
+    ) -> Self {
+        let ProposerSlot { slot, proposer_index, scheduled } = proposer_slot;
+        let rank = Rank { scheduled, slot };
+        Self { root, slot, proposer_index, rank, arrival, parked_at }
+    }
+
     fn expired(&self, wall_slot: Slot) -> bool {
         wall_slot > self.parked_at + ORPHAN_TIMEOUT_SLOTS
     }
@@ -82,7 +109,14 @@ impl Orphans {
 
     /// True when the block waits afterwards, including one already waiting. A
     /// copy lapped in the ring is replaced.
-    fn park(&mut self, parent: B256, pending: Pending<BlockMeta>) -> bool {
+    ///
+    /// Any registered key can sign an orphan, and the head cannot tell a fake
+    /// from a block on a branch with another schedule. So a full pool evicts
+    /// the lowest-ranked entry for a newcomer that outranks it: a fake must
+    /// then be as fresh as the blocks it would keep out. An orphan ranks at
+    /// least as high as the orphans waiting on it, so the ancestors a by-root
+    /// walk fetches keep the rank of the walk's tip.
+    fn park(&mut self, parent: B256, mut pending: Pending<BlockMeta>) -> bool {
         let root = pending.meta.root;
         let siblings = self.waiting.waiting_on_mut(&parent);
         if let Some(held) = siblings.iter_mut().find(|held| held.meta.root == root) {
@@ -91,9 +125,19 @@ impl Orphans {
             }
             return true;
         }
-
         let at_parent_cap = siblings.len() >= MAX_ORPHANS_PER_PARENT;
-        if !at_parent_cap && self.waiting.park(parent, pending) {
+        let at_pool_cap = siblings.is_empty() && self.waiting.is_full();
+
+        if let Some(waiting) = self.best_rank_waiting_on(&root) {
+            pending.meta.rank = pending.meta.rank.max(waiting);
+        }
+        let parked = if at_parent_cap {
+            self.replace_sibling_below(&parent, pending)
+        } else {
+            (!at_pool_cap || self.evict_parent_below(pending.meta.rank)) &&
+                self.waiting.park(parent, pending)
+        };
+        if parked {
             return true;
         }
         silver_log::warn!(
@@ -126,12 +170,67 @@ impl Orphans {
         });
     }
 
+    fn held(&self) -> impl Iterator<Item = &Pending<BlockMeta>> {
+        self.waiting.iter().flat_map(|(_, children)| children)
+    }
+
+    fn best_rank_waiting_on(&self, block_root: &B256) -> Option<Rank> {
+        self.waiting.waiting_on(block_root).iter().map(|p| p.meta.rank).max()
+    }
+
+    fn replace_sibling_below(&mut self, parent: &B256, pending: Pending<BlockMeta>) -> bool {
+        let rank = pending.meta.rank;
+        let Some(lowest) = self
+            .waiting
+            .waiting_on_mut(parent)
+            .iter_mut()
+            .filter(|sibling| sibling.meta.rank < rank)
+            .min_by_key(|sibling| sibling.meta.rank)
+        else {
+            return false;
+        };
+        silver_log::debug!(
+            parent = hex32(parent),
+            block = hex32(&lowest.meta.root),
+            slot = lowest.meta.slot,
+            "orphan evicted for a higher-ranked sibling"
+        );
+        *lowest = pending;
+        true
+    }
+
+    /// Evicts the parent whose best orphan ranks lowest.
+    fn evict_parent_below(&mut self, rank: Rank) -> bool {
+        let Some((victim, victim_rank)) = self
+            .waiting
+            .iter()
+            .filter_map(|(parent, children)| {
+                Some((*parent, children.iter().map(|p| p.meta.rank).max()?))
+            })
+            .filter(|&(_, parent_rank)| parent_rank < rank)
+            .min_by_key(|&(_, parent_rank)| parent_rank)
+        else {
+            return false;
+        };
+        self.waiting.discard(&victim);
+        silver_log::debug!(
+            parent = hex32(&victim),
+            scheduled = victim_rank.scheduled,
+            slot = victim_rank.slot,
+            "orphans evicted for a higher-ranked orphan"
+        );
+        true
+    }
+
     /// A copy lapped in the ring is not held.
     fn holds(&self, block_root: &B256) -> bool {
-        self.waiting
-            .iter()
-            .flat_map(|(_, children)| children)
-            .any(|p| p.meta.root == *block_root && p.read.is_live())
+        self.held().any(|p| p.meta.root == *block_root && p.read.is_live())
+    }
+
+    fn holds_other_proposal(&self, slot: Slot, proposer: u64, block_root: &B256) -> bool {
+        self.held().any(|p| {
+            p.meta.slot == slot && p.meta.proposer_index == proposer && p.meta.root != *block_root
+        })
     }
 
     fn clear_outdated(&mut self, finalized_slot: Slot) {
@@ -263,7 +362,8 @@ impl PendingBlocks {
         self.staged.iter().any(|(root, block)| {
             let header = &block.parsed.header;
             header.slot == slot && header.proposer_index == proposer && root != block_root
-        })
+        }) || self.orphans.holds_other_proposal(slot, proposer, block_root) ||
+            self.payload_orphans.holds_other_proposal(slot, proposer, block_root)
     }
 
     /// Availability is announced once, so the record outlives the release
