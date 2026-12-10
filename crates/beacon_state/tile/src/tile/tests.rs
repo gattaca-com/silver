@@ -48,6 +48,7 @@ use super::{
     *,
 };
 use crate::{
+    counters::BeaconStateCounters,
     error::{PrecheckError, RejectReason},
     fork_choice::{
         BlockImport, PROPOSER_SCORE_BOOST_PERCENT, PTC_MASK_WORDS, PayloadAxis, PayloadStatus,
@@ -6480,6 +6481,7 @@ fn assert_non_block_relay(
     let msg_seq = msg.ssz.seq();
     tile.on_gossip(msg, &mut adapter.producers);
     tile.flush_votes(&mut adapter.producers);
+    tile.flush_aggregates(&mut adapter.producers);
     let mut relays = Vec::new();
     adapter.consume(|event: PeerEvent, _| {
         if let PeerEvent::SendGossip { topic, ssz, .. } = event {
@@ -6487,6 +6489,123 @@ fn assert_non_block_relay(
         }
     });
     assert_eq!(relays, [(topic, msg_seq)], "the relay names the message's own decompressed bytes");
+}
+
+fn relayed(adapter: &mut SpineAdapter<SilverSpine>) -> Vec<(GossipTopic, u64)> {
+    let mut relays = Vec::new();
+    adapter.consume(|event: PeerEvent, _| {
+        if let PeerEvent::SendGossip { topic, ssz, .. } = event {
+            relays.push((topic, ssz.seq()));
+        }
+    });
+    relays
+}
+
+/// Two aggregators, `vi_a` and `vi_b`, and `vi_a`'s aggregate alone and grown
+/// by `vi_b`'s single.
+struct AggBatchRig {
+    tile: BeaconStateTile,
+    gossip: TProducer,
+    imm: Immutable,
+    epoch: Epoch,
+    vi_a: u32,
+    vi_b: u32,
+    agg_one: Vec<u8>,
+    agg_two: Vec<u8>,
+}
+
+impl AggBatchRig {
+    fn new() -> Self {
+        let (mut tile, gossip, _rpc) = make_tile_with_gossip(31, BeaconState::empty_test(0));
+        seed_tile_with_keys(&mut tile, 128, 0);
+        let imm = seed_immutable(&tile);
+        let (slot, ci, vi_a, vi_b) = find_committee_with_two_signers(&tile);
+        let agg_one = pool_single_then_aggregate(&mut tile, vi_a, slot, ci);
+        let agg_two = pool_single_then_aggregate(&mut tile, vi_b, slot, ci);
+        let epoch = slot / SLOTS_PER_EPOCH;
+        Self { tile, gossip, imm, epoch, vi_a, vi_b, agg_one, agg_two }
+    }
+
+    /// Defers `aggregates` into one batch, flushes it, and returns the
+    /// sequence numbers of the relayed ones.
+    fn flush(&mut self, aggregates: &[Vec<u8>]) -> Vec<u64> {
+        let (_spine, mut adapter) = spine_adapter(&self.tile);
+        relayed(&mut adapter);
+        let mut seqs = Vec::new();
+        for bytes in aggregates {
+            let msg = gossip_msg(&mut self.gossip, bytes, GossipTopic::BeaconAggregateAndProof);
+            seqs.push(msg.ssz.seq());
+            self.tile.on_gossip(msg, &mut adapter.producers);
+        }
+        assert_eq!(self.tile.aggregates.batch.len(), aggregates.len(), "deferred until the flush");
+        assert!(relayed(&mut adapter).is_empty());
+        self.tile.flush_aggregates(&mut adapter.producers);
+        let relays = relayed(&mut adapter);
+        assert!(relays.iter().all(|(topic, _)| *topic == GossipTopic::BeaconAggregateAndProof));
+        relays.into_iter().map(|(_, seq)| seq).filter(|seq| seqs.contains(seq)).collect()
+    }
+
+    fn seen(&self, vi: u32) -> bool {
+        self.tile.seen_aggregators.contains(self.epoch, vi as usize)
+    }
+}
+
+/// One batch verify serves every aggregate in it.
+#[test]
+fn agg_batch_accepts_and_relays_each_valid_aggregate() {
+    let mut rig = AggBatchRig::new();
+    let one = wrap_by(&rig.imm, rig.vi_a, &rig.agg_one);
+    let two = wrap_by(&rig.imm, rig.vi_b, &rig.agg_two);
+    assert_eq!(rig.flush(&[one, two]).len(), 2);
+    assert!(rig.seen(rig.vi_a) && rig.seen(rig.vi_b));
+}
+
+/// Checked again at commit, a batch's second aggregate from one aggregator is
+/// a duplicate, as it is without the batch.
+#[test]
+fn agg_batch_second_from_the_same_aggregator_is_seen() {
+    let mut rig = AggBatchRig::new();
+    let one = wrap_by(&rig.imm, rig.vi_a, &rig.agg_one);
+    let two = wrap_by(&rig.imm, rig.vi_a, &rig.agg_two);
+    let relays = rig.flush(&[one, two]);
+    assert_eq!(relays.len(), 1, "only the first");
+    assert!(rig.seen(rig.vi_a));
+}
+
+/// A forged signature fails the batch; the fallback rejects only its owner,
+/// whose aggregator stays unseen.
+#[test]
+fn agg_batch_with_a_forged_signature_rejects_only_it() {
+    let mut rig = AggBatchRig::new();
+    let valid = wrap_by(&rig.imm, rig.vi_a, &rig.agg_one);
+    let mut forged = wrap_by(&rig.imm, rig.vi_b, &rig.agg_two);
+    forged[50] ^= 0xFF; // outer signature = buf[4..100)
+    let fallbacks = BeaconStateCounters::AggregateBatchFallback.get();
+    assert_eq!(rig.flush(&[valid, forged]).len(), 1);
+    assert!(rig.seen(rig.vi_a));
+    assert!(!rig.seen(rig.vi_b));
+    assert!(BeaconStateCounters::AggregateBatchFallback.get() > fallbacks);
+}
+
+/// Votes share the attestation pool and fork choice with aggregates, so a vote
+/// flushes them first; a sync contribution shares neither and does not.
+#[test]
+fn agg_batch_flushes_before_a_vote_but_not_a_contribution() {
+    let mut rig = AggBatchRig::new();
+    let (_spine, mut adapter) = spine_adapter(&rig.tile);
+    let aggregate = wrap_by(&rig.imm, rig.vi_a, &rig.agg_one);
+    let msg = gossip_msg(&mut rig.gossip, &aggregate, GossipTopic::BeaconAggregateAndProof);
+    rig.tile.on_gossip(msg, &mut adapter.producers);
+
+    let contribution =
+        gossip_msg(&mut rig.gossip, &[0; 8], GossipTopic::SyncCommitteeContributionAndProof);
+    rig.tile.on_gossip(contribution, &mut adapter.producers);
+    assert_eq!(rig.tile.aggregates.batch.len(), 1);
+
+    let vote = gossip_att_msg(&mut rig.gossip, &[0; SINGLE_ATT_SIZE], 0);
+    rig.tile.on_gossip(vote, &mut adapter.producers);
+    assert!(rig.tile.aggregates.batch.is_empty());
+    assert!(rig.seen(rig.vi_a));
 }
 
 /// Publication follows the selected head, even when a reorg restores a

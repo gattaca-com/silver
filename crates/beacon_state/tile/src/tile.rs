@@ -14,16 +14,16 @@ use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BeaconStateOwner, BeaconStateReader, Checkpoint, CheckpointState,
     Epoch, ExecutionAddress, SLOTS_PER_EPOCH, Slot, SlotState, SpecConfig, StateId,
-    bls::{self, CheckedSignature, SignatureChecker},
+    bls::{self, CheckedSignature, Signature, SignatureChecker},
     hash_tree_root_block_header,
 };
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
-    DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange, HeadRoots, NewGossipMsg,
-    Origin, PayloadResolution, PayloadValidationStatus, PtcObservation, ReplayBlock, RequestId,
-    RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine, SyncNeed,
-    SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheTable,
-    TILE_IDLE_WAIT, TProducer, TReadMode, TileId, hex32,
+    DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange, HeadRoots,
+    LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus,
+    PtcObservation, ReplayBlock, RequestId, RpcInbound, RpcResponse, RpcResponseInbound,
+    SidecarBidResponse, SilverSpine, SyncNeed, SyncUpdate, TCacheError, TCacheId, TCacheProducer,
+    TCacheRead, TCacheReader, TCacheTable, TILE_IDLE_WAIT, TProducer, TReadMode, TileId, hex32,
     ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
 };
@@ -208,6 +208,25 @@ impl Votes {
     }
 }
 
+struct AggregateBatch {
+    // Pinned until the flush, like `Votes::batch`.
+    batch: Vec<BatchedVote>,
+    sig_batch: bls::SigBatch,
+    /// Index into `batch` and aggregate signature of each aggregate whose
+    /// signatures joined `sig_batch`.
+    pending: Vec<(usize, Signature)>,
+}
+
+impl AggregateBatch {
+    fn new() -> Self {
+        Self {
+            batch: Vec::with_capacity(gossip::AGGREGATE_BATCH_CAP),
+            sig_batch: bls::SigBatch::new(),
+            pending: Vec::with_capacity(gossip::AGGREGATE_BATCH_CAP),
+        }
+    }
+}
+
 pub struct BeaconStateTile {
     sync_target: SyncUpdate,
     ticker: SlotTicker,
@@ -224,6 +243,7 @@ pub struct BeaconStateTile {
     unknown_root_votes: UnknownRootVotes,
     attestation_root_memo: AttestationRootMemo,
     votes: Votes,
+    aggregates: AggregateBatch,
     seen_sync_msgs: [SeenValidators; silver_common::SYNC_COMMITTEE_SUBNETS],
     sync_contribution_pool: SyncContributionPool,
     proposer_preparations: ProposerPreparations,
@@ -348,6 +368,7 @@ impl BeaconStateTile {
             attestation_pool: AttestationPool::new(),
             unknown_root_votes: UnknownRootVotes::new(),
             votes: Votes::new(),
+            aggregates: AggregateBatch::new(),
             seen_sync_msgs: std::array::from_fn(|_| SeenValidators::new(val_cap)),
             sync_contribution_pool: SyncContributionPool::new(),
             proposer_preparations: ProposerPreparations::default(),
@@ -1112,6 +1133,7 @@ impl BeaconStateTile {
 
         adapter.consume(|m: NewGossipMsg, producers| self.on_gossip(m, producers));
         self.flush_votes(&mut adapter.producers);
+        self.flush_aggregates(&mut adapter.producers);
         self.publish_slashings(&mut adapter.producers);
         self.reader.free();
 
@@ -1125,18 +1147,26 @@ impl BeaconStateTile {
     }
 
     /// Per-validator votes (attestations, sync committee messages, PTC
-    /// attestations) are deferred into the shared batch; anything else
-    /// flushes it first, so the queue order the batch reorders is restored
-    /// here.
+    /// attestations) are deferred into the shared batch, and gossip
+    /// aggregates into their own; anything else flushes them first, so the
+    /// queue order the batches reorder is restored here. Sync contributions
+    /// pass pending aggregates: they share no state.
     fn on_gossip(&mut self, m: NewGossipMsg, producers: &mut Producers) {
-        if matches!(
-            m.topic,
+        match m.topic {
             GossipTopic::BeaconAttestation(_) |
-                GossipTopic::SyncCommittee(_) |
-                GossipTopic::PayloadAttestationMessage
-        ) {
-            self.defer_vote(m, producers);
-            return;
+            GossipTopic::SyncCommittee(_) |
+            GossipTopic::PayloadAttestationMessage => {
+                self.flush_aggregates(producers);
+                self.defer_vote(m, producers);
+                return;
+            }
+            GossipTopic::BeaconAggregateAndProof if m.stream_id != LOCAL_GOSSIP_STREAM_ID => {
+                self.flush_votes(producers);
+                self.defer_aggregate(m, producers);
+                return;
+            }
+            GossipTopic::SyncCommitteeContributionAndProof => {}
+            _ => self.flush_aggregates(producers),
         }
         self.flush_votes(producers);
         self.handle_gossip(m.ssz, m, false, producers);
