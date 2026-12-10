@@ -7,7 +7,7 @@ use silver_beacon_state_data::{
     bls::{self, DOMAIN_BEACON_BUILDER},
 };
 use silver_common::{
-    ssz_hash_gloas::ExecutionRequestsView,
+    ssz_hash_gloas::{ExecutionRequestsView, RequestsLayout},
     ssz_view::{
         EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
         MAX_WITHDRAWALS_PER_PAYLOAD, SignedExecutionPayloadEnvelopeView, WITHDRAWAL_SIZE,
@@ -54,6 +54,10 @@ pub fn verify_execution_payload_envelope(
         return Err(E::BidMismatch { field: "block_hash" });
     }
     let requests = ExecutionPayloadEnvelopeView::execution_requests(envelope);
+    let layout = RequestsLayout::for_fork(rv.since_heze());
+    if RequestsLayout::of(requests) != Some(layout) {
+        return Err(E::Malformed);
+    }
     if ExecutionRequestsView::hash_tree_root(requests) != bid.execution_requests_root {
         return Err(E::BidMismatch { field: "execution_requests_root" });
     }

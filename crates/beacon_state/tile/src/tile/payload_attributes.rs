@@ -1,14 +1,14 @@
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::{
-    B256, ExecutionAddress, ForkWriter, PayloadWithdrawals, SLOTS_PER_EPOCH, Slot, SpecConfig,
-    Withdrawal,
+    B256, ExecutionAddress, ForkName, ForkWriter, PayloadWithdrawals, SLOTS_PER_EPOCH, Slot,
+    SpecConfig, Withdrawal,
 };
 use silver_common::{
     BeaconStateEvent, PreparedPayloadAttributes, ProduceBlockFailure, TCacheProducer, TCacheRead,
     TProducer, ssz_hash_gloas::ExecutionRequestsView, ssz_view::WITHDRAWAL_SIZE,
 };
 
-use super::{BeaconStateTile, Producers};
+use super::{BeaconStateTile, Producers, payload_execution_requests::requests_layout_at};
 use crate::{
     fork_choice::FcuExecutionHashes,
     stf::{self, get_expected_withdrawals},
@@ -19,7 +19,7 @@ pub(super) struct PayloadContext {
     pub(super) head_block_hash: B256,
     pub(super) fee_recipient: ExecutionAddress,
     pub(super) target_gas_limit: u64,
-    pub(super) is_gloas: bool,
+    pub(super) fork: ForkName,
     pub(super) full_parent: bool,
 }
 
@@ -59,7 +59,7 @@ impl PayloadBasis {
     fn shares_inputs_with(&self, other: &PayloadBasis) -> bool {
         self.slot == other.slot &&
             self.head_root == other.head_root &&
-            self.context.is_gloas == other.context.is_gloas &&
+            self.context.fork == other.context.fork &&
             self.context.full_parent == other.context.full_parent
     }
 }
@@ -140,7 +140,7 @@ impl BeaconStateTile {
                 head_block_hash,
                 fee_recipient,
                 target_gas_limit,
-                is_gloas,
+                fork: self.spec.fork_at_slot(slot),
                 full_parent,
             },
         })
@@ -168,10 +168,13 @@ impl BeaconStateTile {
         // Never committed: the ring slots it rolls are freed with the tail.
         let mut fork = self.state.apply_block_view(state_id);
         let prev_randao = fork.view.randao_mixes.at_epoch(slot / SLOTS_PER_EPOCH);
-        let withdrawals = match (context.is_gloas, context.full_parent) {
+        let withdrawals = match (context.fork.since_gloas(), context.full_parent) {
             (false, _) => get_expected_withdrawals(&fork.view).withdrawals,
             (true, true) => {
-                let requests = self.payload_execution_requests.get(&head_root);
+                let parent_slot = fork.view.slot.state().latest_execution_payload_bid.slot;
+                let requests = self
+                    .payload_execution_requests
+                    .get(&head_root, requests_layout_at(&self.spec, parent_slot));
                 withdrawals_after_parent_payload(&mut fork, &self.spec, requests, slot)?
             }
             (true, false) => withdrawals_owed_by_empty_parent(&fork),

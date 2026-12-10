@@ -14,6 +14,6 @@ mod proposer_preferences;
 
 pub(crate) use block_body::{gloas_body_canonical, gloas_body_root};
 pub use execution_requests::{
-    EMPTY_EXECUTION_REQUESTS, EMPTY_EXECUTION_REQUESTS_ROOT, ExecutionRequestsView,
-    RequestCountOutOfBounds,
+    EMPTY_EXECUTION_REQUESTS, EMPTY_EXECUTION_REQUESTS_HEZE, EMPTY_EXECUTION_REQUESTS_ROOT,
+    ExecutionRequestsView, MAX_REQUEST_LISTS, RequestCountOutOfBounds, RequestsLayout,
 };

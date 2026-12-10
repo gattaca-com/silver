@@ -145,8 +145,7 @@ fn read_expected_withdrawals(
     ssz: &[u8],
     off: &GloasOffsets,
 ) -> Result<PayloadWithdrawals, DecomposeError> {
-    // payload_expected_withdrawals is the last variable body.
-    let body = &ssz[off.payload_expected_withdrawals..];
+    let body = &ssz[off.payload_expected_withdrawals..off.validator_pq_registrations];
     let count = checked_count(
         body.len(),
         WITHDRAWAL_SSZ,

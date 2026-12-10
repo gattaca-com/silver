@@ -11,9 +11,10 @@ pub use silver_ssz::ssz_view::{SYNC_COMMITTEE_SUBNETS, SYNC_SUBCOMMITTEE_SIZE};
 pub use silver_state_hashing::HashFormat;
 
 use crate::{
-    BalancesId, BlockRootsId, BuildersId, CurrentParticipationId, DecomposeError, EpochId, Eth1Id,
-    ForkName, InactivityId, LongtailId, PayloadWithdrawals, PendingId, PreviousParticipationId,
-    RandaoMixesId, SlashingsId, SlotStateId, StateRootsId, ValidatorsId,
+    BalancesId, BlockRootsId, BuilderPqRegistrationsId, BuildersId, CurrentParticipationId,
+    DecomposeError, EpochId, Eth1Id, ForkName, InactivityId, LongtailId, PayloadWithdrawals,
+    PendingId, PreviousParticipationId, RandaoMixesId, SlashingsId, SlotStateId, StateRootsId,
+    ValidatorPqRegistrationsId, ValidatorsId,
     decompose::common::{b256, u32_le, u64_le},
     gloas::{
         BUILDER_PENDING_PAYMENTS_LEN, BuilderPendingPayment, EXECUTION_PAYLOAD_AVAILABILITY_BYTES,
@@ -101,6 +102,9 @@ pub struct StateId {
     pub slot_idx: SlotStateId,
     /// Empty until the Gloas fork.
     pub builders_idx: BuildersId,
+    /// Both empty until the Heze fork.
+    pub validator_pq_registrations_idx: ValidatorPqRegistrationsId,
+    pub builder_pq_registrations_idx: BuilderPqRegistrationsId,
 }
 
 // size: ~5.5 KB of plain data — the vote list lives in its own tier

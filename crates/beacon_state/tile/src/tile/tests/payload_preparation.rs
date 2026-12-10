@@ -135,7 +135,7 @@ fn empty_parent_reuses_withdrawals_and_fetches_v6() {
     let [EngineReq::GetPayload(fetch)] = engine_requests(&mut rig.sink)[..] else {
         panic!("expected one fetch");
     };
-    assert!(fetch.is_gloas);
+    assert!(fetch.fork.since_gloas());
     assert_eq!(fetch.payload_id, [3; 8]);
 }
 

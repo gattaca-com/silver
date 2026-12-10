@@ -5985,6 +5985,8 @@ fn finalize_promotes_every_tier_into_checkpoint_encode() {
             state_roots_idx: set1(&mut bs.state_roots, a.state_roots_idx, 1, [0x51; 32]),
             randao_mixes_idx: set1(&mut bs.randao_mixes, a.randao_mixes_idx, 0, [0xAA; 32]),
             builders_idx: a.builders_idx,
+            validator_pq_registrations_idx: a.validator_pq_registrations_idx,
+            builder_pq_registrations_idx: a.builder_pq_registrations_idx,
         }
     };
 
@@ -6565,7 +6567,7 @@ fn block_without_a_prepared_payload_prepares_one_then_fetches_it() {
         panic!("expected a payload fetch");
     };
     assert_eq!(fetch.payload_id, [9; 8]);
-    assert!(!fetch.is_gloas);
+    assert!(!fetch.fork.since_gloas());
     assert!(produced_blocks(&mut sink).is_empty());
 
     no_payload(&mut tile, fetch.id, &mut adapter.producers);

@@ -32,11 +32,11 @@ impl ProgressiveContainer for BeaconStateGloas {
 }
 
 /// EIP-8015 removes `eth1_data`, `eth1_data_votes`, `eth1_deposit_index` and
-/// `deposit_requests_start_index`.
+/// `deposit_requests_start_index`. EIP-8483 appends the two registration lists.
 pub(crate) enum BeaconStateHeze {}
 
 impl ProgressiveContainer for BeaconStateHeze {
-    const ACTIVE_FIELDS: B256 = packed_active_fields_with_gaps(46, &[8, 9, 10, 28]);
+    const ACTIVE_FIELDS: B256 = packed_active_fields_with_gaps(48, &[8, 9, 10, 28]);
 }
 
 impl BeaconStateGloas {
@@ -45,9 +45,9 @@ impl BeaconStateGloas {
         let slot = rv.slot.state();
         let common = hash_common_fields(rv, slot.latest_block_hash);
 
-        let mut fields = [[0u8; 32]; 46];
+        let mut fields = [[0u8; 32]; 48];
         fields[..38].copy_from_slice(&common);
-        fields[38..].copy_from_slice(&[
+        fields[38..46].copy_from_slice(&[
             rv.builders_hash.hash_root(),
             uint64_chunk(slot.next_withdrawal_builder_index),
             hash_fixed_bytes(&slot.execution_payload_availability),
@@ -65,9 +65,11 @@ impl BeaconStateGloas {
         ]);
 
         if rv.since_heze() {
+            fields[46] = rv.pq_registrations.validators.hash_root();
+            fields[47] = rv.pq_registrations.builders.hash_root();
             BeaconStateHeze::progressive_root(&fields)
         } else {
-            Self::progressive_root(&fields)
+            Self::progressive_root(&fields[..46])
         }
     }
 }

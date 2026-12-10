@@ -104,7 +104,7 @@ impl ProductionRig {
         let [EngineReq::GetPayload(fetch)] = engine_requests(&mut self.sink)[..] else {
             panic!("one payload fetch");
         };
-        assert!(fetch.is_gloas);
+        assert!(fetch.fork.since_gloas());
         request
     }
 

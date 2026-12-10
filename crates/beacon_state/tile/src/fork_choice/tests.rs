@@ -27,6 +27,8 @@ fn test_state_id() -> StateId {
         randao_mixes_idx: Default::default(),
         slot_idx: Default::default(),
         builders_idx: Default::default(),
+        validator_pq_registrations_idx: Default::default(),
+        builder_pq_registrations_idx: Default::default(),
     }
 }
 

@@ -28,6 +28,11 @@ pub use parsed::ParsedAggregateAndProof;
 pub use pending::{
     PendingGroup, PendingId, PendingView, PendingWriteView, QueueItem, QueueView, QueueWriteView,
 };
+pub use pq_registrations::{
+    BuilderPqRegistration, BuilderPqRegistrationsId, PqRegistration, PqRegistrationsGroup,
+    PqRegistrationsView, PqRegistrationsWriteView, PqRegistryView, PqRegistryWriteView,
+    ValidatorPqRegistration, ValidatorPqRegistrationsId, XmssPubkey,
+};
 pub use silver_chain_spec::{BlobParameters, ForkName, ScheduledGasLimit, SpecConfig};
 pub use silver_ssz::body_offsets::{BlockBodyError, BodyFork, BodyOffsets, OperationKind, Payload};
 pub(crate) use silver_ssz::{merkle, progressive};
@@ -64,6 +69,7 @@ pub mod gloas;
 mod longtail;
 mod parsed;
 mod pending;
+mod pq_registrations;
 mod reanchor;
 pub mod ring;
 mod slot_state;
@@ -114,6 +120,8 @@ pub struct BeaconState {
     pub longtail: LongtailGroup,
     /// Gloas builder registry — own ring, rolled every slot.
     pub builders: BuildersGroup,
+    /// Heze EIP-8483 registration lists — own rings, rolled every slot.
+    pub pq_registrations: PqRegistrationsGroup,
 }
 
 impl BeaconState {
@@ -148,6 +156,7 @@ impl BeaconState {
             slot: self.slot_states.roll_fresh(),
             validators: self.validators.roll_fresh(),
             builders: self.builders.roll_fresh(),
+            pq_registrations: self.pq_registrations.roll_fresh(),
         };
         (view, &mut self.epoch, &mut self.longtail)
     }
@@ -178,6 +187,10 @@ impl BeaconState {
             slot: self.slot_states.roll_from(parent.slot_idx),
             validators: self.validators.roll_from(parent.validators_idx),
             builders: self.builders.roll_from(parent.builders_idx),
+            pq_registrations: self.pq_registrations.roll_from(
+                parent.validator_pq_registrations_idx,
+                parent.builder_pq_registrations_idx,
+            ),
         };
         (view, &mut self.epoch, &mut self.longtail)
     }
@@ -190,6 +203,10 @@ impl BeaconState {
             read,
             eth1: self.eth1.view(state_id.eth1_idx),
             pending: self.pending.view(state_id.pending_idx),
+            pq_registrations: self.pq_registrations.view(
+                state_id.validator_pq_registrations_idx,
+                state_id.builder_pq_registrations_idx,
+            ),
         }
     }
 
@@ -270,6 +287,7 @@ impl BeaconState {
             epoch: EpochGroup::new(epoch_base),
             longtail: LongtailGroup::new(LongtailState::default()),
             builders: BuildersGroup::new(FinalizedBuilders::default()),
+            pq_registrations: PqRegistrationsGroup::default(),
         }
     }
 

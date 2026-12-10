@@ -6,8 +6,8 @@ use crate::{
     BalancesGroup, BeaconState, BlockRootsGroup, BuildersGroup, CurrentParticipationGroup,
     EPOCHS_PER_HISTORICAL_VECTOR, EPOCHS_PER_SLASHINGS_VECTOR, EpochGroup, EpochStateFinalized,
     Eth1Group, Eth1Votes, FinalizedBuilders, FinalizedValidators, InactivityScoresGroup,
-    LongtailGroup, LongtailState, PendingGroup, PreviousParticipationGroup, QueueItem,
-    RandaoMixesGroup, SLOTS_PER_HISTORICAL_ROOT, SlashingsGroup, SlotStateFinalized,
+    LongtailGroup, LongtailState, PendingGroup, PqRegistrationsGroup, PreviousParticipationGroup,
+    QueueItem, RandaoMixesGroup, SLOTS_PER_HISTORICAL_ROOT, SlashingsGroup, SlotStateFinalized,
     SlotStateGroup, SpecConfig, StateRootsGroup, TreeLenMismatch, ValidatorsDecodeError,
     ValidatorsGroup,
     gloas::BuilderPendingWithdrawal,
@@ -252,6 +252,7 @@ impl BeaconState {
         epoch: EpochStateFinalized,
         slot: SlotStateFinalized,
         builders: FinalizedBuilders,
+        pq_registrations: PqRegistrationsGroup,
         cfg: &SpecConfig,
     ) -> Result<Self, DecomposeError> {
         let mut immutable = Immutable::default();
@@ -324,6 +325,7 @@ impl BeaconState {
             epoch: EpochGroup::new(epoch),
             longtail,
             builders: BuildersGroup::new(builders),
+            pq_registrations,
         };
         debug_assert_eq!(state.is_finalized_post_gloas(), is_gloas);
         Ok(state)
