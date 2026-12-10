@@ -48,7 +48,7 @@ nodes:
 - id: channel:design-drafter <command>
   kind: channel
   name: design-drafter <command>
-  source: design-current/drafterlib/cli.py:313
+  source: design-current/drafterlib/cli.py:312
   seen: 82b344207a55
   form: command
   variants:
@@ -66,21 +66,21 @@ nodes:
 - id: channel:design-drafter agree
   kind: channel
   name: design-drafter agree
-  source: design-current/drafterlib/cli.py:343
+  source: design-current/drafterlib/cli.py:342
   seen: 6e15e67d5c4b
   form: command
   call: true
 - id: channel:design-drafter brief
   kind: channel
   name: design-drafter brief
-  source: design-current/drafterlib/cli.py:346
+  source: design-current/drafterlib/cli.py:345
   seen: c3660e696582
   form: command
   call: true
 - id: channel:design-drafter build
   kind: channel
   name: design-drafter build
-  source: design-current/drafterlib/cli.py:313
+  source: design-current/drafterlib/cli.py:312
   seen: 8797a1920954
   form: command
   call: true
@@ -94,49 +94,49 @@ nodes:
 - id: channel:design-drafter bump
   kind: channel
   name: design-drafter bump
-  source: design-current/drafterlib/cli.py:329
+  source: design-current/drafterlib/cli.py:328
   seen: 6d0aa27ae3ba
   form: command
   call: true
 - id: channel:design-drafter check
   kind: channel
   name: design-drafter check
-  source: design-current/drafterlib/cli.py:318
+  source: design-current/drafterlib/cli.py:317
   seen: d1cd0fd4731d
   form: command
   call: true
 - id: channel:design-drafter draw-from-code
   kind: channel
   name: design-drafter draw-from-code
-  source: design-current/drafterlib/cli.py:336
+  source: design-current/drafterlib/cli.py:335
   seen: 789f545049e8
   form: command
   call: true
 - id: channel:design-drafter drift
   kind: channel
   name: design-drafter drift
-  source: design-current/drafterlib/cli.py:349
+  source: design-current/drafterlib/cli.py:348
   seen: f84d3cadca62
   form: command
   call: true
 - id: channel:design-drafter explained
   kind: channel
   name: design-drafter explained
-  source: design-current/drafterlib/cli.py:332
+  source: design-current/drafterlib/cli.py:331
   seen: 179d4ac094f9
   form: command
   call: true
 - id: channel:design-drafter pr
   kind: channel
   name: design-drafter pr
-  source: design-current/drafterlib/cli.py:356
+  source: design-current/drafterlib/cli.py:355
   seen: 174b49b70d1d
   form: command
   call: true
 - id: channel:design-drafter rename
   kind: channel
   name: design-drafter rename
-  source: design-current/drafterlib/cli.py:322
+  source: design-current/drafterlib/cli.py:321
   seen: f74a1448b9be
   form: command
   call: true
@@ -167,7 +167,7 @@ nodes:
 - id: channel:reply
   kind: channel
   name: reply
-  source: design-current/show.md:39
+  source: design-current/show.md:43
   seen: 6eb105e4f174
   form: message
 - id: channel:report
@@ -198,7 +198,7 @@ nodes:
 - id: channel:stdout
   kind: channel
   name: stdout
-  source: design-current/drafterlib/cli.py:77
+  source: design-current/drafterlib/cli.py:76
   seen: f75a252d34c0
   form: output
 - id: external:User
@@ -321,7 +321,7 @@ nodes:
   kind: part
   name: Cut
   source: design-diff/diff.md:28
-  seen: 7c6291647e58
+  seen: 52598b4c7556
   owner: part:Agent.diff
   form: step
   order: 3
@@ -335,6 +335,7 @@ nodes:
   - BUDGET/TWO_VIEWS
   - CURRENT/CUT
   - DOC/PARTS
+  - GOAL/FLOW
   - GOAL/WHY
   - GOAL/GAIN
   - GOAL/DISTINCT
@@ -362,7 +363,7 @@ nodes:
 - id: part:Agent.diff.Version
   kind: part
   name: Version
-  source: design-diff/diff.md:58
+  source: design-diff/diff.md:60
   seen: dace6c0afd28
   owner: part:Agent.diff
   form: step
@@ -517,7 +518,7 @@ nodes:
   kind: part
   name: Read
   source: design-current/show.md:15
-  seen: 855693bd587a
+  seen: 6b91f2f3f87f
   owner: part:Agent.show
   form: step
   order: 2
@@ -526,6 +527,8 @@ nodes:
   cites:
   - READ/NEWCOMER
   - TEXT/TERMS
+  - READ/CAUSE
+  - READ/STRIKE
   checkers:
   - user
   - reader
@@ -545,7 +548,7 @@ nodes:
 - id: part:Agent.show.Reply
   kind: part
   name: Reply
-  source: design-current/show.md:39
+  source: design-current/show.md:43
   seen: 8e5ba478c86a
   owner: part:Agent.show
   form: step
@@ -560,28 +563,28 @@ nodes:
   kind: part
   name: check.py
   source: design-current/drafterlib/check.py:1
-  seen: 64218017cdd8
+  seen: 4762d767d5ba
   owner: process:design-drafter
   form: module
 - id: part:design-drafter.cli.py
   kind: part
   name: cli.py
   source: design-current/drafterlib/cli.py:1
-  seen: 3833ddaaeb2c
+  seen: c0aa59162644
   owner: process:design-drafter
   form: module
 - id: part:design-drafter.design.py
   kind: part
   name: design.py
   source: design-current/drafterlib/design.py:1
-  seen: f44dc9cc06aa
+  seen: 3e3ae8dcf5d6
   owner: process:design-drafter
   form: module
 - id: part:design-drafter.doc.py
   kind: part
   name: doc.py
   source: design-current/drafterlib/doc.py:1
-  seen: f66a420f167d
+  seen: ca4c3f8873b7
   owner: process:design-drafter
   form: module
 - id: part:design-drafter.extract_skill.py
@@ -688,7 +691,7 @@ nodes:
 - id: process:design-drafter
   kind: process
   name: design-drafter
-  source: design-current/drafterlib/cli.py:310
+  source: design-current/drafterlib/cli.py:309
   seen: d9e845044206
   form: program
 - id: store:<design>-drift.v1.md
@@ -922,7 +925,7 @@ edges:
 - from: part:Agent.diff.Cut
   to: part:Agent.diff.Version
   kind: next
-  source: design-diff/diff.md:58
+  source: design-diff/diff.md:60
 - from: part:Agent.diff.Cut
   to: process:design-drafter
   kind: send
@@ -943,11 +946,11 @@ edges:
 - from: part:Agent.diff.Version
   to: part:Agent.show
   kind: next
-  source: design-diff/diff.md:58
+  source: design-diff/diff.md:60
 - from: part:Agent.diff.Version
   to: process:design-drafter
   kind: send
-  source: design-diff/diff.md:58
+  source: design-diff/diff.md:60
   via: channel:design-drafter bump
 - from: part:Agent.implement.Audit
   to: part:Agent.implement.Present
@@ -1026,7 +1029,7 @@ edges:
 - from: part:Agent.show.Read
   to: part:Agent.show.Reply
   kind: next
-  source: design-current/show.md:39
+  source: design-current/show.md:43
 - from: part:Agent.show.Read
   to: process:Reader
   kind: send
@@ -1053,7 +1056,7 @@ edges:
 - from: part:Agent.show.Reply
   to: external:User
   kind: send
-  source: design-current/show.md:39
+  source: design-current/show.md:43
   via: channel:reply
 - from: part:design-drafter.check.py
   to: part:design-drafter.design.py
@@ -1086,11 +1089,11 @@ edges:
 - from: part:design-drafter.cli.py
   to: part:design-drafter.extract_skill.py
   kind: call
-  source: design-current/drafterlib/cli.py:271
+  source: design-current/drafterlib/cli.py:270
 - from: part:design-drafter.cli.py
   to: part:design-drafter.facts.py
   kind: call
-  source: design-current/drafterlib/cli.py:272
+  source: design-current/drafterlib/cli.py:271
 - from: part:design-drafter.cli.py
   to: part:design-drafter.implement.py
   kind: call
@@ -1102,7 +1105,7 @@ edges:
 - from: part:design-drafter.cli.py
   to: part:design-drafter.mapgen.py
   kind: call
-  source: design-current/drafterlib/cli.py:273
+  source: design-current/drafterlib/cli.py:272
 - from: part:design-drafter.cli.py
   to: part:design-drafter.scope.py
   kind: call
@@ -1210,7 +1213,7 @@ edges:
 - from: process:Agent
   to: process:design-drafter
   kind: send
-  source: design-current/drafterlib/cli.py:313
+  source: design-current/drafterlib/cli.py:312
   via: channel:design-drafter <command>
 - from: process:Agent
   to: store:<design>-png/<view>.{light,dark,430}.png
@@ -1273,7 +1276,7 @@ edges:
 - from: process:design-drafter
   to: process:Agent
   kind: send
-  source: design-current/drafterlib/cli.py:77
+  source: design-current/drafterlib/cli.py:76
   via: channel:stdout
 - from: process:design-drafter
   to: store:<design>-drift.v1.md
@@ -1298,7 +1301,7 @@ edges:
 - from: process:design-drafter
   to: store:<design>.<view>.view.yaml
   kind: read
-  source: design-current/drafterlib/cli.py:121
+  source: design-current/drafterlib/cli.py:120
 - from: process:design-drafter
   to: store:<design>.<view>.view.yaml
   kind: write
@@ -1306,11 +1309,11 @@ edges:
 - from: process:design-drafter
   to: store:<design>.decisions.yaml
   kind: read
-  source: design-current/drafterlib/design.py:390
+  source: design-current/drafterlib/design.py:400
 - from: process:design-drafter
   to: store:<design>.design.md
   kind: read
-  source: design-current/drafterlib/design.py:304
+  source: design-current/drafterlib/design.py:314
 - from: process:design-drafter
   to: store:<design>.design.md
   kind: write
@@ -1318,7 +1321,7 @@ edges:
 - from: process:design-drafter
   to: store:<design>.doc.yaml
   kind: read
-  source: design-current/drafterlib/cli.py:147
+  source: design-current/drafterlib/cli.py:146
 - from: process:design-drafter
   to: store:<design>.doc.yaml
   kind: write
@@ -1326,7 +1329,7 @@ edges:
 - from: process:design-drafter
   to: store:<design>.drafter.lock
   kind: read
-  source: design-current/drafterlib/design.py:371
+  source: design-current/drafterlib/design.py:381
 - from: process:design-drafter
   to: store:<design>.drafter.lock
   kind: write
@@ -1334,7 +1337,7 @@ edges:
 - from: process:design-drafter
   to: store:<design>.facts.yaml
   kind: read
-  source: design-current/drafterlib/cli.py:279
+  source: design-current/drafterlib/cli.py:278
 - from: process:design-drafter
   to: store:<design>.facts.yaml
   kind: write
@@ -1342,7 +1345,7 @@ edges:
 - from: process:design-drafter
   to: store:<design>.notes.yaml
   kind: read
-  source: design-current/drafterlib/cli.py:233
+  source: design-current/drafterlib/cli.py:232
 - from: process:design-drafter
   to: store:<design>.pr.md
   kind: write

@@ -77,12 +77,22 @@ VIEW_SCHEMA = {
     "picture": dict, "code?": str,
 }
 DOC_SCHEMA = (
-    {"title": str, "goals": [{"title": str, "text": str, "gain?": {"number", "effect"}}], "views": [str], "stem?": str},
+    # A goal is a table row (`GOAL/FLOW`); `source` is the complaint it answers, verbatim or as an issue ID (`GOAL/WHY`).
+    {"title": str, "goals": [{"title": str, "problem": str, "decision": str, "gain?": {"number", "effect"}, "source?": str}], "views": [str], "stem?": str},
     # `overview`, `tags` and `terms` make the head of a current-design doc (`DOC/OVERVIEW`); `scope` is the head it had before.
     {"title": str, "current": {"overview?": str, "scope?": str, "source": str, "levels?": [{"level": str, "name": str, "adds": str, "views?": [str], "detail?": [str]}],
                                "tags?": {"*": str}, "terms?": {"*": str}}, "views": [str], "stem?": str},
     {"title": str, "drift": {"agreed": str, "built": str}, "views": [str], "stem?": str},
 )
+
+
+def doc_errors(doc, name):
+    """The doc spec against `DOC_SCHEMA`. A goal in the old one-paragraph `text` form gets its fix, not the errors of the closest form."""
+    if any(isinstance(goal, dict) and "text" in goal for goal in doc.get("goals") or []):
+        return [f"{name}: a goal's `text` is now `problem`, what the reviewer saw, and `decision`, what the design does and what someone gets (GOAL/FLOW)"]
+    errors = []
+    validate(doc, DOC_SCHEMA, name, errors)
+    return errors
 
 
 def is_current(doc):

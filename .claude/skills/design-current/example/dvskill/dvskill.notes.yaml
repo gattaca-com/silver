@@ -30,19 +30,19 @@ roles:
     purpose: Gets an agreed design built, and shows the user where the code differs.
   part:design-drafter.check.py:
     text: tests every rule a program can
-    seen: 64218017cdd8
+    seen: 4762d767d5ba
     purpose: 'Catches mistakes before a person sees them: missing text, overlapping lines, crowded pictures and unexplained names.'
   part:design-drafter.cli.py:
     text: runs the requested command
-    seen: 3833ddaaeb2c
+    seen: c0aa59162644
     purpose: 'The entry point: it reads the command line and calls the module that does that job.'
   part:design-drafter.design.py:
     text: loads one design's files
-    seen: f44dc9cc06aa
+    seen: 3e3ae8dcf5d6
     purpose: Reads a design's files from disk and gives every other module one way to look things up.
   part:design-drafter.doc.py:
     text: writes the doc a person reads
-    seen: f66a420f167d
+    seen: ca4c3f8873b7
     purpose: Turns the pictures and their text into the one markdown page that the user opens.
   part:design-drafter.extract_skill.py:
     text: reads a skill folder's parts
@@ -128,7 +128,7 @@ roles:
     purpose: Lists what the change adds, removes or moves, each marked as proposed.
   part:Agent.diff.Cut:
     text: shows only pictures the change touches
-    seen: 7c6291647e58
+    seen: 52598b4c7556
     purpose: Picks only the pictures where the change is visible, so the reader sees no unchanged picture.
   part:Agent.diff.Judge:
     text: on a change, finds faults
@@ -155,8 +155,8 @@ roles:
     seen: f99765aaa40a
     purpose: 'The Agent views the pictures, bare and full, to catch what no program can: a misleading layout, or useless text.'
   part:Agent.show.Read:
-    text: finds what a newcomer misreads
-    seen: 855693bd587a
+    text: finds misreads, guesses, padded goals
+    seen: 6b91f2f3f87f
     purpose: Tests the doc on a reader who knows nothing of it, and fixes whatever that reader gets wrong.
   part:Agent.show.Render:
     text: builds a doc that passes checks
@@ -195,7 +195,7 @@ cargo:
     text: asks, says go
     seen: a0cfbaaad23e
   channel:brief:
-    text: doc and questions
+    text: doc, retell questions
     seen: 3285ed5619de
   channel:answers:
     text: explanation, guesses
@@ -229,7 +229,7 @@ cargo:
     seen: 414920ccc801
   back:part:Agent.show.Read:
     text: Agent fixed a misreading
-    seen: 855693bd587a
+    seen: 6b91f2f3f87f
   channel:build brief:
     text: agreed design
     seen: 43405835130a
@@ -242,7 +242,7 @@ cargo:
   channel:stale: others edit the code
   write:part:Agent.diff.Cut:
     text: doc, view specs
-    seen: 7c6291647e58
+    seen: 52598b4c7556
   channel:diff: user asks to see it
   reply:channel:design-drafter <command>:
     text: pictures, check results

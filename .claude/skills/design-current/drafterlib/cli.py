@@ -9,7 +9,7 @@ from pathlib import Path
 import yaml
 
 from .check import Report, check_design, check_picture, check_previews
-from .design import DOC_SCHEMA, DRIFT, Design, is_drift, is_current, spec_errors, validate
+from .design import DRIFT, Design, doc_errors, is_drift, is_current, spec_errors
 from .doc import render_doc
 from .implement import Drift, agree, attach, brief, conform, frozen, pr_body
 from .kinds import make_view
@@ -61,8 +61,7 @@ def render_view(design, spec, skeleton=False):
 
 
 def write_doc(design, specs):
-    errors = []
-    validate(design.doc, DOC_SCHEMA, design.doc_spec_path.name, errors)
+    errors = doc_errors(design.doc, design.doc_spec_path.name)
     if errors:
         raise Refusal("SCHEMA", "; ".join(errors))
     images = {spec["view"]: design.image(spec["view"]).name for spec in specs}

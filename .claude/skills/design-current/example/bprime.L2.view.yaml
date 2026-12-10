@@ -5,11 +5,11 @@ aria: "Waiting type: items park behind a blocker, unblock yields Ready or Lost, 
 
 lines:
   pairs:
-    - problem: "Three holders keep buffer references, release and clean them up, each with its own code."
-      decision: "One type parks each item behind one blocker, such as its parent's import, and each owner keeps its rules for duplicates and expiry."
-    - problem: "Only one holder notices when the buffer overwrote what it kept."
+    - problem: "Waiting blocks, envelopes and columns sit in three structures, each with its own clean-up code."
+      decision: "One type parks each item behind one blocker, and each owner keeps its rules for duplicates and expiry."
+    - problem: "Only one kind of waiting block, envelope or column is noticed when the buffer overwrites it."
       decision: "Unblocking returns overwritten items as a separate case the caller must handle."
-    - problem: "Each item's data copies fields that its bytes, its blocker or a record already hold."
+    - problem: "Each waiting block, envelope or column copies fields its bytes, blocker or a record already hold."
       decision: "An item keeps only how it arrived and what a re-fetch needs, and reads the rest from its bytes."
   expected: >-
     unblocking is one map lookup with no allocation, and an overwritten item comes back as `Lost` instead of being dropped.

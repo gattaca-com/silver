@@ -12,8 +12,8 @@ from pathlib import Path
 
 import yaml
 
-from .design import (CARGO_WORDS, DOC_SCHEMA, GUARDS, KIND_OF, PURPOSE_WORDS, ROLE_WORDS, STATUSES, Inventory, Zoom, box_names, component_boxes, is_drift, is_current, lines_text,
-                     spec_errors, validate, view_label)
+from .design import (CARGO_WORDS, GUARDS, KIND_OF, PURPOSE_WORDS, ROLE_WORDS, STATUSES, Inventory, Zoom, box_names, component_boxes, is_drift, is_current, lines_text,
+                     doc_errors, spec_errors, view_label)
 from .kinds import make_view
 from .scope import Scope, view_level
 from .svg import FONT, MARKS, MAX_CHIPS, MAX_RUNS, MAX_WIDTH, MAX_WORDS, WIDTH, Refusal, num, plain, text_width, words
@@ -25,8 +25,12 @@ SPAN_BOXES, SPAN_STUBS = 9, 2
 STORE_KINDS = ("store", "file", "files", "tree")       # an inventory row of a store: its Owner is its writer, not its parent
 MAX_SENTENCES, MAX_LINE_WORDS, MAX_AREA_WAITS = 3, 45, 5
 MIN_PAIRS, MAX_PAIRS, MAX_PAIR_WORDS = 2, 4, 100
-SENTENCE_WORDS, GOAL_SENTENCES = 25, (2, 4)
+SENTENCE_WORDS, GOAL_SENTENCES = 25, (1, 2)       # `GOAL/FLOW`: per cell, the Problem and the Decision
+# `GOAL/WHY`: a goal's `source` holds an issue ID, such as CL-294 or #557, or the complaint verbatim in quotes.
+SOURCE = r"\b[A-Z][A-Z0-9]*-\d+\b|#\d+|\"[^\"]+\"|“[^”]+”"
 # `GOAL/GAIN`: words that promise a gain without saying how much.
+# `TEXT/PLAIN`: abstractions that stand in for the concrete thing a Problem is about.
+ABSTRACT = r"\b(items?|holders?|room|things?|stuff|entit(?:y|ies)|one wait|the next one)\b"
 VAGUE = r"\b(little|faster|slower|quicker|better|worse|improved?|efficient|scalable|at scale|significant(ly)?)\b"
 # `GOAL/DISTINCT`: an effect that only says what the design does not add.
 NOTHING_NEW = r"\b(no|without|nothing|zero)( an?| any)? (new|added|extra|additional)\b|\badds? (no|nothing)\b"
@@ -511,6 +515,16 @@ def long_sentences(text):
     return [(len(words(plain(part))), part) for part in split_sentences(text) if len(words(plain(part))) > SENTENCE_WORDS]
 
 
+def naming(text, names):
+    """The names `text` uses as whole words, in code spans or bare, case kept."""
+    return [name for name in names if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", plain(text))]
+
+
+def abstractions(text):
+    """`TEXT/PLAIN`: the abstract words a text uses outside code spans."""
+    return sorted({m.group(0).lower() for m in re.finditer(ABSTRACT, "".join(text.split("`")[::2]), re.I)})
+
+
 def identifiers(text):
     return set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text))
 
@@ -662,12 +676,17 @@ def check_doc(report, design, specs, pictures):
         for name in unexplained(text, known):
             report.fail(f"GOAL/FIRST_USE {where}: {name} is no spec term, no silver term and in no picture; say what it is where it first appears, or replace it")
 
+    def concrete(where, problem):
+        for word in abstractions(problem):
+            report.fail(f"TEXT/PLAIN {where}: the problem says {word!r}; name the concrete thing, such as a block, an envelope or a code name")
+
     for spec in specs:
         for row in spec["lines"].get("parts", []):
             prose(f"{spec['view']} purpose of {row['name']}", row["purpose"])
     if is_current(doc) or is_drift(doc):
         check_current_doc(report, design, specs, pictures, prose)
         return
+    proposed = [name for name, part in design.inventory.by_id.items() if part.get("Status") == "proposed"] if design.inventory else []
     titles = Counter(goal["title"].strip().lower() for goal in doc["goals"])
     for title, n in titles.items():
         if n > 1:
@@ -675,11 +694,20 @@ def check_doc(report, design, specs, pictures):
     for number, goal in enumerate(doc["goals"], 1):
         if len(goal["title"].split()) > 2:
             report.fail(f"GOAL/TITLE {goal['title']!r}: a goal's title is its direction in one or two words")
-        parts = split_sentences(goal["text"])
-        if not GOAL_SENTENCES[0] <= len(parts) <= GOAL_SENTENCES[1]:
-            report.fail(f"GOAL/FLOW Goal {number} has {len(parts)} sentences; write {GOAL_SENTENCES[0]} to {GOAL_SENTENCES[1]}, one per step")
-        prose(f"Goal {number}", goal["text"])
-        last = plain(parts[-1])
+        for key in ("problem", "decision"):
+            parts = split_sentences(goal[key])
+            if not GOAL_SENTENCES[0] <= len(parts) <= GOAL_SENTENCES[1]:
+                report.fail(f"GOAL/FLOW Goal {number}: the {key} has {len(parts)} sentences; write {GOAL_SENTENCES[0]} or {GOAL_SENTENCES[1]}, one per step")
+            if ";" in "".join(goal[key].split("`")[::2]):
+                report.fail(f"GOAL/FLOW Goal {number}: the {key} joins two steps with ';'; write one sentence per step")
+            prose(f"Goal {number} {key}", goal[key])
+        concrete(f"Goal {number}", goal["problem"])
+        for name in naming(goal["problem"], proposed):
+            report.fail(f"GOAL/WHY Goal {number}: the problem names the proposed part {name}; open with what the reviewer saw, "
+                        f"and say how the code produces it in a layer's Problem line")
+        if "source" in goal and not re.search(SOURCE, goal["source"]):
+            report.fail(f"GOAL/WHY Goal {number}: source is {goal['source']!r}; give an issue ID, such as CL-294 or #557, or the complaint verbatim in quotes")
+        last = plain(split_sentences(goal["decision"])[-1])
         vague = re.search(VAGUE, last, re.I)
         if vague and not re.search(r"\d", last):
             report.fail(f"GOAL/GAIN Goal {number} ends on {vague.group(0)!r} with no number; say how much, or what someone can observe")
@@ -716,6 +744,8 @@ def check_doc(report, design, specs, pictures):
             if key == "decision" and count > 1:
                 report.fail(f"LEVEL/DECISION {view}: the decision has {count} sentences; one decision is one sentence, several are pairs")
             prose(f"{view} {key}", text)
+            if key == "problem":
+                concrete(view, text)
         pairs = lines.get("pairs") or []
         if "pairs" in lines and not MIN_PAIRS <= len(pairs) <= MAX_PAIRS:
             report.fail(f"LEVEL/DECISION {view}: {len(pairs)} pairs; two to four, a fifth means a second view")
@@ -729,6 +759,8 @@ def check_doc(report, design, specs, pictures):
                 if ";" in "".join(text.split("`")[::2]):
                     report.fail(f"LEVEL/DECISION {view}: pair {i}: the {key} joins two things with ';'; split the pair")
                 prose(f"{view} pair {i} {key}", text)
+                if key == "problem":
+                    concrete(f"{view} pair {i}", text)
             other = decided.get(plain(pair["decision"]))
             if other and other != view:
                 report.fail(f"LEVEL/DECISION {view}: pair {i} repeats {other}; a decision belongs to one layer")
@@ -1124,11 +1156,10 @@ def check_system(report, design, spec):
 
 
 def check_design(report, design, png=True):
-    errors = []
     if not design.doc:
         report.fail(f"DOC/SECTION no {design.doc_spec_path.name}: it holds the title, the goals and the view order")
         return
-    validate(design.doc, DOC_SCHEMA, design.doc_spec_path.name, errors)
+    errors = doc_errors(design.doc, design.doc_spec_path.name)
     specs = []
     for view in design.doc.get("views", []) if not errors else []:
         path = design.spec_path(view)

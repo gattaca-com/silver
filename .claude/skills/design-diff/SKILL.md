@@ -9,7 +9,7 @@ Draw a change to a design: what exists, and in orange what is proposed.
 A diff is drawn with [design-current](../design-current/SKILL.md)'s tool, zoom model and drawing rules ([rules.md](../design-current/rules.md)). This skill adds goals, layer lines, orange, versions and the pull request ([rules.md](rules.md)).
 When a current design of the same code exists, the diff starts from its inventory.
 
-The doc can go into a pull request as it is. Every goal starts from what cannot be done today.
+The doc can go into a pull request as it is. Every goal opens with what the reviewer saw go wrong today.
 The doc starts at the highest level where something visible changes (`SCOPE/TOP`); a level above it is never drawn for context.
 
 ## Flow

@@ -66,7 +66,7 @@ svg.design-drafter { width: 100%; height: auto; display: block; font-family: var
   <text class="far" x="586" y="184.3">doc link, result <tspan class="end">→ User</tspan></text>
   <rect class="chip" x="534" y="217" width="46" height="16" rx="8"/>
   <text class="chipt" x="542" y="228.5">brief</text>
-  <text class="far" x="586" y="220.3">doc and questions <tspan class="end">→ Reader</tspan></text>
+  <text class="far" x="586" y="220.3">doc, retell questions <tspan class="end">→ Reader</tspan></text>
   <text class="far" x="586" y="235.3"><tspan class="end">← explanation, guesses</tspan></text>
   <rect class="chip" x="534" y="293" width="82" height="16" rx="8"/>
   <text class="chipt" x="542" y="304.5">build brief</text>
