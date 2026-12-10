@@ -115,8 +115,8 @@ impl PrecheckError {
             Self::ParentMissing { parent_root, block_root, .. } => {
                 Feedback::RequestParent { parent_root, block_root }
             }
+            Self::FutureSlot { .. } => Feedback::Future,
             Self::PreFinalized { .. } |
-            Self::FutureSlot { .. } |
             Self::UnconfirmedProposer { .. } |
             Self::AwaitingData { .. } |
             Self::SecondProposal { .. } |

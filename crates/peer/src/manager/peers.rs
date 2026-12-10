@@ -335,9 +335,20 @@ impl PeerManager {
     }
 
     /// No log: a flood would write one line per message.
-    pub(super) fn add_out_of_range_delivery(&mut self, conn: PeerConnectionId) {
-        if let Some(peer) = self.peers.get_mut(&conn) {
-            peer.behaviour_penalty += OUT_OF_RANGE_PENALTY;
+    ///
+    /// The message was credited P2 and P3 on arrival, before validation.
+    /// Ignored for its slot it was never delivered, so the credit goes back.
+    pub(super) fn add_out_of_range_delivery(&mut self, conn: PeerConnectionId, topic: GossipTopic) {
+        let meshed = self.mesh.get(&topic).is_some_and(|meshes| meshes.contains(conn));
+        let Some(peer) = self.peers.get_mut(&conn) else {
+            return;
+        };
+        peer.behaviour_penalty += OUT_OF_RANGE_PENALTY;
+        if let Some(t) = peer.topic_stats.get_mut(&topic) {
+            t.first_deliveries = (t.first_deliveries - 1.0).max(0.0);
+            if meshed {
+                t.mesh_deliveries = (t.mesh_deliveries - 1.0).max(0.0);
+            }
         }
     }
 
@@ -1424,7 +1435,7 @@ fn median(values: &mut [f64]) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use silver_common::{PeerEvent, ssz_view::METADATA_SIZE};
+    use silver_common::{MessageId, Nanos, PeerEvent, ssz_view::METADATA_SIZE};
     use silver_config::{ScoreParams, SyncingConfig};
 
     use super::*;
@@ -2688,6 +2699,34 @@ mod tests {
         );
         deliver(&mut mgr, 9000, Duration::from_millis(200));
         assert!(mgr.score(connection_id(1)).is_none(), "graylisted and gone");
+    }
+
+    #[test]
+    fn out_of_range_deliveries_revoke_arrival_credit() {
+        let now = Instant::now();
+        let topic = GossipTopic::BeaconBlock;
+        let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
+        mgr.do_graft(connection_id(1), peer_id(1), topic, [0; 4], now, false, &mut |c| {
+            cap.0.push(c)
+        });
+
+        for id in 0..50u8 {
+            let event = PeerEvent::NewGossip {
+                p2p_peer: connection_id(1),
+                topic,
+                msg_hash: MessageId { id: [id; 20] },
+                recv_ts: Nanos::from_secs(10),
+                idontwant: None,
+            };
+            mgr.handle_event(event, now, &mut |c| cap.0.push(c));
+            let event = PeerEvent::P2pGossipOutOfRange { p2p_peer: connection_id(1), topic };
+            mgr.handle_event(event, now, &mut |c| cap.0.push(c));
+        }
+
+        let stats = &mgr.peers[&connection_id(1)].topic_stats[&topic];
+        assert_eq!(stats.first_deliveries, 0.0);
+        assert_eq!(stats.mesh_deliveries, 0.0);
     }
 
     #[test]
