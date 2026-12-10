@@ -369,6 +369,10 @@ impl PeerManager {
                     self.add_behaviour_penalty(p2p_peer, 1.0, "stream credit exhausted");
                 }
             }
+            // The path's word on how far behind it is, not the peer's doing.
+            PeerEvent::P2pGossipBacklog { p2p_peer, high, bytes, wait_ms, drain_ms } => {
+                silver_log::debug!(?p2p_peer, high, bytes, wait_ms, drain_ms, "gossip backlog");
+            }
             PeerEvent::P2pOutboundMessageDropped { p2p_peer, protocol, msg } => {
                 // Rejections and queue evictions release request capacity here.
                 // Drops alone aren't peer misbehaviour: squared P7 penalties

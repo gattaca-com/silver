@@ -244,6 +244,23 @@ impl NetworkTile {
                             offence: RpcOffence::ChunkFraming,
                         });
                     }
+                    NetEvent::GossipBacklog { p2p_peer, high, bytes, wait_ms, drain_ms } => {
+                        match high {
+                            true => NetworkCounters::GossipBacklogHigh.inc(),
+                            false => {
+                                NetworkCounters::GossipBacklogLow.inc();
+                                NetworkCounters::GossipBacklogMs.add(drain_ms as u64);
+                                NetworkCounters::GossipBacklogPeakBytes.add(bytes as u64);
+                            }
+                        }
+                        adapter.produce(PeerEvent::P2pGossipBacklog {
+                            p2p_peer,
+                            high,
+                            bytes,
+                            wait_ms,
+                            drain_ms,
+                        });
+                    }
                     NetEvent::InboundRateLimited { p2p_peer, severity, offence } => {
                         adapter.produce(PeerEvent::RpcMisbehaviour { p2p_peer, severity, offence });
                     }
@@ -307,7 +324,7 @@ impl NetworkTile {
                     P2pSend::Rpc(rpc_outbound) => {
                         rpcs += 1;
                         self.inner.enqueue_rpc_out(rpc_outbound)
-                    },
+                    }
                 };
                 let dropped = match result {
                     SendResult::Ok => None,

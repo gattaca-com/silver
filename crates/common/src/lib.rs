@@ -91,3 +91,5 @@ pub const APP_NAME: &str = "silver";
 pub const TILE_IDLE_WAIT: Duration = Duration::from_millis(10);
 
 pub const MAX_CLUSTER_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_CONGESTION_DELAY_ROUNDS: u32 = 3;
+pub const DEFAULT_CONGESTION_DELAY_SCALE: bool = true;

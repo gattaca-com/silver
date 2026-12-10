@@ -23,6 +23,15 @@ pub(crate) enum OutboundGossip {
 }
 
 impl OutboundGossip {
+    /// The message's bytes on its stream. Zero for a read gone stale, which
+    /// is skipped at its write.
+    pub(crate) fn wire_len(&self) -> usize {
+        match self {
+            Self::Contiguous(read, _) => read.len().unwrap_or(0),
+            Self::Segmented(frame, _) => frame.wire_len(),
+        }
+    }
+
     pub(crate) fn into_message(self, peer_id: PeerConnectionId) -> P2pSend {
         match self {
             Self::Contiguous(read, traffic) => {

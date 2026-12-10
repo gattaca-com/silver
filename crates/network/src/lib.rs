@@ -5,8 +5,8 @@ mod tile;
 use std::net::SocketAddr;
 
 pub use p2p::{
-    ClusterNodes, Context, InboundLimits, NetEvent, P2p, SendResult, create_endpoint,
-    create_server_config,
+    BacklogMarks, ClusterNodes, Context, InboundLimits, NetEvent, P2p, SendResult,
+    TolerantCubicConfig, create_endpoint, create_server_config,
 };
 use silver_common::{PeerConnectionId, PeerId};
 pub use tile::{Event as NetworkTileEvent, NetworkTile, NetworkTileInner};
@@ -45,6 +45,12 @@ silver_common::declare_counters! {
         RemoteResponseTimeout,
         // Stale gossip skipped
         GossipMsgSkipped,
+        // A peer's gossip fell behind, and caught up; the time behind, and
+        // the most bytes queued in each such time, summed.
+        GossipBacklogHigh,
+        GossipBacklogLow,
+        GossipBacklogMs,
+        GossipBacklogPeakBytes,
         // Outbound gossip delivery or an inbound cluster read stalled —
         // connection closed.
         GossipStallDisconnect,

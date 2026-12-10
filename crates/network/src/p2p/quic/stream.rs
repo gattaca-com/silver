@@ -50,14 +50,20 @@ impl StreamIoImpl<'_> {
 
 impl<'a> StreamIo for StreamIoImpl<'a> {
     fn write_to_stream(&mut self, id: StreamId, data: &[u8]) -> Result<usize, StreamError> {
-        let mut stream = self.connection.send_stream(id);
-        match stream.write(data) {
-            Ok(wrote) => {
-                self.count_sent(wrote);
-                Ok(wrote)
+        // As `write_chunks`: a write taken in part is tried again.
+        let mut written = 0;
+        loop {
+            match self.connection.send_stream(id).write(&data[written..]) {
+                Ok(wrote) => {
+                    self.count_sent(wrote);
+                    written += wrote;
+                    if wrote == 0 || written == data.len() {
+                        return Ok(written);
+                    }
+                }
+                Err(WriteError::Blocked) => return Ok(written),
+                Err(e) => return Err(e.into()),
             }
-            Err(WriteError::Blocked) => Ok(0),
-            Err(e) => Err(e.into()),
         }
     }
 
@@ -98,13 +104,21 @@ impl<'a> StreamIo for StreamIoImpl<'a> {
     }
 
     fn write_chunks(&mut self, id: StreamId, chunks: &mut [Bytes]) -> Result<usize, StreamError> {
-        match self.connection.send_stream(id).write_chunks(chunks) {
-            Ok(wrote) => {
-                self.count_sent(wrote.bytes);
-                Ok(wrote.bytes)
+        // A write the transport takes part of is tried again: only a write it
+        // refuses puts the stream among those it wakes when it has room.
+        let mut written = 0;
+        loop {
+            match self.connection.send_stream(id).write_chunks(chunks) {
+                Ok(wrote) => {
+                    self.count_sent(wrote.bytes);
+                    written += wrote.bytes;
+                    if wrote.bytes == 0 || chunks.iter().all(|chunk| chunk.is_empty()) {
+                        return Ok(written);
+                    }
+                }
+                Err(WriteError::Blocked) => return Ok(written),
+                Err(e) => return Err(e.into()),
             }
-            Err(WriteError::Blocked) => Ok(0),
-            Err(e) => Err(e.into()),
         }
     }
 
