@@ -254,6 +254,7 @@ pub struct BeaconStateTile {
 
     precomputed_epochs: PrecomputedEpochs,
     boundary_precompute: EpochBoundaryPrecompute,
+    justified_balances_pending: bool,
 
     bootstrap_root: B256,
     last_seen_head_root: B256,
@@ -371,6 +372,7 @@ impl BeaconStateTile {
             last_applied: anchor,
             precomputed_epochs: PrecomputedEpochs::default(),
             boundary_precompute: EpochBoundaryPrecompute::Idle,
+            justified_balances_pending: false,
             bootstrap_root: [0; 32],
             last_seen_head_root: [0u8; 32],
             emitted_head: None,
@@ -1488,7 +1490,7 @@ impl Tile<SilverSpine> for BeaconStateTile {
             self.announce_head_change(&mut adapter.producers);
         }
 
-        if self.boundary_precompute_step() {
+        if self.boundary_precompute_step() || self.justified_balances_step() {
             adapter.mark_work();
         }
     }

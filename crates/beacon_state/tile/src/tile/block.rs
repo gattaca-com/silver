@@ -307,7 +307,11 @@ impl BeaconStateTile {
         if self.sync_target.is_syncing() || !self.ticker.is_before_state_advance(block_slot) {
             self.precompute_epoch_start(block_slot + 1);
         }
-        self.precompute_justified_balances();
+        if self.sync_target.is_syncing() {
+            self.precompute_justified_balances();
+        } else {
+            self.justified_balances_pending = true;
+        }
     }
 
     /// Queue epoch `epoch + 1`'s attester shuffling and committee aggregates,

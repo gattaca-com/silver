@@ -494,6 +494,22 @@ fn syncing_precomputes_the_boundary_at_once() {
     assert!(!tile.boundary_precompute_step());
 }
 
+/// Following, a block import only marks the justified balances: the next step
+/// builds them, in a turn of its own. Syncing builds them inline.
+#[test]
+fn justified_balances_wait_for_their_own_step_when_following() {
+    let mut tile = keyed_tile_at(10);
+    tile.precompute_for_next_block();
+    assert!(tile.justified_balances_pending);
+    assert!(tile.justified_balances_step());
+    assert!(!tile.justified_balances_pending);
+    assert!(!tile.justified_balances_step());
+
+    tile.sync_target = SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] };
+    tile.precompute_for_next_block();
+    assert!(!tile.justified_balances_pending);
+}
+
 #[test]
 fn deposit_signature_verdicts_outlive_an_unfinalized_gloas_head() {
     let (pre, block, _) = sanity_fixture("empty_epoch_transition");
