@@ -37,6 +37,7 @@ pub(crate) use gloas::{
     apply_parent_execution_payload, get_expected_withdrawals_gloas, get_ptc,
     hash_payload_attestation_data, payload_withdrawals_match_expected,
 };
+pub use heze::*;
 pub(crate) use operations::process_execution_requests;
 pub use operations::{
     collect_sigs_bls_to_execution_changes, collect_sigs_voluntary_exits,

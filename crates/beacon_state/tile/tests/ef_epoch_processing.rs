@@ -20,6 +20,15 @@ fn heze_cfg() -> silver_beacon_state_data::SpecConfig {
     cfg
 }
 
+fn fork_cfg(fork: &str) -> silver_beacon_state_data::SpecConfig {
+    match fork {
+        "fulu" => silver_beacon_state_data::SpecConfig::reference(),
+        "gloas" => gloas_cfg(),
+        "heze" => heze_cfg(),
+        _ => panic!("no config for {fork}"),
+    }
+}
+
 fn epoch_handler(handler_name: &str, run: impl Fn(&mut LoadedState)) {
     epoch_handler_fork("fulu", handler_name, run);
 }
@@ -66,7 +75,16 @@ fn epoch_handler_fork(fork: &str, handler_name: &str, run: impl Fn(&mut LoadedSt
 
 #[test]
 fn fulu_justification_and_finalization() {
-    epoch_handler("justification_and_finalization", |s| {
+    justification_and_finalization("fulu");
+}
+
+#[test]
+fn heze_justification_and_finalization() {
+    justification_and_finalization("heze");
+}
+
+fn justification_and_finalization(fork: &str) {
+    epoch_handler_fork(fork, "justification_and_finalization", |s| {
         let sid = s.state_id;
         let (mut view, epoch, _) = s.view();
         let current_epoch = view.slot.reader().current_epoch();
@@ -78,8 +96,17 @@ fn fulu_justification_and_finalization() {
 
 #[test]
 fn fulu_inactivity_updates() {
-    let cfg = silver_beacon_state_data::SpecConfig::reference();
-    epoch_handler("inactivity_updates", move |s| {
+    inactivity_updates("fulu");
+}
+
+#[test]
+fn heze_inactivity_updates() {
+    inactivity_updates("heze");
+}
+
+fn inactivity_updates(fork: &str) {
+    let cfg = fork_cfg(fork);
+    epoch_handler_fork(fork, "inactivity_updates", move |s| {
         s.with_view_and_epoch(|view, e| {
             let current_epoch = view.slot.reader().current_epoch();
             stf::process_inactivity_updates(&cfg, view, e, current_epoch);
@@ -89,8 +116,17 @@ fn fulu_inactivity_updates() {
 
 #[test]
 fn fulu_rewards_and_penalties() {
-    let cfg = silver_beacon_state_data::SpecConfig::reference();
-    epoch_handler("rewards_and_penalties", move |s| {
+    rewards_and_penalties("fulu");
+}
+
+#[test]
+fn heze_rewards_and_penalties() {
+    rewards_and_penalties("heze");
+}
+
+fn rewards_and_penalties(fork: &str) {
+    let cfg = fork_cfg(fork);
+    epoch_handler_fork(fork, "rewards_and_penalties", move |s| {
         s.with_view_and_epoch(|view, e| {
             let current_epoch = view.slot.reader().current_epoch();
             stf::process_rewards_and_penalties(&cfg, view, e, current_epoch);
@@ -100,8 +136,17 @@ fn fulu_rewards_and_penalties() {
 
 #[test]
 fn fulu_registry_updates() {
-    let cfg = silver_beacon_state_data::SpecConfig::reference();
-    epoch_handler("registry_updates", move |s| {
+    registry_updates("fulu");
+}
+
+#[test]
+fn heze_registry_updates() {
+    registry_updates("heze");
+}
+
+fn registry_updates(fork: &str) {
+    let cfg = fork_cfg(fork);
+    epoch_handler_fork(fork, "registry_updates", move |s| {
         s.with_view_and_epoch(|view, e| {
             let current_epoch = view.slot.reader().current_epoch();
             stf::process_registry_updates(&cfg, view, e, current_epoch);
@@ -111,8 +156,17 @@ fn fulu_registry_updates() {
 
 #[test]
 fn fulu_slashings() {
-    let cfg = silver_beacon_state_data::SpecConfig::reference();
-    epoch_handler("slashings", move |s| {
+    slashings("fulu");
+}
+
+#[test]
+fn heze_slashings() {
+    slashings("heze");
+}
+
+fn slashings(fork: &str) {
+    let cfg = fork_cfg(fork);
+    epoch_handler_fork(fork, "slashings", move |s| {
         s.with_view_and_epoch(|view, _e| {
             let current_epoch = view.slot.reader().current_epoch();
             stf::process_slashings(&cfg, view, current_epoch);
@@ -144,28 +198,64 @@ fn fulu_pending_deposits() {
 
 #[test]
 fn fulu_pending_consolidations() {
-    epoch_handler("pending_consolidations", |s| {
+    pending_consolidations("fulu");
+}
+
+#[test]
+fn heze_pending_consolidations() {
+    pending_consolidations("heze");
+}
+
+fn pending_consolidations(fork: &str) {
+    epoch_handler_fork(fork, "pending_consolidations", |s| {
         s.with_view(|view| stf::process_pending_consolidations(view));
     });
 }
 
 #[test]
 fn fulu_effective_balance_updates() {
-    epoch_handler("effective_balance_updates", |s| {
+    effective_balance_updates("fulu");
+}
+
+#[test]
+fn heze_effective_balance_updates() {
+    effective_balance_updates("heze");
+}
+
+fn effective_balance_updates(fork: &str) {
+    epoch_handler_fork(fork, "effective_balance_updates", |s| {
         s.with_view(|view| stf::process_effective_balance_updates(view, &mut Vec::new()));
     });
 }
 
 #[test]
 fn fulu_slashings_reset() {
-    epoch_handler("slashings_reset", |s| {
+    slashings_reset("fulu");
+}
+
+#[test]
+fn heze_slashings_reset() {
+    slashings_reset("heze");
+}
+
+fn slashings_reset(fork: &str) {
+    epoch_handler_fork(fork, "slashings_reset", |s| {
         s.with_view(|view| stf::process_slashings_reset(view));
     });
 }
 
 #[test]
 fn fulu_randao_mixes_reset() {
-    epoch_handler("randao_mixes_reset", |s| {
+    randao_mixes_reset("fulu");
+}
+
+#[test]
+fn heze_randao_mixes_reset() {
+    randao_mixes_reset("heze");
+}
+
+fn randao_mixes_reset(fork: &str) {
+    epoch_handler_fork(fork, "randao_mixes_reset", |s| {
         s.with_view(|view| {
             let current_epoch = view.slot.reader().current_epoch();
             stf::process_randao_mixes_reset(view, current_epoch);
@@ -175,7 +265,16 @@ fn fulu_randao_mixes_reset() {
 
 #[test]
 fn fulu_historical_summaries_update() {
-    epoch_handler("historical_summaries_update", move |s| {
+    historical_summaries_update("fulu");
+}
+
+#[test]
+fn heze_historical_summaries_update() {
+    historical_summaries_update("heze");
+}
+
+fn historical_summaries_update(fork: &str) {
+    epoch_handler_fork(fork, "historical_summaries_update", move |s| {
         let sid = s.state_id;
         let (mut view, _, longtail) = s.view();
         let current_epoch = view.slot.reader().current_epoch();
@@ -191,7 +290,16 @@ fn fulu_historical_summaries_update() {
 
 #[test]
 fn fulu_participation_flag_updates() {
-    epoch_handler("participation_flag_updates", |s| {
+    participation_flag_updates("fulu");
+}
+
+#[test]
+fn heze_participation_flag_updates() {
+    participation_flag_updates("heze");
+}
+
+fn participation_flag_updates(fork: &str) {
+    epoch_handler_fork(fork, "participation_flag_updates", |s| {
         s.with_view(|view| {
             stf::process_participation_flag_updates(view);
         });
@@ -224,7 +332,11 @@ fn fulu_sync_committee_updates() {
 
 #[test]
 fn fulu_proposer_lookahead() {
-    epoch_handler("proposer_lookahead", |s| {
+    proposer_lookahead("fulu");
+}
+
+fn proposer_lookahead(fork: &str) {
+    epoch_handler_fork(fork, "proposer_lookahead", |s| {
         let sid = s.state_id;
         let (mut view, epoch, _) = s.view();
         let current_epoch = view.slot.reader().current_epoch();
@@ -264,14 +376,12 @@ fn gloas_pending_deposits_churn() {
 
 /// EIP-8365 runs here: new `0x00` validators are dropped.
 #[test]
-#[ignore = "v1.7.0-beta.5 Heze vectors predate EIP-7805's removal (consensus-specs #5927)"]
 fn heze_pending_deposits() {
     let cfg = heze_cfg();
     epoch_handler_fork("heze", "pending_deposits", move |s| run_pending_deposits(&cfg, s));
 }
 
 #[test]
-#[ignore = "v1.7.0-beta.5 Heze vectors predate EIP-7805's removal (consensus-specs #5927)"]
 fn heze_pending_deposits_churn() {
     let cfg = heze_cfg();
     epoch_handler_fork("heze", "pending_deposits_churn", move |s| run_pending_deposits(&cfg, s));
@@ -279,7 +389,16 @@ fn heze_pending_deposits_churn() {
 
 #[test]
 fn gloas_builder_pending_payments() {
-    epoch_handler_fork("gloas", "builder_pending_payments", |s| {
+    builder_pending_payments("gloas");
+}
+
+#[test]
+fn heze_builder_pending_payments() {
+    builder_pending_payments("heze");
+}
+
+fn builder_pending_payments(fork: &str) {
+    epoch_handler_fork(fork, "builder_pending_payments", |s| {
         s.with_view(|view| {
             let current_epoch = view.slot.reader().current_epoch();
             stf::process_builder_pending_payments(view, current_epoch);
@@ -289,25 +408,26 @@ fn gloas_builder_pending_payments() {
 
 #[test]
 fn gloas_proposer_lookahead() {
-    epoch_handler_fork("gloas", "proposer_lookahead", |s| {
-        let sid = s.state_id;
-        let (mut view, epoch, _) = s.view();
-        let current_epoch = view.slot.reader().current_epoch();
-        let mut epoch_w = epoch.roll_inheriting(sid.epoch_idx);
-        stf::process_proposer_lookahead(
-            &mut view,
-            &mut epoch_w,
-            current_epoch,
-            &mut Vec::new(),
-            &mut Vec::new(),
-        );
-        s.state_id = view.commit(Some(epoch_w.commit()), sid.longtail_idx);
-    });
+    proposer_lookahead("gloas");
+}
+
+#[test]
+fn heze_proposer_lookahead() {
+    proposer_lookahead("heze");
 }
 
 #[test]
 fn gloas_ptc_window() {
-    epoch_handler_fork("gloas", "ptc_window", |s| {
+    ptc_window("gloas");
+}
+
+#[test]
+fn heze_ptc_window() {
+    ptc_window("heze");
+}
+
+fn ptc_window(fork: &str) {
+    epoch_handler_fork(fork, "ptc_window", |s| {
         let sid = s.state_id;
         let (view, epoch, _) = s.view();
         let current_epoch = view.slot.reader().current_epoch();

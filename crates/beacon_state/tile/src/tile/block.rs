@@ -704,7 +704,7 @@ impl BeaconStateTile {
         self.last_applied = new_id;
 
         if is_gloas {
-            self.notify_ptc_from_block(block_data);
+            self.notify_ptc_from_block(block_data, parsed.fork.body_fork());
         }
 
         self.recompute_head(&mut emit);

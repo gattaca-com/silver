@@ -118,10 +118,13 @@ fn networking_dir(fork: &str) -> PathBuf {
 /// `BLOB_SCHEDULE` when it ships a `config.yaml`. Only that block is parsed:
 /// the EF file writes addresses and the terminal difficulty as bare integers
 /// wider than any YAML number type, so the whole file does not load.
-fn case_spec(dir: &Path, is_gloas: bool) -> SpecConfig {
+fn case_spec(dir: &Path, body_fork: BodyFork) -> SpecConfig {
     let mut spec = SpecConfig { fulu_fork_epoch: 0, ..SpecConfig::reference() };
-    if is_gloas {
+    if body_fork.since_gloas() {
         spec.gloas_fork_epoch = 0;
+    }
+    if body_fork == BodyFork::Heze {
+        spec.heze_fork_epoch = 0;
     }
     if let Ok(yaml) = std::fs::read_to_string(dir.join("config.yaml")) {
         let mut block = String::new();
@@ -225,16 +228,13 @@ impl ColumnsRig {
     }
 }
 
-fn block_root(ssz: &[u8], is_gloas: bool) -> [u8; 32] {
+fn block_root(ssz: &[u8], body_fork: BodyFork) -> [u8; 32] {
     let header = BeaconBlockHeader {
         slot: SignedBeaconBlockView::slot(ssz),
         proposer_index: SignedBeaconBlockView::proposer_index(ssz),
         parent_root: *SignedBeaconBlockView::parent_root(ssz),
         state_root: *SignedBeaconBlockView::state_root(ssz),
-        body_root: ssz_hash::hash_tree_root_body(
-            SignedBeaconBlockView::body(ssz),
-            if is_gloas { BodyFork::Gloas } else { BodyFork::Fulu },
-        ),
+        body_root: ssz_hash::hash_tree_root_body(SignedBeaconBlockView::body(ssz), body_fork),
     };
     hash_tree_root_block_header(&header)
 }
@@ -257,7 +257,7 @@ fn import_setup(
     tile: &mut BeaconStateTile,
     dir: &Path,
     meta: &Meta,
-    is_gloas: bool,
+    body_fork: BodyFork,
     base_time_ms: u64,
     slot_ms: u64,
 ) -> Result<(), &'static str> {
@@ -270,11 +270,11 @@ fn import_setup(
         } else if setup.pending {
             continue;
         } else if setup.failed {
-            let root = block_root(&ssz, is_gloas);
+            let root = block_root(&ssz, body_fork);
             tile.ef_mark_block_failed(root, SignedBeaconBlockView::slot(&ssz));
             root
         } else {
-            let root = block_root(&ssz, is_gloas);
+            let root = block_root(&ssz, body_fork);
             tile.ef_tick(base_time_ms.max(SignedBeaconBlockView::slot(&ssz) * slot_ms));
             assert!(tile.ef_apply_block(&ssz).is_some(), "setup block {} rejected", setup.block);
             tile.ef_set_block_timely(&root, !setup.late);
@@ -304,7 +304,7 @@ fn import_setup(
     if let Some(cp) = &meta.finalized_checkpoint {
         let root = match (&cp.root, &cp.block) {
             (Some(root), _) => parse_root(root),
-            (None, Some(block)) => block_root(&case_file(dir, block), is_gloas),
+            (None, Some(block)) => block_root(&case_file(dir, block), body_fork),
             (None, None) => panic!("finalized_checkpoint without root or block"),
         };
         let cp = Checkpoint { epoch: cp.epoch, root };
@@ -386,7 +386,7 @@ fn accepts_finalized_payload(tile: &BeaconStateTile, msg: &Message, ssz: &[u8], 
 
 /// Every mismatching message of one case, as `message: got, want (reason)`;
 /// `Err` names a precondition the tile cannot be put into.
-fn run_case(dir: &Path, is_gloas: bool) -> Result<Vec<String>, &'static str> {
+fn run_case(dir: &Path, body_fork: BodyFork) -> Result<Vec<String>, &'static str> {
     let meta: Meta = serde_yml::from_str(&std::fs::read_to_string(dir.join("meta.yaml")).unwrap())
         .unwrap_or_else(|e| panic!("{}: meta.yaml: {e}", dir.display()));
     // The columns tile hears of a rejected block only as one that no longer
@@ -394,7 +394,7 @@ fn run_case(dir: &Path, is_gloas: bool) -> Result<Vec<String>, &'static str> {
     if meta.topic == "data_column_sidecar" && meta.blocks.iter().any(|b| b.failed) {
         return Err("columns tile treats a failed block as unseen");
     }
-    let spec = case_spec(dir, is_gloas);
+    let spec = case_spec(dir, body_fork);
     let state = snappy_decode(&dir.join("state.ssz_snappy"));
     let state = BeaconState::decompose(&state, &spec, None)
         .unwrap_or_else(|e| panic!("{}: decompose state: {e}", dir.display()));
@@ -403,7 +403,7 @@ fn run_case(dir: &Path, is_gloas: bool) -> Result<Vec<String>, &'static str> {
     let mut tile = ef_tile_with_spec(state, spec);
 
     let base_time_ms = meta.current_time_ms.unwrap_or(tile.head_state_slot() * slot_ms);
-    import_setup(&mut tile, dir, &meta, is_gloas, base_time_ms, slot_ms)?;
+    import_setup(&mut tile, dir, &meta, body_fork, base_time_ms, slot_ms)?;
 
     // Reads the columns tile hands out point back at its consumers, so it is
     // fed only once it sits where it will stay.
@@ -445,7 +445,7 @@ fn run_case(dir: &Path, is_gloas: bool) -> Result<Vec<String>, &'static str> {
     Ok(mismatches)
 }
 
-fn run_fork(fork: &str) {
+fn run_fork(fork: &str, body_fork: BodyFork) {
     init_tracing();
     let mut handled = 0;
     let mut failed = Vec::new();
@@ -462,7 +462,7 @@ fn run_fork(fork: &str) {
         let cases = iter_test_cases(&entry.path());
         assert!(!cases.is_empty(), "{fork}/{handler}: no cases");
         for (name, dir) in &cases {
-            match run_case(dir, fork == "gloas") {
+            match run_case(dir, body_fork) {
                 Err(why) => skipped_cases.push(format!("{handler}/{name}: {why}")),
                 Ok(mismatches) => {
                     handled += 1;
@@ -495,10 +495,15 @@ fn run_fork(fork: &str) {
 
 #[test]
 fn fulu_gossip_validation() {
-    run_fork("fulu");
+    run_fork("fulu", BodyFork::Fulu);
 }
 
 #[test]
 fn gloas_gossip_validation() {
-    run_fork("gloas");
+    run_fork("gloas", BodyFork::Gloas);
+}
+
+#[test]
+fn heze_gossip_validation() {
+    run_fork("heze", BodyFork::Heze);
 }

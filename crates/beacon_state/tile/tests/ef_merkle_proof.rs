@@ -4,8 +4,9 @@ use std::fs;
 
 mod ef_common;
 
-use ef_common::{load_state, preset_tests_dir, snappy_decode};
+use ef_common::{loader_for, preset_tests_dir, snappy_decode};
 use silver_beacon_state::{merkle::sha256, ssz_hash};
+use silver_beacon_state_data::BodyFork;
 
 #[test]
 fn fulu_single_merkle_proof() {
@@ -97,7 +98,16 @@ fn fulu_generates_kzg_commitments_inclusion_proof() {
 /// (sync committees, finality) alongside `BeaconBlockBody` (execution).
 #[test]
 fn fulu_light_client_single_merkle_proof() {
-    let base = preset_tests_dir().join("fulu/light_client/single_merkle_proof");
+    light_client_single_merkle_proof("fulu", BodyFork::Fulu);
+}
+
+#[test]
+fn heze_light_client_single_merkle_proof() {
+    light_client_single_merkle_proof("heze", BodyFork::Heze);
+}
+
+fn light_client_single_merkle_proof(fork: &str, body_fork: BodyFork) {
+    let base = preset_tests_dir().join(fork).join("light_client/single_merkle_proof");
     let Ok(types) = fs::read_dir(&base) else {
         eprintln!("light_client merkle_proof: no test cases, skipping");
         return;
@@ -124,9 +134,9 @@ fn fulu_light_client_single_merkle_proof() {
 
             let object_root = match object_type.as_str() {
                 "BeaconBlockBody" => {
-                    ssz_hash::hash_tree_root_body_fulu(&snappy_decode(&object_path))
+                    ssz_hash::hash_tree_root_body(&snappy_decode(&object_path), body_fork)
                 }
-                "BeaconState" => load_state(&object_path).state_root(),
+                "BeaconState" => loader_for(fork)(&object_path).state_root(),
                 other => panic!("light_client merkle_proof: unhandled object type {other}"),
             };
 

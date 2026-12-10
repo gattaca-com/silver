@@ -6,17 +6,20 @@ mod ef_common;
 
 use ef_common::{preset_tests_dir, snappy_decode};
 use silver_beacon_state::ssz_hash;
-use silver_beacon_state_data::hash_tree_root_block_header;
+use silver_beacon_state_data::{
+    BuilderPqRegistration, PqRegistration, ValidatorPqRegistration, hash_tree_root_block_header,
+};
 use silver_common::{
     merkle::FixedContainer,
     ssz_hash::{HashedBody, hash_tree_root_body},
     ssz_hash_gloas::ExecutionRequestsView,
     ssz_view::{
         AttestationView, AttesterSlashingView, BEACON_BLOCK_BODY_FIXED, BeaconBlockBodyFuluView,
-        BeaconBlockBodyGloasView, ExecutionPayloadBidView, ExecutionPayloadEnvelopeView,
-        ExecutionPayloadView, IndexedAttestationView, PayloadAttestationView,
-        ProposerPreferencesView, SignedExecutionPayloadBidView, SignedExecutionPayloadEnvelopeView,
-        SignedProposerPreferencesView,
+        BeaconBlockBodyGloasView, BuilderPqRegistrationRequestView, ExecutionPayloadBidView,
+        ExecutionPayloadEnvelopeView, ExecutionPayloadView, IndexedAttestationView,
+        PayloadAttestationView, ProposerPreferencesView, SignedExecutionPayloadBidView,
+        SignedExecutionPayloadEnvelopeView, SignedProposerPreferencesView,
+        ValidatorPqRegistrationRequestView,
     },
 };
 use silver_ssz::{
@@ -218,83 +221,196 @@ fn gloas_beacon_block_body() {
 }
 
 #[test]
+fn heze_beacon_block_body() {
+    run_ssz_static("heze", "BeaconBlockBody", move |ssz| hash_tree_root_body(ssz, BodyFork::Heze));
+}
+
+#[test]
 fn gloas_attestation() {
-    run_ssz_static("gloas", "Attestation", move |ssz| AttestationView::hash_tree_root_gloas(ssz));
+    attestation("gloas");
+}
+
+#[test]
+fn heze_attestation() {
+    attestation("heze");
+}
+
+fn attestation(fork: &str) {
+    run_ssz_static(fork, "Attestation", move |ssz| AttestationView::hash_tree_root_gloas(ssz));
 }
 
 #[test]
 fn gloas_indexed_attestation() {
-    run_ssz_static("gloas", "IndexedAttestation", move |ssz| {
+    indexed_attestation("gloas");
+}
+
+#[test]
+fn heze_indexed_attestation() {
+    indexed_attestation("heze");
+}
+
+fn indexed_attestation(fork: &str) {
+    run_ssz_static(fork, "IndexedAttestation", move |ssz| {
         IndexedAttestationView::hash_tree_root_gloas(ssz)
     });
 }
 
 #[test]
 fn gloas_attester_slashing() {
-    run_ssz_static("gloas", "AttesterSlashing", move |ssz| {
+    attester_slashing("gloas");
+}
+
+#[test]
+fn heze_attester_slashing() {
+    attester_slashing("heze");
+}
+
+fn attester_slashing(fork: &str) {
+    run_ssz_static(fork, "AttesterSlashing", move |ssz| {
         AttesterSlashingView::hash_tree_root_gloas(ssz)
     });
 }
 
 #[test]
 fn gloas_execution_payload_bid() {
-    run_ssz_static("gloas", "ExecutionPayloadBid", move |ssz| {
+    execution_payload_bid("gloas");
+}
+
+#[test]
+fn heze_execution_payload_bid() {
+    execution_payload_bid("heze");
+}
+
+fn execution_payload_bid(fork: &str) {
+    run_ssz_static(fork, "ExecutionPayloadBid", move |ssz| {
         ExecutionPayloadBidView::hash_tree_root(ssz)
     });
 }
 
 #[test]
 fn gloas_proposer_preferences() {
-    run_ssz_static("gloas", "ProposerPreferences", move |ssz| {
+    proposer_preferences("gloas");
+}
+
+#[test]
+fn heze_proposer_preferences() {
+    proposer_preferences("heze");
+}
+
+fn proposer_preferences(fork: &str) {
+    run_ssz_static(fork, "ProposerPreferences", move |ssz| {
         ProposerPreferencesView::hash_tree_root(ssz.try_into().unwrap())
     });
 }
 
 #[test]
 fn gloas_signed_proposer_preferences() {
-    run_ssz_static("gloas", "SignedProposerPreferences", move |ssz| {
+    signed_proposer_preferences("gloas");
+}
+
+#[test]
+fn heze_signed_proposer_preferences() {
+    signed_proposer_preferences("heze");
+}
+
+fn signed_proposer_preferences(fork: &str) {
+    run_ssz_static(fork, "SignedProposerPreferences", move |ssz| {
         SignedProposerPreferencesView::hash_tree_root(ssz.try_into().unwrap())
     });
 }
 
 #[test]
 fn gloas_signed_execution_payload_bid() {
-    run_ssz_static("gloas", "SignedExecutionPayloadBid", move |ssz| {
+    signed_execution_payload_bid("gloas");
+}
+
+#[test]
+fn heze_signed_execution_payload_bid() {
+    signed_execution_payload_bid("heze");
+}
+
+fn signed_execution_payload_bid(fork: &str) {
+    run_ssz_static(fork, "SignedExecutionPayloadBid", move |ssz| {
         SignedExecutionPayloadBidView::hash_tree_root(ssz)
     });
 }
 
 #[test]
 fn gloas_execution_payload() {
-    run_ssz_static("gloas", "ExecutionPayload", move |ssz| {
+    execution_payload("gloas");
+}
+
+#[test]
+fn heze_execution_payload() {
+    execution_payload("heze");
+}
+
+fn execution_payload(fork: &str) {
+    run_ssz_static(fork, "ExecutionPayload", move |ssz| {
         ExecutionPayloadView::hash_tree_root_gloas(ssz)
     });
 }
 
 #[test]
 fn gloas_execution_payload_envelope() {
-    run_ssz_static("gloas", "ExecutionPayloadEnvelope", move |ssz| {
+    execution_payload_envelope("gloas");
+}
+
+#[test]
+fn heze_execution_payload_envelope() {
+    execution_payload_envelope("heze");
+}
+
+fn execution_payload_envelope(fork: &str) {
+    run_ssz_static(fork, "ExecutionPayloadEnvelope", move |ssz| {
         ExecutionPayloadEnvelopeView::hash_tree_root(ssz)
     });
 }
 
 #[test]
 fn gloas_signed_execution_payload_envelope() {
-    run_ssz_static("gloas", "SignedExecutionPayloadEnvelope", move |ssz| {
+    signed_execution_payload_envelope("gloas");
+}
+
+#[test]
+fn heze_signed_execution_payload_envelope() {
+    signed_execution_payload_envelope("heze");
+}
+
+fn signed_execution_payload_envelope(fork: &str) {
+    run_ssz_static(fork, "SignedExecutionPayloadEnvelope", move |ssz| {
         SignedExecutionPayloadEnvelopeView::hash_tree_root(ssz)
     });
 }
 
 #[test]
 fn gloas_payload_attestation() {
-    run_ssz_static("gloas", "PayloadAttestation", move |ssz| {
+    payload_attestation("gloas");
+}
+
+#[test]
+fn heze_payload_attestation() {
+    payload_attestation("heze");
+}
+
+fn payload_attestation(fork: &str) {
+    run_ssz_static(fork, "PayloadAttestation", move |ssz| {
         PayloadAttestationView::hash_tree_root(ssz)
     });
 }
 
 #[test]
 fn gloas_execution_requests() {
-    run_ssz_static("gloas", "ExecutionRequests", move |ssz| {
+    execution_requests("gloas");
+}
+
+#[test]
+fn heze_execution_requests() {
+    execution_requests("heze");
+}
+
+fn execution_requests(fork: &str) {
+    run_ssz_static(fork, "ExecutionRequests", move |ssz| {
         ExecutionRequestsView::hash_tree_root(ssz)
     });
 }
@@ -316,7 +432,6 @@ fn fulu_beacon_block_header() {
 /// Rebuilt from its fields by the production encoder, every body is
 /// byte-identical.
 #[test]
-#[ignore = "v1.7.0-beta.5 Heze vectors predate EIP-7805's removal (consensus-specs #5927)"]
 fn heze_beacon_block_body_encodes_from_its_fields() {
     run_ssz_static("heze", "BeaconBlockBody", |ssz| {
         let offsets = BodyOffsets::new(ssz, BodyFork::Heze).unwrap();
@@ -339,5 +454,33 @@ fn heze_beacon_block_body_encodes_from_its_fields() {
         body.encode(&mut encoded);
         assert_eq!(encoded, ssz);
         HashedBody::of(&offsets).root
+    });
+}
+
+#[test]
+fn heze_validator_pq_registration_request() {
+    run_ssz_static("heze", "ValidatorPQRegistrationRequest", |ssz| {
+        ValidatorPqRegistrationRequestView::hash_tree_root(ssz)
+    });
+}
+
+#[test]
+fn heze_builder_pq_registration_request() {
+    run_ssz_static("heze", "BuilderPQRegistrationRequest", |ssz| {
+        BuilderPqRegistrationRequestView::hash_tree_root(ssz)
+    });
+}
+
+#[test]
+fn heze_validator_pq_registration() {
+    run_ssz_static("heze", "ValidatorPQRegistration", |ssz| {
+        ValidatorPqRegistration::read_ssz(ssz).leaf()
+    });
+}
+
+#[test]
+fn heze_builder_pq_registration() {
+    run_ssz_static("heze", "BuilderPQRegistration", |ssz| {
+        BuilderPqRegistration::read_ssz(ssz).leaf()
     });
 }
