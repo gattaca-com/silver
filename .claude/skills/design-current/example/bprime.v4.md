@@ -4,8 +4,8 @@
 
 | Goal | Problem | Decision |
 | --- | --- | --- |
-| **1 · speed** | A node catching up on Gloas range-syncs at about 31 slots/s (estimate). It fetches the same batch of blocks, envelopes and data columns again every 2 s. | Tiles report each pending envelope and data column once stored, so sync moves on to the next batch. Range sync then reaches about 60 slots/s (estimate). |
-| **2 · liveness** | After a restart the node stalled for 15 minutes, waiting for column data it never fetched again. | Each tile reports the column data it lost, and sync fetches just that by root. A lost column then costs 1 extra request instead of a 15-minute stall. |
+| **1 · speed** | A node catching up on Gloas fetches blocks, envelopes and data columns in batches of slots. Pending envelopes and data columns, waiting for earlier blocks, are not reported to sync, so it fetches the same batch again every 2 s. That limits range sync to about 31 slots/s (estimate). | Tiles report each pending envelope and data column once stored, and sync moves on. Range sync then reaches about 60 slots/s (estimate). |
+| **2 · liveness** | After a restart the node stalled for 15 minutes. Column data it was holding got overwritten, and nothing fetched it again. | Each tile reports the column data it lost, and sync fetches just that by root. A lost column then costs 1 extra request instead of a 15-minute stall. |
 | **3 · unification** | Blocks, envelopes and columns that wait for a block sit in 6 separate maps, each with its own clean-up code. Only one of them notices when its data was overwritten. | One shared type holds all three, and unblocking hands back what was lost. The 6 maps become 3 instances of one type. |
 
 <details open>
@@ -66,7 +66,7 @@
 | --- | --- |
 | A stored envelope or column set stays owed in sync's window until earlier blocks import, so sync fetches its batch again every 2 s. | `Waiting` or `Arrived` marks the envelope as covered and adds pending columns to the slot's received mask. |
 | A re-issued range asks again for columns already stored. | A re-issued range asks only for the columns missing from the slot's received mask. |
-| An envelope or column overwritten after it was reported would never be fetched again. | `Missing` asks for just that item by root and leaves the slot covered. |
+| An item overwritten after it was reported would never be fetched again. | `Missing` asks for just that item by root and leaves the slot covered. |
 
 **Expected:** no pauses, no repeated fetches, and no stall when pending data is overwritten. *(Goal 1, Goal 2)*  
 
@@ -81,9 +81,9 @@
 
 | Problem | Decision |
 | --- | --- |
-| Waiting blocks, envelopes and columns sit in three structures, each with its own clean-up code. | One type parks each item behind one blocker, and each owner keeps its rules for duplicates and expiry. |
-| Only one kind of waiting block, envelope or column is noticed when the buffer overwrites it. | Unblocking returns overwritten items as a separate case the caller must handle. |
-| Each waiting block, envelope or column copies fields its bytes, blocker or a record already hold. | An item keeps only how it arrived and what a re-fetch needs, and reads the rest from its bytes. |
+| Three holders keep buffer references, release and clean them up, each with its own code. | One type parks each item behind one blocker, such as its parent's import, and each owner keeps its rules for duplicates and expiry. |
+| Only one holder notices when the buffer overwrote what it kept. | Unblocking returns overwritten items as a separate case the caller must handle. |
+| Each item's data copies fields that its bytes, its blocker or a record already hold. | An item keeps only how it arrived and what a re-fetch needs, and reads the rest from its bytes. |
 
 **Expected:** unblocking is one map lookup with no allocation, and an overwritten item comes back as `Lost` instead of being dropped. *(Goal 3)*  
 

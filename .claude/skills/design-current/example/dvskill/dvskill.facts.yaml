@@ -167,7 +167,7 @@ nodes:
 - id: channel:reply
   kind: channel
   name: reply
-  source: design-current/show.md:43
+  source: design-current/show.md:41
   seen: 6eb105e4f174
   form: message
 - id: channel:report
@@ -321,7 +321,7 @@ nodes:
   kind: part
   name: Cut
   source: design-diff/diff.md:28
-  seen: 52598b4c7556
+  seen: 260bcc2e39e0
   owner: part:Agent.diff
   form: step
   order: 3
@@ -335,6 +335,7 @@ nodes:
   - BUDGET/TWO_VIEWS
   - CURRENT/CUT
   - DOC/PARTS
+  - TEXT/PLAIN
   - GOAL/FLOW
   - GOAL/WHY
   - GOAL/GAIN
@@ -518,7 +519,7 @@ nodes:
   kind: part
   name: Read
   source: design-current/show.md:15
-  seen: 6b91f2f3f87f
+  seen: 98e76d4ba7b7
   owner: part:Agent.show
   form: step
   order: 2
@@ -527,8 +528,7 @@ nodes:
   cites:
   - READ/NEWCOMER
   - TEXT/TERMS
-  - READ/CAUSE
-  - READ/STRIKE
+  - TEXT/PLAIN
   checkers:
   - user
   - reader
@@ -548,7 +548,7 @@ nodes:
 - id: part:Agent.show.Reply
   kind: part
   name: Reply
-  source: design-current/show.md:43
+  source: design-current/show.md:41
   seen: 8e5ba478c86a
   owner: part:Agent.show
   form: step
@@ -563,7 +563,7 @@ nodes:
   kind: part
   name: check.py
   source: design-current/drafterlib/check.py:1
-  seen: 4762d767d5ba
+  seen: 2cea85236d1c
   owner: process:design-drafter
   form: module
 - id: part:design-drafter.cli.py
@@ -1029,7 +1029,7 @@ edges:
 - from: part:Agent.show.Read
   to: part:Agent.show.Reply
   kind: next
-  source: design-current/show.md:43
+  source: design-current/show.md:41
 - from: part:Agent.show.Read
   to: process:Reader
   kind: send
@@ -1056,7 +1056,7 @@ edges:
 - from: part:Agent.show.Reply
   to: external:User
   kind: send
-  source: design-current/show.md:43
+  source: design-current/show.md:41
   via: channel:reply
 - from: part:design-drafter.check.py
   to: part:design-drafter.design.py

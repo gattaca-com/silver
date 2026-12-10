@@ -46,7 +46,7 @@ Start at **Baseline** when the design's folder is empty, and at **Change** when 
      | `type` | [bprime.L2.view.yaml](../design-current/example/bprime.L2.view.yaml) |
 
    - When a current design exists, start each view from the current design's spec of that view. L0 is the exception: a diff draws the `system` lanes view (`CURRENT/CUT`). Replace its `shows` line with the pairs and Expected. Keep its `parts` rows where the purposes still hold, and add a row for each proposed box (`DOC/PARTS`).
-   - In `<design>.doc.yaml` write the goals, each a `problem` and a `decision` of one or two sentences (`GOAL/FLOW`).
+   - In `<design>.doc.yaml` write the goals, each a `problem` and a `decision`, following `TEXT/PLAIN` (`GOAL/FLOW`).
      The Problem opens with what the reviewer saw, one complaint per goal, in their words when they gave them (`GOAL/WHY`). Cite it as `source`, verbatim in quotes or as an issue ID.
      How the code produces it goes to a layer's Problem line. The Decision ends on a number or an effect someone can observe (`GOAL/GAIN`).
    - Each goal names an outcome no other goal names (`GOAL/DISTINCT`). Rejected options and "nothing new was added" are not goals: they go to the inventory's `Decisions` or a layer's lines.

@@ -4,14 +4,16 @@ title: "B′ · Gloas sync: envelopes and columns · layered design"
 goals:
   - title: speed
     problem: >-
-      A node catching up on Gloas range-syncs at about 31 slots/s (estimate).
-      It fetches the same batch of blocks, envelopes and data columns again every 2 s.
+      A node catching up on Gloas fetches blocks, envelopes and data columns in batches of slots.
+      Pending envelopes and data columns, waiting for earlier blocks, are not reported to sync, so it fetches the same batch again every 2 s.
+      That limits range sync to about 31 slots/s (estimate).
     decision: >-
-      Tiles report each pending envelope and data column once stored, so sync moves on to the next batch.
+      Tiles report each pending envelope and data column once stored, and sync moves on.
       Range sync then reaches about 60 slots/s (estimate).
   - title: liveness
     problem: >-
-      After a restart the node stalled for 15 minutes, waiting for column data it never fetched again.
+      After a restart the node stalled for 15 minutes.
+      Column data it was holding got overwritten, and nothing fetched it again.
     decision: >-
       Each tile reports the column data it lost, and sync fetches just that by root.
       A lost column then costs 1 extra request instead of a 15-minute stall.

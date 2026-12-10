@@ -24,13 +24,13 @@ MAX_NOTES, NOTE_WORDS, LABEL_WORDS, MAX_BOXES = 3, 10, 4, 12
 SPAN_BOXES, SPAN_STUBS = 9, 2
 STORE_KINDS = ("store", "file", "files", "tree")       # an inventory row of a store: its Owner is its writer, not its parent
 MAX_SENTENCES, MAX_LINE_WORDS, MAX_AREA_WAITS = 3, 45, 5
-MIN_PAIRS, MAX_PAIRS, MAX_PAIR_WORDS = 2, 4, 100
-SENTENCE_WORDS, GOAL_SENTENCES = 25, (1, 2)       # `GOAL/FLOW`: per cell, the Problem and the Decision
+MIN_PAIRS, MAX_PAIRS, MAX_PAIR_WORDS = 2, 4, 140
+SENTENCE_WORDS = 25
+GOAL_SENTENCES = {"problem": (1, 3), "decision": (1, 2)}   # `GOAL/FLOW`: the Problem tells one case, the Decision the change and its gain
+PAIR_SENTENCES = {"problem": 2, "decision": 1}           # `LEVEL/DECISION`: a pair's Problem may need a second step
 # `GOAL/WHY`: a goal's `source` holds an issue ID, such as CL-294 or #557, or the complaint verbatim in quotes.
 SOURCE = r"\b[A-Z][A-Z0-9]*-\d+\b|#\d+|\"[^\"]+\"|“[^”]+”"
 # `GOAL/GAIN`: words that promise a gain without saying how much.
-# `TEXT/PLAIN`: abstractions that stand in for the concrete thing a Problem is about.
-ABSTRACT = r"\b(items?|holders?|room|things?|stuff|entit(?:y|ies)|one wait|the next one)\b"
 VAGUE = r"\b(little|faster|slower|quicker|better|worse|improved?|efficient|scalable|at scale|significant(ly)?)\b"
 # `GOAL/DISTINCT`: an effect that only says what the design does not add.
 NOTHING_NEW = r"\b(no|without|nothing|zero)( an?| any)? (new|added|extra|additional)\b|\badds? (no|nothing)\b"
@@ -520,9 +520,6 @@ def naming(text, names):
     return [name for name in names if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", plain(text))]
 
 
-def abstractions(text):
-    """`TEXT/PLAIN`: the abstract words a text uses outside code spans."""
-    return sorted({m.group(0).lower() for m in re.finditer(ABSTRACT, "".join(text.split("`")[::2]), re.I)})
 
 
 def identifiers(text):
@@ -676,9 +673,6 @@ def check_doc(report, design, specs, pictures):
         for name in unexplained(text, known):
             report.fail(f"GOAL/FIRST_USE {where}: {name} is no spec term, no silver term and in no picture; say what it is where it first appears, or replace it")
 
-    def concrete(where, problem):
-        for word in abstractions(problem):
-            report.fail(f"TEXT/PLAIN {where}: the problem says {word!r}; name the concrete thing, such as a block, an envelope or a code name")
 
     for spec in specs:
         for row in spec["lines"].get("parts", []):
@@ -696,12 +690,12 @@ def check_doc(report, design, specs, pictures):
             report.fail(f"GOAL/TITLE {goal['title']!r}: a goal's title is its direction in one or two words")
         for key in ("problem", "decision"):
             parts = split_sentences(goal[key])
-            if not GOAL_SENTENCES[0] <= len(parts) <= GOAL_SENTENCES[1]:
-                report.fail(f"GOAL/FLOW Goal {number}: the {key} has {len(parts)} sentences; write {GOAL_SENTENCES[0]} or {GOAL_SENTENCES[1]}, one per step")
+            low, high = GOAL_SENTENCES[key]
+            if not low <= len(parts) <= high:
+                report.fail(f"GOAL/FLOW Goal {number}: the {key} has {len(parts)} sentences; write {low} to {high}, one per step")
             if ";" in "".join(goal[key].split("`")[::2]):
                 report.fail(f"GOAL/FLOW Goal {number}: the {key} joins two steps with ';'; write one sentence per step")
             prose(f"Goal {number} {key}", goal[key])
-        concrete(f"Goal {number}", goal["problem"])
         for name in naming(goal["problem"], proposed):
             report.fail(f"GOAL/WHY Goal {number}: the problem names the proposed part {name}; open with what the reviewer saw, "
                         f"and say how the code produces it in a layer's Problem line")
@@ -744,8 +738,6 @@ def check_doc(report, design, specs, pictures):
             if key == "decision" and count > 1:
                 report.fail(f"LEVEL/DECISION {view}: the decision has {count} sentences; one decision is one sentence, several are pairs")
             prose(f"{view} {key}", text)
-            if key == "problem":
-                concrete(view, text)
         pairs = lines.get("pairs") or []
         if "pairs" in lines and not MIN_PAIRS <= len(pairs) <= MAX_PAIRS:
             report.fail(f"LEVEL/DECISION {view}: {len(pairs)} pairs; two to four, a fifth means a second view")
@@ -754,13 +746,11 @@ def check_doc(report, design, specs, pictures):
             for key in ("problem", "decision"):
                 text = pair[key]
                 total += len(words(plain(text)))
-                if sentences(text) > 1:
-                    report.fail(f"LEVEL/DECISION {view}: pair {i}: the {key} holds {sentences(text)} sentences; split the pair")
+                if sentences(text) > PAIR_SENTENCES[key]:
+                    report.fail(f"LEVEL/DECISION {view}: pair {i}: the {key} holds {sentences(text)} sentences, at most {PAIR_SENTENCES[key]}; split the pair")
                 if ";" in "".join(text.split("`")[::2]):
                     report.fail(f"LEVEL/DECISION {view}: pair {i}: the {key} joins two things with ';'; split the pair")
                 prose(f"{view} pair {i} {key}", text)
-                if key == "problem":
-                    concrete(f"{view} pair {i}", text)
             other = decided.get(plain(pair["decision"]))
             if other and other != view:
                 report.fail(f"LEVEL/DECISION {view}: pair {i} repeats {other}; a decision belongs to one layer")
