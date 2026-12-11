@@ -701,6 +701,12 @@ pub enum PeerEvent {
     },
     P2pStreamClosed {
         stream_id: P2pStreamId,
+        application_id: Option<u64>,
+    },
+    P2pRpcCancelled {
+        peer: PeerConnectionId,
+        protocol: StreamProtocol,
+        application_id: u64,
     },
     /// Storage tile finished (or aborted) serving an inbound RPC request;
     /// the PM logs it with peer identity.
@@ -1162,6 +1168,11 @@ pub enum P2pSend {
     },
     Identify(PeerConnectionId),
     Rpc(RpcOutbound),
+    CancelRpc {
+        peer: PeerConnectionId,
+        protocol: StreamProtocol,
+        application_id: u64,
+    },
 }
 
 impl P2pSend {
@@ -1171,6 +1182,7 @@ impl P2pSend {
             P2pSend::SegmentedGossip { peer_id, .. } => *peer_id,
             P2pSend::Identify(peer) => *peer,
             P2pSend::Rpc(rpc_outbound) => rpc_outbound.peer_id(),
+            P2pSend::CancelRpc { peer, .. } => *peer,
         }
     }
 
@@ -1179,6 +1191,7 @@ impl P2pSend {
             P2pSend::Gossip(_) | P2pSend::SegmentedGossip { .. } => StreamProtocol::GossipSub,
             P2pSend::Identify(_) => StreamProtocol::Identity,
             P2pSend::Rpc(rpc_outbound) => rpc_outbound.protocol(),
+            P2pSend::CancelRpc { protocol, .. } => *protocol,
         }
     }
 }

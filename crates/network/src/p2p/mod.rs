@@ -26,7 +26,7 @@ use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
 use silver_common::{
     CacheFrameRef, ClusterLinkStats, ClusterMsgOut, GossipMsgOut, GossipTraffic, Identify, Keypair,
     P2pConnectionStats, P2pSend, P2pStreamId, PeerConnectionId, PeerId, ProtoIdentify,
-    ProtoIdentifyView, RpcOutbound, RpcRequestOutbound, TCacheRead,
+    ProtoIdentifyView, RpcOutbound, RpcRequestOutbound, StreamProtocol, TCacheRead,
 };
 
 use crate::{
@@ -99,6 +99,7 @@ pub enum NetEvent {
     /// A stream was closed or rejected.
     StreamClosed {
         stream: P2pStreamId,
+        application_id: Option<u64>,
     },
     /// A complete inbound RPC chunk has been decoded into a typed
     /// `RpcInbound`. Network tile produces this onto the `rpc_inbound`
@@ -629,6 +630,18 @@ impl P2p {
         result.map_dropped(|dropped| {
             P2pSend::Rpc(dropped.map_or(msg, |old| old.into_message(msg.peer_id())))
         })
+    }
+
+    pub(crate) fn cancel_rpc(
+        &mut self,
+        peer: PeerConnectionId,
+        protocol: StreamProtocol,
+        application_id: u64,
+    ) {
+        if let Some(peer) = peer_by_connection_mut(&mut self.peers, peer) {
+            self.peer_pass.touched = true;
+            peer.cancel_rpc(protocol, application_id, &mut self.rpc_codec_pool);
+        }
     }
 
     pub fn enqueue_cluster_out(&mut self, msg: ClusterMsgOut, context: &mut Context) -> SendResult {

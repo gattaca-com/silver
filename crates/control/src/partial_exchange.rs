@@ -324,7 +324,7 @@ impl PartialExchange {
                     });
                 }
             }
-            PeerEvent::P2pStreamClosed { stream_id } if stream_id.protocol().is_gossip() => {
+            PeerEvent::P2pStreamClosed { stream_id, .. } if stream_id.protocol().is_gossip() => {
                 self.retry_peer(stream_id.peer(), now);
             }
             _ => {}

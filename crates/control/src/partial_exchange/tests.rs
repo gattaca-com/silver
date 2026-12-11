@@ -660,6 +660,7 @@ fn stream_closure_preserves_requests_for_the_replacement_stream() {
     rig.exchange.peer_event(
         &PeerEvent::P2pStreamClosed {
             stream_id: P2pStreamId::new(PEER_1, 4, StreamProtocol::GossipSubV13, false),
+            application_id: None,
         },
         rig.now,
     );
