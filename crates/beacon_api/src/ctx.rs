@@ -8,7 +8,7 @@ use silver_beacon_state_data::{
 };
 #[cfg(test)]
 use silver_common::SyncUpdate;
-use silver_common::{ClientVersion, Enr, Identify, Keypair};
+use silver_common::{ClientVersion, Enr, ForkName, Identify, Keypair};
 
 use crate::{
     NodeStatus,
@@ -83,6 +83,10 @@ impl ApiCtx {
             genesis_block: GenesisBlock::at_anchor(anchor_root, anchor_header),
             graffiti: Graffiti::new(version),
         }
+    }
+
+    pub(crate) fn wall_fork(&self) -> ForkName {
+        self.spec.fork_at_slot(self.node_status.wall_slot)
     }
 
     pub(crate) fn domain(&self, domain_type: u32, epoch: Epoch) -> B256 {

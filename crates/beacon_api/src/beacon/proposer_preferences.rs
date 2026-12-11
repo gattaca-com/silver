@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use silver_beacon_state_data::B256;
 use silver_common::{
+    ForkName,
     json_fields::parse_uint64,
     ssz_view::{
         ProposerPreferencesView, SIGNED_PROPOSER_PREFERENCES_SIZE, SignedProposerPreferencesView,
@@ -81,11 +82,12 @@ pub(crate) fn get_proposer_preferences(req: &Request<'_>, ctx: &ApiCtx, resp: &m
     }
     let preferences =
         ctx.proposer_preferences.matching(ctx.node_status.wall_slot, slot, dependent_root);
+    let version = ctx.wall_fork().max(ForkName::Gloas).name();
     if req.accepts_ssz() {
         let parts: Vec<_> = preferences.map(|signed| signed.as_slice()).collect();
-        resp.send(200, Some(SSZ_MEDIA_TYPE), &[("Eth-Consensus-Version", "gloas")], &parts);
+        resp.send(200, Some(SSZ_MEDIA_TYPE), &[("Eth-Consensus-Version", version)], &parts);
     } else {
-        resp.versioned_json("gloas", |json| {
+        resp.versioned_json(version, |json| {
             json.begin_array();
             for signed in preferences {
                 json.signed_proposer_preferences(signed);

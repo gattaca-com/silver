@@ -3,13 +3,15 @@ use std::{
     io::{self, Write},
 };
 
+use silver_ssz::ssz_view::{BUILDER_PQ_DATA_SIZE, VALIDATOR_PQ_DATA_SIZE, XMSS_PUBKEY_SIZE};
+
 use crate::{
     decompose::u64_le,
     merkle::{hash_fixed_bytes, merkleize, uint64_chunk},
     types::{B256, BLSPubkey},
 };
 
-pub type XmssPubkey = [u8; 36];
+pub type XmssPubkey = [u8; XMSS_PUBKEY_SIZE];
 
 /// One element of an EIP-8483 registration list. `Key` names the registrant,
 /// who holds at most one live registration.
@@ -30,14 +32,14 @@ pub trait PqRegistration: Copy + PartialEq + Send + Sync + 'static {
 pub struct ValidatorPqRegistration {
     pub validator_index: u64,
     /// The leanXMSS public key, plus VRF reserved bytes.
-    pub pq_data: [u8; 72],
+    pub pq_data: [u8; VALIDATOR_PQ_DATA_SIZE],
 }
 
 impl PqRegistration for ValidatorPqRegistration {
     type Key = u64;
 
     const FIELD: &'static str = "validator_pq_registrations";
-    const SSZ_SIZE: usize = 8 + 72;
+    const SSZ_SIZE: usize = 8 + VALIDATOR_PQ_DATA_SIZE;
 
     #[inline]
     fn key(&self) -> u64 {
@@ -46,7 +48,7 @@ impl PqRegistration for ValidatorPqRegistration {
 
     #[inline]
     fn xmss_pubkey(&self) -> &XmssPubkey {
-        self.pq_data.first_chunk().expect("72 bytes")
+        self.pq_data.first_chunk().expect("an XMSS public key prefix")
     }
 
     #[inline]
@@ -55,7 +57,10 @@ impl PqRegistration for ValidatorPqRegistration {
     }
 
     fn read_ssz(src: &[u8]) -> Self {
-        Self { validator_index: u64_le(src, 0), pq_data: src[8..80].try_into().unwrap() }
+        Self {
+            validator_index: u64_le(src, 0),
+            pq_data: src[8..Self::SSZ_SIZE].try_into().unwrap(),
+        }
     }
 
     fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
@@ -68,14 +73,14 @@ impl PqRegistration for ValidatorPqRegistration {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuilderPqRegistration {
     pub builder_pubkey: BLSPubkey,
-    pub pq_data: XmssPubkey,
+    pub pq_data: [u8; BUILDER_PQ_DATA_SIZE],
 }
 
 impl PqRegistration for BuilderPqRegistration {
     type Key = BLSPubkey;
 
     const FIELD: &'static str = "builder_pq_registrations";
-    const SSZ_SIZE: usize = 48 + 36;
+    const SSZ_SIZE: usize = 48 + BUILDER_PQ_DATA_SIZE;
 
     #[inline]
     fn key(&self) -> BLSPubkey {
@@ -95,7 +100,7 @@ impl PqRegistration for BuilderPqRegistration {
     fn read_ssz(src: &[u8]) -> Self {
         Self {
             builder_pubkey: src[..48].try_into().unwrap(),
-            pq_data: src[48..84].try_into().unwrap(),
+            pq_data: src[48..Self::SSZ_SIZE].try_into().unwrap(),
         }
     }
 

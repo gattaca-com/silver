@@ -145,6 +145,10 @@ impl<'a> BuilderPreferencesEntry<'a> {
         u64_at(self.fixed, 56)
     }
 
+    pub(crate) fn slot(&self) -> u64 {
+        self.auth.slot()
+    }
+
     /// The SSZ `BuilderPreferencesRequest` the builder receives, its auth
     /// the bytes the VC signed.
     pub(crate) fn write_request(&self, out: &mut Vec<u8>) {

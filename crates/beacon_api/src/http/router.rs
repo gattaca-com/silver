@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use silver_beacon_state_data::B256;
-use silver_common::{BeaconApiRequest, TCacheRead, TProducer};
+use silver_common::{BeaconApiRequest, ForkName, TCacheRead, TProducer};
 use silver_httpcore::{ParsedRequest, Query};
 use silver_pbs::SidecarCall;
 
@@ -74,7 +74,7 @@ pub(crate) struct Request<'a> {
     pub(crate) query: &'a str,
     pub(crate) accept: Option<&'a str>,
     pub(crate) content_type: Option<&'a str>,
-    pub(crate) eth_consensus_version: Option<&'a str>,
+    pub(crate) eth_consensus_version: Option<ForkName>,
     pub(crate) eth_builder_url: Option<&'a str>,
     pub(crate) eth_blob_data_included: Option<&'a str>,
     pub(crate) body: &'a [u8],
@@ -230,7 +230,7 @@ impl Router {
                 query: req.query,
                 accept: req.accept,
                 content_type: req.content_type,
-                eth_consensus_version: req.eth_consensus_version,
+                eth_consensus_version: req.eth_consensus_version.and_then(ForkName::from_name),
                 eth_builder_url: req.eth_builder_url,
                 eth_blob_data_included: req.eth_blob_data_included,
                 body: req.body,
