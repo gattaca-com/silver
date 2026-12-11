@@ -39,13 +39,18 @@ impl Default for PeerDatabase {
 }
 
 impl PeerDatabase {
-    /// Returns `true` if this was a preiously unknown peer.
+    #[cfg(test)]
     pub fn add_enr(&mut self, enr: Enr) -> bool {
-        self.upsert_enr(enr, false).1
+        self.add_verified_enr(enr, enr.quic4_socket().or_else(|| enr.quic6_socket()))
+    }
+
+    pub fn add_verified_enr(&mut self, enr: Enr, dial_addr: Option<SocketAddr>) -> bool {
+        self.upsert_enr(enr, dial_addr, false).1
     }
 
     pub fn add_trusted_peer(&mut self, peer: TrustedPeer) {
-        let (index, _) = self.upsert_enr(peer.enr, true);
+        let dial_addr = peer.enr.quic4_socket().or_else(|| peer.enr.quic6_socket());
+        let (index, _) = self.upsert_enr(peer.enr, dial_addr, true);
         if peer.dial_address.is_some() && self.resolver.is_none() {
             match Resolver::system() {
                 Ok(resolver) => self.resolver = Some(resolver),
@@ -74,13 +79,29 @@ impl PeerDatabase {
     }
 
     /// Returns the record's index, and `true` if it is new.
-    fn upsert_enr(&mut self, enr: Enr, trusted: bool) -> (usize, bool) {
+    fn upsert_enr(
+        &mut self,
+        enr: Enr,
+        dial_addr: Option<SocketAddr>,
+        trusted: bool,
+    ) -> (usize, bool) {
         let compressed = enr.public_key().serialize();
         let peer_id = PeerId::from_secp256k1_pubkey(&compressed);
 
         match self.by_node_id.get(&enr.node_id()).copied() {
             Some(index) => {
                 let record = &mut self.peers[index];
+                if !trusted && record.enr.is_some_and(|old| enr.seq() <= old.seq() && enr != old) {
+                    return (index, false);
+                }
+                // The other address family can verify the same ENR without supplying a dial
+                // port.
+                if trusted ||
+                    (!record.trusted_by_config &&
+                        (dial_addr.is_some() || record.enr != Some(enr)))
+                {
+                    record.enr_dial_addr = dial_addr;
+                }
                 record.node_id.replace(enr.node_id());
                 record.peer_id.replace(peer_id);
                 record.enr.replace(enr);
@@ -91,6 +112,7 @@ impl PeerDatabase {
                 let mut record = PeerRecord::default();
                 let node_id = enr.node_id();
                 record.enr.replace(enr);
+                record.enr_dial_addr = dial_addr;
                 record.node_id.replace(node_id);
                 record.peer_id.replace(peer_id);
                 record.is_trusted = trusted;
@@ -212,14 +234,6 @@ impl PeerDatabase {
             debug_assert!(record.live_connections > 0, "record {index} was not live");
             record.live_connections = record.live_connections.saturating_sub(1);
         }
-    }
-
-    pub fn dial_backoff_active(&self, peer_id: &PeerId, now: Instant) -> bool {
-        self.by_peer_id
-            .get(peer_id)
-            .and_then(|idx| self.peers.get(*idx))
-            .and_then(|r| r.dial_backoff_until)
-            .is_some_and(|t| t > now)
     }
 
     pub fn dial_failed(&mut self, peer_id: &PeerId, until: Instant) {
@@ -364,6 +378,7 @@ pub struct PeerRecord {
     /// Trusted peer
     pub is_trusted: bool,
     trusted_by_config: bool,
+    enr_dial_addr: Option<SocketAddr>,
     config_dial: Option<DialAddress>,
     cluster_addr: Option<SocketAddr>,
     /// Connections in `by_p2p_id` naming this record; more than one while a
@@ -383,10 +398,7 @@ impl PeerRecord {
     }
 
     pub(crate) fn dial_addr(&self) -> Option<SocketAddr> {
-        self.cluster_addr.or(self.config_dial.as_ref().map(|dial| dial.addr)).or_else(|| {
-            let enr = self.enr.as_ref()?;
-            enr.quic4_socket().or_else(|| enr.quic6_socket())
-        })
+        self.cluster_addr.or(self.config_dial.as_ref().map(|dial| dial.addr)).or(self.enr_dial_addr)
     }
 
     pub(crate) fn custody_groups(&self) -> u128 {
@@ -415,6 +427,26 @@ mod tests {
     use silver_common::{Enr, Keypair};
 
     use super::*;
+
+    #[test]
+    fn newer_verified_discovery_record_keeps_its_dial_address() {
+        let mut database = PeerDatabase::default();
+        let kp = Keypair::from_secret(&[1u8; 32]).unwrap();
+        let old = Enr::builder()
+            .ip4(std::net::Ipv4Addr::LOCALHOST)
+            .quic4(9000)
+            .build(kp.secret_key())
+            .unwrap();
+        let mut current = old;
+        current.set_eth2([0; 16], kp.secret_key()).unwrap();
+        let addr = current.quic4_socket();
+        database.add_verified_enr(current, addr);
+        database.add_verified_enr(old, old.quic4_socket());
+        database.add_verified_enr(current, None);
+        let record = database.by_peer_id(&kp.peer_id()).unwrap();
+        assert_eq!(record.enr, Some(current));
+        assert_eq!(record.dial_addr(), addr);
+    }
 
     /// The cached mask tracks the larger of the ENR and MetaData counts.
     #[test]

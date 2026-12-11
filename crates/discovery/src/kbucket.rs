@@ -89,6 +89,7 @@ pub struct Node<T: Copy> {
 #[derive(Clone, Copy)]
 struct PendingNode<T: Copy> {
     node: Node<T>,
+    incumbent: Key,
     replace: Instant,
 }
 
@@ -105,8 +106,9 @@ struct KBucket<T: Copy> {
 pub enum InsertResult {
     Inserted,
     Updated,
-    /// Bucket full; `oldest` is the current LRU that will be evicted after
-    /// `pending_timeout` unless it sends a message first.
+    PendingUpdated,
+    /// Bucket full; probe `oldest` before the pending replacement can take its
+    /// slot.
     Pending {
         oldest: Key,
     },
@@ -120,7 +122,6 @@ pub enum FailureReason {
 }
 
 pub struct AppliedPending<T: Copy> {
-    pub inserted: Key,
     pub evicted: Option<Node<T>>,
 }
 
@@ -140,12 +141,16 @@ impl<T: Copy> KBucket<T> {
     /// Insert or update a node.
     ///
     /// - Existing node in nodes: update value + `last_seen`, move to tail.
-    /// - Existing node in pending slot: update value + `last_seen` in place.
+    /// - Existing node in pending slot: update in place, return
+    ///   `PendingUpdated`.
     /// - Bucket not full: insert at tail.
     /// - Bucket full, no pending: record as pending, return `Pending{oldest}`
     /// - Bucket full, pending occupied: `Failed(BucketFull)`.
     fn insert_or_update(&mut self, key: &Key, value: T, now: Instant) -> InsertResult {
         if let Some(pos) = self.position(key) {
+            if self.pending.as_ref().is_some_and(|p| p.incumbent == *key) {
+                self.pending = None;
+            }
             // Copy out, shift left to close the gap, then re-push at tail.
             let mut node = self.nodes[pos];
             let len = self.nodes.len();
@@ -161,7 +166,7 @@ impl<T: Copy> KBucket<T> {
             if &p.node.key == key {
                 p.node.value = value;
                 p.node.last_seen = now;
-                return InsertResult::Updated;
+                return InsertResult::PendingUpdated;
             }
         }
 
@@ -169,12 +174,13 @@ impl<T: Copy> KBucket<T> {
             if self.pending.is_some() {
                 return InsertResult::Failed(FailureReason::BucketFull);
             }
-            let oldest = self.nodes[0].key;
+            let oldest = self.nodes[0];
             self.pending = Some(PendingNode {
                 node: Node { key: *key, value, last_seen: now },
+                incumbent: oldest.key,
                 replace: now + self.pending_timeout,
             });
-            return InsertResult::Pending { oldest };
+            return InsertResult::Pending { oldest: oldest.key };
         }
 
         self.nodes.push(Node { key: *key, value, last_seen: now });
@@ -197,26 +203,26 @@ impl<T: Copy> KBucket<T> {
         false
     }
 
-    /// Promote the pending node if its timeout has elapsed, evicting the
-    /// current LRU.
-    fn apply_pending(&mut self) -> Option<AppliedPending<T>> {
+    /// A live incumbent keeps its slot even if contact moves it away from the
+    /// LRU position.
+    fn apply_pending(&mut self, now: Instant) -> Option<AppliedPending<T>> {
         let pending = self.pending.take()?;
-        if pending.replace > Instant::now() {
+        if pending.replace > now {
             self.pending = Some(pending);
             return None;
         }
-        let inserted = pending.node.key;
         let evicted = if self.nodes.is_full() {
-            let node = self.nodes[0];
+            let pos = self.position(&pending.incumbent)?;
+            let node = self.nodes[pos];
             let len = self.nodes.len();
-            self.nodes.copy_within(1..len, 0);
+            self.nodes.copy_within(pos + 1..len, pos);
             self.nodes.truncate(len - 1);
             Some(node)
         } else {
             None
         };
         self.nodes.push(pending.node);
-        Some(AppliedPending { inserted, evicted })
+        Some(AppliedPending { evicted })
     }
 }
 
@@ -244,10 +250,15 @@ impl<T: Copy> KBucketsTable<T> {
             return InsertResult::Failed(FailureReason::SelfUpdate);
         };
         let bucket = &mut self.buckets[i.get()];
-        if let Some(applied) = bucket.apply_pending() {
-            self.applied_pending.push_back(applied);
-        }
         bucket.insert_or_update(key, value, now)
+    }
+
+    pub fn apply_pending(&mut self, now: Instant) {
+        for bucket in &mut self.buckets {
+            if let Some(applied) = bucket.apply_pending(now) {
+                self.applied_pending.push_back(applied);
+            }
+        }
     }
 
     /// Iterate all nodes (no pending promotion triggered).
@@ -261,22 +272,12 @@ impl<T: Copy> KBucketsTable<T> {
     }
 
     /// Return up to `max_nodes` node IDs from buckets at the given log2
-    /// distances (1–256). Applies pending promotions on traversed buckets.
+    /// distances (1–256).
     pub fn nodes_by_distances(
-        &mut self,
+        &self,
         log2_distances: &[u64],
         max_nodes: usize,
     ) -> ArrayVec<NodeId, MAX_NODES_PER_BUCKET> {
-        // Apply pending promotions first, then collect.
-        for &d in log2_distances {
-            if d > 0 && d <= NUM_BUCKETS as u64 {
-                let bucket = &mut self.buckets[(d - 1) as usize];
-                if let Some(applied) = bucket.apply_pending() {
-                    self.applied_pending.push_back(applied);
-                }
-            }
-        }
-
         let mut out: ArrayVec<NodeId, MAX_NODES_PER_BUCKET> = ArrayVec::new();
         for &d in log2_distances {
             if d == 0 || d > NUM_BUCKETS as u64 {
@@ -292,11 +293,20 @@ impl<T: Copy> KBucketsTable<T> {
         out
     }
 
-    /// Lookup by key. Does not trigger pending promotion.
+    /// Lookup by key.
     pub fn get(&self, key: &Key) -> Option<&Node<T>> {
         let i = BucketIndex::new(&self.local_key.distance(key))?;
         let pos = self.buckets[i.get()].position(key)?;
         Some(&self.buckets[i.get()].nodes[pos])
+    }
+
+    /// Look up a node even when it is waiting for a routing-table slot.
+    pub fn get_with_pending(&self, key: &Key) -> Option<&Node<T>> {
+        self.get(key).or_else(|| {
+            let i = BucketIndex::new(&self.local_key.distance(key))?;
+            let pending = self.buckets[i.get()].pending.as_ref()?;
+            (&pending.node.key == key).then_some(&pending.node)
+        })
     }
 
     /// Evict a node from the routing table (committed or pending slot).
@@ -351,6 +361,35 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn pending_replacement_waits_for_the_incumbent() {
+        let now = Instant::now();
+        let timeout = Duration::from_secs(5);
+        let mut bucket = KBucket::new(timeout);
+        let incumbents: Vec<_> =
+            (0..MAX_NODES_PER_BUCKET).map(|_| Key::from(NodeId::random())).collect();
+        for key in &incumbents {
+            assert_eq!(bucket.insert_or_update(key, (), now), InsertResult::Inserted);
+        }
+        let replacement = Key::from(NodeId::random());
+        let oldest = incumbents[0];
+        assert_eq!(bucket.insert_or_update(&replacement, (), now), InsertResult::Pending {
+            oldest
+        });
+        assert!(bucket.apply_pending(now).is_none());
+        bucket.insert_or_update(&oldest, (), now);
+        assert!(bucket.apply_pending(now + timeout).is_none());
+        assert!(bucket.position(&oldest).is_some());
+
+        let oldest = incumbents[1];
+        assert_eq!(bucket.insert_or_update(&replacement, (), now), InsertResult::Pending {
+            oldest
+        });
+        let applied = bucket.apply_pending(now + timeout).unwrap();
+        assert_eq!(applied.evicted.unwrap().key, oldest);
+        assert!(bucket.position(&replacement).is_some());
+    }
+
     // Random peers do NOT spread evenly across the 256 buckets. Bucket index is
     // 255 - leading_zeros(xor_distance), so the probability of landing in the
     // top bucket is 1/2, the next 1/4, and so on — a geometric distribution
@@ -391,7 +430,9 @@ mod tests {
         for _ in 0..offered {
             match table.insert_or_update(&Key::from(NodeId::random()), (), now) {
                 InsertResult::Inserted | InsertResult::Updated => {}
-                InsertResult::Pending { .. } | InsertResult::Failed(_) => not_committed += 1,
+                InsertResult::Pending { .. } |
+                InsertResult::PendingUpdated |
+                InsertResult::Failed(_) => not_committed += 1,
             }
         }
 
