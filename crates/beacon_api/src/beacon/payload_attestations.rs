@@ -16,8 +16,9 @@ pub(crate) fn post_payload_attestation_messages(
     ctx: &ApiCtx,
     resp: &mut Response<'_>,
 ) {
-    if !req.eth_consensus_version.and_then(ForkName::from_name).is_some_and(ForkName::since_gloas) {
-        resp.error(400, "Eth-Consensus-Version must name gloas or later");
+    let active = ForkName::Gloas..=ctx.wall_fork().max(ForkName::Gloas);
+    if req.eth_consensus_version.is_none_or(|fork| !active.contains(&fork)) {
+        resp.error(400, "Eth-Consensus-Version must name an active fork from gloas on");
         return;
     }
     post_submission::<SubmittedPayloadAttestationMessage>(req, ctx, resp);
@@ -130,6 +131,22 @@ mod tests {
         for body in ["", "[]", "{}", &message(7)] {
             let response = dispatch(&ctx, &versioned(body, Some("gloas"))).1;
             assert_eq!(status_code(&response), "400", "{body:?}");
+        }
+    }
+
+    /// Prysm's validator client names gloas for these after Heze.
+    #[test]
+    fn messages_may_name_any_active_fork_from_gloas() {
+        let mut ctx = ctx();
+        let body = format!("[{}]", message(7));
+        let response = dispatch(&ctx, &versioned(&body, Some("heze"))).1;
+        assert_eq!(status_code(&response), "400", "heze is not active yet");
+
+        ctx.spec.gloas_fork_epoch = 0;
+        ctx.spec.heze_fork_epoch = 0;
+        for version in ["gloas", "heze"] {
+            let posted = versioned(&body, Some(version));
+            assert!(matches!(dispatch(&ctx, &posted).0, Outcome::AwaitingVerdicts(_)), "{version}");
         }
     }
 

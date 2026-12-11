@@ -56,7 +56,7 @@ pub(crate) fn produce_block_v4(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Respo
     if ctx.node_status.execution_optimistic() {
         return resp.error(503, "the head is optimistic, and validators must not propose on it");
     }
-    if req.eth_consensus_version != Some(ctx.spec.fork_at_slot(slot).name()) {
+    if req.eth_consensus_version != Some(ctx.spec.fork_at_slot(slot)) {
         return resp.error(400, "Eth-Consensus-Version must name the slot's fork");
     }
     let include_payload = match req.query_value("include_payload").as_deref() {

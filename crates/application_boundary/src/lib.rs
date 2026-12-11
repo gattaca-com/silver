@@ -205,7 +205,7 @@ impl ApplicationBoundaryTile {
             version,
         );
         let builder_bids =
-            BuilderBids::new(readiness.registry(), BUILDER_TOKENS, builder_bid_timeout);
+            BuilderBids::new(readiness.registry(), BUILDER_TOKENS, builder_bid_timeout, spec);
         Self {
             #[cfg(feature = "metrics")]
             metrics: None,

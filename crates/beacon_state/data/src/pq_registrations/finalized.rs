@@ -7,11 +7,10 @@ use crate::{DecomposeError, types::B256};
 
 /// The finalized registration list, kept as slots. The live slots are always
 /// the first `live`, in SSZ list order, so a slot index is a list position.
-/// The slots past them were emptied by removals and are refilled by the next
+/// The slots past them hold stale registrations, overwritten by the next
 /// registrations, so slots only grow to the list's peak length.
 pub(crate) struct Registry<R: PqRegistration> {
-    slots: Vec<Option<R>>,
-    /// Parallel to `slots`; an emptied slot's leaf is stale.
+    slots: Vec<R>,
     leaves: Vec<B256>,
     live: usize,
     slot_of_key: FxHashMap<R::Key, u32>,
@@ -43,6 +42,8 @@ impl<R: PqRegistration> Registry<R> {
         for registration in bytes.chunks_exact(R::SSZ_SIZE).map(R::read_ssz) {
             registry.push(registration);
         }
+        registry.live = registry.slots.len();
+        registry.index_from(0);
         Ok(registry)
     }
 
@@ -51,11 +52,10 @@ impl<R: PqRegistration> Registry<R> {
     }
 
     pub(crate) fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
-        self.slots.iter().flatten().try_for_each(|registration| registration.write_ssz(w))
+        self.slots[..self.live].iter().try_for_each(|registration| registration.write_ssz(w))
     }
 
-    /// Chunk `chunk` covers a fixed range of slots, so it writes fewer bytes
-    /// where slots are empty. Returns `true` on the last chunk.
+    /// Returns `true` on the last chunk.
     pub(crate) fn write_ssz_chunk<W: Write>(
         &self,
         chunk: usize,
@@ -63,10 +63,10 @@ impl<R: PqRegistration> Registry<R> {
         w: &mut W,
     ) -> io::Result<bool> {
         let slots_per_chunk = (chunk_bytes / R::SSZ_SIZE).max(1);
-        let start = (chunk * slots_per_chunk).min(self.slots.len());
-        let end = (start + slots_per_chunk).min(self.slots.len());
-        self.slots[start..end].iter().flatten().try_for_each(|r| r.write_ssz(w))?;
-        Ok(end == self.slots.len())
+        let start = (chunk * slots_per_chunk).min(self.live);
+        let end = (start + slots_per_chunk).min(self.live);
+        self.slots[start..end].iter().try_for_each(|r| r.write_ssz(w))?;
+        Ok(end == self.live)
     }
 
     #[inline]
@@ -80,14 +80,12 @@ impl<R: PqRegistration> Registry<R> {
     }
 
     #[inline]
-    pub(super) fn slot(&self, slot: usize) -> Option<R> {
-        debug_assert!(slot < self.slots.len());
+    pub(super) fn slot(&self, slot: usize) -> R {
         self.slots[slot]
     }
 
     #[inline]
     pub(super) fn leaf(&self, slot: usize) -> B256 {
-        debug_assert!(self.slots[slot].is_some());
         self.leaves[slot]
     }
 
@@ -101,38 +99,45 @@ impl<R: PqRegistration> Registry<R> {
         self.slot_of_xmss_pubkey.get(pubkey).copied()
     }
 
-    pub(super) fn push(&mut self, registration: R) {
-        let slot = self.slots.len() as u32;
-        self.slots.push(Some(registration));
+    fn push(&mut self, registration: R) {
+        self.slots.push(registration);
         self.leaves.push(registration.leaf());
-        self.index(slot, &registration);
     }
 
-    /// Unindexes every changed slot before indexing any, so a key or public
-    /// key that moved between two of them ends on its new slot.
-    pub(super) fn set_slots(&mut self, changes: &[(u32, Option<R>)]) {
-        for &(slot, _) in changes {
-            if let Some(old) = self.slots[slot as usize] {
-                self.live -= 1;
-                if self.slot_of_key.get(&old.key()) == Some(&slot) {
-                    self.slot_of_key.remove(&old.key());
-                }
-                if self.slot_of_xmss_pubkey.get(old.xmss_pubkey()) == Some(&slot) {
-                    self.slot_of_xmss_pubkey.remove(old.xmss_pubkey());
-                }
-            }
+    /// Indexes only live values: an edit past `live` holds a stale one.
+    pub(super) fn promote(&mut self, appended: &[R], edits: &[(u32, R)], live: usize) {
+        for &registration in appended {
+            self.push(registration);
         }
-        for &(slot, new) in changes {
-            self.slots[slot as usize] = new;
-            if let Some(registration) = new {
-                self.leaves[slot as usize] = registration.leaf();
-                self.index(slot, &registration);
+        for &(slot, registration) in edits {
+            let old = self.slots[slot as usize];
+            if self.slot_of_key.get(&old.key()) == Some(&slot) {
+                self.slot_of_key.remove(&old.key());
             }
+            if self.slot_of_xmss_pubkey.get(old.xmss_pubkey()) == Some(&slot) {
+                self.slot_of_xmss_pubkey.remove(old.xmss_pubkey());
+            }
+            self.slots[slot as usize] = registration;
+            self.leaves[slot as usize] = registration.leaf();
+        }
+
+        let old_live = self.live;
+        self.live = live;
+        let kept_live = old_live.min(live) as u32;
+        for &(slot, registration) in edits.iter().take_while(|(slot, _)| *slot < kept_live) {
+            self.index(slot, &registration);
+        }
+        self.index_from(old_live);
+    }
+
+    fn index_from(&mut self, from: usize) {
+        for slot in from..self.live {
+            let registration = self.slots[slot];
+            self.index(slot as u32, &registration);
         }
     }
 
     fn index(&mut self, slot: u32, registration: &R) {
-        self.live += 1;
         self.slot_of_key.insert(registration.key(), slot);
         self.slot_of_xmss_pubkey.insert(*registration.xmss_pubkey(), slot);
     }

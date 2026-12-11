@@ -39,7 +39,7 @@ pub(crate) fn post_payload_envelope(req: &Request<'_>, ctx: &ApiCtx, resp: &mut 
     if !ctx.spec.gloas_active_at_slot(slot) {
         return resp.error(400, "execution payload envelopes require Gloas");
     }
-    if req.eth_consensus_version != Some(ctx.spec.fork_at_slot(slot).name()) {
+    if req.eth_consensus_version != Some(ctx.spec.fork_at_slot(slot)) {
         return resp.error(400, "Eth-Consensus-Version must name the envelope's fork");
     }
     resp.await_payload_envelope(req.body, EnvelopePublication { blob_data_included }, validation);

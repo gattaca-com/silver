@@ -15,17 +15,18 @@ use crate::{
 
 /// Per-fork delta over a [`Registry`], in the slot space the base uses.
 /// `appended` holds the creation content of new tail slots (`base_count + p`)
-/// and is never mutated; an overwrite or a removal (`None`) goes through
-/// `edits`, which keeps the winner-prefix drop in `rebase` safe.
+/// and is never mutated; every other write goes through `edits`, which keeps
+/// the winner-prefix drop in `rebase` safe. Slots past `live` are stale.
 ///
-/// `hasher` runs over the live leaves in slot order. An append extends it in
-/// place; an overwrite or a removal marks it stale from that slot, and the
-/// next root rebuilds it from the last checkpoint before it. The live list
-/// survives a rebase unchanged, so the hasher and its checkpoints do too.
+/// `hasher` runs over the live leaves in slot order. A new registration
+/// extends it in place; an overwrite or a removal marks it stale from that
+/// slot, and the next root rebuilds it from the last checkpoint before it.
+/// The live list survives a rebase unchanged, so the hasher and its
+/// checkpoints do too.
 pub(crate) struct RegistryDelta<R: PqRegistration> {
     base_count: usize,
     appended: Vec<R>,
-    edits: Edits<Option<R>>,
+    edits: Edits<R>,
     live: usize,
     hasher: ProgressiveHasher,
     /// `checkpoints[i]` is the hasher over the slots before
@@ -66,21 +67,22 @@ impl<R: PqRegistration> RegistryDelta<R> {
     }
 
     #[inline]
-    fn unedited(&self, base: &Registry<R>, slot: usize) -> Option<R> {
+    fn unedited(&self, base: &Registry<R>, slot: usize) -> R {
         debug_assert!(slot < self.slot_count());
-        if slot < self.base_count {
-            base.slot(slot)
-        } else {
-            Some(self.appended[slot - self.base_count])
-        }
+        if slot < self.base_count { base.slot(slot) } else { self.appended[slot - self.base_count] }
     }
 
     #[inline]
-    fn slot(&self, base: &Registry<R>, slot: usize) -> Option<R> {
+    fn read(&self, base: &Registry<R>, slot: usize) -> R {
         match self.edits.get(slot) {
             Some(edited) => *edited,
             None => self.unedited(base, slot),
         }
+    }
+
+    #[inline]
+    fn live_slot(&self, base: &Registry<R>, slot: usize) -> Option<R> {
+        (slot < self.live).then(|| self.read(base, slot))
     }
 
     #[inline]
@@ -93,11 +95,10 @@ impl<R: PqRegistration> RegistryDelta<R> {
         self.stale_from = self.stale_from.min(slot);
     }
 
-    /// Extends the current hasher over a slot appended at the tail.
-    fn push_appended_leaf(&mut self, leaf: B256) {
+    fn push_live_leaf(&mut self, leaf: B256) {
         debug_assert!(!self.is_hasher_stale());
         self.hasher.push_chunk(leaf);
-        if self.slot_count().is_multiple_of(CHECKPOINT_SLOTS) {
+        if self.live.is_multiple_of(CHECKPOINT_SLOTS) {
             self.checkpoints.push(self.hasher);
         }
     }
@@ -111,15 +112,13 @@ impl<R: PqRegistration> RegistryDelta<R> {
         let edits = self.edits.as_slice();
         let first_edit = edits.partition_point(|(edited, _)| (*edited as usize) < start);
         let mut edits = edits[first_edit..].iter().peekable();
-        for slot in start..self.slot_count() {
+        for slot in start..self.live {
             let leaf = match edits.next_if(|(edited, _)| *edited as usize == slot) {
-                Some((_, edited)) => edited.map(|registration| registration.leaf()),
-                None if slot < self.base_count => base.slot(slot).map(|_| base.leaf(slot)),
-                None => Some(self.appended[slot - self.base_count].leaf()),
+                Some((_, edited)) => edited.leaf(),
+                None if slot < self.base_count => base.leaf(slot),
+                None => self.appended[slot - self.base_count].leaf(),
             };
-            if let Some(leaf) = leaf {
-                hasher.push_chunk(leaf);
-            }
+            hasher.push_chunk(leaf);
             if (slot + 1).is_multiple_of(CHECKPOINT_SLOTS) {
                 self.checkpoints.push(hasher);
             }
@@ -147,11 +146,7 @@ impl<R: PqRegistration> RegistryDelta<R> {
 
     pub(super) fn promote_into(&self, base: &mut Registry<R>) {
         debug_assert_eq!(base.slot_count(), self.base_count);
-        for &registration in &self.appended {
-            base.push(registration);
-        }
-        base.set_slots(self.edits.as_slice());
-        debug_assert_eq!(base.live(), self.live);
+        base.promote(&self.appended, self.edits.as_slice(), self.live);
     }
 }
 
@@ -202,10 +197,15 @@ impl<R: PqRegistration> Default for DeltaIndex<R> {
 impl<R: PqRegistration> DeltaIndex<R> {
     /// Takes the index for a fork rolled from `parent`. A fork dropped
     /// uncommitted leaves it unowned, so the next writer rebuilds it.
-    fn claim(&mut self, parent: Option<Id<RegistryGroup<R>>>, delta: &RegistryDelta<R>) {
+    fn claim(
+        &mut self,
+        parent: Option<Id<RegistryGroup<R>>>,
+        base: &Registry<R>,
+        delta: &RegistryDelta<R>,
+    ) {
         let indexed = self.indexed.take();
         if parent.is_none() || indexed != parent {
-            self.rebuild(delta);
+            self.rebuild(base, delta);
         }
     }
 
@@ -221,21 +221,26 @@ impl<R: PqRegistration> DeltaIndex<R> {
         self.indexed = None;
     }
 
-    /// In slot order, then the edits: a public key maps to whoever took it
-    /// last.
-    fn rebuild(&mut self, delta: &RegistryDelta<R>) {
+    /// The base's maps hold only its live slots, so every fork slot past them
+    /// is indexed by its current value: a rebase may drop an edit that equals
+    /// the stale value under it.
+    fn rebuild(&mut self, base: &Registry<R>, delta: &RegistryDelta<R>) {
         self.slot_of_key.clear();
         self.slot_of_xmss_pubkey.clear();
-        for (slot, registration) in (delta.base_count as u32..).zip(&delta.appended) {
-            self.slot_of_key.insert(registration.key(), slot);
-            self.slot_of_xmss_pubkey.insert(*registration.xmss_pubkey(), slot);
+        let base_live = base.live().min(delta.live) as u32;
+        for (slot, registration) in
+            delta.edits.as_slice().iter().take_while(|(slot, _)| *slot < base_live)
+        {
+            self.insert(*slot, registration);
         }
-        for &(slot, edited) in delta.edits.as_slice() {
-            if let Some(registration) = edited {
-                self.slot_of_key.insert(registration.key(), slot);
-                self.slot_of_xmss_pubkey.insert(*registration.xmss_pubkey(), slot);
-            }
+        for slot in base.live()..delta.live {
+            self.insert(slot as u32, &delta.read(base, slot));
         }
+    }
+
+    fn insert(&mut self, slot: u32, registration: &R) {
+        self.slot_of_key.insert(registration.key(), slot);
+        self.slot_of_xmss_pubkey.insert(*registration.xmss_pubkey(), slot);
     }
 }
 
@@ -264,15 +269,12 @@ impl<'a, R: PqRegistration> PqRegistryView<'a, R> {
     /// The SSZ list, in order.
     pub fn iter(self) -> impl Iterator<Item = R> + 'a {
         let Self { base, delta } = self;
-        delta
-            .edits
-            .sweep(
-                delta.base_count,
-                delta.slot_count(),
-                move |slot| base.slot(slot),
-                move |slot| Some(delta.appended[slot - delta.base_count]),
-            )
-            .flatten()
+        delta.edits.sweep(
+            delta.base_count,
+            delta.live,
+            move |slot| base.slot(slot),
+            move |slot| delta.appended[slot - delta.base_count],
+        )
     }
 
     #[inline]
@@ -340,7 +342,7 @@ impl<'a, R: PqRegistration> PqRegistryWriteView<'a, R> {
 
     fn claim_index(&mut self) {
         if !self.index_claimed {
-            self.index.claim(self.parent, &self.fork);
+            self.index.claim(self.parent, self.base, &self.fork);
             self.index_claimed = true;
         }
     }
@@ -348,7 +350,7 @@ impl<'a, R: PqRegistration> PqRegistryWriteView<'a, R> {
     fn slot_of_key(&mut self, key: &R::Key) -> Option<u32> {
         self.claim_index();
         let holds_key = |slot: &u32| {
-            self.fork.slot(self.base, *slot as usize).is_some_and(|held| held.key() == *key)
+            self.fork.live_slot(self.base, *slot as usize).is_some_and(|held| held.key() == *key)
         };
         let forked = self.index.slot_of_key.get(key).copied().filter(holds_key);
         forked.or_else(|| self.base.slot_of_key(key).filter(holds_key))
@@ -367,7 +369,7 @@ impl<'a, R: PqRegistration> PqRegistryWriteView<'a, R> {
         self.claim_index();
         let held_by_another = |slot: u32| {
             self.fork
-                .slot(self.base, slot as usize)
+                .live_slot(self.base, slot as usize)
                 .is_some_and(|held| held.xmss_pubkey() == pubkey && held.key() != *registrant)
         };
         self.index.slot_of_xmss_pubkey.get(pubkey).copied().is_some_and(held_by_another) ||
@@ -381,32 +383,28 @@ impl<'a, R: PqRegistration> PqRegistryWriteView<'a, R> {
         if self.is_xmss_pubkey_taken(registration.xmss_pubkey(), &registration.key()) {
             return;
         }
-        let slot = match self.slot_of_key(&registration.key()) {
-            Some(slot) => slot,
-            None if self.fork.live == self.fork.slot_count() => {
-                self.append(registration);
-                return;
+        match self.slot_of_key(&registration.key()) {
+            Some(slot) => {
+                self.fork.edits.merge_in_place(&[(slot, registration)]);
+                self.fork.mark_stale_from(slot);
+                self.index.insert(slot, &registration);
             }
-            None => {
-                self.fork.live += 1;
-                self.fork.live as u32 - 1
-            }
-        };
-        self.fork.edits.merge_in_place(&[(slot, Some(registration))]);
-        self.fork.mark_stale_from(slot);
-        self.index.slot_of_key.insert(registration.key(), slot);
-        self.index.slot_of_xmss_pubkey.insert(*registration.xmss_pubkey(), slot);
+            None => self.push(registration),
+        }
     }
 
-    fn append(&mut self, registration: R) {
-        let slot = self.fork.slot_count() as u32;
-        self.fork.appended.push(registration);
+    fn push(&mut self, registration: R) {
+        let slot = self.fork.live as u32;
+        if self.fork.live == self.fork.slot_count() {
+            self.fork.appended.push(registration);
+        } else {
+            self.fork.edits.merge_in_place(&[(slot, registration)]);
+        }
         self.fork.live += 1;
         if !self.fork.is_hasher_stale() {
-            self.fork.push_appended_leaf(registration.leaf());
+            self.fork.push_live_leaf(registration.leaf());
         }
-        self.index.slot_of_key.insert(registration.key(), slot);
-        self.index.slot_of_xmss_pubkey.insert(*registration.xmss_pubkey(), slot);
+        self.index.insert(slot, &registration);
     }
 
     /// Moves the last registration into the removed one's slot, as the spec's
@@ -419,14 +417,10 @@ impl<'a, R: PqRegistration> PqRegistryWriteView<'a, R> {
             return;
         };
         let last = self.fork.live as u32 - 1;
-        debug_assert!(slot <= last, "live registrations fill the first slots");
-        if slot == last {
-            self.fork.edits.merge_in_place(&[(slot, None)]);
-        } else {
-            let moved = self.fork.slot(self.base, last as usize).expect("last slot is live");
-            self.fork.edits.merge_in_place(&[(slot, Some(moved)), (last, None)]);
-            self.index.slot_of_key.insert(moved.key(), slot);
-            self.index.slot_of_xmss_pubkey.insert(*moved.xmss_pubkey(), slot);
+        if slot != last {
+            let moved = self.fork.read(self.base, last as usize);
+            self.fork.edits.merge_in_place(&[(slot, moved)]);
+            self.index.insert(slot, &moved);
         }
         self.fork.live -= 1;
         self.fork.mark_stale_from(slot);
