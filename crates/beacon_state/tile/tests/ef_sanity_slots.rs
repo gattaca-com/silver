@@ -4,9 +4,9 @@ use std::fs;
 
 mod ef_common;
 
-use ef_common::{compare_states, iter_test_cases, loader_for, preset_tests_dir};
+use ef_common::{LoadedState, compare_states, iter_test_cases, loader_for, preset_tests_dir};
 use silver_beacon_state::stf;
-use silver_beacon_state_data::SpecConfig;
+use silver_beacon_state_data::{SLOTS_PER_EPOCH, SpecConfig};
 
 #[test]
 fn fulu_sanity_slots() {
@@ -64,7 +64,11 @@ fn sanity_slots_fork(fork: &str, cfg: SpecConfig) {
         pre.state_id = fork.commit();
         let mut post = loader(&post_path);
 
-        let diffs = compare_states(name, &mut pre, &mut post);
+        let mut diffs = compare_states(name, &mut pre, &mut post);
+
+        let mut piecewise = loader(&pre_path);
+        advance_piecewise(&cfg, &mut piecewise, target_slot);
+        diffs.extend(compare_states(&format!("{name} (piecewise)"), &mut piecewise, &mut post));
         if diffs.is_empty() {
             pass += 1;
         } else {
@@ -79,4 +83,24 @@ fn sanity_slots_fork(fork: &str, cfg: SpecConfig) {
         cases.len() - pass - fail
     );
     assert_eq!(fail, 0, "sanity_slots[{fork}]: {fail} test(s) failed");
+}
+
+/// Each boundary as an `EpochTransition` whose pieces commit one by one, with
+/// validator ranges small enough to split the vectors' registries.
+fn advance_piecewise(cfg: &SpecConfig, state: &mut LoadedState, target_slot: u64) {
+    let mut scratch = stf::StfScratch::new(0);
+    while state.slot() / SLOTS_PER_EPOCH < target_slot / SLOTS_PER_EPOCH {
+        let mut transition = stf::EpochTransition::new(5);
+        loop {
+            let mut fork = state.bs.fork_writer(state.state_id);
+            let more = transition.run_piece(cfg, &mut fork, &mut scratch);
+            state.state_id = fork.commit();
+            if !more {
+                break;
+            }
+        }
+    }
+    let mut fork = state.bs.fork_writer(state.state_id);
+    stf::process_slots(cfg, &mut fork, target_slot, &mut scratch);
+    state.state_id = fork.commit();
 }

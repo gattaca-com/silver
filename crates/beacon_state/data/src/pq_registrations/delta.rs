@@ -267,7 +267,7 @@ impl<'a, R: PqRegistration> PqRegistryView<'a, R> {
             .edits
             .sweep(
                 delta.base_count,
-                delta.slot_count(),
+                0..delta.slot_count(),
                 move |slot| base.slot(slot),
                 move |slot| Some(delta.appended[slot - delta.base_count]),
             )

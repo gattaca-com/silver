@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use silver_state_memory::RetainedVec;
 
 /// A column's sparse delta, sorted by index,
@@ -161,7 +163,7 @@ impl<V: Copy + Send + Sync + 'static> Edits<V> {
         }
     }
 
-    /// Merged read over the base + these edits, for `i` in `0..total`: yields
+    /// Merged read over the base + these edits, for `i` in `range`: yields
     /// the edit at `i` if present, else `base_at(i)` for `i < base_count`, else
     /// `tail(i)` (indices past the base — e.g. validators appended in this
     /// fork, or a column's appended-default zero).
@@ -169,13 +171,13 @@ impl<V: Copy + Send + Sync + 'static> Edits<V> {
     pub fn sweep<'b>(
         &'b self,
         base_count: usize,
-        total: usize,
+        range: Range<usize>,
         base_at: impl Fn(usize) -> V + 'b,
         tail: impl Fn(usize) -> V + 'b,
     ) -> impl Iterator<Item = V> + 'b {
         let edits = &self.inner[..];
-        let mut cursor = 0usize;
-        (0..total).map(move |i| {
+        let mut cursor = edits.partition_point(|&(k, _)| (k as usize) < range.start);
+        range.map(move |i| {
             if cursor < edits.len() && (edits[cursor].0 as usize) == i {
                 let v = edits[cursor].1;
                 cursor += 1;

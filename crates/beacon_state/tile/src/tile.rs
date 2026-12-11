@@ -41,7 +41,7 @@ use crate::{
         block_production::{BlockProduction, Proposal},
         bls_change_pool::BlsChangePool,
         envelope_arrivals::EnvelopeArrivals,
-        epoch_boundary_precompute::EpochBoundaryPrecompute,
+        epoch_boundary_precompute::{EpochBoundaryPrecompute, EpochTransitionJob},
         exit_pool::ExitPool,
         fork_data_roots::ForkDataRoots,
         gossip::BatchedVote,
@@ -272,6 +272,7 @@ pub struct BeaconStateTile {
 
     precomputed_epochs: PrecomputedEpochs,
     boundary_precompute: EpochBoundaryPrecompute,
+    epoch_transition_job: Option<EpochTransitionJob>,
     justified_balances_pending: bool,
 
     bootstrap_root: B256,
@@ -391,6 +392,7 @@ impl BeaconStateTile {
             last_applied: anchor,
             precomputed_epochs: PrecomputedEpochs::default(),
             boundary_precompute: EpochBoundaryPrecompute::Idle,
+            epoch_transition_job: None,
             justified_balances_pending: false,
             bootstrap_root: [0; 32],
             last_seen_head_root: [0u8; 32],
@@ -864,10 +866,19 @@ impl BeaconStateTile {
             return from;
         }
         let root = from_state.latest_block_root;
+        if let Some(start) = self.precomputed_epochs.find(root, epoch) {
+            return start;
+        }
+
         let (state, spec, scratch) = (&mut self.state, &self.spec, &mut self.stf_scratch);
-        self.precomputed_epochs.get_or_insert(root, epoch, || {
-            Self::process_slots_advance(state, spec, scratch, from, epoch * SLOTS_PER_EPOCH)
-        })
+        let start = match self.epoch_transition_job.take_if(|job| job.is_for(root, epoch)) {
+            Some(job) => job.finish(state, spec, scratch),
+            None => {
+                Self::process_slots_advance(state, spec, scratch, from, epoch * SLOTS_PER_EPOCH)
+            }
+        };
+        self.precomputed_epochs.insert(root, epoch, start);
+        start
     }
 
     /// Always a child fork: `process_epoch` shifts `proposer_lookahead` in the

@@ -1,11 +1,17 @@
-use silver_beacon_state_data::{Epoch, SLOTS_PER_EPOCH, ShufflingId};
+use silver_beacon_state_data::{
+    B256, BeaconStateOwner, Epoch, SLOTS_PER_EPOCH, ShufflingId, SpecConfig, StateId,
+};
 
 use super::{BeaconStateTile, shuffling_cache::ShufflingRequest};
+use crate::{
+    fork_choice::ForkChoice,
+    stf::{EpochTransition, StfScratch},
+};
 
 /// Warms epoch `epoch + 1`'s shuffling and committee aggregates off the head
-/// advanced to `epoch`, one step per turn. On a mainnet state the transition
-/// takes ~60 ms, and a shuffle or aggregate step ~5 ms. A stack runs its other
-/// tiles between two steps.
+/// advanced to `epoch`, one step per turn. On a mainnet state a transition
+/// piece takes up to ~14 ms, and a shuffle or aggregate step ~5 ms. A stack
+/// runs its other tiles between two steps.
 #[derive(Clone, Copy)]
 pub(super) enum EpochBoundaryPrecompute {
     Idle,
@@ -30,8 +36,11 @@ impl BeaconStateTile {
         self.boundary_precompute = match self.boundary_precompute {
             EpochBoundaryPrecompute::Idle => return false,
             EpochBoundaryPrecompute::Transition { epoch } => {
-                self.epoch_start_state(self.last_applied, epoch * SLOTS_PER_EPOCH);
-                EpochBoundaryPrecompute::Shuffle { epoch }
+                if self.epoch_start_piece(epoch) {
+                    EpochBoundaryPrecompute::Transition { epoch }
+                } else {
+                    EpochBoundaryPrecompute::Shuffle { epoch }
+                }
             }
             EpochBoundaryPrecompute::Shuffle { epoch } => {
                 let start = self.epoch_start_state(self.last_applied, epoch * SLOTS_PER_EPOCH);
@@ -63,7 +72,95 @@ impl BeaconStateTile {
         true
     }
 
+    /// One piece of the head's advance to `epoch`. `false` once its epoch
+    /// start state is in `precomputed_epochs`, or was never needed.
+    pub(super) fn epoch_start_piece(&mut self, epoch: Epoch) -> bool {
+        let from = self.last_applied;
+        let from_state = self.slot_state_at(from);
+        let from_epoch = from_state.slot / SLOTS_PER_EPOCH;
+        let root = from_state.latest_block_root;
+        if epoch <= from_epoch || self.precomputed_epochs.find(root, epoch).is_some() {
+            return false;
+        }
+        // A sync batch imports in one turn, and a job crosses one boundary.
+        if self.sync_target.is_syncing() || from_epoch + 1 != epoch {
+            self.epoch_start_state(from, epoch * SLOTS_PER_EPOCH);
+            return false;
+        }
+
+        let job = match &mut self.epoch_transition_job {
+            Some(job) if job.is_for(root, epoch) => job,
+            stale => stale.insert(EpochTransitionJob::new(root, epoch, from)),
+        };
+        if job.run_piece(&mut self.state, &self.spec, &mut self.stf_scratch) {
+            return true;
+        }
+        let start = job.state;
+        self.epoch_transition_job = None;
+        self.precomputed_epochs.insert(root, epoch, start);
+        false
+    }
+
     pub(super) fn run_boundary_precompute(&mut self) {
         while self.boundary_precompute_step() {}
+    }
+}
+
+/// ~2.2 M mainnet validators make five ranges of ~5 ms each.
+const VALIDATORS_PER_PIECE: usize = 1 << 19;
+
+/// An epoch transition under way, one piece per turn. `state` is the latest
+/// piece's commit: an ordinary fork that is no spec state until the last
+/// piece, so it stays here, unpublished and off `precomputed_epochs`.
+pub(super) struct EpochTransitionJob {
+    root: B256,
+    epoch: Epoch,
+    state: StateId,
+    transition: EpochTransition,
+}
+
+impl EpochTransitionJob {
+    /// Advances `from`, a state of epoch `epoch - 1` whose latest block is
+    /// `root`.
+    fn new(root: B256, epoch: Epoch, from: StateId) -> Self {
+        Self { root, epoch, state: from, transition: EpochTransition::new(VALIDATORS_PER_PIECE) }
+    }
+
+    pub(super) fn is_for(&self, root: B256, epoch: Epoch) -> bool {
+        self.root == root && self.epoch == epoch
+    }
+
+    /// As for a precomputed epoch.
+    pub(super) fn is_outdated(&self, fork_choice: &ForkChoice) -> bool {
+        self.epoch <= fork_choice.finalized_checkpoint().epoch ||
+            fork_choice.find_node_idx(&self.root).is_none()
+    }
+
+    pub(super) fn state_id_mut(&mut self) -> &mut StateId {
+        &mut self.state
+    }
+
+    /// `false` once `state` is the epoch start state.
+    fn run_piece(
+        &mut self,
+        state: &mut BeaconStateOwner,
+        spec: &SpecConfig,
+        scratch: &mut StfScratch,
+    ) -> bool {
+        let mut fork = state.apply_block_view(self.state);
+        let more = self.transition.run_piece(spec, &mut fork, scratch);
+        self.state = fork.commit();
+        more
+    }
+
+    /// The remaining pieces in one turn, for a consumer that cannot wait.
+    pub(super) fn finish(
+        mut self,
+        state: &mut BeaconStateOwner,
+        spec: &SpecConfig,
+        scratch: &mut StfScratch,
+    ) -> StateId {
+        while self.run_piece(state, spec, scratch) {}
+        self.state
     }
 }

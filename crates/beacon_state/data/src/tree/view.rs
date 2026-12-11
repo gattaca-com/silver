@@ -100,6 +100,11 @@ impl<'a, C: TreeSpec> TreeWriteView<'a, C> {
     }
 
     #[inline]
+    pub fn iter_from(&self, start: usize) -> impl Iterator<Item = C::Val> + '_ {
+        self.group.tree().iter_vals_from(start)
+    }
+
+    #[inline]
     pub fn hash_root(&mut self) -> B256 {
         self.hashed_reader().hash_root()
     }

@@ -133,7 +133,7 @@ impl<'a> BuildersView<'a> {
         let appended = self.delta.appended.as_slice();
         self.delta.edits.sweep(
             base_count,
-            self.len(),
+            0..self.len(),
             move |i| base[i],
             move |i| appended[i - base_count],
         )

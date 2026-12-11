@@ -17,20 +17,14 @@ struct Entry {
 pub(super) struct PrecomputedEpochs([Option<Entry>; MAX_PRECOMPUTED_EPOCHS]);
 
 impl PrecomputedEpochs {
-    pub(super) fn get_or_insert(
-        &mut self,
-        root: B256,
-        epoch: Epoch,
-        compute: impl FnOnce() -> StateId,
-    ) -> StateId {
-        if let Some(e) = self.0.iter().flatten().find(|e| e.root == root && e.epoch == epoch) {
-            return e.state;
-        }
+    pub(super) fn find(&self, root: B256, epoch: Epoch) -> Option<StateId> {
+        self.0.iter().flatten().find(|e| e.root == root && e.epoch == epoch).map(|e| e.state)
+    }
 
-        let state = compute();
+    pub(super) fn insert(&mut self, root: B256, epoch: Epoch, state: StateId) {
+        debug_assert!(self.find(root, epoch).is_none());
         let slot = self.find_slot();
         self.0[slot] = Some(Entry { root, epoch, state });
-        state
     }
 
     /// Empty slot first, otherwise the lowest-epoch entry.

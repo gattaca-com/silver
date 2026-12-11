@@ -478,65 +478,92 @@ impl<'a> ValidatorsView<'a> {
     }
 
     pub fn iter_activation_epochs(self) -> impl Iterator<Item = Epoch> + 'a {
+        self.iter_activation_epochs_from(0)
+    }
+
+    pub fn iter_activation_epochs_from(self, start: usize) -> impl Iterator<Item = Epoch> + 'a {
         let base_count = self.base_count();
         let base = &self.base.activation_epoch[..base_count];
         self.delta.activation_epoch_edits.sweep(
             base_count,
-            self.count(),
+            start..self.count(),
             move |i| base[i],
             move |_| FAR_FUTURE_EPOCH,
         )
     }
 
     pub fn iter_exit_epochs(self) -> impl Iterator<Item = Epoch> + 'a {
+        self.iter_exit_epochs_from(0)
+    }
+
+    pub fn iter_exit_epochs_from(self, start: usize) -> impl Iterator<Item = Epoch> + 'a {
         let base_count = self.base_count();
         let base = &self.base.exit_epoch[..base_count];
         self.delta.exit_epoch_edits.sweep(
             base_count,
-            self.count(),
+            start..self.count(),
             move |i| base[i],
             move |_| FAR_FUTURE_EPOCH,
         )
     }
 
     pub fn iter_withdrawable_epochs(self) -> impl Iterator<Item = Epoch> + 'a {
+        self.iter_withdrawable_epochs_from(0)
+    }
+
+    pub fn iter_withdrawable_epochs_from(self, start: usize) -> impl Iterator<Item = Epoch> + 'a {
         let base_count = self.base_count();
         let base = &self.base.withdrawable_epoch[..base_count];
         self.delta.withdrawable_epoch_edits.sweep(
             base_count,
-            self.count(),
+            start..self.count(),
             move |i| base[i],
             move |_| FAR_FUTURE_EPOCH,
         )
     }
 
     pub fn iter_activation_eligibility_epochs(self) -> impl Iterator<Item = Epoch> + 'a {
+        self.iter_activation_eligibility_epochs_from(0)
+    }
+
+    pub fn iter_activation_eligibility_epochs_from(
+        self,
+        start: usize,
+    ) -> impl Iterator<Item = Epoch> + 'a {
         let base_count = self.base_count();
         let base = &self.base.activation_eligibility_epoch[..base_count];
         self.delta.activation_eligibility_epoch_edits.sweep(
             base_count,
-            self.count(),
+            start..self.count(),
             move |i| base[i],
             move |_| FAR_FUTURE_EPOCH,
         )
     }
 
     pub fn iter_effective_balances(self) -> impl Iterator<Item = u64> + 'a {
+        self.iter_effective_balances_from(0)
+    }
+
+    pub fn iter_effective_balances_from(self, start: usize) -> impl Iterator<Item = u64> + 'a {
         let base_count = self.base_count();
         let base = &self.base.effective_balance[..base_count];
         self.delta.effective_balance_edits.sweep(
             base_count,
-            self.count(),
+            start..self.count(),
             move |i| base[i],
             move |_| 0,
         )
     }
 
     pub fn iter_slashed(self) -> impl Iterator<Item = bool> + 'a {
+        self.iter_slashed_from(0)
+    }
+
+    pub fn iter_slashed_from(self, start: usize) -> impl Iterator<Item = bool> + 'a {
         let (slashed, base_count) = (&self.base.slashed[..], self.base_count());
         self.delta.slashed_edits.sweep(
             base_count,
-            self.count(),
+            start..self.count(),
             move |i| slashed_bit(slashed, i),
             move |_| false,
         )
@@ -547,7 +574,7 @@ impl<'a> ValidatorsView<'a> {
         let base = &self.base.val_withdrawal_credentials[..base_count];
         self.delta.credentials_edits.sweep(
             base_count,
-            self.count(),
+            0..self.count(),
             move |i| base[i],
             move |i| appended[i - base_count].credentials,
         )

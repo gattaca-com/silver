@@ -4,6 +4,7 @@ mod common;
 mod deposit_signatures;
 mod epoch;
 mod epoch_shuffling;
+mod epoch_transition;
 mod fork_transition;
 mod gloas;
 mod heze;
@@ -33,6 +34,7 @@ pub(crate) use epoch::{
     is_valid_builder_deposit_signature, unrealized_checkpoints,
 };
 pub use epoch_shuffling::{EpochShuffling, ShufflingRef};
+pub use epoch_transition::{EpochTransition, process_epoch};
 pub use fork_transition::{upgrade_to_gloas, upgrade_to_heze};
 pub use gloas::*;
 pub(crate) use gloas::{
