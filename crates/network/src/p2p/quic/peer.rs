@@ -479,7 +479,10 @@ impl Peer {
                     .open_stream(req.request.protocol())
                     .and_then(|id| self.streams.get_mut(&id))
                 {
-                    Some(stream) => stream,
+                    Some(stream) => {
+                        stream.rpc_application_id = Some(req.application_id);
+                        stream
+                    }
                     None => return SendResult::StreamCreationError,
                 }
             }
@@ -502,6 +505,26 @@ impl Peer {
             return dropped.map_or(SendResult::Ok, |msg| SendResult::Dropped(Some(msg)));
         }
         SendResult::StreamCreationError
+    }
+
+    pub(crate) fn cancel_rpc(
+        &mut self,
+        protocol: StreamProtocol,
+        application_id: u64,
+        rpc_codec_pool: &mut RpcCodecPool,
+    ) {
+        let Some(id) = self.streams.iter().find_map(|(&id, stream)| {
+            (stream.rpc_application_id == Some(application_id) &&
+                stream.p2p_id.protocol() == protocol)
+                .then_some(id)
+        }) else {
+            return;
+        };
+        self.dirty = true;
+        let code = VarInt::from_u32(STREAM_ERR_CODE_RESPONSE_TIMEOUT);
+        let _ = self.connection.send_stream(id).reset(code);
+        let _ = self.connection.recv_stream(id).stop(code);
+        self.remove_stream(id, rpc_codec_pool);
     }
 
     pub(crate) fn send_identify(&mut self) -> SendResult {
@@ -650,6 +673,7 @@ impl Peer {
         let stream = StreamState::new_outbound(protocol);
         self.streams.insert(id, Stream {
             p2p_id,
+            rpc_application_id: None,
             state: Cell::new(stream),
             rpc_codec: None,
             out_buffer,
@@ -926,6 +950,7 @@ impl Peer {
 
                     self.streams.insert(id, Stream {
                         p2p_id,
+                        rpc_application_id: None,
                         state: Cell::new(StreamState::new_inbound()),
                         rpc_codec: None,
                         out_buffer: OutboundBuffer::Unset,
@@ -992,7 +1017,7 @@ impl Peer {
                         // peer has asked to stop receiving gossip
                         self.remove_stream(id, rpc_codec_pool);
                         self.outbound_gossip.take();
-                        on_event(NetEvent::StreamClosed { stream: p2p_id })
+                        on_event(NetEvent::StreamClosed { stream: p2p_id, application_id: None })
                     } else if ended {
                         self.end_stream(id, now, rpc_codec_pool);
                     }
@@ -1168,6 +1193,7 @@ fn out_buffer(id: &P2pStreamId, incoming: bool) -> OutboundBuffer {
 
 struct Stream {
     p2p_id: P2pStreamId,
+    rpc_application_id: Option<u64>,
     state: Cell<StreamState>,
     rpc_codec: Option<Box<RpcCodec>>,
     out_buffer: OutboundBuffer,
@@ -1353,7 +1379,7 @@ impl Stream {
                 let _ = connection.recv_stream(id).stop(VarInt::from_u32(code));
 
                 // TODO error info.
-                on_event(NetEvent::StreamClosed { stream: self.p2p_id });
+                on_event(self.closed_event());
                 match e {
                     StreamError::ReadStall => {
                         NetworkCounters::GossipStallDisconnect.inc();
@@ -1391,7 +1417,7 @@ impl Stream {
         let _ =
             connection.send_stream(id).reset(VarInt::from_u32(STREAM_ERR_CODE_RESPONSE_TIMEOUT));
         let _ = connection.recv_stream(id).stop(VarInt::from_u32(STREAM_ERR_CODE_RESPONSE_TIMEOUT));
-        on_event(NetEvent::StreamClosed { stream: self.p2p_id });
+        on_event(self.closed_event());
 
         SpinResult::End
     }
@@ -1449,8 +1475,12 @@ impl Stream {
             state = ?self.state.get_mut(),
             "Stop send called in non-receive only state."
         );
-        on_event(NetEvent::StreamClosed { stream: self.p2p_id });
+        on_event(self.closed_event());
         SpinResult::End
+    }
+
+    fn closed_event(&self) -> NetEvent {
+        NetEvent::StreamClosed { stream: self.p2p_id, application_id: self.rpc_application_id }
     }
 
     // Unused — see `StreamState::on_close` / `is_complete` for the
@@ -2883,6 +2913,32 @@ mod tests {
         // drop: terminal buckets remain valid for late lease destruction.
         drop(retained);
         assert_eq!(client_peer.outbound_lease_wheel.active_count(), 0);
+    }
+
+    #[test]
+    fn cancelling_rpc_removes_only_the_matching_stream() {
+        use silver_common::{RpcOutbound, RpcRequest, RpcRequestOutbound};
+
+        let mut harness = PeerHarness::new();
+        let mut pair = PeerPair::new();
+        let peer = &mut pair.client_peer;
+        for application_id in [7, 8] {
+            let msg = RpcOutbound::Request(RpcRequestOutbound {
+                application_id,
+                peer: peer.id.connection,
+                request: RpcRequest::blocks_by_range(1, 1),
+            });
+            let msg = AcquiredRpcOutbound::from((msg, &mut harness.context.reader));
+            assert!(matches!(peer.send_rpc(msg), SendResult::Ok));
+        }
+        assert_eq!(peer.streams.len(), 2);
+
+        for _ in 0..2 {
+            peer.cancel_rpc(StreamProtocol::BeaconBlocksByRange, 7, &mut harness.rpc_codec_pool);
+        }
+        assert_eq!(peer.streams.len(), 1);
+        assert_eq!(peer.streams.values().next().unwrap().rpc_application_id, Some(8));
+        assert!(!peer.connection.is_closed());
     }
 
     /// A negotiated inbound RPC stream whose request never arrives must be

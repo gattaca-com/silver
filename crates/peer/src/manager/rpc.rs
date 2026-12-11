@@ -389,6 +389,16 @@ impl PeerManager {
             RpcInbound::Response(RpcResponseInbound { application_id, stream_id, response }) => {
                 let terminal_protocol = is_terminal_response(stream_id.protocol(), &response)
                     .then_some(stream_id.protocol());
+                if let Some(protocol) = terminal_protocol &&
+                    !self.accepts_rpc_termination(
+                        Some(application_id),
+                        stream_id.peer(),
+                        protocol,
+                    )
+                {
+                    self.finish_rpc_cancellation(application_id, stream_id.peer(), protocol);
+                    return;
+                }
                 let completed_ok = matches!(response, RpcResponse::Complete);
                 let progress_protocol = matches!(
                     response,
@@ -543,6 +553,7 @@ impl PeerManager {
             peer_id: peer,
             request,
             last_progress_at: now,
+            cancelling: false,
             siblings_clean: true,
         });
         true
@@ -1072,6 +1083,7 @@ mod tests {
                 peer_id: connection_id(1),
                 request: column_root([seq as u8; 32]),
                 last_progress_at: now,
+                cancelling: false,
                 siblings_clean: true,
             });
         }
@@ -1099,6 +1111,7 @@ mod tests {
             peer_id: connection_id(1),
             request: column_root(ROOT),
             last_progress_at: now,
+            cancelling: false,
             siblings_clean: true,
         });
 
@@ -1373,6 +1386,7 @@ mod tests {
                     StreamProtocol::BeaconBlocksByRoot,
                     false,
                 ),
+                application_id: Some(id),
             },
             now,
             &mut |c| cap.0.push(c),
@@ -1393,14 +1407,54 @@ mod tests {
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         let id = u64::from(RequestId { kind: DataKind::Block, origin: Origin::Live, seq: 6 });
         issue_by_root(&mut mgr, &mut cap, id, now);
+        let peer = connection_id(1);
+        let protocol = StreamProtocol::BeaconBlocksByRoot;
+        let ord = protocol.ordinal() as usize;
+        let sibling_id = id + 1;
+        let request = mgr.outbound_attempts[0].request;
 
         let later = now +
             Duration::from_millis(mgr.syncing.inflight_progress_timeout_ms) +
             Duration::from_millis(1);
+        assert!(mgr.place(request, sibling_id, None, later, &mut |c| cap.0.push(c)));
         mgr.run_tick(later, &mut |c| cap.0.push(c));
 
-        assert!(mgr.outbound_attempts.is_empty());
-        assert_eq!(mgr.drain_finished_requests().next(), Some((id, connection_id(1), false)));
+        assert!(cap.0.iter().any(|control| matches!(
+            control,
+            PeerControl::P2pSend(P2pSend::CancelRpc {
+                peer: target, protocol: StreamProtocol::BeaconBlocksByRoot, application_id
+            }) if *target == peer && *application_id == id
+        )));
+        assert_eq!(mgr.peers[&peer].application_score, -10.0);
+        assert_eq!(mgr.peers[&peer].outbound_in_flight[ord], 2);
+        assert!(mgr.drain_finished_requests().next().is_none());
+
+        for _ in 0..2 {
+            mgr.handle_event(
+                PeerEvent::P2pRpcCancelled { peer, protocol, application_id: id },
+                later,
+                &mut |c| cap.0.push(c),
+            );
+        }
+        let stream_id = P2pStreamId::new(peer, 13, protocol, false);
+        mgr.handle_event(
+            PeerEvent::P2pStreamClosed { stream_id, application_id: Some(id) },
+            later,
+            &mut |c| cap.0.push(c),
+        );
+        mgr.on_rpc_inbound(
+            RpcInbound::Response(RpcResponseInbound {
+                stream_id,
+                application_id: id,
+                response: RpcResponse::Complete,
+            }),
+            later,
+            &mut |c| cap.0.push(c),
+        );
+        assert_eq!(mgr.drain_finished_requests().collect::<Vec<_>>(), [(id, peer, false)]);
+        assert_eq!(mgr.outbound_attempts[0].request_id, sibling_id);
+        assert_eq!(mgr.peers[&peer].outbound_in_flight[ord], 1);
+        assert_eq!(mgr.peers[&peer].application_score, -10.0);
     }
 
     /// Setup shared by the backfill-range tests: one identified peer and one
@@ -1530,6 +1584,15 @@ mod tests {
             Duration::from_millis(1);
         mgr.run_tick(later, &mut |c| cap.0.push(c));
 
+        mgr.handle_event(
+            PeerEvent::P2pRpcCancelled {
+                peer: connection_id(1),
+                protocol: StreamProtocol::BeaconBlocksByRange,
+                application_id: id,
+            },
+            later,
+            &mut |c| cap.0.push(c),
+        );
         assert!(mgr.outbound_attempts.is_empty());
         assert_eq!(
             mgr.peers.get(&connection_id(1)).unwrap().outbound_in_flight
@@ -1562,6 +1625,7 @@ mod tests {
                 peer_id: connection_id(peer),
                 request,
                 last_progress_at: now,
+                cancelling: false,
                 siblings_clean: true,
             });
         }
@@ -1599,6 +1663,7 @@ mod tests {
                 peer_id: connection_id(peer),
                 request,
                 last_progress_at: now,
+                cancelling: false,
                 siblings_clean: true,
             });
         }
@@ -1640,6 +1705,7 @@ mod tests {
                     columns: 0,
                 },
                 last_progress_at: now,
+                cancelling: false,
                 siblings_clean: true,
             });
         }

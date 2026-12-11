@@ -374,13 +374,16 @@ impl PeerManager {
                 // Drops alone aren't peer misbehaviour: squared P7 penalties
                 // would graylist the mesh during a local uplink stall.
                 let rpc_request = matches!(msg, P2pSend::Rpc(RpcOutbound::Request(_)));
-                if rpc_request {
-                    self.release_outbound_in_flight(p2p_peer, protocol);
+                if let P2pSend::Rpc(RpcOutbound::Request(request)) = msg {
+                    self.fail_outbound_request(Some(request.application_id), p2p_peer, protocol);
                 }
                 silver_log::debug!(?p2p_peer, ?protocol, rpc_request, "outbound message dropped");
                 self.disconnect_after_failed_goodbye(p2p_peer, protocol, emit);
             }
-            PeerEvent::P2pStreamClosed { stream_id } => {
+            PeerEvent::P2pRpcCancelled { peer, protocol, application_id } => {
+                self.finish_rpc_cancellation(application_id, peer, protocol);
+            }
+            PeerEvent::P2pStreamClosed { stream_id, application_id } => {
                 // Premature close on an outgoing request-response stream —
                 // the peer FIN'd or RST'd before the response terminator
                 // (`Complete`/`Error`) was observed. `MidTolerance`
@@ -400,23 +403,14 @@ impl PeerManager {
                         incoming = stream_id.is_incoming(),
                         "stream close misbehaviour"
                     );
-                    if !stream_id.is_incoming() {
+                    if !stream_id.is_incoming() &&
+                        self.fail_outbound_request(application_id, stream_id.peer(), protocol)
+                    {
                         self.on_rpc_misbehaviour(
                             stream_id.peer(),
                             RpcSeverity::MidTolerance,
                             "premature rpc stream close",
                         );
-                        // No terminal response will arrive for this stream —
-                        // release the outbound in-flight slot, else each
-                        // abnormal close permanently burns one of the peer's
-                        // `MAX_RPC_PROTOCOL_IN_FLIGHT` slots and the protocol
-                        // goes dark for the connection's lifetime.
-                        if let Some(peer) = self.peers.get_mut(&stream_id.peer()) {
-                            peer.outbound_in_flight[protocol.ordinal() as usize] = peer
-                                .outbound_in_flight[protocol.ordinal() as usize]
-                                .saturating_sub(1);
-                        }
-                        self.fail_attempt_on_stream_close(stream_id.peer(), protocol);
                     }
                 }
             }

@@ -231,8 +231,11 @@ impl NetworkTile {
                     NetEvent::StreamReady { stream: _ } => {
                         // TODO notifiy new stream?
                     }
-                    NetEvent::StreamClosed { stream } => {
-                        adapter.produce(PeerEvent::P2pStreamClosed { stream_id: stream });
+                    NetEvent::StreamClosed { stream, application_id } => {
+                        adapter.produce(PeerEvent::P2pStreamClosed {
+                            stream_id: stream,
+                            application_id,
+                        });
                     }
                     NetEvent::RpcInbound(rpc_inbound) => {
                         adapter.produce(rpc_inbound);
@@ -324,6 +327,11 @@ impl NetworkTile {
                     P2pSend::Rpc(rpc_outbound) => {
                         rpcs += 1;
                         self.inner.enqueue_rpc_out(rpc_outbound)
+                    }
+                    P2pSend::CancelRpc { peer, protocol, application_id } => {
+                        self.inner.p2p_endpoint.cancel_rpc(peer, protocol, application_id);
+                        producers.produce(PeerEvent::P2pRpcCancelled { peer, protocol, application_id });
+                        return;
                     }
                 };
                 let dropped = match result {
