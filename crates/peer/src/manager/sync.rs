@@ -124,11 +124,12 @@ impl PeerManager {
         protocol: StreamProtocol,
         eligible: impl Fn(PeerConnectionId) -> bool,
     ) -> Option<PeerConnectionId> {
-        self.database.live_peers_supporting(protocol).filter(|p| eligible(*p)).max_by(|a, b| {
-            let sa = self.score(*a).unwrap_or(f64::NEG_INFINITY);
-            let sb = self.score(*b).unwrap_or(f64::NEG_INFINITY);
-            sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
-        })
+        self.database
+            .live_peers_supporting(protocol)
+            .filter(|p| eligible(*p))
+            .filter_map(|peer| Some((peer, self.peers.get(&peer)?.rpc_priority())))
+            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(peer, _)| peer)
     }
 
     /// Validate an inbound Status RPC payload, then upsert the parsed

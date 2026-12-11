@@ -20,7 +20,7 @@ pub(super) struct ColumnCandidate {
     peer: PeerConnectionId,
     /// The requested columns it custodies.
     custody: u128,
-    score: f64,
+    priority: (bool, f64),
 }
 
 /// Cap on concurrent by-root column requests across all peers.
@@ -196,12 +196,11 @@ impl PeerManager {
             if custody == 0 {
                 return None;
             }
-            Some(ColumnCandidate { peer: p, custody, score: self.peers.get(&p)?.cached_score })
+            Some(ColumnCandidate { peer: p, custody, priority: self.peers.get(&p)?.rpc_priority() })
         }));
     }
 
-    /// Index into `candidates` of the peer covering the most of `remaining`,
-    /// and the subset it can serve. Ties go to the higher score.
+    /// Prefer peers without a stall, then custody overlap and score.
     fn best_column_candidate(
         &self,
         candidates: &[ColumnCandidate],
@@ -235,13 +234,18 @@ impl PeerManager {
                     );
                     return None;
                 }
-                Some((index, overlap, candidate.score))
+                Some((index, overlap, candidate.priority))
             })
-            .max_by(|a, b| {
-                a.1.count_ones()
-                    .cmp(&b.1.count_ones())
-                    .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
-            })
+            .max_by(
+                |(_, a_columns, (a_preferred, a_score)), (_, b_columns, (b_preferred, b_score))| {
+                    a_preferred
+                        .cmp(b_preferred)
+                        .then_with(|| a_columns.count_ones().cmp(&b_columns.count_ones()))
+                        .then_with(|| {
+                            a_score.partial_cmp(b_score).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                },
+            )
             .map(|(index, overlap, _)| (index, overlap))
     }
 
@@ -692,9 +696,7 @@ impl PeerManager {
         placed
     }
 
-    /// Highest-scoring connected peer that (a) backs the current sync
-    /// target and (b) has BlocksByRange outbound capacity. `None` if no
-    /// target is pinned or no eligible peer is connected.
+    /// Rank peers backing the sync target with capacity for BlocksByRange.
     pub(crate) fn pick_sync_peer(
         &self,
         start: u64,
@@ -707,7 +709,7 @@ impl PeerManager {
             return None;
         }
 
-        let mut best: Option<(PeerConnectionId, f64)> = None;
+        let mut best = None;
         for (peer, ssz) in self.database.iter_live_status_bytes() {
             if Some(peer) == exclude || !self.holds_slots_from(peer, start) {
                 continue;
@@ -735,9 +737,9 @@ impl PeerManager {
                 silver_log::debug!(?peer, "sync peer lacks BlocksByRange outbound capacity");
                 continue;
             }
-            let s = peer_state.cached_score;
-            if best.is_none_or(|(_, bs)| s > bs) {
-                best = Some((peer, s));
+            let priority = peer_state.rpc_priority();
+            if best.is_none_or(|(_, best)| priority > best) {
+                best = Some((peer, priority));
             }
         }
         best.map(|(p, _)| p)
@@ -748,7 +750,7 @@ impl PeerManager {
 mod tests {
     use std::time::Duration;
 
-    use silver_common::{Enr, Identify, IpBytes, Keypair, P2pStreamId, RequestId};
+    use silver_common::{Enr, Identify, IpBytes, Keypair, P2pStreamId, RequestId, SyncUpdate};
     use silver_config::ScoreParams;
 
     use super::*;
@@ -1455,6 +1457,42 @@ mod tests {
         assert_eq!(mgr.outbound_attempts[0].request_id, sibling_id);
         assert_eq!(mgr.peers[&peer].outbound_in_flight[ord], 1);
         assert_eq!(mgr.peers[&peer].application_score, -10.0);
+    }
+
+    #[test]
+    fn stalled_peer_is_a_fallback_until_a_request_makes_progress() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let (stalled, healthy) = (connection_id(1), connection_id(2));
+        let protocol = StreamProtocol::BeaconBlocksByRoot;
+        issue_by_root(&mut mgr, &mut cap, 1, now);
+        connect(&mut mgr, &mut cap, healthy, 2, now);
+        let mut identify = Identify::default();
+        identify.protocols |= 1 << protocol.ordinal();
+        mgr.handle_event(
+            PeerEvent::P2pPeerIdentity { p2p_peer: healthy, identify },
+            now,
+            &mut |c| cap.0.push(c),
+        );
+        for peer in [stalled, healthy] {
+            send_status(&mut mgr, &mut cap, peer, make_status_v2([0; 4], [0; 32], 0, [7; 32], 40));
+        }
+        mgr.set_sync_target(SyncUpdate::SyncingHead { head_slot: 40, head_root: [7; 32] });
+        mgr.peers.get_mut(&stalled).unwrap().cached_score = 100.0;
+
+        let later = now + Duration::from_millis(mgr.syncing.inflight_progress_timeout_ms);
+        mgr.sweep_stalled_attempts(later, &mut |c| cap.0.push(c));
+        let request = mgr.outbound_attempts[0].request;
+        mgr.finish_rpc_cancellation(1, stalled, protocol);
+
+        assert_eq!(mgr.best_peer_for(protocol, |_| true), Some(healthy));
+        assert_eq!(mgr.pick_sync_peer(1, 1, None, later), Some(healthy));
+        assert!(mgr.place(request, 2, Some(healthy), later, &mut |c| cap.0.push(c)));
+        assert_eq!(mgr.outbound_attempts[0].peer_id, stalled);
+
+        mgr.progress_outbound_attempt(2, stalled, protocol, later);
+        assert_eq!(mgr.best_peer_for(protocol, |_| true), Some(stalled));
+        assert_eq!(mgr.pick_sync_peer(1, 1, None, later), Some(stalled));
     }
 
     /// Setup shared by the backfill-range tests: one identified peer and one
