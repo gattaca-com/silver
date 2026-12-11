@@ -18,22 +18,24 @@ A step here is a command or a judgment, never both (`GUARD/ONE`).
    > 1. What is this for, in one sentence?
    > 2. Per picture, what does every box do, and what would be missing without it?
    > 3. Per picture, what moves along every arrow or queue, and who or what starts each way back?
-   > 4. Per goal: what cannot be done today, what it costs, what the design does, what someone gets.
+   > 4. Per goal: what someone saw go wrong, what it costs, what the design does, what someone gets.
    > 5. What happens to one item from arrival to done, per picture that follows one?
    > 6. What is proposed and what exists? How did you tell?
    > 7. Every word, name or symbol the doc did not explain.
    > 8. Every place where you guessed, per picture.
    > 9. Anything that looked wrong or contradictory, or that slowed you down.
    > 10. Which view could you skip without losing anything about the change?
+   > 11. Per Problem, of a goal or a layer: retell it step by step, from its cause to what someone sees. Mark every step you guessed.
 
-   - A current design has no goals, nothing proposed and no change: drop questions 4, 6 and 10 from its brief, and keep the numbers of the others.
+   - A current design has no goals, nothing proposed and no change. Drop questions 4, 6, 10 and 11 from its brief, and keep the numbers of the others.
    - Compare the answer with the inventory:
      - a wrong statement means fix the source: a role, a purpose, a cargo, a line or the structure, in `<design>.notes.yaml` or the specs;
      - a shape that misleads by itself goes into [TODO.md](TODO.md) and to the user; never edit the renderer during show;
      - a guess means a role, a purpose or a cargo is too thin, or a word needs plain words; in a current design, a word that must stay is defined under `terms` (`TEXT/TERMS`); add a note only when no slot fits;
      - a contradiction between two views is fixed in the lines;
      - a missed fact goes to the picture or the lines if the reader needs it, else it stays in the inventory;
-     - a view named under question 10 is a `SCOPE` finding ([design-diff](../design-diff/rules.md)): drop it, or move its one fact into the next view's lines.
+     - a view named under question 10 is a `SCOPE` finding ([design-diff](../design-diff/rules.md)): drop it, or move its one fact into the next view's lines;
+     - compare each retell under question 11 with the code: a retell the code contradicts is a wrong statement, and a guessed step means the Problem tells a category, not one case (`TEXT/PLAIN`).
    - Target: 0 wrong statements, and at most 2 guesses per view, not counting domain words. If a statement was wrong, fix it, then repeat step 1, and read again once.
    - Then run `design-drafter explained <design>`. It records the read.
 4. **Reply.** Reply to the user. The first line is the reader's result: wrong statements and guesses, or that the reader was not run and why (`READ/NEWCOMER`).

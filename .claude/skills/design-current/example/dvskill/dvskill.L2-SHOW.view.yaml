@@ -48,7 +48,7 @@ picture:
     from:
     - Read
     far: → Reader
-    carries: doc and questions
+    carries: doc, retell questions
     answer: explanation, guesses
   - tcache: design sources
     from:

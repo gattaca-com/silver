@@ -44,7 +44,7 @@ svg.design-drafter { width: 100%; height: auto; display: block; font-family: var
   <text class="name" x="148" y="169">Look</text>
   <text class="role" x="148" y="185">views bare pictures, judges by eye</text>
   <text class="name" x="148" y="249">Read</text>
-  <text class="role" x="148" y="265">finds what a newcomer misreads</text>
+  <text class="role" x="148" y="265">finds misreads, guesses, padded goals</text>
   <text class="name" x="148" y="339.5">Reply</text>
   <text class="role" x="148" y="355.5">sends the doc, misreadings first</text>
   <text class="lbl onCard" x="132" y="219">Agent fixed a misreading</text>
@@ -59,7 +59,7 @@ svg.design-drafter { width: 100%; height: auto; display: block; font-family: var
   <text class="far" x="668" y="176.3"><tspan class="end">← traces, bare views</tspan></text>
   <rect class="chip" x="460" y="238" width="46" height="16" rx="8"/>
   <text class="chipt" x="468" y="249.5">brief</text>
-  <text class="far" x="512" y="241.3">doc and questions <tspan class="end">→ Reader</tspan></text>
+  <text class="far" x="512" y="241.3">doc, retell questions <tspan class="end">→ Reader</tspan></text>
   <text class="far" x="512" y="256.3"><tspan class="end">← explanation, guesses</tspan></text>
   <rect class="ring" x="460" y="270.5" width="100" height="16" rx="2"/>
   <text class="chipt" x="468" y="282">design sources</text>

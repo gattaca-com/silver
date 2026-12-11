@@ -11,9 +11,9 @@
 | diff | draws a change, builds nothing | L1 AGENT | `diff` | mode | existing | Agent | design-diff/diff.md:1 | — | Turns a change the user asked for into pictures, new parts in orange. |
 | Baseline | records today, to compare | L2 DIFF | `Baseline` | step | existing | diff | design-diff/diff.md:7 | checked · design-drafter draw-from-code · CURRENT/HAND · user | Records today's design, so that the change is drawn against facts and not against memory. |
 | Change | marks each change as proposed | L2 DIFF | `Change` | step | existing | diff | design-diff/diff.md:12 | agent-only · SHAPE/ROLE, LINK/CARRIES, LINK/PAIR · reader | Lists what the change adds, removes or moves, each marked as proposed. |
-| Cut | shows only pictures the change touches | L2 DIFF | `Cut` | step | existing | diff | design-diff/diff.md:28 | checked · design-drafter build · SCOPE/TOP, SCOPE/EMPTY, BUDGET/FOCUS, BUDGET/TWO_VIEWS, CURRENT/CUT, DOC/PARTS, GOAL/WHY, GOAL/GAIN, GOAL/DISTINCT, GOAL/FIRST_USE, DOC/PR, INV/HOME, TEXT/EARN · reader, user | Picks only the pictures where the change is visible, so the reader sees no unchanged picture. |
+| Cut | shows only pictures the change touches | L2 DIFF | `Cut` | step | existing | diff | design-diff/diff.md:28 | checked · design-drafter build · SCOPE/TOP, SCOPE/EMPTY, BUDGET/FOCUS, BUDGET/TWO_VIEWS, CURRENT/CUT, DOC/PARTS, TEXT/PLAIN, GOAL/FLOW, GOAL/WHY, GOAL/GAIN, GOAL/DISTINCT, GOAL/FIRST_USE, DOC/PR, INV/HOME, TEXT/EARN · reader, user | Picks only the pictures where the change is visible, so the reader sees no unchanged picture. |
 | Judge | on a change, finds faults | L2 DIFF | `Judge` | step | existing | diff | design-diff/diff.md:27 | agent-only · FLOW/JUDGE · user | On a change only, finds design problems in the edits before any drawing, and reports them to the user. |
-| Version | on a change, keeps old docs | L2 DIFF | `Version` | step | existing | diff | design-diff/diff.md:58 | checked · design-drafter build · DOC/VERSION, DOC/REUSE, BUDGET/COLOUR · user | On a change only, keeps earlier docs intact; a change to what the design does gets a new doc. |
+| Version | on a change, keeps old docs | L2 DIFF | `Version` | step | existing | diff | design-diff/diff.md:60 | checked · design-drafter build · DOC/VERSION, DOC/REUSE, BUDGET/COLOUR · user | On a change only, keeps earlier docs intact; a change to what the design does gets a new doc. |
 | implement | delivers the agreed code | L1 AGENT | `implement` | mode | existing | Agent | design-diff/implement.md:1 | — | Gets an agreed design built, and shows the user where the code differs. |
 | Audit | catches faults before you | L2 IMPLEMENT | `Audit` | step | existing | implement | design-diff/implement.md:25 | agent-only · IMPL/AUDIT, IMPL/DECISIONS · user, reviewer | Two independent reviewers check the code's shape and its lifecycle before the user spends time on it. |
 | Brief | pins the agreed changes | L2 IMPLEMENT | `Brief` | step | existing | implement | design-diff/implement.md:6 | deterministic · design-drafter agree, design-drafter brief | Records the user's yes, then gives the implementer exactly the agreed changes, so anything else counts as a difference. |
@@ -23,9 +23,9 @@
 | Send | publishes on your go | L2 IMPLEMENT | `Send` | step | existing | implement | design-diff/implement.md:38 | checked · design-drafter pr · IMPL/PR, FLOW/STATE · user | Publishes the result only on the user's go, with the pictures in the description. |
 | show | checks a newcomer can read it | L1 AGENT | `show` | mode | existing | Agent | design-current/show.md:1 | — | Checks that a newcomer can read the doc before the user sees it. |
 | Look | views bare pictures, judges by eye | L2 SHOW | `Look` | step | existing | show | design-current/show.md:10 | agent-only · READ/TRACE, TEXT/EARN, TEXT/NO_ECHO, READ/HALF · reader | The Agent views the pictures, bare and full, to catch what no program can: a misleading layout, or useless text. |
-| Read | finds what a newcomer misreads | L2 SHOW | `Read` | step | existing | show | design-current/show.md:15 | agent-only · READ/NEWCOMER, TEXT/TERMS · user, reader | Tests the doc on a reader who knows nothing of it, and fixes whatever that reader gets wrong. |
+| Read | finds misreads, guesses, padded goals | L2 SHOW | `Read` | step | existing | show | design-current/show.md:15 | agent-only · READ/NEWCOMER, TEXT/TERMS, TEXT/PLAIN · user, reader | Tests the doc on a reader who knows nothing of it, and fixes whatever that reader gets wrong. |
 | Render | builds a doc that passes checks | L2 SHOW | `Render` | step | existing | show | design-current/show.md:6 | deterministic · design-drafter build | Produces the doc and its pictures, and stops on any rule a program can test. |
-| Reply | sends the doc, misreadings first | L2 SHOW | `Reply` | step | existing | show | design-current/show.md:39 | agent-only · READ/NEWCOMER · user | Hands the doc to the user, starting with what the newcomer misread or had to guess. |
+| Reply | sends the doc, misreadings first | L2 SHOW | `Reply` | step | existing | show | design-current/show.md:41 | agent-only · READ/NEWCOMER · user | Hands the doc to the user, starting with what the newcomer misread or had to guess. |
 | — | tests every rule a program can | L0 | `check.py` | module | existing | design-drafter | design-current/drafterlib/check.py:1 | — | Catches mistakes before a person sees them: missing text, overlapping lines, crowded pictures and unexplained names. |
 | — | runs the requested command | L0 | `cli.py` | module | existing | design-drafter | design-current/drafterlib/cli.py:1 | — | The entry point: it reads the command line and calls the module that does that job. |
 | — | loads one design's files | L0 | `design.py` | module | existing | design-drafter | design-current/drafterlib/design.py:1 | — | Reads a design's files from disk and gives every other module one way to look things up. |
@@ -45,7 +45,7 @@
 | Implementer | builds, writes a decisions file | L0 | `Implementer` | agent | existing | — | design-diff/SKILL.md:96 | — | Builds in its own context and never stops to ask; it writes each open decision to the decisions log. |
 | Reader | shows where the doc is unclear | L0 | `Reader` | agent | existing | — | design-current/SKILL.md:116 | — | A fresh agent with no context explains the doc back, so unclear text shows up. |
 | Reviewer | finds where code breaks design | L0 | `Reviewer` | agent | existing | — | design-diff/SKILL.md:97 | — | An independent AI agent that reads the code change and reports where it breaks the design. |
-| design-drafter | draws and checks, same every time | L0 | `design-drafter` | program | existing | — | design-current/drafterlib/cli.py:310 | — | Does every repeatable step, so the same files give the same pictures. |
+| design-drafter | draws and checks, same every time | L0 | `design-drafter` | program | existing | — | design-current/drafterlib/cli.py:309 | — | Does every repeatable step, so the same files give the same pictures. |
 | — | — | L0 | `<design>-drift.v1.md` | file | existing | — | design-diff/SKILL.md:53 | — | — |
 | — | — | L0 | `<design>-history/v<N>/` | file | existing | — | design-diff/SKILL.md:54 | — | — |
 | — | — | L0 | `<design>-png/<view>.{light,dark,430}.png` | file | existing | — | design-current/SKILL.md:73 | — | — |
@@ -76,8 +76,8 @@
 | Render | design-drafter | `design-drafter build` | returns doc, failed checks | — | existing | deterministic · design-drafter build |
 | Look | design-drafter | `design-drafter build --skeleton` | returns traces, bare views | — | existing | deterministic · design-drafter build --skeleton |
 | Read | design-drafter | `design-drafter explained` | returns read recorded | — | existing | deterministic · design-drafter explained |
-| Read | Reader | `brief` | doc and questions | — | existing | agent-only · READ/NEWCOMER, TEXT/TERMS · user, reader |
-| Reader | Read | `answers` | explanation, guesses | — | existing | agent-only · READ/NEWCOMER, TEXT/TERMS · user, reader |
+| Read | Reader | `brief` | doc, retell questions | — | existing | agent-only · READ/NEWCOMER, TEXT/TERMS, TEXT/PLAIN · user, reader |
+| Reader | Read | `answers` | explanation, guesses | — | existing | agent-only · READ/NEWCOMER, TEXT/TERMS, TEXT/PLAIN · user, reader |
 | Reply | User | `reply` | doc link, result | — | existing | agent-only · READ/NEWCOMER · user |
 | Baseline | design-drafter | `design-drafter draw-from-code` | returns pictures, gaps | — | existing | deterministic · design-drafter draw-from-code |
 | Change | design-drafter | `design-drafter rename` | returns renamed doc, checks | — | existing | deterministic · design-drafter rename |

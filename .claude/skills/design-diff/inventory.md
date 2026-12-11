@@ -83,14 +83,17 @@ An accepted entry moves to the inventory's `Decisions` through [diff.md](diff.md
 
 ```yaml
 title: "B′ · Gloas sync: envelopes and columns · layered design"
-goals:                      # GOAL/*; a view's Expected cites them by number
-  - {title: speed, text: "What cannot be done today. What it costs. What the design does. The gain, with a number."}
-  - {title: simplicity, gain: effect, text: "… The last sentence states an effect a person can observe."}
+goals:                      # GOAL/*; one table row each; a view's Expected cites them by number
+  - title: speed
+    problem: "What the reviewer saw. What it costs."             # one or two sentences
+    decision: "What the design does. The gain, with a number."   # one or two sentences
+    source: "CL-294"                                             # optional: an issue ID, or the complaint verbatim in quotes
+  - {title: simplicity, gain: effect, problem: "…", decision: "… The last sentence states an effect a person can observe."}
 views: [L0, L1-BS, L1-DC, L1-CTL, L2]     # LEVEL/ORDER
 stem: bprime                # optional; default <design>.v<N> from the Versions table
 ```
 
-`gain: effect` marks a goal whose last sentence holds no number (`GOAL/GAIN`). That effect is something a person gets, never "nothing new was added" (`GOAL/DISTINCT`).
+`gain: effect` marks a goal whose Decision ends on a sentence with no number (`GOAL/GAIN`). That effect is something a person gets, never "nothing new was added" (`GOAL/DISTINCT`).
 The doc spec has no key for an explanation paragraph or a glossary (`DOC/PR`). A current design's doc spec has both ([design-current](../design-current/inventory.md), `DOC/OVERVIEW`).
 
 ## View lines

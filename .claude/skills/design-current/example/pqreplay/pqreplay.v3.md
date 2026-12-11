@@ -2,9 +2,11 @@
 
 ## Goals
 
-- **Goal 1 · load testing:** today PQ aggregation is tested only on a devnet, where load is low and each new scenario waits for a devnet update. Extreme cases, such as mainnet-size committees of about 1,400 votes instead of 164, are never tried. An end-to-end replay plays recorded or generated votes through the real beacon-state tile on one machine. Any load scenario then runs in minutes and shows how long votes wait and how many reach each aggregate.
-- **Goal 2 · comparison:** the node proves a committee's votes into one aggregate in steps called merges. Today its planner starts merging at the first vote, and refuses a first merge as large as a whole committee. So two strategies cannot run: prove once just before a validator client reads the aggregate, or wait until most votes have arrived. A `MergeStart` setting runs each on the same replayed votes, and shows which gets most votes into the read at 7.2 s.
-- **Goal 3 · simplicity:** on a node, votes reach the beacon-state tile through the controller tile, and aggregate reads through the HTTP API tile. Running those two needs live peers, a sync engine and a validator client. Yet they add only about 10 µs of work per vote (estimate). One mocked tile sends the same messages from a recording, and every beacon-state code path still runs.
+| Goal | Problem | Decision |
+| --- | --- | --- |
+| **1 · load testing** | Today PQ aggregation is tested only on a devnet, where load is low and each new scenario waits for a devnet update. Extreme cases, such as mainnet-size committees of about 1,400 votes instead of 164, are never tried. | An end-to-end replay plays recorded or generated votes through the real beacon-state tile on one machine. Any load scenario then runs in minutes and shows how long votes wait and how many reach each aggregate. |
+| **2 · comparison** | Two ways to prove a committee's votes cannot be tried today. One proves once, just before a validator client reads the aggregate, and the other waits until most votes have arrived. | A `MergeStart` setting runs each way on the same replayed votes. It shows which gets most votes into the read at 7.2 s. |
+| **3 · simplicity** | Testing the beacon-state tile needs the controller and HTTP API tiles, and so live peers, a sync engine and a validator client. Yet those two tiles add only about 10 µs of work per vote (estimate). | One mocked tile sends the same messages from a recording. Every beacon-state code path still runs, with no peers, no sync engine and no validator client. |
 
 <details open>
 <summary><strong>L0 · SYSTEM · pq_replay binary</strong></summary>

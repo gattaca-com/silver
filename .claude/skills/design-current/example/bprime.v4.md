@@ -2,9 +2,11 @@
 
 ## Goals
 
-- **Goal 1 · speed:** a node catching up on Gloas fetches blocks, envelopes and data columns in batches of slots. Pending envelopes and data columns, waiting for earlier blocks, are not reported to sync, so it fetches the same batch again every 2 s. That limits range sync to about 31 slots/s (estimate). With this design, tiles report each pending envelope and data column once stored, and sync moves on: about 60 slots/s (estimate).
-- **Goal 2 · liveness:** after a restart the node stalled for 15 minutes. Column data it was holding got overwritten, and nothing fetched it again. With this design, each tile reports what it lost, and sync fetches just that by root. A lost column then costs 1 extra request instead of a 15-minute stall.
-- **Goal 3 · unification:** blocks, envelopes and columns that wait for a block sit in 6 separate maps, each with its own clean-up code. Only one of them notices when its data was overwritten. One shared type holds all three, and unblocking hands back what was lost. The 6 maps become 3 instances of one type.
+| Goal | Problem | Decision |
+| --- | --- | --- |
+| **1 · speed** | A node catching up on Gloas fetches blocks, envelopes and data columns in batches of slots. Pending envelopes and data columns, waiting for earlier blocks, are not reported to sync, so it fetches the same batch again every 2 s. That limits range sync to about 31 slots/s (estimate). | Tiles report each pending envelope and data column once stored, and sync moves on. Range sync then reaches about 60 slots/s (estimate). |
+| **2 · liveness** | After a restart the node stalled for 15 minutes. Column data it was holding got overwritten, and nothing fetched it again. | Each tile reports the column data it lost, and sync fetches just that by root. A lost column then costs 1 extra request instead of a 15-minute stall. |
+| **3 · unification** | Blocks, envelopes and columns that wait for a block sit in 6 separate maps, each with its own clean-up code. Only one of them notices when its data was overwritten. | One shared type holds all three, and unblocking hands back what was lost. The 6 maps become 3 instances of one type. |
 
 <details open>
 <summary><strong>L0 · SYSTEM · root</strong></summary>

@@ -68,7 +68,7 @@ picture:
     from:
     - show
     far: → Reader
-    carries: doc and questions
+    carries: doc, retell questions
     answer: explanation, guesses
   - queue: build brief
     from:
