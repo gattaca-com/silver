@@ -70,7 +70,7 @@ svg.design-drafter { width: 100%; height: auto; display: block; font-family: var
   <text class="far" x="586" y="235.3"><tspan class="end">← explanation, guesses</tspan></text>
   <rect class="chip" x="534" y="293" width="82" height="16" rx="8"/>
   <text class="chipt" x="542" y="304.5">build brief</text>
-  <text class="far" x="622" y="296.3">agreed design <tspan class="end">→ Implementer</tspan></text>
+  <text class="far" x="622" y="296.3">piece, interfaces <tspan class="end">→ Implementer</tspan></text>
   <text class="far" x="622" y="311.3"><tspan class="end">← commits, checks</tspan></text>
   <rect class="chip" x="534" y="329" width="88" height="16" rx="8"/>
   <text class="chipt" x="542" y="340.5">review brief</text>

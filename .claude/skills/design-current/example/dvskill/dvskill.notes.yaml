@@ -26,7 +26,7 @@ roles:
     purpose: The person who asks how something works or for a change, and who approves the result.
   part:Agent.implement:
     text: delivers the agreed code
-    seen: 9c8acfd2bda8
+    seen: 7d0131317a67
     purpose: Gets an agreed design built, and shows the user where the code differs.
   part:design-drafter.check.py:
     text: tests every rule a program can
@@ -58,7 +58,7 @@ roles:
     purpose: 'Draws what is inside one box: its parts in a grid, or as chains of waiting steps.'
   part:design-drafter.implement.py:
     text: takes a design to a PR
-    seen: c455c756348b
+    seen: 67f62e57dbc0
     purpose: 'Takes an agreed design to a pull request: records the agreement, compares the code with it, writes the request text.'
   part:design-drafter.kinds.py:
     text: picks the drawing code per picture
@@ -97,9 +97,9 @@ roles:
     seen: 7505a069e207
     purpose: Works out which pictures a proposed change shows up in, so the doc leaves out the rest.
   process:Implementer:
-    text: builds, writes a decisions file
-    seen: b68abd3719a4
-    purpose: Builds in its own context and never stops to ask; it writes each open decision to the decisions log.
+    text: builds one piece, logs decisions
+    seen: 984349ab064f
+    purpose: Builds one piece of the plan in a fresh context and never stops to ask; it logs each open decision.
     closed: No deeper picture yet. Planned, see `design-current/TODO.md`.
   process:Reviewer:
     text: finds where code breaks design
@@ -107,12 +107,12 @@ roles:
     purpose: An independent AI agent that reads the code change and reports where it breaks the design.
     closed: Nothing deeper to show. Each starts fresh with one brief, a written task, and replies once; a Reviewer also writes a findings file.
   part:Agent.implement.Code:
-    text: gets code, decisions logged
-    seen: 61d825cbf036
-    purpose: Gets the code written by a separate agent, which logs each decision instead of stopping to ask.
+    text: gets pieces built
+    seen: e926e1a99c1f
+    purpose: Gets each piece written by a fresh agent, and stops only when the size passes the agreed one.
   part:Agent.implement.Drift:
-    text: finds every difference
-    seen: 744622888c7f
+    text: finds differences
+    seen: 7bfe4237a888
     purpose: Finds every part or edge that was built but not agreed, or agreed but not built.
   part:Agent.diff:
     text: draws a change, builds nothing
@@ -123,9 +123,9 @@ roles:
     seen: aba5172c8f57
     purpose: Records today's design, so that the change is drawn against facts and not against memory.
   part:Agent.diff.Change:
-    text: marks each change as proposed
-    seen: 50ddf6662375
-    purpose: Lists what the change adds, removes or moves, each marked as proposed.
+    text: marks and prices each change
+    seen: b7f56fafe65a
+    purpose: Lists what the change adds, removes or moves, each marked as proposed, and prices it per mechanism.
   part:Agent.diff.Cut:
     text: shows only pictures the change touches
     seen: 260bcc2e39e0
@@ -136,15 +136,15 @@ roles:
     purpose: On a change only, finds design problems in the edits before any drawing, and reports them to the user.
   part:Agent.diff.Version:
     text: on a change, keeps old docs
-    seen: dace6c0afd28
+    seen: 190e12a6b8cd
     purpose: On a change only, keeps earlier docs intact; a change to what the design does gets a new doc.
   part:Agent.implement.Brief:
-    text: pins the agreed changes
-    seen: 9253ca8f4b85
+    text: pins agreed changes
+    seen: d587e6bdeb71
     purpose: Records the user's yes, then gives the implementer exactly the agreed changes, so anything else counts as a difference.
   part:Agent.implement.Send:
     text: publishes on your go
-    seen: 7296daf40641
+    seen: 7f71cf4d368e
     purpose: Publishes the result only on the user's go, with the pictures in the description.
   part:Agent.show:
     text: checks a newcomer can read it
@@ -180,12 +180,12 @@ roles:
     text: the repository's code
     purpose: A program reads only files, so the built code crosses here.
   part:Agent.implement.Audit:
-    text: catches faults before you
-    seen: e149572fc790
+    text: catches faults first
+    seen: 7cc64e03c657
     purpose: Two independent reviewers check the code's shape and its lifecycle before the user spends time on it.
   part:Agent.implement.Present:
-    text: lets you judge each
-    seen: 5bfe7555e7b9
+    text: you judge each
+    seen: e7976be98a89
     purpose: Lets the user accept each decision the implementer made, and pick what to redo.
   part:design-drafter.edges.py:
     text: compares silver's edges across a diff
@@ -195,6 +195,13 @@ roles:
     text: reads silver's tiles, queues, tcaches
     seen: 94deaad24f72
     purpose: Finds silver's tiles, spine queues, tcaches and their edges in code, so its L0 inventory is not typed by hand.
+  part:Agent.implement.Plan:
+    text: splits into pieces
+    seen: fc549cd46968
+    purpose: Splits the agreed design into pieces with frozen interfaces and budgets, and stops before code when over price.
+  box:work plan:
+    text: splits the build into pieces
+    purpose: Each implementer reads only its own piece, so it sees one owner and one budget.
 cargo:
   channel:stdout:
     text: results, failures
@@ -231,15 +238,15 @@ cargo:
     seen: 342a58e5aedc
   back:part:Agent.implement.Send:
     text: design-drafter refused pr
-    seen: 7296daf40641
+    seen: 7f71cf4d368e
   write:part:Agent.diff.Change:
     text: inventory, goals
-    seen: 50ddf6662375
+    seen: b7f56fafe65a
   back:part:Agent.show.Read:
     text: Agent fixed a misreading
     seen: 98e76d4ba7b7
   channel:build brief:
-    text: agreed design
+    text: piece, interfaces
     seen: 43405835130a
   channel:current: user asks how it works
   channel:change: user asks a change
@@ -305,5 +312,7 @@ names:
   own:design-drafter: ''
   group:the code tree: code
   group:Implementer>design-drafter: code
+  group:Agent>Implementer:
+    text: work plan
 facts:
   edges: []

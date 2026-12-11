@@ -10,17 +10,18 @@
 | Word | fills each gap, in its format | L2 CURRENT | `Word` | step | existing | current | design-current/current.md:26 | checked · design-drafter draw-from-code · CURRENT/NOTES, DOC/OVERVIEW, TEXT/TERMS, SHAPE/ROLE, DOC/PARTS, DOC/CLOSED, LINK/CARRIES, LINK/PAIR, FLOW/HANDOVER, FLOW/LOOP, GUARD/RETRY, CURRENT/LINES, SYSTEM/BOUNDARY, TEXT/SENTENCE, NOTES/KEY, DOC/BUDGET · reader | Adds what code cannot say: what each box is for and what each arrow carries. |
 | diff | draws a change, builds nothing | L1 AGENT | `diff` | mode | existing | Agent | design-diff/diff.md:1 | — | Turns a change the user asked for into pictures, new parts in orange. |
 | Baseline | records today, to compare | L2 DIFF | `Baseline` | step | existing | diff | design-diff/diff.md:7 | checked · design-drafter draw-from-code · CURRENT/HAND · user | Records today's design, so that the change is drawn against facts and not against memory. |
-| Change | marks each change as proposed | L2 DIFF | `Change` | step | existing | diff | design-diff/diff.md:14 | agent-only · SHAPE/ROLE, LINK/CARRIES, LINK/PAIR · reader | Lists what the change adds, removes or moves, each marked as proposed. |
-| Cut | shows only pictures the change touches | L2 DIFF | `Cut` | step | existing | diff | design-diff/diff.md:30 | checked · design-drafter build · SCOPE/TOP, SCOPE/EMPTY, BUDGET/FOCUS, BUDGET/TWO_VIEWS, CURRENT/CUT, DOC/PARTS, TEXT/PLAIN, GOAL/FLOW, GOAL/WHY, GOAL/GAIN, GOAL/DISTINCT, GOAL/FIRST_USE, DOC/PR, INV/HOME, TEXT/EARN · reader, user | Picks only the pictures where the change is visible, so the reader sees no unchanged picture. |
-| Judge | on a change, finds faults | L2 DIFF | `Judge` | step | existing | diff | design-diff/diff.md:29 | agent-only · FLOW/JUDGE · user | On a change only, finds design problems in the edits before any drawing, and reports them to the user. |
-| Version | on a change, keeps old docs | L2 DIFF | `Version` | step | existing | diff | design-diff/diff.md:62 | checked · design-drafter build · DOC/VERSION, DOC/REUSE, BUDGET/COLOUR · user | On a change only, keeps earlier docs intact; a change to what the design does gets a new doc. |
+| Change | marks and prices each change | L2 DIFF | `Change` | step | existing | diff | design-diff/diff.md:14 | agent-only · SHAPE/ROLE, LINK/CARRIES, LINK/PAIR, COST/ROW, COST/BOUNDARY, COST/CHEAPER · reader, user | Lists what the change adds, removes or moves, each marked as proposed, and prices it per mechanism. |
+| Cut | shows only pictures the change touches | L2 DIFF | `Cut` | step | existing | diff | design-diff/diff.md:33 | checked · design-drafter build · SCOPE/TOP, SCOPE/EMPTY, BUDGET/FOCUS, BUDGET/TWO_VIEWS, CURRENT/CUT, DOC/PARTS, TEXT/PLAIN, GOAL/FLOW, GOAL/WHY, GOAL/GAIN, GOAL/DISTINCT, GOAL/FIRST_USE, DOC/PR, INV/HOME, TEXT/EARN · reader, user | Picks only the pictures where the change is visible, so the reader sees no unchanged picture. |
+| Judge | on a change, finds faults | L2 DIFF | `Judge` | step | existing | diff | design-diff/diff.md:32 | agent-only · FLOW/JUDGE · user | On a change only, finds design problems in the edits before any drawing, and reports them to the user. |
+| Version | on a change, keeps old docs | L2 DIFF | `Version` | step | existing | diff | design-diff/diff.md:65 | checked · design-drafter build · DOC/VERSION, DOC/REUSE, BUDGET/COLOUR · user | On a change only, keeps earlier docs intact; a change to what the design does gets a new doc. |
 | implement | delivers the agreed code | L1 AGENT | `implement` | mode | existing | Agent | design-diff/implement.md:1 | — | Gets an agreed design built, and shows the user where the code differs. |
-| Audit | catches faults before you | L2 IMPLEMENT | `Audit` | step | existing | implement | design-diff/implement.md:26 | agent-only · IMPL/AUDIT, IMPL/DECISIONS · user, reviewer | Two independent reviewers check the code's shape and its lifecycle before the user spends time on it. |
-| Brief | pins the agreed changes | L2 IMPLEMENT | `Brief` | step | existing | implement | design-diff/implement.md:6 | deterministic · design-drafter agree, design-drafter brief | Records the user's yes, then gives the implementer exactly the agreed changes, so anything else counts as a difference. |
-| Code | gets code, decisions logged | L2 IMPLEMENT | `Code` | step | existing | implement | design-diff/implement.md:13 | agent-only · IMPL/DECISIONS · reviewer | Gets the code written by a separate agent, which logs each decision instead of stopping to ask. |
-| Drift | finds every difference | L2 IMPLEMENT | `Drift` | step | existing | implement | design-diff/implement.md:18 | deterministic · design-drafter drift | Finds every part or edge that was built but not agreed, or agreed but not built. |
-| Present | lets you judge each | L2 IMPLEMENT | `Present` | step | existing | implement | design-diff/implement.md:32 | agent-only · IMPL/SHOW · user | Lets the user accept each decision the implementer made, and pick what to redo. |
-| Send | publishes on your go | L2 IMPLEMENT | `Send` | step | existing | implement | design-diff/implement.md:39 | checked · design-drafter pr · IMPL/PR, FLOW/STATE · user | Publishes the result only on the user's go, with the pictures in the description. |
+| Audit | catches faults first | L2 IMPLEMENT | `Audit` | step | existing | implement | design-diff/implement.md:35 | agent-only · IMPL/AUDIT, IMPL/DECISIONS · user, reviewer | Two independent reviewers check the code's shape and its lifecycle before the user spends time on it. |
+| Brief | pins agreed changes | L2 IMPLEMENT | `Brief` | step | existing | implement | design-diff/implement.md:6 | deterministic · design-drafter agree, design-drafter brief | Records the user's yes, then gives the implementer exactly the agreed changes, so anything else counts as a difference. |
+| Code | gets pieces built | L2 IMPLEMENT | `Code` | step | existing | implement | design-diff/implement.md:17 | agent-only · IMPL/DECISIONS · reviewer | Gets each piece written by a fresh agent, and stops only when the size passes the agreed one. |
+| Drift | finds differences | L2 IMPLEMENT | `Drift` | step | existing | implement | design-diff/implement.md:27 | deterministic · design-drafter drift | Finds every part or edge that was built but not agreed, or agreed but not built. |
+| Plan | splits into pieces | L2 IMPLEMENT | `Plan` | step | existing | implement | design-diff/implement.md:13 | agent-only · IMPL/PIECES, IMPL/BUDGET · user | Splits the agreed design into pieces with frozen interfaces and budgets, and stops before code when over price. |
+| Present | you judge each | L2 IMPLEMENT | `Present` | step | existing | implement | design-diff/implement.md:41 | agent-only · IMPL/SHOW · user | Lets the user accept each decision the implementer made, and pick what to redo. |
+| Send | publishes on your go | L2 IMPLEMENT | `Send` | step | existing | implement | design-diff/implement.md:51 | checked · design-drafter pr · IMPL/PR, FLOW/STATE · user | Publishes the result only on the user's go, with the pictures in the description. |
 | show | checks a newcomer can read it | L1 AGENT | `show` | mode | existing | Agent | design-current/show.md:1 | — | Checks that a newcomer can read the doc before the user sees it. |
 | Look | views bare pictures, judges by eye | L2 SHOW | `Look` | step | existing | show | design-current/show.md:10 | agent-only · READ/TRACE, TEXT/EARN, TEXT/NO_ECHO, READ/HALF · reader | The Agent views the pictures, bare and full, to catch what no program can: a misleading layout, or useless text. |
 | Read | finds misreads, guesses, padded goals | L2 SHOW | `Read` | step | existing | show | design-current/show.md:15 | agent-only · READ/NEWCOMER, TEXT/TERMS, TEXT/PLAIN · user, reader | Tests the doc on a reader who knows nothing of it, and fixes whatever that reader gets wrong. |
@@ -44,29 +45,31 @@
 | — | lays out the lanes view | L0 | `system.py` | module | existing | design-drafter | design-current/drafterlib/system.py:1 | — | Draws the lanes picture of a diff's top level: who writes, who reads, and the stores between them. |
 | — | draws one data type | L0 | `typeview.py` | module | existing | design-drafter | design-current/drafterlib/typeview.py:1 | — | Draws one container type: what goes in, how it is stored, and what comes out. |
 | Agent | talks to you, runs the rest | L0 | `Agent` | agent | existing | — | design-current/SKILL.md:116 | — | The user's only contact: it starts every other part and brings back each result. |
-| Implementer | builds, writes a decisions file | L0 | `Implementer` | agent | existing | — | design-diff/SKILL.md:96 | — | Builds in its own context and never stops to ask; it writes each open decision to the decisions log. |
+| Implementer | builds one piece, logs decisions | L0 | `Implementer` | agent | existing | — | design-diff/SKILL.md:98 | — | Builds one piece of the plan in a fresh context and never stops to ask; it logs each open decision. |
 | Reader | shows where the doc is unclear | L0 | `Reader` | agent | existing | — | design-current/SKILL.md:117 | — | A fresh agent with no context explains the doc back, so unclear text shows up. |
-| Reviewer | finds where code breaks design | L0 | `Reviewer` | agent | existing | — | design-diff/SKILL.md:97 | — | An independent AI agent that reads the code change and reports where it breaks the design. |
+| Reviewer | finds where code breaks design | L0 | `Reviewer` | agent | existing | — | design-diff/SKILL.md:99 | — | An independent AI agent that reads the code change and reports where it breaks the design. |
 | design-drafter | draws and checks, same every time | L0 | `design-drafter` | program | existing | — | design-current/drafterlib/cli.py:314 | — | Does every repeatable step, so the same files give the same pictures. |
-| — | — | L0 | `<design>-drift.v1.md` | file | existing | — | design-diff/SKILL.md:53 | — | — |
-| — | — | L0 | `<design>-history/v<N>/` | file | existing | — | design-diff/SKILL.md:54 | — | — |
+| — | — | L0 | `<design>-drift.v1.md` | file | existing | — | design-diff/SKILL.md:55 | — | — |
+| — | — | L0 | `<design>-history/v<N>/` | file | existing | — | design-diff/SKILL.md:56 | — | — |
 | — | — | L0 | `<design>-png/<view>.{light,dark,430}.png` | file | existing | — | design-current/SKILL.md:73 | — | — |
-| — | — | L0 | `<design>-pr/<design>-<view>.png` | file | existing | — | design-diff/SKILL.md:56 | — | — |
+| — | — | L0 | `<design>-pr/<design>-<view>.png` | file | existing | — | design-diff/SKILL.md:58 | — | — |
 | — | — | L0 | `<design>.<view>.view.yaml` | file | existing | — | design-current/SKILL.md:70 | — | — |
-| — | — | L0 | `<design>.decisions.yaml` | file | existing | — | design-diff/SKILL.md:52 | — | — |
+| — | — | L0 | `<design>.decisions.yaml` | file | existing | — | design-diff/SKILL.md:54 | — | — |
 | — | — | L0 | `<design>.design.md` | file | existing | — | design-current/SKILL.md:68 | — | — |
 | — | — | L0 | `<design>.doc.yaml` | file | existing | — | design-current/SKILL.md:69 | — | — |
 | — | — | L0 | `<design>.drafter.lock` | file | existing | — | design-current/SKILL.md:74 | — | — |
 | — | — | L0 | `<design>.facts.yaml` | file | existing | — | design-current/SKILL.md:66 | — | — |
 | — | — | L0 | `<design>.notes.yaml` | file | existing | — | design-current/SKILL.md:67 | — | — |
-| — | — | L0 | `<design>.pr.md` | file | existing | — | design-diff/SKILL.md:55 | — | — |
+| — | — | L0 | `<design>.plan.yaml` | file | existing | — | design-diff/SKILL.md:53 | — | — |
+| — | — | L0 | `<design>.pr.md` | file | existing | — | design-diff/SKILL.md:57 | — | — |
 | — | — | L0 | `<design>.v<N>.<view>.svg` | file | existing | — | design-current/SKILL.md:72 | — | — |
 | — | — | L0 | `<design>.v<N>.md` | file | existing | — | design-current/SKILL.md:71 | — | — |
-| — | — | L0 | `base.*` | file | existing | — | design-diff/SKILL.md:49 | — | — |
-| — | — | L0 | `built.*` | file | existing | — | design-diff/SKILL.md:50 | — | — |
+| — | — | L0 | `base.*` | file | existing | — | design-diff/SKILL.md:50 | — | — |
+| — | — | L0 | `built.*` | file | existing | — | design-diff/SKILL.md:51 | — | — |
 | — | — | L0 | `the code tree` | tree | existing | — | design-current/SKILL.md:82 | — | — |
 | design sources | describe one design, as text | L0 | `<design>.<view>.view.yaml`, `<design>.design.md`, `<design>.doc.yaml`, `<design>.notes.yaml` | files | existing | Agent | design-current/SKILL.md:70 | — | `design-drafter` takes only a name, so these files hold the design. |
-| code | the repository's code | L0 | `<design>.decisions.yaml`, `the code tree` | files | existing | Implementer | design-diff/SKILL.md:52 | — | A program reads only files, so the built code crosses here. |
+| work plan | splits the build into pieces | L0 | `<design>.plan.yaml` | files | existing | Agent | design-diff/SKILL.md:53 | — | Each implementer reads only its own piece, so it sees one owner and one budget. |
+| code | the repository's code | L0 | `<design>.decisions.yaml`, `the code tree` | files | existing | Implementer | design-diff/SKILL.md:54 | — | A program reads only files, so the built code crosses here. |
 
 ## Interfaces
 | From | To | Via | Carries | Variants | Status | Guard |
@@ -87,7 +90,7 @@
 | Version | design-drafter | `design-drafter bump` | returns new doc version | — | existing | deterministic · design-drafter bump |
 | Brief | design-drafter | `design-drafter agree` | returns agreement recorded | — | existing | deterministic · design-drafter agree |
 | Brief | design-drafter | `design-drafter brief` | returns allowed changes | — | existing | deterministic · design-drafter brief |
-| Code | Implementer | `build brief` | agreed design | — | existing | agent-only · IMPL/DECISIONS · reviewer |
+| Code | Implementer | `build brief` | piece, interfaces | — | existing | agent-only · IMPL/DECISIONS · reviewer |
 | Implementer | Code | `report` | commits, checks | — | existing | agent-only · IMPL/DECISIONS · reviewer |
 | Drift | design-drafter | `design-drafter drift` | returns differences | — | existing | deterministic · design-drafter drift |
 | Audit | Reviewer | `review brief` | commits, design | — | existing | agent-only · IMPL/AUDIT, IMPL/DECISIONS · user, reviewer |
@@ -104,6 +107,8 @@
 | Agent | design sources | write | — | — | existing | — |
 | design-drafter | design sources | write | — | — | existing | — |
 | design sources | design-drafter | ref | — | — | existing | — |
+| Agent | work plan | write | — | — | existing | — |
+| work plan | Implementer | ref | — | — | existing | — |
 | Implementer | code | write | — | — | existing | — |
 | code | design-drafter | ref | — | — | existing | — |
 | code | Reviewer | ref | — | — | existing | — |
@@ -131,7 +136,7 @@
 | Drawn | — | `diff`: the user asks for a change | design-diff's diff.md from **Baseline** | a change, Shown | `FLOW/DISCUSS`, the user | design-current/SKILL.md:46 |
 | Discussed | nothing | `diff`: the user agrees in conversation, or asks to see it | diff.md from **Baseline**, then show.md | Shown | `FLOW/DISCUSS`, the user | design-diff/SKILL.md:21 |
 | Shown | `base.*`; the sources; `v<N>.md` and its SVGs; the read receipt | `change`: the user asks for a change | diff.md from **Change**, then show.md | Shown | `FLOW/DISCUSS`, the user | design-diff/SKILL.md:22 |
-| Shown | — | `build`: the user asks to build it | implement.md from **Brief** | Built | `design-drafter agree` refuses an unread doc | design-diff/SKILL.md:23 |
+| Shown | — | `build`: the user asks to build it | implement.md from **Brief** | Built | `design-drafter agree` refuses an unread doc; a plan over budget returns to Shown | design-diff/SKILL.md:23 |
 | Built | code; `<design>.decisions.yaml`; `built.*`; `<design>-drift.*`; the agreed, brief and drift receipts | `accept`: the user accepts a decision | diff.md from **Change**, then `design-drafter agree` and implement.md **Drift** | Built | `IMPL/SHOW`, the user | design-diff/SKILL.md:24 |
 | Built | — | `redo`: the user sends a call back | implement.md from **Brief** | Built | `IMPL/SHOW`, the user | design-diff/SKILL.md:25 |
 | Built | an empty decisions log | `go`: the user says go | implement.md **Send** | Sent | `design-drafter pr` refuses while a call waits | design-diff/SKILL.md:26 |

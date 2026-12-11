@@ -20,13 +20,14 @@ A change is in one state at a time. The state is what is on disk, and `design-dr
 | --- | --- | --- | --- | --- | --- |
 | Discussed | nothing | `diff`: the user agrees in conversation, or asks to see it | [diff.md](diff.md) from **Baseline**, then [show.md](../design-current/show.md) | Shown | `FLOW/DISCUSS`, the user |
 | Shown | `base.*`; the sources; `v<N>.md` and its SVGs; the read receipt | `change`: the user asks for a change | [diff.md](diff.md) from **Change**, then [show.md](../design-current/show.md) | Shown | `FLOW/DISCUSS`, the user |
-| Shown | | `build`: the user asks to build it | [implement.md](implement.md) from **Brief** | Built | `design-drafter agree` refuses an unread doc |
+| Shown | | `build`: the user asks to build it | [implement.md](implement.md) from **Brief** | Built | `design-drafter agree` refuses an unread doc; a plan over budget returns to Shown |
 | Built | code; `<design>.decisions.yaml`; `built.*`; `<design>-drift.*`; the agreed, brief and drift receipts | `accept`: the user accepts a decision | [diff.md](diff.md) from **Change**, then `design-drafter agree` and [implement.md](implement.md) **Drift** | Built | `IMPL/SHOW`, the user |
 | Built | | `redo`: the user sends a call back | [implement.md](implement.md) from **Brief** | Built | `IMPL/SHOW`, the user |
 | Built | an empty decisions log | `go`: the user says go | [implement.md](implement.md) **Send** | Sent | `design-drafter pr` refuses while a call waits |
 
 The user's "build it", given after seeing the doc, is their agreement: Brief records it with `design-drafter agree`.
 The implementer never stops to ask. It makes each call the design left open and logs it, so the user reviews every call in one pass at Present.
+Only you stop, and only when the size passes what the user agreed.
 
 ## Invariants
 
@@ -43,12 +44,13 @@ The files sit beside design-current's files of one design, with the same `<desig
 
 | File | Role | Written by | Read by |
 | --- | --- | --- | --- |
-| `<design>.design.md` | the inventory: parts with their roles, interfaces with their cargo, lifecycle, decisions, versions | you | `design-drafter` |
+| `<design>.design.md` | the inventory: parts with their roles, interfaces with their cargo, lifecycle, cost, decisions, versions | you | `design-drafter` |
 | `<design>.doc.yaml` | title, goals, view order | you | `design-drafter` |
 | `<design>.<view>.view.yaml` | one view: caption, problem/decision (or pairs), Expected, picture | you | `design-drafter` |
 | `base.*` | the current design of what exists, the baseline | `design-drafter draw-from-code` | `design-drafter` |
 | `built.*` | the current design of the built tree, with the baseline's wording | `design-drafter drift` | `design-drafter` |
 | `<design>.drafter.lock` | four receipts: the read, the agreed design, the brief and the drift | `design-drafter explained`, `design-drafter agree`, `design-drafter brief`, `design-drafter drift` | `design-drafter` |
+| `<design>.plan.yaml` | the work plan: frozen interfaces, and pieces with budgets | you | the implementer |
 | `<design>.decisions.yaml` | the decisions log: each call the implementer made that the design left open | the implementer | `design-drafter drift` |
 | `<design>-drift.v1.md` | the built views that differ from the agreed design, differences in orange, with the decisions that touch them | `design-drafter drift` | the user |
 | `<design>-history/v<N>/` | the sources of an earlier version | `design-drafter bump` | `design-drafter check` |
@@ -83,7 +85,7 @@ The two modes share one record of the design, the inventory.
 | Mode | When | Does |
 | --- | --- | --- |
 | [diff.md](diff.md) | the user asks to see a discussed design, says it is agreed, or wants a drawn design changed | records what exists, writes or edits the change, judges it, cuts the views, shows it |
-| [implement.md](implement.md) | the user wants an agreed design built | records the agreement, briefs the implementer, finds the drift, runs two reviews, shows all of it to the user, then writes the PR on the user's go |
+| [implement.md](implement.md) | the user wants an agreed design built | records the agreement, plans the pieces, briefs one implementer per piece, finds the drift, runs two reviews, shows all of it to the user, then writes the PR on the user's go |
 
 diff ends with `<design>.v<N>.md` and one SVG per view. implement ends with the drift reply, then the pull request. The user reviews a doc layer by layer in the T3 side viewer and folds each settled layer.
 
@@ -93,7 +95,7 @@ diff ends with `<design>.v<N>.md` and one SVG per view. implement ends with the 
 | --- | --- | --- | --- | --- |
 | Agent | 1 | inventory, the cut, specs, goals, roles and cargo, wording, the reply | — | — |
 | Reader | 1 per build that changes what a reader sees | the newcomer read ([show.md](../design-current/show.md)) | `brief` | `answers` |
-| Implementer | 1 per implement run | the code as commits and the decisions log, from the brief | `build brief` | `report` |
+| Implementer | 1 per piece | one piece as a commit, and its entries in the decisions log | `build brief` | `report` |
 | Reviewer | 2 per implement run | the shape review with `/design-review`, and the lifecycle review | `review brief` | `findings` |
 
 A hand-off is one brief out and a few lines back. A fact that a program or a later step needs goes to a file. The reply only points at it.
