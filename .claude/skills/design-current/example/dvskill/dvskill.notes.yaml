@@ -17,7 +17,7 @@ roles:
     closed: Nothing deeper to show. Each starts fresh with one brief, a written task, and replies once; a Reviewer also writes a findings file.
   process:design-drafter:
     text: draws and checks, same every time
-    seen: d9e845044206
+    seen: 1a34bd7c097a
     purpose: Does every repeatable step, so the same files give the same pictures.
     closed: No deeper picture yet. Planned, see `design-current/TODO.md`.
   external:User:
@@ -34,7 +34,7 @@ roles:
     purpose: 'Catches mistakes before a person sees them: missing text, overlapping lines, crowded pictures and unexplained names.'
   part:design-drafter.cli.py:
     text: runs the requested command
-    seen: c0aa59162644
+    seen: 77214144a0b2
     purpose: 'The entry point: it reads the command line and calls the module that does that job.'
   part:design-drafter.design.py:
     text: loads one design's files
@@ -50,7 +50,7 @@ roles:
     purpose: Finds the agents, steps, commands and files in a skill folder, so the current design starts from code, not memory.
   part:design-drafter.facts.py:
     text: holds facts and the agent's wording
-    seen: 74f201c7d33c
+    seen: 37c194c246f0
     purpose: Stores what was read from code beside the agent's wording, and flags wording whose code has since changed.
   part:design-drafter.focus.py:
     text: lays out one box's inside
@@ -58,7 +58,7 @@ roles:
     purpose: 'Draws what is inside one box: its parts in a grid, or as chains of waiting steps.'
   part:design-drafter.implement.py:
     text: takes a design to a PR
-    seen: 3af69216b6e6
+    seen: c455c756348b
     purpose: 'Takes an agreed design to a pull request: records the agreement, compares the code with it, writes the request text.'
   part:design-drafter.kinds.py:
     text: picks the drawing code per picture
@@ -87,7 +87,7 @@ roles:
   part:Agent.current.Draw:
     text: draws from code, lists every gap
     purpose: Reads the parts and links from the code itself, so nothing in the current design is recalled from memory.
-    seen: 544f30045a33
+    seen: 268032fc863b
   part:Agent.current.Word:
     text: fills each gap, in its format
     seen: 79ff4afd09be
@@ -112,19 +112,19 @@ roles:
     purpose: Gets the code written by a separate agent, which logs each decision instead of stopping to ask.
   part:Agent.implement.Drift:
     text: finds every difference
-    seen: ea0c29c53167
-    purpose: Finds every part that was built but not agreed, or agreed but not built.
+    seen: 744622888c7f
+    purpose: Finds every part or edge that was built but not agreed, or agreed but not built.
   part:Agent.diff:
     text: draws a change, builds nothing
     seen: 597f99560757
     purpose: Turns a change the user asked for into pictures, new parts in orange.
   part:Agent.diff.Baseline:
     text: records today, to compare
-    seen: 4d35218819cc
+    seen: aba5172c8f57
     purpose: Records today's design, so that the change is drawn against facts and not against memory.
   part:Agent.diff.Change:
     text: marks each change as proposed
-    seen: 414920ccc801
+    seen: 50ddf6662375
     purpose: Lists what the change adds, removes or moves, each marked as proposed.
   part:Agent.diff.Cut:
     text: shows only pictures the change touches
@@ -187,6 +187,14 @@ roles:
     text: lets you judge each
     seen: 5bfe7555e7b9
     purpose: Lets the user accept each decision the implementer made, and pick what to redo.
+  part:design-drafter.edges.py:
+    text: compares silver's edges across a diff
+    seen: ef3a12339405
+    purpose: Lists each tile edge a diff adds or removes that the agreed design does not name.
+  part:design-drafter.extract_silver.py:
+    text: reads silver's tiles, queues, tcaches
+    seen: 94deaad24f72
+    purpose: Finds silver's tiles, spine queues, tcaches and their edges in code, so its L0 inventory is not typed by hand.
 cargo:
   channel:stdout:
     text: results, failures
@@ -208,10 +216,10 @@ cargo:
     seen: 79ff4afd09be
   fail:part:Agent.current.Draw:
     text: gaps
-    seen: 544f30045a33
+    seen: 268032fc863b
   pass:part:Agent.current.Draw:
     text: no gaps
-    seen: 544f30045a33
+    seen: 268032fc863b
   channel:report:
     text: commits, checks
     seen: 28635afc53e7
@@ -226,7 +234,7 @@ cargo:
     seen: 7296daf40641
   write:part:Agent.diff.Change:
     text: inventory, goals
-    seen: 414920ccc801
+    seen: 50ddf6662375
   back:part:Agent.show.Read:
     text: Agent fixed a misreading
     seen: 98e76d4ba7b7
