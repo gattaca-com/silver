@@ -7,9 +7,10 @@ use crate::{
     validator::registration::UNSUPPORTED_MEDIA_TYPE,
 };
 
-pub(crate) fn post_builder_preferences(req: &Request<'_>, _ctx: &ApiCtx, resp: &mut Response<'_>) {
-    if !req.eth_consensus_version.and_then(ForkName::from_name).is_some_and(ForkName::since_gloas) {
-        return resp.error(400, "Eth-Consensus-Version must name gloas or later");
+pub(crate) fn post_builder_preferences(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
+    let active = ForkName::Gloas..=ctx.wall_fork().max(ForkName::Gloas);
+    if req.eth_consensus_version.is_none_or(|fork| !active.contains(&fork)) {
+        return resp.error(400, "Eth-Consensus-Version must name an active fork from gloas on");
     }
     let is_json = !req.body_is_ssz();
     if is_json && !req.body_is_json() {

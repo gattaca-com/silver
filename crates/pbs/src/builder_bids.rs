@@ -8,9 +8,10 @@ use std::{
 
 use mio::{Events, Registry};
 use serde::Deserialize;
+use silver_beacon_state_data::SpecConfig;
 use silver_common::{BuilderBid, BuilderBidsRequest, BuilderTerms};
 use silver_httpcore::{ClientRequest, ClientResponse, Method, TokenRange};
-use silver_ssz::ssz_view::SignedExecutionPayloadBidView;
+use silver_ssz::ssz_view::{SignedBeaconBlockView, SignedExecutionPayloadBidView};
 
 use crate::{
     CONSENSUS_VERSION,
@@ -50,6 +51,7 @@ pub struct BuilderBids {
     buffers: RequestBuffers,
     json_entry: Vec<u8>,
     json_bid: JsonPayloadBid,
+    spec: SpecConfig,
 }
 
 /// Finished rounds stay as spares, whose buffers the next ones reuse.
@@ -108,7 +110,12 @@ struct RequestBuffers {
 impl BuilderBids {
     pub const MAX_SOCKETS: usize = MAX_REQUESTS;
 
-    pub fn new(registry: &Registry, tokens: TokenRange, bid_timeout: Duration) -> Self {
+    pub fn new(
+        registry: &Registry,
+        tokens: TokenRange,
+        bid_timeout: Duration,
+        spec: &SpecConfig,
+    ) -> Self {
         Self {
             registry: registry.try_clone().expect("mio Registry::try_clone failed"),
             pools: BuilderPools::new(tokens, bid_timeout),
@@ -119,6 +126,7 @@ impl BuilderBids {
             buffers: RequestBuffers::default(),
             json_entry: Vec::new(),
             json_bid: JsonPayloadBid::new(),
+            spec: spec.clone(),
         }
     }
 
@@ -132,7 +140,7 @@ impl BuilderBids {
         date_ms.clear();
         write!(date_ms, "{sent_ms}").unwrap();
         let headers = [
-            (CONSENSUS_VERSION, "gloas"),
+            (CONSENSUS_VERSION, self.spec.fork_at_slot(slot).name()),
             ("Date-Milliseconds", date_ms.as_str()),
             ("X-Timeout-Ms", &self.timeout_ms),
         ];
@@ -197,11 +205,12 @@ impl BuilderBids {
     /// fails, for the VC to send again.
     pub fn submit_preferences(&mut self, request_id: u64, body: PreferencesBody<'_>) {
         let mut round = self.preference_rounds.start(request_id);
-        let Self { registry, pools, buffers, json_entry, .. } = self;
+        let Self { registry, pools, buffers, json_entry, spec, .. } = self;
         body.for_each_entry(json_entry, |index, entry| {
             round.entries.push(entry);
             let id = round.entry_id(index);
-            match buffers.send_preferences(pools, registry, BuilderCall::Preferences, id, entry) {
+            let call = BuilderCall::Preferences;
+            match buffers.send_preferences(pools, registry, spec, call, id, entry) {
                 Ok(()) => round.unanswered += 1,
                 Err(reason) => round.fail(index, format_args!("{reason}")),
             }
@@ -222,7 +231,10 @@ impl BuilderBids {
             authorization: None,
             accept: None,
             content_type: Some(SSZ),
-            headers: &[(CONSENSUS_VERSION, "gloas")],
+            headers: &[(
+                CONSENSUS_VERSION,
+                self.spec.fork_at_slot(SignedBeaconBlockView::slot(signed_block)).name(),
+            )],
         };
         let id = self.next_submission;
         if let Err(unavailable) =
@@ -234,7 +246,9 @@ impl BuilderBids {
     }
 
     pub fn spin(&mut self, events: &Events, on_event: &mut impl FnMut(BuilderEvent<'_>)) {
-        let Self { registry, pools, bid_rounds, preference_rounds, buffers, json_bid, .. } = self;
+        let Self {
+            registry, pools, bid_rounds, preference_rounds, buffers, json_bid, spec, ..
+        } = self;
         pools.dispatch_events(events, registry, &mut |url, call, id, response| match call {
             BuilderCall::Block => log_submission(url, response),
             BuilderCall::Bid => {
@@ -249,7 +263,7 @@ impl BuilderBids {
             }
         });
         for round in &mut preference_rounds.live {
-            round.resend_as_json(buffers, pools, registry);
+            round.resend_as_json(buffers, pools, registry, spec);
         }
 
         bid_rounds.finish(|round| {
@@ -329,6 +343,7 @@ impl RequestBuffers {
         &mut self,
         pools: &mut BuilderPools,
         registry: &Registry,
+        spec: &SpecConfig,
         call: BuilderCall,
         id: u64,
         entry: BuilderPreferencesEntry<'_>,
@@ -351,7 +366,7 @@ impl RequestBuffers {
             authorization: None,
             accept: None,
             content_type: Some(content_type),
-            headers: &[(CONSENSUS_VERSION, "gloas")],
+            headers: &[(CONSENSUS_VERSION, spec.fork_at_slot(entry.slot()).name())],
         };
         pools.enqueue(url, call, id, &post, registry).map_err(|unavailable| unavailable.reason())
     }
@@ -430,12 +445,13 @@ impl Round<PreferenceEntries> {
         buffers: &mut RequestBuffers,
         pools: &mut BuilderPools,
         registry: &Registry,
+        spec: &SpecConfig,
     ) {
         let mut resends = mem::take(&mut self.entries.json_resends);
         for index in resends.drain(..) {
             let (id, entry) = (self.entry_id(index), self.entries.entry(index));
             let call = BuilderCall::PreferencesJson;
-            if let Err(reason) = buffers.send_preferences(pools, registry, call, id, entry) {
+            if let Err(reason) = buffers.send_preferences(pools, registry, spec, call, id, entry) {
                 self.unanswered -= 1;
                 self.fail(index, format_args!("{reason}"));
             }
@@ -544,6 +560,11 @@ mod tests {
         }
     }
 
+    fn builder_bids(readiness: &Readiness, bid_timeout: Duration) -> BuilderBids {
+        let spec = SpecConfig { gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
+        BuilderBids::new(readiness.registry(), TokenRange::whole(), bid_timeout, &spec)
+    }
+
     fn signed_bid() -> Vec<u8> {
         let mut bid = vec![0x44; SIGNED_EXECUTION_PAYLOAD_BID_MIN];
         bid[..4].copy_from_slice(&100u32.to_le_bytes());
@@ -647,8 +668,7 @@ mod tests {
         let body = config(0, 100, &[entry(&url, [1, 2, 3]), entry(&relay, [4, 5, 6])]);
         let builder_config = BuilderConfig::parse(&body).unwrap();
         let mut readiness = Readiness::new(64);
-        let mut bids =
-            BuilderBids::new(readiness.registry(), TokenRange::whole(), Duration::from_secs(2));
+        let mut bids = builder_bids(&readiness, Duration::from_secs(2));
 
         bids.request(&request(), builder_config);
         let (request_id, frame) = answered(&mut bids, &mut readiness);
@@ -692,8 +712,7 @@ mod tests {
         let (url, _received) = builder(false);
         let body = config(0, 100, &[entry(&format!("{url}/json"), [0, 0, 100])]);
         let mut readiness = Readiness::new(64);
-        let mut bids =
-            BuilderBids::new(readiness.registry(), TokenRange::whole(), Duration::from_secs(2));
+        let mut bids = builder_bids(&readiness, Duration::from_secs(2));
 
         bids.request(&request(), BuilderConfig::parse(&body).unwrap());
         let (_, frame) = answered(&mut bids, &mut readiness);
@@ -711,7 +730,7 @@ mod tests {
         let body = config(0, 100, &[entry(&url, [0, 0, 100])]);
         let mut readiness = Readiness::new(64);
         let timeout = Duration::from_millis(50);
-        let mut bids = BuilderBids::new(readiness.registry(), TokenRange::whole(), timeout);
+        let mut bids = builder_bids(&readiness, timeout);
 
         let asked = Instant::now();
         bids.request(&request(), BuilderConfig::parse(&body).unwrap());
@@ -723,8 +742,7 @@ mod tests {
     fn completed_pools_are_reused_for_new_builder_urls() {
         let (url, _received) = builder(false);
         let mut readiness = Readiness::new(64);
-        let mut bids =
-            BuilderBids::new(readiness.registry(), TokenRange::whole(), Duration::from_secs(2));
+        let mut bids = builder_bids(&readiness, Duration::from_secs(2));
 
         for index in 0..MAX_REQUESTS + 2 {
             let body = config(0, 100, &[entry(&format!("{url}/relay/{index}"), [0, 0, 100])]);
@@ -740,8 +758,7 @@ mod tests {
     fn busy_pools_survive_until_all_requests_time_out() {
         let (url, _received) = builder(true);
         let mut readiness = Readiness::new(64);
-        let mut bids =
-            BuilderBids::new(readiness.registry(), TokenRange::whole(), Duration::from_millis(50));
+        let mut bids = builder_bids(&readiness, Duration::from_millis(50));
         let mut request = request();
         for index in 0..MAX_REQUESTS {
             request.request_id = index as u64;
@@ -784,9 +801,10 @@ mod tests {
     fn signed_block_is_posted_as_ssz_under_the_url_s_path() {
         let (url, received) = builder(false);
         let mut readiness = Readiness::new(64);
-        let mut bids =
-            BuilderBids::new(readiness.registry(), TokenRange::whole(), Duration::from_secs(2));
-        bids.submit_block(&format!("{url}/relay"), b"signed block");
+        let mut bids = builder_bids(&readiness, Duration::from_secs(2));
+        let mut signed_block = vec![0x55; 120];
+        signed_block[100..108].copy_from_slice(&SLOT.to_le_bytes());
+        bids.submit_block(&format!("{url}/relay"), &signed_block);
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let request = loop {
@@ -804,7 +822,7 @@ mod tests {
         );
         assert!(text.contains("Eth-Consensus-Version: gloas"), "{text}");
         assert!(text.contains("Content-Type: application/octet-stream"), "{text}");
-        assert!(request.ends_with(b"signed block"));
+        assert!(request.ends_with(&signed_block));
         for _ in 0..10 {
             readiness.wait(Duration::from_millis(5));
             bids.spin(readiness.events(), &mut |_| panic!("no bid round was asked"));
@@ -842,8 +860,7 @@ mod tests {
             preferences_entry(4, "ftp://builder", 0),
         ]);
         let mut readiness = Readiness::new(64);
-        let mut bids =
-            BuilderBids::new(readiness.registry(), TokenRange::whole(), Duration::from_secs(2));
+        let mut bids = builder_bids(&readiness, Duration::from_secs(2));
 
         bids.submit_preferences(55, PreferencesBody::parse(&body, false).unwrap());
         let (request_id, failures) = preference_failures(&mut bids, &mut readiness);
@@ -879,8 +896,7 @@ mod tests {
             preferences_entry(4, &format!("{url}/prefs"), 0),
         ]);
         let mut readiness = Readiness::new(64);
-        let mut bids =
-            BuilderBids::new(readiness.registry(), TokenRange::whole(), Duration::from_secs(2));
+        let mut bids = builder_bids(&readiness, Duration::from_secs(2));
 
         bids.submit_preferences(5, PreferencesBody::parse(&body, false).unwrap());
         let refused = "url is not a plain http(s) url".to_owned();
@@ -899,8 +915,7 @@ mod tests {
             .collect();
         let body = list(&entries);
         let mut readiness = Readiness::new(64);
-        let mut bids =
-            BuilderBids::new(readiness.registry(), TokenRange::whole(), Duration::from_secs(2));
+        let mut bids = builder_bids(&readiness, Duration::from_secs(2));
 
         bids.submit_preferences(8, PreferencesBody::parse(&body, false).unwrap());
         let busy = "builder connections all busy".to_owned();
@@ -914,8 +929,7 @@ mod tests {
     fn bids_past_the_request_limit_fail_whichever_builder_they_name() {
         let (url, _received) = builder(true);
         let readiness = Readiness::new(64);
-        let mut bids =
-            BuilderBids::new(readiness.registry(), TokenRange::whole(), Duration::from_secs(2));
+        let mut bids = builder_bids(&readiness, Duration::from_secs(2));
 
         let entries: Vec<_> = (0..MAX_REQUESTS)
             .map(|index| entry(&format!("{url}/{}", index % 2), [0, 0, 100]))
@@ -936,8 +950,7 @@ mod tests {
         let entries = vec![preferences_entry(1, &format!("{url}/relay"), 0); MAX_REQUESTS];
         let body = list(&entries);
         let readiness = Readiness::new(64);
-        let mut bids =
-            BuilderBids::new(readiness.registry(), TokenRange::whole(), Duration::from_secs(2));
+        let mut bids = builder_bids(&readiness, Duration::from_secs(2));
 
         bids.submit_preferences(8, PreferencesBody::parse(&body, false).unwrap());
         let bid_entries = MAX_REQUESTS - PREFERENCE_CONNECTIONS;
@@ -955,8 +968,7 @@ mod tests {
         let (url, received) = builder(false);
         let body = list(&[preferences_entry(1, &format!("{url}/json_only"), 7)]);
         let mut readiness = Readiness::new(64);
-        let mut bids =
-            BuilderBids::new(readiness.registry(), TokenRange::whole(), Duration::from_secs(2));
+        let mut bids = builder_bids(&readiness, Duration::from_secs(2));
 
         for request_id in [1, 2] {
             bids.submit_preferences(request_id, PreferencesBody::parse(&body, false).unwrap());
@@ -975,8 +987,7 @@ mod tests {
     #[test]
     fn empty_preferences_are_answered_with_no_failures() {
         let mut readiness = Readiness::new(64);
-        let mut bids =
-            BuilderBids::new(readiness.registry(), TokenRange::whole(), Duration::from_secs(2));
+        let mut bids = builder_bids(&readiness, Duration::from_secs(2));
 
         bids.submit_preferences(3, PreferencesBody::parse(&[], false).unwrap());
         assert_eq!(preference_failures(&mut bids, &mut readiness), (3, Vec::new()));
@@ -987,8 +998,7 @@ mod tests {
     fn finished_rounds_are_reused() {
         let body = list(&[preferences_entry(1, "ftp://builder", 0)]);
         let mut readiness = Readiness::new(64);
-        let mut bids =
-            BuilderBids::new(readiness.registry(), TokenRange::whole(), Duration::from_secs(2));
+        let mut bids = builder_bids(&readiness, Duration::from_secs(2));
 
         bids.submit_preferences(1, PreferencesBody::parse(&body, false).unwrap());
         preference_failures(&mut bids, &mut readiness);
@@ -1017,8 +1027,7 @@ mod tests {
         .ssz();
         let body = config(0, 100, &[entry("ftp://builder", [0; 3]), other_slot]);
         let mut readiness = Readiness::new(64);
-        let mut bids =
-            BuilderBids::new(readiness.registry(), TokenRange::whole(), Duration::from_secs(1));
+        let mut bids = builder_bids(&readiness, Duration::from_secs(1));
         bids.request(&request(), BuilderConfig::parse(&body).unwrap());
         assert_eq!(answered(&mut bids, &mut readiness), (77, Vec::new()));
     }

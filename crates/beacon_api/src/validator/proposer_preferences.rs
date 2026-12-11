@@ -12,8 +12,9 @@ use crate::{
 };
 
 pub(crate) fn post_proposer_preferences(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
-    if !req.eth_consensus_version.and_then(ForkName::from_name).is_some_and(ForkName::since_gloas) {
-        resp.error(400, "Eth-Consensus-Version must name gloas or later");
+    let active = ForkName::Gloas..=ctx.wall_fork().max(ForkName::Gloas);
+    if req.eth_consensus_version.is_none_or(|fork| !active.contains(&fork)) {
+        resp.error(400, "Eth-Consensus-Version must name an active fork from gloas on");
         return;
     }
     post_submission::<SubmittedProposerPreferences>(req, ctx, resp);

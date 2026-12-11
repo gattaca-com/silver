@@ -45,7 +45,7 @@ pub(crate) fn post_block_v2(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response
         (contents.signed_block, BodyFork::Fulu)
     };
     let slot = SignedBeaconBlockView::slot(signed_block);
-    if req.eth_consensus_version != Some(ctx.spec.fork_at_slot(slot).name()) {
+    if req.eth_consensus_version != Some(ctx.spec.fork_at_slot(slot)) {
         return resp.error(400, "Eth-Consensus-Version must name the block's fork");
     }
     let Ok(offsets) = BodyOffsets::validated(SignedBeaconBlockView::body(signed_block), body_fork)
@@ -94,7 +94,7 @@ pub(crate) fn post_blinded_block_v2(req: &Request<'_>, ctx: &ApiCtx, resp: &mut 
     if ctx.spec.gloas_active_at_slot(slot) {
         return resp.error(400, "only Fulu blinded blocks are published");
     }
-    if req.eth_consensus_version != Some(ctx.spec.fork_at_slot(slot).name()) {
+    if req.eth_consensus_version != Some(ctx.spec.fork_at_slot(slot)) {
         return resp.error(400, "Eth-Consensus-Version must name the block's fork");
     }
     let body = BodyOffsets::validated(SignedBeaconBlockView::body(block), BodyFork::FuluBlinded);
