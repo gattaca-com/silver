@@ -39,20 +39,25 @@ impl PeerManager {
             self.previous_fork_digest.is_some_and(|previous| digest == previous)
     }
 
-    pub fn set_status(&mut self, mut ssz: [u8; STATUS_V2_SIZE]) -> bool {
+    pub fn set_status(&mut self, ssz: [u8; STATUS_V2_SIZE]) -> bool {
         let digest_changed = self.adopt_fork_digest(*StatusView::fork_digest(&ssz));
-
-        let head_slot = StatusView::head_slot(&ssz);
-        let clamped_earliest = self.earliest_available_slot.min(head_slot);
-        ssz[84..].copy_from_slice(&clamped_earliest.to_le_bytes());
 
         silver_log::debug!("set status");
         self.status = Some(ssz);
+        self.set_earliest_available_slot(self.earliest_available_slot);
         digest_changed
     }
 
-    pub fn set_local_head_imported(&mut self, slot: u64) {
-        self.local_head_imported_slot = slot;
+    pub(super) fn set_earliest_available_slot(&mut self, slot: u64) {
+        self.earliest_available_slot = slot;
+        if let Some(status) = &mut self.status {
+            let slot = slot.min(StatusView::head_slot(status));
+            status[84..].copy_from_slice(&slot.to_le_bytes());
+        }
+    }
+
+    pub fn set_column_retention_start(&mut self, slot: u64) {
+        self.column_retention_start = slot;
     }
 
     /// Consume `BeaconStateEvent::BlockRejected`: blacklist `block_root` so a
@@ -268,7 +273,7 @@ impl RejectedRoots {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use silver_common::PeerControl;
+    use silver_common::{PeerControl, PeerEvent};
     use silver_config::ScoreParams;
 
     use super::*;
@@ -329,11 +334,22 @@ mod tests {
     }
 
     #[test]
+    fn earliest_slot_updates_the_current_status() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        mgr.set_status(status_v2_ssz(fork_a(), [0; 32], 0, [0; 32], 40));
+        assert_eq!(StatusView::earliest_available_slot(mgr.status().unwrap()), Some(40));
+
+        mgr.handle_event(PeerEvent::EarliestSlot(10), now, &mut |c| cap.0.push(c));
+        assert_eq!(StatusView::earliest_available_slot(mgr.status().unwrap()), Some(10));
+    }
+
+    #[test]
     fn p2p_status_divergent_finalized_root_evicts() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
-        set_local(&mut mgr, status_v2_ssz(fork_a(), [0xAA; 32], 42, [0xCC; 32], 42 * 32 + 5));
+        mgr.set_status(status_v2_ssz(fork_a(), [0xAA; 32], 42, [0xCC; 32], 42 * 32 + 5));
         cap.0.clear();
 
         // Same epoch, DIFFERENT finalized root → permanent fork divergence.
@@ -358,7 +374,7 @@ mod tests {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
-        set_local(&mut mgr, status_v2_ssz(fork_a(), [0xAA; 32], 42, [0xCC; 32], 42 * 32 + 5));
+        mgr.set_status(status_v2_ssz(fork_a(), [0xAA; 32], 42, [0xCC; 32], 42 * 32 + 5));
 
         send_status(
             &mut mgr,
@@ -375,7 +391,7 @@ mod tests {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
-        set_local(&mut mgr, status_v2_ssz(fork_a(), [0xAA; 32], 42, [0xCC; 32], 42 * 32 + 5));
+        mgr.set_status(status_v2_ssz(fork_a(), [0xAA; 32], 42, [0xCC; 32], 42 * 32 + 5));
         // Mark a competing finalized root as rejected. Any peer reporting
         // it must be evicted on next inbound Status.
         mgr.record_finalized_rejected([0xBB; 32]);
@@ -408,7 +424,7 @@ mod tests {
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
-        set_local(&mut mgr, status_v2_ssz(fork_b(), [0; 32], 0, [0; 32], 0));
+        mgr.set_status(status_v2_ssz(fork_b(), [0; 32], 0, [0; 32], 0));
         send_status(
             &mut mgr,
             &mut cap,

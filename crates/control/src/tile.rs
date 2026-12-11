@@ -579,8 +579,6 @@ impl Controller {
                 );
             }
             silver_log::debug!(wall_slot, latest_block_slot, "new status set");
-            // PM still tracks our Status (peer-Status validation) + applied head
-            // (custody-peer eligibility); the wall slot is the engine's only.
             if let Some(schedule) = &self.gossip_schedule {
                 // Delayed status cannot roll back a wall-clock transition.
                 ssz[..4].copy_from_slice(&schedule.current().digest());
@@ -604,7 +602,6 @@ impl Controller {
                 });
             }
             self.peer_manager.set_status(ssz);
-            self.peer_manager.set_local_head_imported(latest_block_slot);
             self.sync_engine.on_local_status(
                 latest_block_slot,
                 StatusView::finalized_epoch(&ssz),
@@ -724,6 +721,12 @@ impl Tile<SilverSpine> for Controller {
             self.gossip_schedule.as_ref().map(|schedule| schedule.ticker.current_slot());
         if let Some(wall_slot) = wall_slot {
             self.sync_engine.set_clock_slot(wall_slot);
+        }
+        if let Some(slot) =
+            wall_slot.or_else(|| latest_status_event.as_ref().map(|status| status.2))
+        {
+            self.peer_manager
+                .set_column_retention_start(self.spec.data_column_retention_start_slot(slot));
         }
 
         adapter.consume(|request: BeaconApiRequest, producers| match request {

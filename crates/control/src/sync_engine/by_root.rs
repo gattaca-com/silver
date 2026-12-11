@@ -75,7 +75,7 @@ impl Need {
         SyncRequest {
             kind: self.kind,
             origin: self.origin,
-            scope: Scope::Root(root),
+            scope: Scope::Root { root, slot: self.wanted_at },
             columns: self.columns,
         }
     }
@@ -306,7 +306,10 @@ mod tests {
         let mut out = Vec::new();
         needs.drive(next_id, now, claim_covers, &mut |a| {
             if let SyncAction::Request { request_id, request, .. } = a {
-                assert!(matches!(request.scope, Scope::Root(_)), "chased by root, never by range");
+                assert!(
+                    matches!(request.scope, Scope::Root { .. }),
+                    "chased by root, never by range"
+                );
                 out.push(if request.kind == DataKind::Columns { request_id } else { 0 });
             }
             placed
@@ -426,14 +429,14 @@ mod tests {
         let mut order = Vec::new();
         needs.drive(&mut next_id, t0 + COLUMN_GOSSIP_WAIT_PERIOD, |_| false, &mut |a| {
             if let SyncAction::Request { request, .. } = a {
-                let Scope::Root(root) = request.scope else { unreachable!() };
-                order.push(root[0]);
+                let Scope::Root { root, slot } = request.scope else { unreachable!() };
+                order.push((root[0], slot));
             }
             true
         });
-        assert_eq!(order.first(), Some(&2), "the slot holding the tail goes first");
+        assert_eq!(order.first(), Some(&(2, 20)), "the slot holding the tail goes first");
         order.sort_unstable();
-        assert_eq!(order, vec![2, 5, 9], "and nothing else was skipped");
+        assert_eq!(order, vec![(2, 20), (5, 50), (9, 90)], "each root carries its slot");
     }
 
     /// Re-declaration is level-triggered and arrives per block, so it must not

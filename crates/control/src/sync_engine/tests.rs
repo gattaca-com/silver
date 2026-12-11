@@ -163,7 +163,7 @@ fn roots(actions: &[SyncAction], kind: DataKind) -> Vec<[u8; 32]> {
         .iter()
         .filter_map(|a| match a {
             SyncAction::Request { request, .. } if request.kind == kind => match request.scope {
-                Scope::Root(root) => Some(root),
+                Scope::Root { root, .. } => Some(root),
                 Scope::Range { .. } => None,
             },
             _ => None,
@@ -1468,7 +1468,7 @@ fn silence_chases_the_wanted_parent_by_root() {
     let issued = actions(&mut e, now, true);
     assert_eq!(roots(&issued, DataKind::Block), vec![WANTED], "the wanted parent, by root");
     let origin = issued.iter().find_map(|a| match a {
-        SyncAction::Request { request, .. } if matches!(request.scope, Scope::Root(_)) => {
+        SyncAction::Request { request, .. } if matches!(request.scope, Scope::Root { .. }) => {
             Some(request.origin)
         }
         _ => None,

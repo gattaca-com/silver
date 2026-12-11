@@ -567,6 +567,13 @@ impl SpecConfig {
         self.gloas_fork_epoch.saturating_mul(SLOTS_PER_EPOCH)
     }
 
+    pub fn data_column_retention_start_slot(&self, wall_slot: u64) -> u64 {
+        (wall_slot / SLOTS_PER_EPOCH)
+            .saturating_sub(self.min_epochs_for_data_column_sidecars_requests)
+            .max(self.fulu_fork_epoch)
+            .saturating_mul(SLOTS_PER_EPOCH)
+    }
+
     #[inline]
     pub fn min_epochs_for_block_requests(&self, epoch: u64) -> u64 {
         let churn_limit_quotient = if self.gloas_active_at(epoch) {
@@ -1380,6 +1387,23 @@ mod tests {
         let spec = SpecConfig { gloas_fork_epoch: 10, ..SpecConfig::mainnet() };
         assert_eq!(spec.min_epochs_for_block_requests(9), 33_024);
         assert_eq!(spec.min_epochs_for_block_requests(10), 14_299);
+    }
+
+    #[test]
+    fn data_column_retention_starts_at_an_epoch_boundary_from_fulu() {
+        let spec = SpecConfig {
+            fulu_fork_epoch: 10,
+            min_epochs_for_data_column_sidecars_requests: 4,
+            ..SpecConfig::mainnet()
+        };
+        assert_eq!(
+            spec.data_column_retention_start_slot(13 * SLOTS_PER_EPOCH + 1),
+            10 * SLOTS_PER_EPOCH
+        );
+        assert_eq!(
+            spec.data_column_retention_start_slot(15 * SLOTS_PER_EPOCH + 1),
+            11 * SLOTS_PER_EPOCH
+        );
     }
 
     /// A range/root request spanning the Gloas boundary must tag pre- and

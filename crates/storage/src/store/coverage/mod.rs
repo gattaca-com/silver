@@ -271,17 +271,32 @@ impl Coverage {
         }
     }
 
-    /// The slot we may tell peers we serve from.
-    pub(super) fn claim(&self, finalized_slot: u64, floor: u64, missing_from: u64) -> u64 {
+    /// Sidecar gaps in the retention window can advance the block history
+    /// claim.
+    pub(super) fn claim(&self, finalized_slot: u64, floors: Floors) -> u64 {
         let held_from = self.chain.top(finalized_slot).map_or(finalized_slot, |top| top.from);
-        let owed_to = self.missing.last_key_value().map_or(0, |(&slot, _)| slot + 1);
+        let missing_from = floors.lowest_missing(self.custody.current());
+        let owed_to = self.last_missing_slot(floors).map_or(0, |slot| slot + 1);
         let unexamined = if self.unexamined_above(missing_from) { self.examined_below } else { 0 };
+        let custody_from = self.custody.last_change_slot();
+        let custody_gap = if custody_from > floors.columns { custody_from } else { 0 };
         held_from
             .max(owed_to)
             .max(unexamined)
-            .max(floor)
-            .max(self.custody.last_change_slot())
+            .max(floors.blocks)
+            .max(custody_gap)
             .min(finalized_slot)
+    }
+
+    fn last_missing_slot(&self, floors: Floors) -> Option<u64> {
+        let missing_from = floors.lowest_missing(self.custody.current());
+        self.missing
+            .range(missing_from..)
+            .rfind(|&(&slot, missing)| {
+                (slot >= floors.columns && missing.columns != 0) ||
+                    (slot >= floors.envelopes && missing.envelope)
+            })
+            .map(|(&slot, _)| slot)
     }
 
     /// The highest slot still missing something: the one under the chain,
@@ -291,7 +306,7 @@ impl Coverage {
             Some(top) => top.from.checked_sub(1),
             None => Some(finalized_slot),
         };
-        let missing = self.missing.last_key_value().map(|(&slot, _)| slot);
+        let missing = self.last_missing_slot(floors);
         let end = hole.into_iter().chain(missing).max()?;
         (end >= floors.blocks).then_some(end)
     }
@@ -546,7 +561,7 @@ mod tests {
         land(&mut coverage, &mut blocks, &[961], root(960), 961, NOTHING);
         assert_eq!(coverage.chain.spans().len(), 2);
 
-        assert_eq!(coverage.claim(961, 1, 1), 961, "the island below is not claimed");
+        assert_eq!(coverage.claim(961, floors()), 961, "the island below is not claimed");
         let (prefill, _) = next(&coverage, &blocks, floors(), 961).expect("the hole");
         assert_eq!(prefill.start + 31, 960);
         assert!(
@@ -558,7 +573,7 @@ mod tests {
         assert_eq!(spans.len(), 1, "linked into the island");
         assert_eq!((spans[0].from, spans[0].to), (500, 961));
         assert_eq!(coverage.wanted_parent(961), Some([0xAA; 32]), "and wants what it wanted");
-        assert_eq!(coverage.claim(961, 1, 1), 500);
+        assert_eq!(coverage.claim(961, floors()), 500);
     }
 
     #[test]
@@ -601,8 +616,26 @@ mod tests {
         let mut blocks = BlockIndex::default();
         let mut coverage = Coverage::new(CUSTODY);
         land(&mut coverage, &mut blocks, &[2, 1], [0; 32], 2, NOTHING);
-        assert_eq!(coverage.claim(2, 1, 1), 1, "the whole chain is held");
-        assert_eq!(coverage.claim(2, 2, 1), 2, "but not below the floor");
+        assert_eq!(coverage.claim(2, floors()), 1, "the whole chain is held");
+        assert_eq!(
+            coverage.claim(2, Floors { blocks: 2, ..floors() }),
+            2,
+            "but not below the floor"
+        );
+    }
+
+    #[test]
+    fn completed_column_backfill_exposes_older_block_history() {
+        let mut blocks = BlockIndex::default();
+        let mut coverage = Coverage::new(CUSTODY);
+        let floors = Floors { columns: 500, ..floors() };
+        land(&mut coverage, &mut blocks, &[1000, 600, 400, 200], [0; 32], 1000, NOTHING);
+        coverage.set_missing(400, Missing { columns: CUSTODY, envelope: false });
+        coverage.set_missing(600, Missing { columns: CUSTODY, envelope: false });
+
+        assert_eq!(coverage.claim(1000, floors), 601);
+        coverage.note_columns(600, CUSTODY);
+        assert_eq!(coverage.claim(1000, floors), 200);
     }
 
     #[test]
@@ -610,10 +643,15 @@ mod tests {
         let mut blocks = BlockIndex::default();
         let mut coverage = Coverage::new(CUSTODY);
         land(&mut coverage, &mut blocks, &[996, 992], [0; 32], 1000, NOTHING);
-        assert_eq!(coverage.claim(1000, 1, 1), 992);
+        assert_eq!(coverage.claim(1000, floors()), 992);
 
         coverage.grow_custody(994, 0b1111);
-        assert_eq!(coverage.claim(1000, 1, 1), 994, "nothing below the change has the new column");
+        assert_eq!(
+            coverage.claim(1000, floors()),
+            994,
+            "nothing below the change has the new column"
+        );
+        assert_eq!(coverage.claim(1000, Floors { columns: 994, ..floors() }), 992);
         coverage.set_missing(992, Missing { columns: 0b1111, envelope: false });
         coverage.set_missing(996, Missing { columns: 0b1111, envelope: false });
         assert_eq!(coverage.columns_missing(992), CUSTODY);
@@ -643,7 +681,7 @@ mod tests {
             .unwrap()
             .expect("persisted");
         assert_eq!(reloaded.custody, coverage.custody);
-        assert_eq!(reloaded.claim(1000, 1, 1), 994);
+        assert_eq!(reloaded.claim(1000, floors()), 994);
 
         let file = dir.join("coverage.bin");
         let bytes = std::fs::read(&file).unwrap();

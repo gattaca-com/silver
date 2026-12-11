@@ -215,11 +215,7 @@ pub struct PeerManager {
     /// node_id + CGC. Used to fetch columns by range alongside syncing
     /// `BlocksByRange`.
     pub(crate) custody_columns: u128,
-
-    /// Slot of the highest block BS has imported (`last_applied`), from the
-    /// `latest_block_slot` on the Status event. Used by the data-column peer
-    /// picker (`collect_column_candidates`) for earliest-available gating.
-    pub(crate) local_head_imported_slot: u64,
+    column_retention_start: u64,
 
     pub(crate) outbound_attempts: Vec<attempts::OutboundAttempt>,
     /// `(request_id, peer, delivered)` per *logical* request that has ended —
@@ -306,7 +302,7 @@ impl PeerManager {
             metadata,
             earliest_available_slot: u64::MAX,
             custody_columns,
-            local_head_imported_slot: 0,
+            column_retention_start: 0,
             outbound_attempts: Vec::with_capacity(PEERS_CAP),
             finished_requests: Vec::with_capacity(PEERS_CAP),
             column_candidates: Vec::with_capacity(PEERS_CAP),
@@ -572,7 +568,7 @@ impl PeerManager {
                 self.database.add_p2p_identify(p2p_peer, identify)
             }
             PeerEvent::EarliestSlot(slot) => {
-                self.earliest_available_slot = slot;
+                self.set_earliest_available_slot(slot);
             }
         }
     }
@@ -663,7 +659,7 @@ fn build_subnet_masks(our_topics: &[GossipTopic]) -> ([u8; 8], u8) {
 /// events (`connect`, local status) that most tests open with.
 #[cfg(test)]
 pub(crate) mod fixture {
-    use silver_common::{IpBytes, Keypair, PeerStatus, ssz_view::StatusView};
+    use silver_common::{IpBytes, Keypair, PeerStatus};
 
     use super::*;
 
@@ -767,13 +763,6 @@ pub(crate) mod fixture {
             now,
             &mut |c| cap.0.push(c),
         );
-    }
-
-    /// Set local status + imported tip together, as the controller does from a
-    /// real Status event.
-    pub(crate) fn set_local(mgr: &mut PeerManager, ssz: [u8; STATUS_V2_SIZE]) {
-        mgr.set_local_head_imported(StatusView::head_slot(&ssz));
-        mgr.set_status(ssz);
     }
 
     impl PeerManager {
