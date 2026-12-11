@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use silver_beacon_state_data::{SLOTS_PER_EPOCH, bls};
 use silver_common::{
-    GossipTopic, compute_subnet_for_attestation,
+    ForkName, GossipTopic, compute_subnet_for_attestation,
     json_fields::{bytes, uint64},
     ssz_view::{
         ATTESTATION_DATA_SIZE, MAX_ATTESTING_INDICES, PROPOSER_SLASHING_SIZE,
@@ -157,9 +157,10 @@ pub(crate) fn post_proposer_slashing(req: &Request<'_>, ctx: &ApiCtx, resp: &mut
 }
 
 pub(crate) fn post_attester_slashing(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
-    // Electra onward shares one SSZ layout; Silver runs Fulu and Gloas.
-    if !matches!(req.eth_consensus_version, Some("fulu" | "gloas")) {
-        resp.error(400, "Eth-Consensus-Version must name fulu or gloas");
+    // Electra onward shares one SSZ layout; Silver runs Fulu onward.
+    let fork = req.eth_consensus_version.and_then(ForkName::from_name);
+    if fork.is_none_or(|fork| fork < ForkName::Fulu) {
+        resp.error(400, "Eth-Consensus-Version must name fulu or later");
         return;
     }
     post_single_submission::<SubmittedAttesterSlashing>(req, ctx, resp);

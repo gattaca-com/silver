@@ -14,7 +14,9 @@ use silver_common::{
     PreparedPayloadAttributes, SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead,
     TCacheReader, TCacheTable, TProducer, TReadMode, TileId, block_root,
     column_util::kzg_commitments_from_sidecar,
-    ssz_view::{SignedBeaconBlockView, StatusView},
+    ssz_view::{
+        ProposerPreferencesView, SignedBeaconBlockView, SignedProposerPreferencesView, StatusView,
+    },
 };
 use silver_httpcore::{
     AfterResponse, Bind, ChunkedResponse, ClientResponse, Closed, Listener, ParsedRequest,
@@ -1055,11 +1057,15 @@ impl BeaconApi {
                     if self.ctx.proposer_preferences.record(buf, self.ctx.node_status.wall_slot) &&
                         self.has_subscriber(Channel::ProposerPreferences)
                     {
+                        let slot = ProposerPreferencesView::proposal_slot(
+                            SignedProposerPreferencesView::message(buf),
+                        );
+                        let version = self.ctx.spec.fork_at_slot(slot).name();
                         self.publish(
                             Channel::ProposerPreferences,
                             "proposer_preferences",
                             |json| {
-                                json.versioned_envelope("gloas", |json| {
+                                json.versioned_envelope(version, |json| {
                                     json.signed_proposer_preferences(buf)
                                 })
                             },

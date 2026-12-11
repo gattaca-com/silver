@@ -26,14 +26,14 @@ fn ssz<R: PqRegistration>(list: &[R]) -> Vec<u8> {
 }
 
 fn xmss_pubkey(id: u16) -> XmssPubkey {
-    let mut pubkey = [0xa5; 32];
+    let mut pubkey = [0xa5; 36];
     pubkey[..2].copy_from_slice(&id.to_le_bytes());
     pubkey
 }
 
 fn registration(validator_index: u64, pubkey: u16) -> ValidatorPqRegistration {
-    let mut pq_data = [validator_index as u8; 64];
-    pq_data[..32].copy_from_slice(&xmss_pubkey(pubkey));
+    let mut pq_data = [validator_index as u8; 72];
+    pq_data[..36].copy_from_slice(&xmss_pubkey(pubkey));
     ValidatorPqRegistration { validator_index, pq_data }
 }
 
@@ -44,28 +44,28 @@ fn registration(validator_index: u64, pubkey: u16) -> ValidatorPqRegistration {
 fn remerkleable_pins() {
     let validators: Vec<_> = (0..3u8)
         .map(|i| {
-            let mut pq_data = [0x60 + i; 64];
-            pq_data[..32].fill(0x50 + i);
+            let mut pq_data = [0x60 + i; 72];
+            pq_data[..36].fill(0x50 + i);
             ValidatorPqRegistration { validator_index: 7 + i as u64, pq_data }
         })
         .collect();
     assert_eq!(
         validators[0].leaf(),
-        hex_b32("70d343eb93561a930a8af0cde294bb74217988c255696433e881faa251bfef88"),
+        hex_b32("b23a3a11a050cade73c6ca9a803f403825225b9c3d2549c99b4a0abceaa249aa"),
     );
     let mut group = Group::new(Registry::from_ssz(&ssz(&validators)).unwrap());
     let id = group.roll_fresh().commit();
     assert_eq!(
         group.view(id).hash_root(),
-        hex_b32("e4903c8daa7219a00fa1b0079ecb1524913dd4c86f726d7c70bc7edb655cf64a"),
+        hex_b32("76fdc25426084733ea66b0211515b3d3a1598144d3d66b93643df04f3e28c8df"),
     );
 
     let builders: Vec<_> = (0..2u8)
-        .map(|i| BuilderPqRegistration { builder_pubkey: [0x71 + i; 48], pq_data: [0x72 + i; 32] })
+        .map(|i| BuilderPqRegistration { builder_pubkey: [0x71 + i; 48], pq_data: [0x72 + i; 36] })
         .collect();
     assert_eq!(
         builders[0].leaf(),
-        hex_b32("3c267aa46dc77ea768bbb12bc4d65853eb007ca7da26810dc26027e60ac0e29e"),
+        hex_b32("4890840efa3942efa194d95cfbc64eb7c99c70e71d92af9bcb407fbedd82e1b1"),
     );
     let mut group = RegistryGroup::<BuilderPqRegistration>::new(Registry::default());
     let mut fork = group.roll_fresh();
@@ -77,12 +77,12 @@ fn remerkleable_pins() {
     let id = fork.commit();
     assert_eq!(
         group.view(id).hash_root(),
-        hex_b32("517e72e202ce1e1bb3116f9dfda7041520ececa49a30fb134ad0c171860aa721"),
+        hex_b32("858138d28ad30add2e018f321e8bf4f3f14841759592af9f907fe692146c44ed"),
     );
 }
 
 #[test]
-fn overwrite_keeps_position_and_removal_closes_the_gap() {
+fn overwrite_keeps_position_and_removal_moves_the_last_in() {
     let mut group = Group::new(Registry::default());
     let mut fork = group.roll_fresh();
     (0..4).for_each(|i| fork.register(registration(i, i as u16)));
@@ -104,9 +104,9 @@ fn overwrite_keeps_position_and_removal_closes_the_gap() {
 }
 
 /// A builder that withdrew and deposited again registers under the same key:
-/// it takes a new position at the tail.
+/// it takes a new position at the tail, in the slot the removal emptied.
 #[test]
-fn a_removed_key_registers_again_at_the_tail() {
+fn removed_key_registers_again_at_the_tail() {
     let mut group = Group::new(Registry::default());
     let mut fork = group.roll_fresh();
     (0..3).for_each(|i| fork.register(registration(i, i as u16)));
@@ -114,7 +114,7 @@ fn a_removed_key_registers_again_at_the_tail() {
     fork.register(registration(0, 7));
     let first = fork.commit();
 
-    let expected = [registration(1, 1), registration(2, 2), registration(0, 7)];
+    let expected = [registration(2, 2), registration(1, 1), registration(0, 7)];
     assert_eq!(group.view(first).iter().collect::<Vec<_>>(), expected);
 
     let [first] = group.finalize(first, &[first])[..] else { panic!("one survivor") };
@@ -122,7 +122,7 @@ fn a_removed_key_registers_again_at_the_tail() {
     assert!(fork.is_xmss_pubkey_taken(&xmss_pubkey(7), &NOBODY));
     fork.register(registration(0, 8));
     let second = fork.commit();
-    let expected = [registration(1, 1), registration(2, 2), registration(0, 8)];
+    let expected = [registration(2, 2), registration(1, 1), registration(0, 8)];
     assert_eq!(group.view(second).iter().collect::<Vec<_>>(), expected);
     assert_eq!(group.view(second).hash_root(), naive_root(&expected));
 }
@@ -175,7 +175,11 @@ fn apply_to_model(list: &mut Vec<ValidatorPqRegistration>, op: Op) {
                 None => list.push(new),
             }
         }
-        Op::Remove(validator_index) => list.retain(|held| held.validator_index != validator_index),
+        Op::Remove(validator_index) => {
+            if let Some(at) = list.iter().position(|held| held.validator_index == validator_index) {
+                list.swap_remove(at);
+            }
+        }
     }
 }
 
