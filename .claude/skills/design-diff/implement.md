@@ -16,8 +16,9 @@ Each agent here replies only to you, and you bring every result to the user. The
    - Log every call that affects the design. A call is a corner case, an unconsidered situation, a new `pub` item, field, variant or file, or a choice between options.
    - Do not edit the inventory while it works, and do not ask the user: every open call waits in the log for step 5.
 3. **Drift.** Run `design-drafter drift <design> <folder>` on the implemented tree (`IMPL/DRIFT`).
-   - Where an extractor reads the code, today a skill folder: it draws the current design of `<folder>` into `built`, beside the design, with the baseline's wording. It lists parts and interfaces that are not built, not removed, not in the design, or removed unplanned. It draws them in `<design>-drift.v1.md`.
-   - For silver, until its extractor exists: run `design-drafter drift <design> --git <repo> <base>..<head>`. It lists the diff's added `pub` items, `pub` fields, spine variants and files that the inventory never names. It also lists a proposed name that is nowhere in the code, and a removed name that still is. The name check is not a review.
+   - For a skill folder: it draws the current design of `<folder>` into `built`, beside the design, with the baseline's wording. It lists parts and interfaces that are not built, not removed, not in the design, or removed unplanned. It draws them in `<design>-drift.v1.md`.
+   - For silver: run `design-drafter drift <design> --git <repo> <base>..<head>`. It lists the diff's added `pub` items, `pub` fields, spine variants and files that the inventory never names. It also lists a proposed name that is nowhere in the code, and a removed name that still is.
+     It also extracts L0 at both ends of the diff. It lists each edge between a tile and a spine queue or tcache that the Interfaces rows do not cover. Neither check is a review.
    - Each finding carries the decision that covers it, or `UNLOGGED`. A finding that no decision covers is a miss. Both kinds go to the user in step 5.
    - A `MISSING` line names a built part with no wording. Word it in `built.notes.yaml`, then run the command again.
    - With `--git` it also prints production and test lines. It fails when production net exceeds the budgets by more than 15%.

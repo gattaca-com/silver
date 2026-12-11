@@ -41,7 +41,7 @@ A current design is in one state at a time. The state is what is on disk, and `d
 
 | State | On disk | Event | Runs | Next | Guard |
 | --- | --- | --- | --- | --- | --- |
-| Undrawn | nothing | `current`: the user asks how it works | [current.md](current.md) from **Draw**, then [show.md](show.md) | Drawn | `CURRENT/EXTRACTOR`: `design-drafter draw-from-code` refuses a folder it cannot read |
+| Undrawn | nothing | `current`: the user asks how it works | [current.md](current.md) from **Draw**, then [show.md](show.md) | Drawn | `CURRENT/EXTRACTOR`: `design-drafter draw-from-code` reads a skill folder or a silver checkout, and refuses any other folder |
 | Drawn | facts, notes, inventory, specs, doc, SVGs, the read receipt | `stale`: the code changed | [current.md](current.md) from **Draw** | Drawn | `CURRENT/NOTES`: `design-drafter draw-from-code` prints `STALE` |
 | Drawn | | `diff`: the user asks for a change | design-diff's [diff.md](../design-diff/diff.md) from **Baseline** | a change, Shown | `FLOW/DISCUSS`, the user |
 
@@ -83,11 +83,11 @@ All files sit in one folder. `<design>` is their shared prefix. A current design
 
 ## Tooling
 
-Run [design-drafter](design-drafter) from any folder. It needs python3 with PyYAML, and nothing else. Chrome is optional and gives the PNGs.
+Run [design-drafter](design-drafter) from any folder. It needs python3 with PyYAML, `ast-grep` and git. Chrome is optional and gives the PNGs.
 
 | Command | Does |
 | --- | --- |
-| `design-drafter draw-from-code <folder> <design> [--with <folder>] [--accept]` | reads the code of skill folders and the notes, draws every view, builds; prints each gap with its format, each `FOLD`, and the `state:` line; exits 1 while a gap is left |
+| `design-drafter draw-from-code <folder> <design> [--with <folder>] [--accept]` | reads the code of skill folders and the notes, draws every view, builds; prints each gap with its format, each `FOLD`, and the `state:` line; exits 1 while a gap is left. On a silver checkout it writes the L0 facts and inventory from tiles, spine queues and tcaches, and draws no view |
 | `design-drafter build <design> [--skeleton]` | prints a diff's scope, renders every view, writes the doc, runs every check, then prints the `state:` line; `--skeleton` draws each view without roles, cargo, notes, labels and far ends, prints its trace, and stops |
 | `design-drafter check <design \| view.yaml \| svg>…` | schema, inventory, a diff's scope (`SCOPE/*`), roles and cargo, a current design's overview, purposes, terms and zoom, sentence length, text budget, geometry, `SYSTEM/CALM`, PNGs in light, dark and at 430 px; prints `READER NOT RUN` until the read is recorded |
 | `design-drafter rename OLD NEW [<design>] [--dry-run]` | whole-name replace in the sources, then build; prints a count per file |
@@ -97,7 +97,8 @@ Run [design-drafter](design-drafter) from any folder. It needs python3 with PyYA
 - The output is deterministic: the same specs give the same bytes.
 - A spec the renderer cannot draw is refused with a rule ID and the fix, for example `SYSTEM/FIT`.
 - A view that fits no kind uses `kind: raw` with a hand-drawn SVG. It still gets every check.
-- [facts.sh](facts.sh) lists tiles, queues and tcaches from silver's code. Until a silver extractor exists, it feeds a hand-written silver current design (`CURRENT/HAND`) and a diff's baseline.
+- [facts.yml](facts.yml) holds `ast-grep` rules that list a silver file's tile fields and ports, and its types' methods and asserts. Run `ast-grep scan -r <this folder>/facts.yml --report-style short <file.rs>` from the repository root. It feeds the hand-written L1 and L2 rows of a silver design (`CURRENT/HAND`).
+- `design-drafter draw-from-code` reads silver's L0 with `ast-grep` (`CURRENT/SILVER`).
 
 ## Modes
 

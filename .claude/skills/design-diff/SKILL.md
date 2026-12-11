@@ -73,7 +73,7 @@ The files sit beside design-current's files of one design, with the same `<desig
 | `design-drafter agree <design>` | at Brief, after a recorded read: records the agreed design (`IMPL/FROZEN`, `FLOW/STATE`) |
 | `design-drafter brief <design>` | the allowed surface for an implementer: changed Parts, proposed Interfaces, L2 signatures; refuses a design that is not agreed, or that changed since |
 | `design-drafter drift <design> <folder> [--with <folder>]` | draws the current design of a built skill folder into `built` with the baseline's wording, lists where it differs from the agreed inventory and the decisions that cover it, and draws the drift doc |
-| `design-drafter drift <design> --git <repo> <base>..<head>` | the name check: the diff's added `pub` items, fields, spine variants and files that the inventory never names |
+| `design-drafter drift <design> --git <repo> <base>..<head>` | the diff's added `pub` items, fields, spine variants and files that the inventory never names. On silver, also each uncovered tile edge to a spine queue or tcache |
 | `design-drafter pr <design> [VIEW=URL…]` | the doc as a PR body with attachment placeholders, plus 2x PNGs to upload; with URLs, fills the placeholders |
 
 ## Modes

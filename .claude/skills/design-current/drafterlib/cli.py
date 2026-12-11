@@ -27,13 +27,15 @@ USAGE = """design-drafter: specs in, pictures, doc and checks out.
   design-drafter explained <design> [view...]      record that the newcomer reader read the doc (default: every view); until then check prints READER NOT RUN
   design-drafter draw-from-code <dir> <design> [--with <dir>] [--accept]
                                                    draw the current design from the code of skill folders and the notes; list every gap
-                                                   in the notes with its format; --accept marks reworded entries as fresh
+                                                   in the notes with its format; --accept marks reworded entries as fresh;
+                                                   on a silver checkout, write its L0 facts and inventory, and draw no view
   design-drafter agree <design>                    on the user's yes after a recorded read: record the agreed design in <design>.drafter.lock
   design-drafter brief <design>                    the allowed surface for the implementer: changed Parts, proposed Interfaces, L2 signatures;
                                                    refuses a design that is not agreed, or that changed since
   design-drafter drift <design> <folder|built>     where the built code differs from the agreed inventory, with the decisions log, and the drift doc;
                                                    a skill folder's current design is drawn into <dir of design>/built with the baseline's wording first
-  design-drafter drift <design> --git <repo> <a..b>  the diff's added pub items, fields, spine variants and files the inventory never names
+  design-drafter drift <design> --git <repo> <a..b>  the diff's added pub items, fields, spine variants and files the inventory never names;
+                                                   on silver also each tile, queue and tcache edge it adds or removes that the design does not name
   design-drafter pr <design> [VIEW=URL...]         the doc as a PR body with ATTACH:<view> placeholders and 2x PNGs to upload; with
                                                    VIEW=URL pairs, swap the placeholders for the uploaded attachments' URLs
 
@@ -272,7 +274,10 @@ def build_current(root, prefix, also, accept, no_png, strict=True):
     from .mapgen import CurrentDesign
     root, prefix = Path(root).resolve(), Path(prefix).resolve()
     if not (root / "SKILL.md").exists():
-        raise Refusal("CURRENT/EXTRACTOR", f"{root} has no SKILL.md; the silver extractor is not written yet, so only a skill folder is read")
+        if not (root / "crates/common/src/spine.rs").exists():
+            raise Refusal("CURRENT/EXTRACTOR", f"{root} is neither a skill folder (SKILL.md) nor a silver checkout (crates/common/src/spine.rs)")
+        from .extract_silver import draw
+        return draw(root, prefix, also, accept), []
     prefix.parent.mkdir(parents=True, exist_ok=True)
     facts = extract([root] + [Path(r).resolve() for r in also])
     facts.write(prefix.parent / f"{prefix.name}.facts.yaml")
@@ -349,7 +354,7 @@ def main(argv=None):
     p.add_argument("design")
     p.add_argument("built", nargs="?", help="the built skill folder, or the path prefix of a current design of the built code")
     p.add_argument("--with", dest="also", action="append", default=[], metavar="FOLDER", help="another skill folder of the same system")
-    p.add_argument("--git", nargs=2, metavar=("REPO", "A..B"), help="the name check of a git diff, for code no extractor reads")
+    p.add_argument("--git", nargs=2, metavar=("REPO", "A..B"), help="the name check of a git diff, and on silver its edge check")
     p.add_argument("--no-png", action="store_true")
     p.set_defaults(run=drift_cmd)
     p = commands.add_parser("pr")
