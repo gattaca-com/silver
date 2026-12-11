@@ -19,11 +19,11 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
-    DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange, HeadRoots,
-    LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus,
-    PtcObservation, ReplayBlock, RequestId, RpcInbound, RpcResponse, RpcResponseInbound,
-    SidecarBidResponse, SilverSpine, SyncNeed, SyncUpdate, TCacheError, TCacheId, TCacheProducer,
-    TCacheRead, TCacheReader, TCacheTable, TILE_IDLE_WAIT, TProducer, TReadMode, TileId, hex32,
+    DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange, HeadRoots, NewGossipMsg,
+    Origin, PayloadResolution, PayloadValidationStatus, PtcObservation, ReplayBlock, RequestId,
+    RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine, SyncNeed,
+    SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheTable,
+    TILE_IDLE_WAIT, TProducer, TReadMode, TileId, hex32,
     ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
 };
@@ -211,9 +211,8 @@ impl Votes {
 struct AggregateBatch {
     // Pinned until the flush, like `Votes::batch`.
     batch: Vec<BatchedVote>,
-    sig_batch: bls::SigBatch,
     /// Index into `batch` and aggregate signature of each aggregate whose
-    /// signatures joined `sig_batch`.
+    /// signatures joined the tile's `sig_batch`.
     pending: Vec<(usize, Signature)>,
 }
 
@@ -221,7 +220,6 @@ impl AggregateBatch {
     fn new() -> Self {
         Self {
             batch: Vec::with_capacity(gossip::AGGREGATE_BATCH_CAP),
-            sig_batch: bls::SigBatch::new(),
             pending: Vec::with_capacity(gossip::AGGREGATE_BATCH_CAP),
         }
     }
@@ -1147,24 +1145,17 @@ impl BeaconStateTile {
     }
 
     /// Per-validator votes (attestations, sync committee messages, PTC
-    /// attestations) are deferred into the shared batch, and gossip
-    /// aggregates into their own; anything else flushes them first, so the
-    /// queue order the batches reorder is restored here. Sync contributions
-    /// pass pending aggregates: they share no state.
+    /// attestations) and gossip aggregates are deferred into a batch each.
+    /// The two batches may pass each other: their effects do not depend on
+    /// order. Anything else flushes them first, so the queue order is
+    /// restored here. Sync contributions pass pending aggregates: they share
+    /// no state.
     fn on_gossip(&mut self, m: NewGossipMsg, producers: &mut Producers) {
         match m.topic {
             GossipTopic::BeaconAttestation(_) |
             GossipTopic::SyncCommittee(_) |
-            GossipTopic::PayloadAttestationMessage => {
-                self.flush_aggregates(producers);
-                self.defer_vote(m, producers);
-                return;
-            }
-            GossipTopic::BeaconAggregateAndProof if m.stream_id != LOCAL_GOSSIP_STREAM_ID => {
-                self.flush_votes(producers);
-                self.defer_aggregate(m, producers);
-                return;
-            }
+            GossipTopic::PayloadAttestationMessage => return self.defer_vote(m, producers),
+            GossipTopic::BeaconAggregateAndProof => return self.defer_aggregate(m, producers),
             GossipTopic::SyncCommitteeContributionAndProof => {}
             _ => self.flush_aggregates(producers),
         }

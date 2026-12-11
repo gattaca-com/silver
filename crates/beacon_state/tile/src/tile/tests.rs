@@ -6587,24 +6587,28 @@ fn agg_batch_with_a_forged_signature_rejects_only_it() {
     assert!(BeaconStateCounters::AggregateBatchFallback.get() > fallbacks);
 }
 
-/// Votes share the attestation pool and fork choice with aggregates, so a vote
-/// flushes them first; a sync contribution shares neither and does not.
+/// Votes and sync contributions pass pending aggregates; any other topic
+/// flushes both batches first.
 #[test]
-fn agg_batch_flushes_before_a_vote_but_not_a_contribution() {
+fn agg_batch_passes_votes_and_contributions_but_not_other_topics() {
     let mut rig = AggBatchRig::new();
     let (_spine, mut adapter) = spine_adapter(&rig.tile);
     let aggregate = wrap_by(&rig.imm, rig.vi_a, &rig.agg_one);
     let msg = gossip_msg(&mut rig.gossip, &aggregate, GossipTopic::BeaconAggregateAndProof);
     rig.tile.on_gossip(msg, &mut adapter.producers);
 
+    let vote = gossip_att_msg(&mut rig.gossip, &[0; SINGLE_ATT_SIZE], 0);
+    rig.tile.on_gossip(vote, &mut adapter.producers);
     let contribution =
         gossip_msg(&mut rig.gossip, &[0; 8], GossipTopic::SyncCommitteeContributionAndProof);
     rig.tile.on_gossip(contribution, &mut adapter.producers);
     assert_eq!(rig.tile.aggregates.batch.len(), 1);
+    assert!(!rig.seen(rig.vi_a));
 
-    let vote = gossip_att_msg(&mut rig.gossip, &[0; SINGLE_ATT_SIZE], 0);
-    rig.tile.on_gossip(vote, &mut adapter.producers);
+    let exit = gossip_msg(&mut rig.gossip, &[0; 8], GossipTopic::VoluntaryExit);
+    rig.tile.on_gossip(exit, &mut adapter.producers);
     assert!(rig.tile.aggregates.batch.is_empty());
+    assert!(rig.tile.votes.batch.is_empty());
     assert!(rig.seen(rig.vi_a));
 }
 
