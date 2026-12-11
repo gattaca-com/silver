@@ -15,9 +15,6 @@ pub(crate) fn post_payload_envelope(req: &Request<'_>, ctx: &ApiCtx, resp: &mut 
     if !req.body_is_ssz() {
         return resp.error(415, "only application/octet-stream bodies are read");
     }
-    if req.eth_consensus_version != Some("gloas") {
-        return resp.error(400, "Eth-Consensus-Version must be gloas");
-    }
     let blob_data_included = match req.eth_blob_data_included {
         Some("true") => true,
         Some("false") => false,
@@ -41,6 +38,9 @@ pub(crate) fn post_payload_envelope(req: &Request<'_>, ctx: &ApiCtx, resp: &mut 
     let slot = ExecutionPayloadView::slot_number(ExecutionPayloadEnvelopeView::payload(envelope));
     if !ctx.spec.gloas_active_at_slot(slot) {
         return resp.error(400, "execution payload envelopes require Gloas");
+    }
+    if req.eth_consensus_version != Some(ctx.spec.fork_at_slot(slot).name()) {
+        return resp.error(400, "Eth-Consensus-Version must name the envelope's fork");
     }
     resp.await_payload_envelope(req.body, EnvelopePublication { blob_data_included }, validation);
 }

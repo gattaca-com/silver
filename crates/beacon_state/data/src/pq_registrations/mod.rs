@@ -2,7 +2,7 @@
 //! PQ fork later reads its keys from. Both stay empty until Heze.
 //!
 //! Sizing: the validator list tends to the registered validator count, at
-//! `8 + 64` bytes a slot plus a 32-byte leaf and two map entries in the base.
+//! `8 + 72` bytes a slot plus a 32-byte leaf and two map entries in the base.
 //! A fork carries only what changed since finalization, at most
 //! `MAX_*_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` appends a block.
 

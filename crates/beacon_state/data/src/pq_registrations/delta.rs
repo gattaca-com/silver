@@ -232,6 +232,7 @@ impl<R: PqRegistration> DeltaIndex<R> {
         }
         for &(slot, edited) in delta.edits.as_slice() {
             if let Some(registration) = edited {
+                self.slot_of_key.insert(registration.key(), slot);
                 self.slot_of_xmss_pubkey.insert(*registration.xmss_pubkey(), slot);
             }
         }
@@ -374,30 +375,42 @@ impl<'a, R: PqRegistration> PqRegistryWriteView<'a, R> {
     }
 
     /// Ignored when another registrant holds the public key. Otherwise
-    /// overwrites the registrant's live registration in place, else appends.
+    /// overwrites the registrant's live registration in place, else adds it
+    /// at the end of the list.
     pub fn register(&mut self, registration: R) {
         if self.is_xmss_pubkey_taken(registration.xmss_pubkey(), &registration.key()) {
             return;
         }
-        match self.slot_of_key(&registration.key()) {
-            Some(slot) => {
-                self.fork.edits.merge_in_place(&[(slot, Some(registration))]);
-                self.fork.mark_stale_from(slot);
-                self.index.slot_of_xmss_pubkey.insert(*registration.xmss_pubkey(), slot);
+        let slot = match self.slot_of_key(&registration.key()) {
+            Some(slot) => slot,
+            None if self.fork.live == self.fork.slot_count() => {
+                self.append(registration);
+                return;
             }
             None => {
-                let slot = self.fork.slot_count() as u32;
-                self.fork.appended.push(registration);
                 self.fork.live += 1;
-                if !self.fork.is_hasher_stale() {
-                    self.fork.push_appended_leaf(registration.leaf());
-                }
-                self.index.slot_of_key.insert(registration.key(), slot);
-                self.index.slot_of_xmss_pubkey.insert(*registration.xmss_pubkey(), slot);
+                self.fork.live as u32 - 1
             }
-        }
+        };
+        self.fork.edits.merge_in_place(&[(slot, Some(registration))]);
+        self.fork.mark_stale_from(slot);
+        self.index.slot_of_key.insert(registration.key(), slot);
+        self.index.slot_of_xmss_pubkey.insert(*registration.xmss_pubkey(), slot);
     }
 
+    fn append(&mut self, registration: R) {
+        let slot = self.fork.slot_count() as u32;
+        self.fork.appended.push(registration);
+        self.fork.live += 1;
+        if !self.fork.is_hasher_stale() {
+            self.fork.push_appended_leaf(registration.leaf());
+        }
+        self.index.slot_of_key.insert(registration.key(), slot);
+        self.index.slot_of_xmss_pubkey.insert(*registration.xmss_pubkey(), slot);
+    }
+
+    /// Moves the last registration into the removed one's slot, as the spec's
+    /// `remove_*_pq_registration` does.
     pub fn remove(&mut self, key: &R::Key) {
         if self.is_empty() {
             return;
@@ -405,7 +418,16 @@ impl<'a, R: PqRegistration> PqRegistryWriteView<'a, R> {
         let Some(slot) = self.slot_of_key(key) else {
             return;
         };
-        self.fork.edits.merge_in_place(&[(slot, None)]);
+        let last = self.fork.live as u32 - 1;
+        debug_assert!(slot <= last, "live registrations fill the first slots");
+        if slot == last {
+            self.fork.edits.merge_in_place(&[(slot, None)]);
+        } else {
+            let moved = self.fork.slot(self.base, last as usize).expect("last slot is live");
+            self.fork.edits.merge_in_place(&[(slot, Some(moved)), (last, None)]);
+            self.index.slot_of_key.insert(moved.key(), slot);
+            self.index.slot_of_xmss_pubkey.insert(*moved.xmss_pubkey(), slot);
+        }
         self.fork.live -= 1;
         self.fork.mark_stale_from(slot);
     }

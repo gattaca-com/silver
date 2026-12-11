@@ -9,8 +9,6 @@ use crate::{
     validator::attestation_data::uint64_query,
 };
 
-const VERSION: &str = "gloas";
-
 /// Answers from the head block alone: a slot whose block is not the head has
 /// no block this node would attest to, so it is a 204.
 pub(crate) fn payload_attestation_data(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
@@ -37,10 +35,11 @@ pub(crate) fn payload_attestation_data(req: &Request<'_>, ctx: &ApiCtx, resp: &m
     ssz[32..40].copy_from_slice(&slot.to_le_bytes());
     ssz[40] = observed.payload_present as u8;
     ssz[41] = observed.blob_data_available as u8;
+    let version = ctx.spec.fork_at_slot(slot).name();
     if req.accepts_ssz() {
-        resp.send(200, Some(SSZ_MEDIA_TYPE), &[("Eth-Consensus-Version", VERSION)], &[&ssz]);
+        resp.send(200, Some(SSZ_MEDIA_TYPE), &[("Eth-Consensus-Version", version)], &[&ssz]);
     } else {
-        resp.versioned_json(VERSION, |json| json.payload_attestation_data(&ssz));
+        resp.versioned_json(version, |json| json.payload_attestation_data(&ssz));
     }
 }
 

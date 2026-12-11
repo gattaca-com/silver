@@ -9,7 +9,7 @@ use crate::{
     types::{B256, BLSPubkey},
 };
 
-pub type XmssPubkey = [u8; 32];
+pub type XmssPubkey = [u8; 36];
 
 /// One element of an EIP-8483 registration list. `Key` names the registrant,
 /// who holds at most one live registration.
@@ -30,14 +30,14 @@ pub trait PqRegistration: Copy + PartialEq + Send + Sync + 'static {
 pub struct ValidatorPqRegistration {
     pub validator_index: u64,
     /// The leanXMSS public key, plus VRF reserved bytes.
-    pub pq_data: [u8; 64],
+    pub pq_data: [u8; 72],
 }
 
 impl PqRegistration for ValidatorPqRegistration {
     type Key = u64;
 
     const FIELD: &'static str = "validator_pq_registrations";
-    const SSZ_SIZE: usize = 8 + 64;
+    const SSZ_SIZE: usize = 8 + 72;
 
     #[inline]
     fn key(&self) -> u64 {
@@ -46,7 +46,7 @@ impl PqRegistration for ValidatorPqRegistration {
 
     #[inline]
     fn xmss_pubkey(&self) -> &XmssPubkey {
-        self.pq_data.first_chunk().expect("64 bytes")
+        self.pq_data.first_chunk().expect("72 bytes")
     }
 
     #[inline]
@@ -55,7 +55,7 @@ impl PqRegistration for ValidatorPqRegistration {
     }
 
     fn read_ssz(src: &[u8]) -> Self {
-        Self { validator_index: u64_le(src, 0), pq_data: src[8..72].try_into().unwrap() }
+        Self { validator_index: u64_le(src, 0), pq_data: src[8..80].try_into().unwrap() }
     }
 
     fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
@@ -75,7 +75,7 @@ impl PqRegistration for BuilderPqRegistration {
     type Key = BLSPubkey;
 
     const FIELD: &'static str = "builder_pq_registrations";
-    const SSZ_SIZE: usize = 48 + 32;
+    const SSZ_SIZE: usize = 48 + 36;
 
     #[inline]
     fn key(&self) -> BLSPubkey {
@@ -89,13 +89,13 @@ impl PqRegistration for BuilderPqRegistration {
 
     #[inline]
     fn leaf(&self) -> B256 {
-        merkleize(&[hash_fixed_bytes(&self.builder_pubkey), self.pq_data])
+        merkleize(&[hash_fixed_bytes(&self.builder_pubkey), hash_fixed_bytes(&self.pq_data)])
     }
 
     fn read_ssz(src: &[u8]) -> Self {
         Self {
             builder_pubkey: src[..48].try_into().unwrap(),
-            pq_data: src[48..80].try_into().unwrap(),
+            pq_data: src[48..84].try_into().unwrap(),
         }
     }
 
