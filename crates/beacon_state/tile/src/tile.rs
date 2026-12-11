@@ -1113,6 +1113,12 @@ impl BeaconStateTile {
         self.reader.free();
 
         self.post_shufflings(|event| adapter.producers.produce(event));
+
+        let head = self.state.read_view(self.last_applied);
+        let signatures = &mut self.stf_scratch.deposit_signatures;
+        if signatures.verify_before_gloas(self.spec.gloas_fork_epoch, &head) {
+            adapter.mark_work();
+        }
     }
 
     /// Per-validator votes (attestations, sync committee messages, PTC

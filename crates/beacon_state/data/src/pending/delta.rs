@@ -78,6 +78,12 @@ impl<Q: QueueItem> QueueDelta<Q> {
         self.hasher.push(leaf);
     }
 
+    #[inline]
+    pub(super) fn push_with_leaf(&mut self, e: Q, leaf: B256) {
+        self.appended.push_with_leaf(e, leaf);
+        self.hasher.push(leaf);
+    }
+
     /// Drop the first `n` items from the effective queue. `drain_offset` takes
     /// the full `n` (uncapped); the part past the base comes off `appended`
     /// physically. The front moved, so the hasher is rebuilt — skipped for a
@@ -171,12 +177,25 @@ impl<'a, Q: QueueItem> QueueView<'a, Q> {
     /// appended tail.
     #[inline]
     pub fn get(&self, ix: usize) -> &'a Q {
+        let (queue, ix) = self.locate(ix);
+        &queue.entries()[ix]
+    }
+
+    /// The cached `hash_tree_root` of [`get(ix)`](Self::get).
+    #[inline]
+    pub fn leaf(&self, ix: usize) -> B256 {
+        let (queue, ix) = self.locate(ix);
+        queue.leaves()[ix]
+    }
+
+    #[inline]
+    fn locate(&self, ix: usize) -> (&'a Queue<Q>, usize) {
         let drain = self.delta.drain_offset as usize;
         let remaining = self.base.len().saturating_sub(drain);
         if ix < remaining {
-            &self.base.entries()[drain + ix]
+            (self.base, drain + ix)
         } else {
-            &self.delta.appended.entries()[ix - remaining]
+            (&self.delta.appended, ix - remaining)
         }
     }
 
@@ -230,6 +249,11 @@ impl<'a, Q: QueueItem> QueueWriteView<'a, Q> {
     #[inline]
     pub fn push(&mut self, e: Q) {
         self.fork.push(e);
+    }
+
+    #[inline]
+    pub fn push_with_leaf(&mut self, e: Q, leaf: B256) {
+        self.fork.push_with_leaf(e, leaf);
     }
 
     /// Re-queue exited validators' deposits onto the tail.

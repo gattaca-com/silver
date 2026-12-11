@@ -23,10 +23,10 @@ use crate::{
     merkle,
     ssz_hash::{self, BlockFork},
     stf::{
-        BlockAttestations, BlockVotes, ShufflingRef, StfScratch, collect_sigs_attestations,
-        collect_sigs_attester_slashings, collect_sigs_bls_to_execution_changes,
-        collect_sigs_execution_payload_bid, collect_sigs_proposer_slashings,
-        collect_sigs_sync_aggregate, collect_sigs_voluntary_exits,
+        BlockAttestations, BlockVotes, DepositSignatures, ShufflingRef, StfScratch,
+        collect_sigs_attestations, collect_sigs_attester_slashings,
+        collect_sigs_bls_to_execution_changes, collect_sigs_execution_payload_bid,
+        collect_sigs_proposer_slashings, collect_sigs_sync_aggregate, collect_sigs_voluntary_exits,
         gloas::collect_sigs_payload_attestations, process_attester_slashings,
         process_blinded_payload, process_bls_to_execution_changes, process_epoch,
         process_execution_payload, process_execution_payload_bid, process_execution_requests,
@@ -320,7 +320,7 @@ pub fn process_slots(
         process_epoch(cfg, view, &mut epoch_w, longtail, longtail_idx, scratch);
         view.slot.advance_slot();
 
-        maybe_upgrade_fork(cfg, view, &mut epoch_w);
+        maybe_upgrade_fork(cfg, view, &mut epoch_w, &mut scratch.deposit_signatures);
         while view.slot.state().slot < target_slot {
             process_slot(view, &epoch_w.reader(), longtail, *longtail_idx);
             if (view.slot.state().slot + 1).is_multiple_of(SLOTS_PER_EPOCH) {
@@ -335,11 +335,16 @@ pub fn process_slots(
     }
 }
 
-fn maybe_upgrade_fork(cfg: &SpecConfig, view: &mut StateWriterView, epoch: &mut EpochWriteView) {
+fn maybe_upgrade_fork(
+    cfg: &SpecConfig,
+    view: &mut StateWriterView,
+    epoch: &mut EpochWriteView,
+    deposit_signatures: &mut DepositSignatures,
+) {
     let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
     if cfg.is_gloas_activation_epoch(current_epoch) && !epoch.reader().since_gloas(view.imm) {
         silver_log::info!(epoch = current_epoch, "state upgraded to gloas");
-        upgrade_to_gloas(view, epoch);
+        upgrade_to_gloas(view, epoch, deposit_signatures);
     }
     if cfg.is_heze_activation_epoch(current_epoch) && !epoch.reader().since_heze(view.imm) {
         silver_log::info!(epoch = current_epoch, "state upgraded to heze");

@@ -51,3 +51,8 @@ required-features = ["ef_tests"]
 [[bench]]
 harness = false
 name = "attestation_root_memo"
+
+[[bench]]
+harness = false
+name = "builder_onboarding"
+required-features = ["ef_tests"]

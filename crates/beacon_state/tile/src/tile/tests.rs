@@ -468,6 +468,36 @@ fn last_block_of_an_epoch_leaves_the_boundary_to_the_state_advance_tick() {
 }
 
 #[test]
+fn deposit_signature_verdicts_outlive_an_unfinalized_gloas_head() {
+    let (pre, block, _) = sanity_fixture("empty_epoch_transition");
+    let fork_slot = SignedBeaconBlockView::slot(&block);
+    let gloas_fork_epoch = fork_slot / SLOTS_PER_EPOCH;
+    let spec = SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch, ..SpecConfig::mainnet() };
+    let state = BeaconState::from_checkpoint(&pre, &spec, &[]).unwrap();
+    let (mut tile, _gossip, _rpc, _spine, _adapter) =
+        tile_with_producers_on(fork_slot - 1, state, spec);
+    let unsigned = PendingDeposit {
+        pubkey: [0; 48],
+        withdrawal_credentials: Withdrawals([0; 32]),
+        amount: 0,
+        signature: [0; 96],
+        slot: 0,
+    };
+    let leaf = [7; 32];
+    assert!(!tile.stf_scratch.deposit_signatures.is_valid([0; 4], &unsigned, leaf));
+
+    let gloas_head = tile.epoch_start_state(tile.last_applied, fork_slot);
+    let head = tile.state.read_view(gloas_head);
+    assert!(head.since_gloas());
+    let signatures = &mut tile.stf_scratch.deposit_signatures;
+    assert!(!signatures.verify_before_gloas(gloas_fork_epoch, &head));
+
+    assert_eq!(signatures.misses(), 1);
+    signatures.is_valid([0; 4], &unsigned, leaf);
+    assert_eq!(signatures.misses(), 1);
+}
+
+#[test]
 fn state_advance_within_an_epoch_precomputes_nothing() {
     let mut tile = keyed_tile_at(10);
     tile.on_state_advance(10);
