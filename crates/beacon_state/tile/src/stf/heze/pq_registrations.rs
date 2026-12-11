@@ -25,7 +25,7 @@ fn process_validator_pq_registration_request(
         return;
     }
     let credentials = *view.validators.credentials(validator_index as usize);
-    if !credentials.has_compounding_credential() {
+    if !credentials.has_execution_credential() {
         return;
     }
     if credentials.execution_address() !=
@@ -85,23 +85,23 @@ mod tests {
 
     const ADDRESS: [u8; 20] = [0xAA; 20];
 
-    fn compounding(address: &[u8; 20]) -> Withdrawals {
-        let mut credentials = Withdrawals::eth1(address);
-        credentials.0[0] = Withdrawals::COMPOUNDING_PREFIX;
+    fn credentials(prefix: u8) -> Withdrawals {
+        let mut credentials = Withdrawals::eth1(&ADDRESS);
+        credentials.0[0] = prefix;
         credentials
     }
 
     fn validator_request(source: [u8; 20], pubkey: u8, xmss: u8, vrf: u8) -> Vec<u8> {
-        [&source[..], &[pubkey; 48], &[xmss; 32], &[vrf; 32]].concat()
+        [&source[..], &[pubkey; 48], &[xmss; 36], &[vrf; 36]].concat()
     }
 
     fn builder_request(source: [u8; 20], pubkey: u8, xmss: u8) -> Vec<u8> {
-        [&source[..], &[pubkey; 48], &[xmss; 32]].concat()
+        [&source[..], &[pubkey; 48], &[xmss; 36]].concat()
     }
 
     fn registered(view: &StateWriterView) -> Vec<(u64, u8, u8)> {
         let registrations = view.pq_registrations.validators.reader().iter();
-        registrations.map(|r| (r.validator_index, r.pq_data[0], r.pq_data[63])).collect()
+        registrations.map(|r| (r.validator_index, r.pq_data[0], r.pq_data[71])).collect()
     }
 
     #[test]
@@ -113,10 +113,11 @@ mod tests {
             ..ValSeed::default()
         };
         let mut state = TestState::new(EpochStateFinalized::default(), &[
-            seed(1, compounding(&ADDRESS), FAR_FUTURE_EPOCH),
-            seed(2, Withdrawals::eth1(&ADDRESS), FAR_FUTURE_EPOCH),
-            seed(3, compounding(&ADDRESS), 5),
-            seed(4, compounding(&ADDRESS), FAR_FUTURE_EPOCH),
+            seed(1, credentials(Withdrawals::COMPOUNDING_PREFIX), FAR_FUTURE_EPOCH),
+            seed(2, credentials(Withdrawals::BLS_PREFIX), FAR_FUTURE_EPOCH),
+            seed(3, credentials(Withdrawals::COMPOUNDING_PREFIX), 5),
+            seed(4, credentials(Withdrawals::COMPOUNDING_PREFIX), FAR_FUTURE_EPOCH),
+            seed(5, credentials(Withdrawals::ETH1_ADDRESS_PREFIX), FAR_FUTURE_EPOCH),
         ]);
         let (mut view, ..) = state.view();
         let apply = |view: &mut StateWriterView, request: Vec<u8>| {
@@ -125,7 +126,7 @@ mod tests {
         };
 
         assert_eq!(apply(&mut view, validator_request(ADDRESS, 9, 10, 0)), [], "unknown pubkey");
-        assert_eq!(apply(&mut view, validator_request(ADDRESS, 2, 10, 0)), [], "not compounding");
+        assert_eq!(apply(&mut view, validator_request(ADDRESS, 2, 10, 0)), [], "bls credentials");
         assert_eq!(apply(&mut view, validator_request(ADDRESS, 3, 10, 0)), [], "exiting");
         assert_eq!(apply(&mut view, validator_request([0xBB; 20], 1, 10, 0)), [], "wrong source");
 
@@ -155,8 +156,14 @@ mod tests {
             "a replaced key is free again"
         );
 
+        assert_eq!(
+            apply(&mut view, validator_request(ADDRESS, 5, 13, 0)),
+            [(0, 12, 7), (3, 10, 0), (4, 13, 0)],
+            "eth1 credentials"
+        );
+
         initiate_validator_exit(&SpecConfig::mainnet(), &mut view, 0, 0);
-        assert_eq!(registered(&view), [(3, 10, 0)]);
+        assert_eq!(registered(&view), [(4, 13, 0), (3, 10, 0)], "the last takes the exited slot");
     }
 
     #[test]

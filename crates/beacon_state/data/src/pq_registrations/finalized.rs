@@ -5,11 +5,10 @@ use rustc_hash::FxHashMap;
 use super::record::{PqRegistration, XmssPubkey};
 use crate::{DecomposeError, types::B256};
 
-/// The finalized registration list, kept as slots: an exit leaves `None`
-/// behind rather than shifting later entries, so a slot index names the same
-/// registration in the base and in every fork over it. The SSZ list is the
-/// live slots in slot order. Emptied slots are never reclaimed; each costs
-/// one entry here until the lists are dropped by the PQ fork.
+/// The finalized registration list, kept as slots. The live slots are always
+/// the first `live`, in SSZ list order, so a slot index is a list position.
+/// The slots past them were emptied by removals and are refilled by the next
+/// registrations, so slots only grow to the list's peak length.
 pub(crate) struct Registry<R: PqRegistration> {
     slots: Vec<Option<R>>,
     /// Parallel to `slots`; an emptied slot's leaf is stale.

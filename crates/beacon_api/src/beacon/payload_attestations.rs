@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use silver_common::{
-    GossipTopic,
+    ForkName, GossipTopic,
     json_fields::{bytes, uint64},
     ssz_view::PAYLOAD_ATTESTATION_MESSAGE_SIZE,
 };
@@ -16,8 +16,8 @@ pub(crate) fn post_payload_attestation_messages(
     ctx: &ApiCtx,
     resp: &mut Response<'_>,
 ) {
-    if req.eth_consensus_version != Some("gloas") {
-        resp.error(400, "Eth-Consensus-Version must name gloas");
+    if !req.eth_consensus_version.and_then(ForkName::from_name).is_some_and(ForkName::since_gloas) {
+        resp.error(400, "Eth-Consensus-Version must name gloas or later");
         return;
     }
     post_submission::<SubmittedPayloadAttestationMessage>(req, ctx, resp);
