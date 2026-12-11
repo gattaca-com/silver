@@ -26,9 +26,13 @@ impl PeerManager {
         if let Some(attempt) = self.outbound_attempts.iter_mut().find(|attempt| {
             attempt.request_id == request_id &&
                 attempt.peer_id == peer_id &&
-                attempt.request.protocol() == protocol
+                attempt.request.protocol() == protocol &&
+                !attempt.cancelling
         }) {
             attempt.last_progress_at = now;
+            if let Some(peer) = self.peers.get_mut(&peer_id) {
+                peer.rpc_stalled = false;
+            }
         }
     }
 
@@ -160,6 +164,9 @@ impl PeerManager {
                 protocol: attempt.request.protocol(),
                 application_id: attempt.request_id,
             }));
+            if let Some(peer) = self.peers.get_mut(&peer_id) {
+                peer.rpc_stalled = true;
+            }
             self.on_rpc_misbehaviour(
                 peer_id,
                 RpcSeverity::LowTolerance,
