@@ -13,6 +13,8 @@ picture:
   areas:
   - name: Brief
     guard: deterministic
+  - name: Plan
+    guard: agent-only
   - name: Code
     guard: agent-only
   - name: Drift
@@ -30,6 +32,8 @@ picture:
     far: ← User
   flow:
   - from: Brief
+    to: Plan
+  - from: Plan
     to: Code
   - from: Code
     to: Drift
@@ -59,11 +63,15 @@ picture:
     - Brief
     far: → design-drafter
     answer: allowed changes
+  - tcache: work plan
+    from:
+    - Plan
+    carries: '`.plan.yaml`'
   - queue: build brief
     from:
     - Code
     far: → Implementer
-    carries: agreed design
+    carries: piece, interfaces
     answer: commits, checks
   - queue: design-drafter drift
     from:

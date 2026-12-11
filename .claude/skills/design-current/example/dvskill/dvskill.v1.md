@@ -80,4 +80,4 @@ Two skill folders give an AI agent four skills. design-current draws how existin
 
 </details>
 
-<!-- generated from dvskill.facts.yaml and dvskill.notes.yaml by `design-drafter draw-from-code`; facts 046a5554a3f2, extracted from `design-current, design-diff`; edit the notes, not this file -->
+<!-- generated from dvskill.facts.yaml and dvskill.notes.yaml by `design-drafter draw-from-code`; facts c26797483acf, extracted from `design-current, design-diff`; edit the notes, not this file -->

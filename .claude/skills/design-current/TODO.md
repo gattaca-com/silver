@@ -88,6 +88,11 @@ Each item: what it is, then why it waits or the signal that it is needed.
 - **Test the `SHAPE/ROLE` wording rule on tiles**, with the first silver current design.
   It was tried only on skill steps. A guess for a filter tile: "lets only valid votes through".
 
+- **`design-drafter check` fails a `Size` that differs from the sum of its `Cost` rows, and `agreed_hash` covers `Cost`.**
+  Signal: one design where the two disagree.
+- **A price chip on each orange box.** Today the reply carries the Cost table.
+  Signal: the user agrees a design and later says they never saw its price.
+
 ## Flow and agents
 
 - **Merge `design-drafter agree` into `design-drafter brief`, and drop the Agreed state from `print_state`.**
@@ -108,8 +113,8 @@ Each item: what it is, then why it waits or the signal that it is needed.
   Signal: the user sends back a fix that came from a finding, or rejected findings crowd the log.
 - **Reviews re-run after fixes.**
   Signal: a bug from a fix round reaches the user.
-- **Parallel Implementers, one per `PRs` unit.**
-  Signal: a build no longer fits one context. It needs a log per unit, since `D<n>` is by position.
+- **Parallel Implementers, one per independent piece of the work plan.**
+  Signal: sequential pieces are too slow. It needs worktrees, and a log per piece, since `D<n>` is by position.
 
 ## Tooling
 

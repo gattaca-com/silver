@@ -47,7 +47,7 @@ svg.design-drafter { width: 100%; height: auto; display: block; font-family: var
   <text class="name" x="140" y="89">Baseline</text>
   <text class="role" x="140" y="105">records today, to compare</text>
   <text class="name" x="140" y="169">Change</text>
-  <text class="role" x="140" y="185">marks each change as proposed</text>
+  <text class="role" x="140" y="185">marks and prices each change</text>
   <text class="name" x="140" y="255">Judge</text>
   <text class="role" x="140" y="271">on a change, finds faults</text>
   <text class="name" x="140" y="335">Cut</text>

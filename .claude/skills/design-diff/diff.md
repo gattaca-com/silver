@@ -24,7 +24,10 @@ Start at **Baseline** when the design's folder is empty, and at **Change** when 
      - the `Role` of each part whose job changed, and the `Carries` of each queue whose cargo changed;
      - the goals in `<design>.doc.yaml`, when the change touches what the design is for;
      - the PR that owns each changed part.
-   - Write the `net +N` budget of each `PRs` unit in its `Size` cell. Only the user changes a budget.
+   - Price the change in the inventory's `Cost` section, one row per mechanism ([inventory.md](inventory.md), `COST/ROW`).
+     - Count comparable code for each row and cite it. A moved part costs 0; its crossings are priced (`COST/BOUNDARY`).
+     - Give each row its cheapest alternative that still serves the goal, with its price (`COST/CHEAPER`).
+     - Write each `PRs` unit's `Size` cell as `net +N`, the sum of its rows. Only the user changes a `Net` or a `Size`.
    - An accepted call from a review is one such edit: add its rows, and move its entry from `<design>.decisions.yaml` to `Decisions`.
 3. **Judge.** On a change only, judge the edited parts against `/design-review`'s [rules.md](../design-review/rules.md) (`STATE`, `FIELDS`, `PARAMS`, `ISOLATION`, `COMPACT`, `INVARIANT`, `PERF`), and against code facts. For every wait, ask what happens when its release event comes before the waiter parks: it must be remembered and checked at park, or the waiter hangs. Report a broken rule as a finding with its ID and a fix; never apply the fix silently. A change the code can't support, or one that reopens an earlier decision, goes back to the user before anything is drawn (`FLOW/JUDGE`).
 4. **Cut.** Pick the views, then write the specs.
@@ -64,4 +67,5 @@ Start at **Baseline** when the design's folder is empty, and at **Change** when 
    - It does not (a rename, a wording, a layout fix): no bump. The build rewrites the current doc in place.
    - An unchanged view's SVG is linked from the earlier version, not copied (`DOC/REUSE`). The revision is recorded only in the inventory; it gets no new colour (`BUDGET/COLOUR`).
    - **Gate:** `design-drafter build` fails a version that changes nothing, and a `Versions` row left as a stub.
+   - On a change that touches a `Cost` row, the reply gives the Cost table after the reader's result: each row, the sum per goal, the total.
    - Then run [show.md](../design-current/show.md).

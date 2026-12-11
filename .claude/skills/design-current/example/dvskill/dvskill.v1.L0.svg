@@ -39,7 +39,7 @@ svg.design-drafter { width: 100%; height: auto; display: block; font-family: var
   <text class="role" x="162" y="217">shows where the doc is unclear</text>
   <text class="name" x="380" y="201">Implementer</text>
   <text class="kind" x="544" y="201" text-anchor="end">AGENT</text>
-  <text class="role" x="380" y="217">builds, writes a decisions file</text>
+  <text class="role" x="380" y="217">builds one piece, logs decisions</text>
   <text class="name" x="590" y="201">Reviewer</text>
   <text class="kind" x="738" y="201" text-anchor="end">AGENT</text>
   <text class="role" x="590" y="217">finds where code breaks design</text>

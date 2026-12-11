@@ -29,7 +29,7 @@ nodes:
 - id: channel:build brief
   kind: channel
   name: build brief
-  source: design-diff/implement.md:13
+  source: design-diff/implement.md:17
   seen: 43405835130a
   form: message
   call: true
@@ -149,7 +149,7 @@ nodes:
 - id: channel:findings
   kind: channel
   name: findings
-  source: design-diff/implement.md:26
+  source: design-diff/implement.md:35
   seen: 342a58e5aedc
   form: answer
 - id: channel:go
@@ -173,7 +173,7 @@ nodes:
 - id: channel:report
   kind: channel
   name: report
-  source: design-diff/implement.md:13
+  source: design-diff/implement.md:17
   seen: 28635afc53e7
   form: answer
 - id: channel:request
@@ -185,7 +185,7 @@ nodes:
 - id: channel:review brief
   kind: channel
   name: review brief
-  source: design-diff/implement.md:26
+  source: design-diff/implement.md:35
   seen: 1532b57c8fbb
   form: message
   call: true
@@ -301,7 +301,7 @@ nodes:
   kind: part
   name: Change
   source: design-diff/diff.md:14
-  seen: 50ddf6662375
+  seen: b7f56fafe65a
   owner: part:Agent.diff
   form: step
   order: 1
@@ -311,8 +311,12 @@ nodes:
   - SHAPE/ROLE
   - LINK/CARRIES
   - LINK/PAIR
+  - COST/ROW
+  - COST/BOUNDARY
+  - COST/CHEAPER
   checkers:
   - reader
+  - user
   events:
   - event: change
     guard: '`FLOW/DISCUSS`, the user'
@@ -321,7 +325,7 @@ nodes:
 - id: part:Agent.diff.Cut
   kind: part
   name: Cut
-  source: design-diff/diff.md:30
+  source: design-diff/diff.md:33
   seen: 260bcc2e39e0
   owner: part:Agent.diff
   form: step
@@ -351,7 +355,7 @@ nodes:
 - id: part:Agent.diff.Judge
   kind: part
   name: Judge
-  source: design-diff/diff.md:29
+  source: design-diff/diff.md:32
   seen: 3723d63d49d2
   owner: part:Agent.diff
   form: step
@@ -365,8 +369,8 @@ nodes:
 - id: part:Agent.diff.Version
   kind: part
   name: Version
-  source: design-diff/diff.md:62
-  seen: dace6c0afd28
+  source: design-diff/diff.md:65
+  seen: 190e12a6b8cd
   owner: part:Agent.diff
   form: step
   order: 4
@@ -383,7 +387,7 @@ nodes:
   kind: part
   name: implement
   source: design-diff/implement.md:1
-  seen: 9c8acfd2bda8
+  seen: 7d0131317a67
   owner: process:Agent
   form: mode
   skill: design-diff
@@ -392,11 +396,11 @@ nodes:
 - id: part:Agent.implement.Audit
   kind: part
   name: Audit
-  source: design-diff/implement.md:26
-  seen: e149572fc790
+  source: design-diff/implement.md:35
+  seen: 7cc64e03c657
   owner: part:Agent.implement
   form: step
-  order: 3
+  order: 4
   guard: agent-only
   gate: []
   cites:
@@ -409,7 +413,7 @@ nodes:
   kind: part
   name: Brief
   source: design-diff/implement.md:6
-  seen: 9253ca8f4b85
+  seen: d587e6bdeb71
   owner: part:Agent.implement
   form: step
   order: 0
@@ -424,17 +428,17 @@ nodes:
   - reviewer
   events:
   - event: build
-    guard: '`design-drafter agree` refuses an unread doc'
+    guard: '`design-drafter agree` refuses an unread doc; a plan over budget returns to Shown'
   - event: redo
     guard: '`IMPL/SHOW`, the user'
 - id: part:Agent.implement.Code
   kind: part
   name: Code
-  source: design-diff/implement.md:13
-  seen: 61d825cbf036
+  source: design-diff/implement.md:17
+  seen: e926e1a99c1f
   owner: part:Agent.implement
   form: step
-  order: 1
+  order: 2
   guard: agent-only
   gate: []
   cites:
@@ -444,11 +448,11 @@ nodes:
 - id: part:Agent.implement.Drift
   kind: part
   name: Drift
-  source: design-diff/implement.md:18
-  seen: 744622888c7f
+  source: design-diff/implement.md:27
+  seen: 7bfe4237a888
   owner: part:Agent.implement
   form: step
-  order: 2
+  order: 3
   guard: deterministic
   gate:
   - drift
@@ -456,14 +460,29 @@ nodes:
   - IMPL/DRIFT
   checkers:
   - user
+- id: part:Agent.implement.Plan
+  kind: part
+  name: Plan
+  source: design-diff/implement.md:13
+  seen: fc549cd46968
+  owner: part:Agent.implement
+  form: step
+  order: 1
+  guard: agent-only
+  gate: []
+  cites:
+  - IMPL/PIECES
+  - IMPL/BUDGET
+  checkers:
+  - user
 - id: part:Agent.implement.Present
   kind: part
   name: Present
-  source: design-diff/implement.md:32
-  seen: 5bfe7555e7b9
+  source: design-diff/implement.md:41
+  seen: e7976be98a89
   owner: part:Agent.implement
   form: step
-  order: 4
+  order: 5
   guard: agent-only
   gate: []
   cites:
@@ -473,11 +492,11 @@ nodes:
 - id: part:Agent.implement.Send
   kind: part
   name: Send
-  source: design-diff/implement.md:39
-  seen: 7296daf40641
+  source: design-diff/implement.md:51
+  seen: 7f71cf4d368e
   owner: part:Agent.implement
   form: step
-  order: 5
+  order: 6
   guard: checked
   gate:
   - pr
@@ -627,7 +646,7 @@ nodes:
   kind: part
   name: implement.py
   source: design-current/drafterlib/implement.py:1
-  seen: c455c756348b
+  seen: 67f62e57dbc0
   owner: process:design-drafter
   form: module
 - id: part:design-drafter.kinds.py
@@ -688,8 +707,8 @@ nodes:
 - id: process:Implementer
   kind: process
   name: Implementer
-  source: design-diff/SKILL.md:96
-  seen: b68abd3719a4
+  source: design-diff/SKILL.md:98
+  seen: 984349ab064f
   form: agent
 - id: process:Reader
   kind: process
@@ -700,7 +719,7 @@ nodes:
 - id: process:Reviewer
   kind: process
   name: Reviewer
-  source: design-diff/SKILL.md:97
+  source: design-diff/SKILL.md:99
   seen: ee76339b74e8
   form: agent
 - id: process:design-drafter
@@ -712,14 +731,14 @@ nodes:
 - id: store:<design>-drift.v1.md
   kind: store
   name: <design>-drift.v1.md
-  source: design-diff/SKILL.md:53
+  source: design-diff/SKILL.md:55
   seen: 1e65ae6ced43
   writer: process:design-drafter
   form: file
 - id: store:<design>-history/v<N>/
   kind: store
   name: <design>-history/v<N>/
-  source: design-diff/SKILL.md:54
+  source: design-diff/SKILL.md:56
   seen: 466e56026ec3
   writer: process:design-drafter
   form: file
@@ -733,7 +752,7 @@ nodes:
 - id: store:<design>-pr/<design>-<view>.png
   kind: store
   name: <design>-pr/<design>-<view>.png
-  source: design-diff/SKILL.md:56
+  source: design-diff/SKILL.md:58
   seen: a03c2eae272c
   writer: process:design-drafter
   form: file
@@ -747,7 +766,7 @@ nodes:
 - id: store:<design>.decisions.yaml
   kind: store
   name: <design>.decisions.yaml
-  source: design-diff/SKILL.md:52
+  source: design-diff/SKILL.md:54
   seen: e6dcaec0bdea
   writer: process:Implementer
   form: file
@@ -786,10 +805,17 @@ nodes:
   seen: d0150d8380bd
   writer: process:Agent
   form: file
+- id: store:<design>.plan.yaml
+  kind: store
+  name: <design>.plan.yaml
+  source: design-diff/SKILL.md:53
+  seen: 1c81524c4b13
+  writer: process:Agent
+  form: file
 - id: store:<design>.pr.md
   kind: store
   name: <design>.pr.md
-  source: design-diff/SKILL.md:55
+  source: design-diff/SKILL.md:57
   seen: 01d1e9834910
   writer: process:design-drafter
   form: file
@@ -810,14 +836,14 @@ nodes:
 - id: store:base.*
   kind: store
   name: base.*
-  source: design-diff/SKILL.md:49
+  source: design-diff/SKILL.md:50
   seen: d2264ffd439f
   writer: process:design-drafter
   form: file
 - id: store:built.*
   kind: store
   name: built.*
-  source: design-diff/SKILL.md:50
+  source: design-diff/SKILL.md:51
   seen: bc42fe70ab51
   writer: process:design-drafter
   form: file
@@ -872,15 +898,15 @@ edges:
 - from: external:User
   to: store:<design>-drift.v1.md
   kind: read
-  source: design-diff/SKILL.md:53
+  source: design-diff/SKILL.md:55
 - from: external:User
   to: store:<design>-pr/<design>-<view>.png
   kind: read
-  source: design-diff/SKILL.md:56
+  source: design-diff/SKILL.md:58
 - from: external:User
   to: store:<design>.pr.md
   kind: read
-  source: design-diff/SKILL.md:55
+  source: design-diff/SKILL.md:57
 - from: external:User
   to: store:<design>.v<N>.<view>.svg
   kind: read
@@ -923,7 +949,7 @@ edges:
 - from: part:Agent.diff.Change
   to: part:Agent.diff.Judge
   kind: next
-  source: design-diff/diff.md:29
+  source: design-diff/diff.md:32
 - from: part:Agent.diff.Change
   to: process:design-drafter
   kind: send
@@ -940,44 +966,44 @@ edges:
 - from: part:Agent.diff.Cut
   to: part:Agent.diff.Version
   kind: next
-  source: design-diff/diff.md:62
+  source: design-diff/diff.md:65
 - from: part:Agent.diff.Cut
   to: process:design-drafter
   kind: send
-  source: design-diff/diff.md:30
+  source: design-diff/diff.md:33
   via: channel:design-drafter build
 - from: part:Agent.diff.Cut
   to: store:<design>.<view>.view.yaml
   kind: write
-  source: design-diff/diff.md:30
+  source: design-diff/diff.md:33
 - from: part:Agent.diff.Cut
   to: store:<design>.doc.yaml
   kind: write
-  source: design-diff/diff.md:30
+  source: design-diff/diff.md:33
 - from: part:Agent.diff.Judge
   to: part:Agent.diff.Cut
   kind: next
-  source: design-diff/diff.md:30
+  source: design-diff/diff.md:33
 - from: part:Agent.diff.Version
   to: part:Agent.show
   kind: next
-  source: design-diff/diff.md:62
+  source: design-diff/diff.md:65
 - from: part:Agent.diff.Version
   to: process:design-drafter
   kind: send
-  source: design-diff/diff.md:62
+  source: design-diff/diff.md:65
   via: channel:design-drafter bump
 - from: part:Agent.implement.Audit
   to: part:Agent.implement.Present
   kind: next
-  source: design-diff/implement.md:32
+  source: design-diff/implement.md:41
 - from: part:Agent.implement.Audit
   to: process:Reviewer
   kind: send
-  source: design-diff/implement.md:26
+  source: design-diff/implement.md:35
   via: channel:review brief
 - from: part:Agent.implement.Brief
-  to: part:Agent.implement.Code
+  to: part:Agent.implement.Plan
   kind: next
   source: design-diff/implement.md:13
 - from: part:Agent.implement.Brief
@@ -993,39 +1019,47 @@ edges:
 - from: part:Agent.implement.Code
   to: part:Agent.implement.Drift
   kind: next
-  source: design-diff/implement.md:18
+  source: design-diff/implement.md:27
 - from: part:Agent.implement.Code
   to: process:Implementer
   kind: send
-  source: design-diff/implement.md:13
+  source: design-diff/implement.md:17
   via: channel:build brief
 - from: part:Agent.implement.Drift
   to: part:Agent.implement.Audit
   kind: next
-  source: design-diff/implement.md:26
+  source: design-diff/implement.md:35
 - from: part:Agent.implement.Drift
   to: process:design-drafter
   kind: send
-  source: design-diff/implement.md:18
+  source: design-diff/implement.md:27
   via: channel:design-drafter drift
+- from: part:Agent.implement.Plan
+  to: part:Agent.implement.Code
+  kind: next
+  source: design-diff/implement.md:17
+- from: part:Agent.implement.Plan
+  to: store:<design>.plan.yaml
+  kind: write
+  source: design-diff/implement.md:13
 - from: part:Agent.implement.Present
   to: external:User
   kind: send
-  source: design-diff/implement.md:32
+  source: design-diff/implement.md:41
   via: channel:reply
 - from: part:Agent.implement.Present
   to: part:Agent.implement.Send
   kind: next
-  source: design-diff/implement.md:39
+  source: design-diff/implement.md:51
 - from: part:Agent.implement.Send
   to: part:Agent.implement.Present
   kind: next
-  source: design-diff/implement.md:39
+  source: design-diff/implement.md:51
   back: true
 - from: part:Agent.implement.Send
   to: process:design-drafter
   kind: send
-  source: design-diff/implement.md:39
+  source: design-diff/implement.md:51
   via: channel:design-drafter pr
 - from: part:Agent.show.Look
   to: part:Agent.show.Read
@@ -1269,33 +1303,41 @@ edges:
 - from: process:Agent
   to: store:<design>.<view>.view.yaml
   kind: write
-  source: design-diff/SKILL.md:48
+  source: design-diff/SKILL.md:49
 - from: process:Agent
   to: store:<design>.design.md
   kind: write
-  source: design-diff/SKILL.md:46
+  source: design-diff/SKILL.md:47
 - from: process:Agent
   to: store:<design>.doc.yaml
   kind: write
-  source: design-diff/SKILL.md:47
+  source: design-diff/SKILL.md:48
 - from: process:Agent
   to: store:<design>.notes.yaml
   kind: write
   source: design-current/SKILL.md:67
+- from: process:Agent
+  to: store:<design>.plan.yaml
+  kind: write
+  source: design-diff/SKILL.md:53
 - from: process:Implementer
   to: part:Agent.implement.Code
   kind: send
-  source: design-diff/implement.md:13
+  source: design-diff/implement.md:17
   answers: channel:build brief
   via: channel:report
 - from: process:Implementer
   to: store:<design>.decisions.yaml
   kind: write
-  source: design-diff/SKILL.md:52
+  source: design-diff/SKILL.md:54
+- from: process:Implementer
+  to: store:<design>.plan.yaml
+  kind: read
+  source: design-diff/SKILL.md:53
 - from: process:Implementer
   to: store:the code tree
   kind: write
-  source: design-diff/SKILL.md:64
+  source: design-diff/SKILL.md:66
 - from: process:Reader
   to: part:Agent.show.Read
   kind: send
@@ -1313,13 +1355,13 @@ edges:
 - from: process:Reviewer
   to: part:Agent.implement.Audit
   kind: send
-  source: design-diff/implement.md:26
+  source: design-diff/implement.md:35
   answers: channel:review brief
   via: channel:findings
 - from: process:Reviewer
   to: store:the code tree
   kind: read
-  source: design-diff/SKILL.md:64
+  source: design-diff/SKILL.md:66
 - from: process:design-drafter
   to: process:Agent
   kind: send
@@ -1328,15 +1370,15 @@ edges:
 - from: process:design-drafter
   to: store:<design>-drift.v1.md
   kind: write
-  source: design-diff/SKILL.md:53
+  source: design-diff/SKILL.md:55
 - from: process:design-drafter
   to: store:<design>-history/v<N>/
   kind: read
-  source: design-diff/SKILL.md:54
+  source: design-diff/SKILL.md:56
 - from: process:design-drafter
   to: store:<design>-history/v<N>/
   kind: write
-  source: design-diff/SKILL.md:54
+  source: design-diff/SKILL.md:56
 - from: process:design-drafter
   to: store:<design>-png/<view>.{light,dark,430}.png
   kind: write
@@ -1344,7 +1386,7 @@ edges:
 - from: process:design-drafter
   to: store:<design>-pr/<design>-<view>.png
   kind: write
-  source: design-diff/SKILL.md:56
+  source: design-diff/SKILL.md:58
 - from: process:design-drafter
   to: store:<design>.<view>.view.yaml
   kind: read
@@ -1396,7 +1438,7 @@ edges:
 - from: process:design-drafter
   to: store:<design>.pr.md
   kind: write
-  source: design-diff/SKILL.md:55
+  source: design-diff/SKILL.md:57
 - from: process:design-drafter
   to: store:<design>.v<N>.<view>.svg
   kind: write
@@ -1408,19 +1450,19 @@ edges:
 - from: process:design-drafter
   to: store:base.*
   kind: read
-  source: design-diff/SKILL.md:49
+  source: design-diff/SKILL.md:50
 - from: process:design-drafter
   to: store:base.*
   kind: write
-  source: design-diff/SKILL.md:49
+  source: design-diff/SKILL.md:50
 - from: process:design-drafter
   to: store:built.*
   kind: read
-  source: design-diff/SKILL.md:50
+  source: design-diff/SKILL.md:51
 - from: process:design-drafter
   to: store:built.*
   kind: write
-  source: design-diff/SKILL.md:50
+  source: design-diff/SKILL.md:51
 - from: process:design-drafter
   to: store:the code tree
   kind: read
@@ -1508,7 +1550,7 @@ flow:
   event: '`build`: the user asks to build it'
   runs: implement.md from **Brief**
   next: Built
-  guard: '`design-drafter agree` refuses an unread doc'
+  guard: '`design-drafter agree` refuses an unread doc; a plan over budget returns to Shown'
   source: design-diff/SKILL.md:23
   by: User
   segments:

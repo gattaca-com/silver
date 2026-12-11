@@ -74,7 +74,7 @@ picture:
     from:
     - implement
     far: → Implementer
-    carries: agreed design
+    carries: piece, interfaces
     answer: commits, checks
   - queue: review brief
     from:

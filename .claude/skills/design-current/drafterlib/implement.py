@@ -69,7 +69,7 @@ def brief(design, specs):
     lines = [f"agreed: {agreed_line(design)}", "", f"# Allowed surface: {design.name} v{inv.version}", "",
              "Add or widen only what is listed here. Never stop to ask: make each call the design left open,",
              f"and log it in `{design.name}.decisions.yaml` (`IMPL/DECISIONS`). That covers anything else that is `pub`,",
-             "crosses a tile or adds a spine variant. Make one commit per `PRs` unit, each compiling on its own.", "",
+             "crosses a tile or adds a spine variant. Make one commit per piece of the plan, each compiling on its own.", "",
              "## Parts", "", "| Id | Level | Part | Kind | Status | Owner |", "| --- | --- | --- | --- | --- | --- |"]
     lines += [f"| {p.get('Id', '—')} | {p.get('Level', '')} | {p.get('Part', '')} | {p.get('Kind', '')} | {p['Status']} | {p.get('Owner', '')} |" for p in parts]
     lines += ["", "## Interfaces", "", "| From | To | Via | Variants |", "| --- | --- | --- | --- |"]
