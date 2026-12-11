@@ -376,7 +376,7 @@ impl Store {
                 let mut enr_string = String::new();
                 open_file_read(entry.path())?.read_to_string(&mut enr_string)?;
                 let enr = Enr::from_base64(enr_string.as_str(), false).map_err(Error::other)?;
-                emit(IoEvent::PeerEvent(PeerEvent::DiscNodeFound { enr, reload: true }));
+                emit(IoEvent::PeerEvent(PeerEvent::DiscNodeReload { enr }));
             }
         }
         Ok(())

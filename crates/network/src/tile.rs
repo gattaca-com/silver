@@ -113,6 +113,7 @@ impl NetworkTile {
                 self.inner.disc_socket.unban(ip);
             }
             PeerControl::DiscoverNodes => self.inner.discovery.find_nodes(),
+            PeerControl::VerifySavedEnr { enr } => self.inner.discovery.add_saved_enr(&enr, now),
             PeerControl::UpdateEnrForkId { epoch, enr_fork_id } => {
                 self.update_enr_fork_id(epoch, enr_fork_id)
             }
@@ -278,8 +279,8 @@ impl NetworkTile {
                     }
                 },
                 Event::Discovery(disc_event) => match disc_event {
-                    DiscoveryEvent::NodeFound(enr) => {
-                        adapter.produce(PeerEvent::DiscNodeFound { enr, reload: false });
+                    DiscoveryEvent::NodeFound { enr, dial_addr } => {
+                        adapter.produce(PeerEvent::DiscNodeFound { enr, dial_addr });
                     }
                     DiscoveryEvent::ExternalAddrChanged(socket_addr, seq) => {
                         adapter

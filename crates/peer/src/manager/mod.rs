@@ -478,8 +478,11 @@ impl PeerManager {
                 crate::PeerCounters::GossipInvalidFrame.inc();
                 self.add_behaviour_penalty(p2p_peer, 1.0, "invalid gossip frame");
             }
-            PeerEvent::DiscNodeFound { enr, reload: _ } => {
-                self.on_disc_node_found(enr, now, emit);
+            PeerEvent::DiscNodeFound { enr, dial_addr } => {
+                self.on_disc_node_found(enr, dial_addr, now, emit);
+            }
+            PeerEvent::DiscNodeReload { enr } => {
+                emit(PeerControl::VerifySavedEnr { enr });
             }
             PeerEvent::LocalEnr { .. } => {}
             PeerEvent::DiscExternalAddress { address: _, seq } => {

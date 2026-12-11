@@ -29,9 +29,10 @@ impl TestNode {
 
     fn build(port: u16, config: DiscoveryConfig, with_ip: bool) -> Self {
         let sk = SecretKey::new(&mut rand::thread_rng());
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let ip = Ipv4Addr::new(127, (port % 251) as u8, 0, 1);
+        let addr = SocketAddr::new(IpAddr::V4(ip), port);
         let mut enr = if with_ip {
-            Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(port).build(&sk).unwrap()
+            Enr::builder().ip4(ip).udp4(port).quic4(port).build(&sk).unwrap()
         } else {
             Enr::builder().build(&sk).unwrap()
         };
@@ -68,7 +69,9 @@ fn sends_to(events: &[DiscoveryEvent], to: SocketAddr) -> Vec<Vec<u8>> {
 }
 
 fn has_node_found(events: &[DiscoveryEvent], node_id: NodeId) -> bool {
-    events.iter().any(|e| matches!(e, DiscoveryEvent::NodeFound(enr) if enr.node_id() == node_id))
+    events
+        .iter()
+        .any(|e| matches!(e, DiscoveryEvent::NodeFound { enr, .. } if enr.node_id() == node_id))
 }
 
 /// Full WhoAreYou→Handshake exchange. Both sides emit NodeFound once ENRs are
@@ -105,6 +108,11 @@ fn handshake_establishes_session() {
 
     // B has A's ENR from the Handshake.
     assert!(has_node_found(&b_ev, a.node_id()), "B: expected NodeFound(A)");
+    assert!(!has_node_found(&a_ev, b.node_id()), "A: waiting for B's authenticated reply");
+    for pkt in sends_to(&b_ev, a.addr) {
+        a.deliver(b.addr, &pkt, now);
+    }
+    assert!(has_node_found(&a.poll(), b.node_id()), "A: expected NodeFound(B)");
 }
 
 /// A message packet from an unknown source triggers a WhoAreYou reply.
@@ -130,27 +138,6 @@ fn probe_from_unknown_source_triggers_whoareyou() {
     assert!(!b_to_a.is_empty(), "B should respond to unknown sender with WhoAreYou");
 }
 
-/// Drive the probe → WhoAreYou → Handshake exchange so both sides have a
-/// session.
-fn do_handshake(a: &mut TestNode, b: &mut TestNode, now: Instant) {
-    a.disco.add_enr(&b.enr, now);
-    a.disco.find_nodes();
-
-    let a_ev = a.poll();
-    let probes = sends_to(&a_ev, b.addr);
-    b.deliver(a.addr, &probes[0], now);
-
-    let b_ev = b.poll();
-    let to_a = sends_to(&b_ev, a.addr);
-    a.deliver(b.addr, &to_a[0], now);
-
-    let a_ev = a.poll();
-    for pkt in sends_to(&a_ev, b.addr) {
-        b.deliver(a.addr, &pkt, now);
-    }
-    b.poll();
-}
-
 /// ExternalAddrChanged fires when IP_VOTE_THRESHOLD (3) **distinct** peers each
 /// report the same external address via Pong.
 #[test]
@@ -163,9 +150,27 @@ fn pong_ip_vote_triggers_external_addr_changed() {
     let mut c = TestNode::new(9023);
     let mut d = TestNode::new(9024);
 
-    do_handshake(&mut a, &mut b, now);
-    do_handshake(&mut a, &mut c, now);
-    do_handshake(&mut a, &mut d, now);
+    for peer in [&b, &c, &d] {
+        a.disco.add_enr(&peer.enr, now);
+    }
+    let probes = a.poll();
+    for peer in [&mut b, &mut c, &mut d] {
+        for pkt in sends_to(&probes, peer.addr) {
+            peer.deliver(a.addr, &pkt, now);
+        }
+        for pkt in sends_to(&peer.poll(), a.addr) {
+            a.deliver(peer.addr, &pkt, now);
+        }
+    }
+    let handshakes = a.poll();
+    for peer in [&mut b, &mut c, &mut d] {
+        for pkt in sends_to(&handshakes, peer.addr) {
+            peer.deliver(a.addr, &pkt, now);
+        }
+        for pkt in sends_to(&peer.poll(), a.addr) {
+            a.deliver(peer.addr, &pkt, now);
+        }
+    }
 
     // One ping round from A → B, C, D; each responds with one Pong.
     let a_ev = a.poll();
