@@ -444,9 +444,18 @@ fn state_advance_on_an_epoch_s_last_slot_precomputes_the_boundary() {
     let next = ShufflingId::from_state(&tile.state.read_view(start), 2).unwrap();
     assert!(tile.shuffling_cache.find(next).is_none(), "shuffled with the transition");
 
-    assert!(tile.boundary_precompute_step());
-    let shuffling = tile.shuffling_cache.find(next).expect("epoch 2 shuffling not warmed");
+    let mut shuffle_steps = 0;
+    while tile.shuffling_cache.find(next).is_none() {
+        assert!(tile.boundary_precompute_step(), "epoch 2 shuffling not warmed");
+        shuffle_steps += 1;
+    }
+    assert!(shuffle_steps > 1, "shuffled in one step");
+    let shuffling = tile.shuffling_cache.find(next).unwrap();
     assert!(shuffling.committee_aggs.is_none(), "aggregated with the shuffle");
+
+    assert!(tile.boundary_precompute_step());
+    let shuffling = tile.shuffling_cache.find(next).unwrap();
+    assert!(shuffling.committee_aggs.is_none(), "exposed before every slot's aggregates");
 
     tile.run_boundary_precompute();
     let shuffling = tile.shuffling_cache.find(next).unwrap();

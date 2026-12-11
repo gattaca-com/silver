@@ -1,3 +1,5 @@
+use core::ops::Range;
+
 use flux_profiler::timed;
 use silver_beacon_state_data::{B256, Epoch, RandaoMixesView};
 use silver_common::merkle::sha256;
@@ -78,8 +80,13 @@ impl Seed {
     /// Shuffle a list of indices in place using the swap-or-not algorithm.
     /// Backwards iteration (rounds 89→0) to match the spec's committee
     /// derivation: `result[i] = original[compute_shuffled_index(i)]`.
-    #[timed]
     pub fn shuffle(&self, indices: &mut [u32]) {
+        self.shuffle_rounds(indices, 0..SHUFFLE_ROUND_COUNT as usize);
+    }
+
+    /// Runs `shuffle` in pieces when called with consecutive ranges.
+    #[timed]
+    pub fn shuffle_rounds(&self, indices: &mut [u32], rounds: Range<usize>) {
         let seed = &self.0;
         let n = indices.len();
         if n <= 1 {
@@ -89,7 +96,7 @@ impl Seed {
         let mut buf = [0u8; 37]; // seed(32) + round(1) + position/256(4)
         buf[..32].copy_from_slice(seed);
 
-        for r in 0..SHUFFLE_ROUND_COUNT as usize {
+        for r in rounds {
             let round = SHUFFLE_ROUND_COUNT - 1 - r as u8;
             buf[32] = round;
 
@@ -257,6 +264,20 @@ mod tests {
         assert_eq!(sorted, (0..100).collect::<Vec<_>>());
     }
 
+    #[test]
+    fn shuffle_in_round_pieces_matches_one_pass() {
+        let seed = Seed([0x5A; 32]);
+        let mut whole: Vec<u32> = (0..1000).collect();
+        seed.shuffle(&mut whole);
+
+        let mut pieces: Vec<u32> = (0..1000).collect();
+        let rounds = SHUFFLE_ROUND_COUNT as usize;
+        for start in (0..rounds).step_by(7) {
+            seed.shuffle_rounds(&mut pieces, start..(start + 7).min(rounds));
+        }
+        assert_eq!(pieces, whole);
+    }
+
     /// Hardcoded test vector: compute_shuffled_index(i, 10, [0;32]) for
     /// i=0..10. This can be cross-checked against any spec-compliant
     /// implementation.
@@ -296,6 +317,98 @@ mod tests {
                 full[i], shuffled_pos as u32,
                 "backwards shuffle: result[{i}] should be compute_shuffled_index({i})"
             );
+        }
+    }
+}
+
+// TEMP: cache cost of running the boundary precompute in pieces. Remove.
+#[cfg(test)]
+mod tmp_piece_cost {
+    use std::{hint::black_box, time::Instant};
+
+    use blst::min_pk::PublicKey;
+    use silver_beacon_state_data::bls::PubkeyAggregator;
+    use silver_preset::SHUFFLE_ROUND_COUNT;
+
+    use super::Seed;
+    use crate::test_signing;
+
+    const N: usize = 1_050_000;
+    const COMMITTEES: usize = 2048;
+
+    fn pollute(buf: &mut [u8]) {
+        for (i, b) in buf.iter_mut().enumerate().step_by(64) {
+            *b = b.wrapping_add(i as u8);
+        }
+        black_box(&buf);
+    }
+
+    fn median(mut v: Vec<f64>) -> f64 {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    }
+
+    #[test]
+    #[ignore]
+    fn tmp_piece_cost() {
+        let mut thrash = vec![0u8; 64 << 20];
+        let seed = Seed([7; 32]);
+        let rounds = SHUFFLE_ROUND_COUNT as usize;
+        for (name, pieces, dirty) in
+            [("one pass", 1, false), ("9 pieces", 9, false), ("9 pieces + thrash", 9, true)]
+        {
+            let mut times = Vec::new();
+            for _ in 0..7 {
+                let mut v: Vec<u32> = (0..N as u32).collect();
+                pollute(&mut thrash);
+                let mut total = 0.0;
+                let per = rounds / pieces;
+                for start in (0..rounds).step_by(per) {
+                    if dirty {
+                        pollute(&mut thrash);
+                    }
+                    let t = Instant::now();
+                    seed.shuffle_rounds(&mut v, start..(start + per).min(rounds));
+                    total += t.elapsed().as_secs_f64() * 1e3;
+                }
+                black_box(&v);
+                times.push(total);
+            }
+            println!("shuffle {name}: median {:.2} ms", median(times));
+        }
+
+        let distinct: Vec<PublicKey> =
+            (0..test_signing::PRIVKEY_HEX.len()).map(test_signing::pubkey_pk).collect();
+        let pks: Vec<PublicKey> = (0..N).map(|i| distinct[i % distinct.len()]).collect();
+        let mut shuffled: Vec<u32> = (0..N as u32).collect();
+        seed.shuffle(&mut shuffled);
+        let size = N / COMMITTEES;
+        let mut aggregator = PubkeyAggregator::default();
+        for (name, pieces, dirty) in
+            [("one pass", 1, false), ("32 pieces", 32, false), ("32 pieces + thrash", 32, true)]
+        {
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                pollute(&mut thrash);
+                let mut total = 0.0;
+                let per = COMMITTEES / pieces;
+                for piece in 0..pieces {
+                    if dirty {
+                        pollute(&mut thrash);
+                    }
+                    let t = Instant::now();
+                    for c in piece * per..(piece + 1) * per {
+                        let committee = &shuffled[c * size..(c + 1) * size];
+                        black_box(
+                            aggregator
+                                .aggregate_or_identity(committee.iter().map(|&i| &pks[i as usize])),
+                        );
+                    }
+                    total += t.elapsed().as_secs_f64() * 1e3;
+                }
+                times.push(total);
+            }
+            println!("aggregates {name}: median {:.2} ms", median(times));
         }
     }
 }

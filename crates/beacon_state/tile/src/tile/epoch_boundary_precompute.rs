@@ -1,11 +1,11 @@
 use silver_beacon_state_data::{Epoch, SLOTS_PER_EPOCH, ShufflingId};
 
-use super::BeaconStateTile;
+use super::{BeaconStateTile, shuffling_cache::ShufflingRequest};
 
 /// Warms epoch `epoch + 1`'s shuffling and committee aggregates off the head
-/// advanced to `epoch`, one step per turn. On a mainnet state the transition,
-/// the shuffle and each epoch's aggregates take ~60, ~40 and ~160 ms, and a
-/// stack runs its other tiles between two steps.
+/// advanced to `epoch`, one step per turn. On a mainnet state the transition
+/// takes ~60 ms, and a shuffle or aggregate step ~5 ms. A stack runs its other
+/// tiles between two steps.
 #[derive(Clone, Copy)]
 pub(super) enum EpochBoundaryPrecompute {
     Idle,
@@ -36,20 +36,28 @@ impl BeaconStateTile {
             EpochBoundaryPrecompute::Shuffle { epoch } => {
                 let start = self.epoch_start_state(self.last_applied, epoch * SLOTS_PER_EPOCH);
                 let view = self.state.read_view(start);
-                self.shuffling_cache.precompute_shufflings(&view, epoch + 1).map_or(
-                    EpochBoundaryPrecompute::Idle,
-                    |[next, current]| EpochBoundaryPrecompute::Aggregate {
-                        id: current,
-                        then: Some(next),
-                    },
-                )
+                match ShufflingRequest::pair(&view, epoch + 1) {
+                    None => EpochBoundaryPrecompute::Idle,
+                    Some(requests) => {
+                        let ids = requests.map(|request| request.id());
+                        // `all` stops at the first shuffle not yet cached.
+                        let cache = &mut self.shuffling_cache;
+                        if requests.into_iter().all(|r| cache.precompute_shuffling(r, &ids)) {
+                            let [next, current] = ids;
+                            EpochBoundaryPrecompute::Aggregate { id: current, then: Some(next) }
+                        } else {
+                            EpochBoundaryPrecompute::Shuffle { epoch }
+                        }
+                    }
+                }
             }
             EpochBoundaryPrecompute::Aggregate { id, then } => {
                 let view = self.state.read_view(self.last_applied);
-                self.shuffling_cache.precompute_committee_aggs(&view, id);
-                then.map_or(EpochBoundaryPrecompute::Idle, |id| {
-                    EpochBoundaryPrecompute::Aggregate { id, then: None }
-                })
+                match (self.shuffling_cache.precompute_committee_aggs(&view, id), then) {
+                    (false, _) => EpochBoundaryPrecompute::Aggregate { id, then },
+                    (true, Some(id)) => EpochBoundaryPrecompute::Aggregate { id, then: None },
+                    (true, None) => EpochBoundaryPrecompute::Idle,
+                }
             }
         };
         true
