@@ -299,6 +299,7 @@ impl StorageTile {
 impl StorageTile {
     fn on_status(&mut self, ssz: &[u8; 92], wall_slot: u64, head_payload: PayloadResolution) {
         self.wall_slot = wall_slot;
+        self.store.set_wall_slot(wall_slot);
         let head_slot = StatusView::head_slot(ssz);
         let finalized_epoch = StatusView::finalized_epoch(ssz);
         self.store.update_head(

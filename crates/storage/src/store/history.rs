@@ -58,9 +58,9 @@ pub(super) struct History {
     spec: Arc<SpecConfig>,
     linker: Linker,
     pending: Pending,
-    /// (coverage version, finalized slot, following) of the last step. Nothing
-    /// a step publishes can change unless one of these did.
-    walked: Option<(u64, u64, bool)>,
+    /// (coverage version, finalized slot, wall epoch, following) of the last
+    /// step.
+    walked: Option<(u64, u64, Option<u64>, bool)>,
     /// The same coverage re-derives to the same message and says nothing.
     published: Option<Prefill>,
     claimed: Option<u64>,
@@ -82,15 +82,18 @@ impl History {
         }
     }
 
-    fn floors(&self, finalized_slot: u64) -> Floors {
+    fn floors(&self, head: &Head) -> Floors {
+        let finalized_slot = head.finalized_slot;
         let epoch = finalized_slot / SLOTS_PER_EPOCH;
+        let retained_columns =
+            finalized_slot.saturating_sub(Payload::Column.slots_retained(&self.spec, epoch));
+        let required_columns =
+            head.wall_slot.map_or(0, |slot| self.spec.data_column_retention_start_slot(slot));
         Floors {
             blocks: finalized_slot
                 .saturating_sub(Payload::Block.slots_retained(&self.spec, epoch))
                 .max(1),
-            columns: finalized_slot
-                .saturating_sub(Payload::Column.slots_retained(&self.spec, epoch))
-                .max(1),
+            columns: retained_columns.max(required_columns).max(1),
             envelopes: self.spec.gloas_fork_slot(),
         }
     }
@@ -106,15 +109,18 @@ impl History {
         unfinalized: &UnfinalizedBlocks,
         emit: &mut impl FnMut(IoEvent),
     ) {
-        let walk = (finalized.coverage().version(), head.finalized_slot, following);
+        let wall_epoch = head.wall_slot.map(|slot| slot / SLOTS_PER_EPOCH);
+        let walk = (finalized.coverage().version(), head.finalized_slot, wall_epoch, following);
         if self.walked == Some(walk) {
             return;
         }
         self.walked = Some(walk);
 
-        let floors = self.floors(head.finalized_slot);
+        let floors = self.floors(&head);
         let missing_from = floors.lowest_missing(finalized.custody().current());
-        if let Some(claim) = self.claim(finalized, head.finalized_slot, missing_from) {
+        let claim = finalized.coverage().claim(head.finalized_slot, floors);
+        if self.claimed != Some(claim) {
+            self.claimed = Some(claim);
             emit(IoEvent::PeerEvent(PeerEvent::EarliestSlot(claim)));
         }
         if !following {
@@ -157,28 +163,6 @@ impl History {
         }
         self.published = Some(prefill);
         emit(IoEvent::Need(SyncNeed::BackfillPrefill(prefill)));
-    }
-
-    /// The slot we may tell peers we serve from, when it moved. Custodying
-    /// columns holds it at the column window, since every kind we serve must
-    /// be there.
-    fn claim(
-        &mut self,
-        finalized: &Finalized,
-        finalized_slot: u64,
-        missing_from: u64,
-    ) -> Option<u64> {
-        let epoch = finalized_slot / SLOTS_PER_EPOCH;
-        let retained = match finalized.custody().current() {
-            0 => Payload::Block.slots_retained(&self.spec, epoch),
-            _ => Payload::Column.slots_retained(&self.spec, epoch),
-        };
-        let floor = finalized_slot.saturating_sub(retained).max(1);
-        let claim = finalized.coverage().claim(finalized_slot, floor, missing_from);
-        (self.claimed != Some(claim)).then(|| {
-            self.claimed = Some(claim);
-            claim
-        })
     }
 
     /// Only blocks still missing something are read, at most one window's
@@ -266,7 +250,7 @@ impl History {
             .coverage()
             .child_payload(anchor)
             .or_else(|| unfinalized.child_payload_parent(head.slot, head.root, &anchor));
-        let column_floor = self.floors(head.finalized_slot).columns;
+        let column_floor = self.floors(&head).columns;
         let mut wanted = anchor;
         while let Some((facts, ssz)) = self.linker.take(&wanted) {
             let mut needs = facts.needs(&self.spec, child_payload);

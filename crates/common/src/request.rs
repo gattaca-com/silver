@@ -33,8 +33,15 @@ pub enum Origin {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
-    Range { start: u64, count: u64 },
-    Root([u8; 32]),
+    Range {
+        start: u64,
+        count: u64,
+    },
+    /// `slot` may be an upper bound when chasing a root whose slot is unknown.
+    Root {
+        root: [u8; 32],
+        slot: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -51,13 +58,15 @@ impl SyncRequest {
     pub fn protocol(&self) -> StreamProtocol {
         match (self.kind, self.scope) {
             (DataKind::Block, Scope::Range { .. }) => StreamProtocol::BeaconBlocksByRange,
-            (DataKind::Block, Scope::Root(_)) => StreamProtocol::BeaconBlocksByRoot,
+            (DataKind::Block, Scope::Root { .. }) => StreamProtocol::BeaconBlocksByRoot,
             (DataKind::Columns, Scope::Range { .. }) => StreamProtocol::DataColumnSidecarsByRange,
-            (DataKind::Columns, Scope::Root(_)) => StreamProtocol::DataColumnSidecarsByRoot,
+            (DataKind::Columns, Scope::Root { .. }) => StreamProtocol::DataColumnSidecarsByRoot,
             (DataKind::Envelope, Scope::Range { .. }) => {
                 StreamProtocol::ExecutionPayloadEnvelopesByRange
             }
-            (DataKind::Envelope, Scope::Root(_)) => StreamProtocol::ExecutionPayloadEnvelopesByRoot,
+            (DataKind::Envelope, Scope::Root { .. }) => {
+                StreamProtocol::ExecutionPayloadEnvelopesByRoot
+            }
         }
     }
 
@@ -71,7 +80,7 @@ impl SyncRequest {
     pub fn tokens(&self) -> u64 {
         let slots = match self.scope {
             Scope::Range { count, .. } => count,
-            Scope::Root(_) => 1,
+            Scope::Root { .. } => 1,
         };
         match self.kind {
             DataKind::Block | DataKind::Envelope => slots,
@@ -214,7 +223,9 @@ mod tests {
         let mut producer = TCache::producer(TCacheId::ControlRpc, 1 << 16);
         let columns = (1u128 << 3) | (1u128 << 7) | (1u128 << 40);
 
-        for scope in [Scope::Range { start: 1000, count: 64 }, Scope::Root([0xAB; 32])] {
+        for scope in
+            [Scope::Range { start: 1000, count: 64 }, Scope::Root { root: [0xAB; 32], slot: 1000 }]
+        {
             for kind in DataKind::ALL {
                 let request = SyncRequest { kind, origin: Origin::Live, scope, columns };
                 let encoded = match (kind, scope) {
@@ -227,15 +238,15 @@ mod tests {
                     (DataKind::Columns, Scope::Range { start, count }) => {
                         RpcRequest::data_columns_by_range(start, count, columns)
                     }
-                    (DataKind::Block, Scope::Root(root)) => {
+                    (DataKind::Block, Scope::Root { root, .. }) => {
                         RpcRequest::BlockByRoot(RpcRequest::by_root(&mut producer, &root).unwrap())
                     }
-                    (DataKind::Envelope, Scope::Root(root)) => {
+                    (DataKind::Envelope, Scope::Root { root, .. }) => {
                         RpcRequest::ExecutionPayloadEnvelopesByRoot(
                             RpcRequest::by_root(&mut producer, &root).unwrap(),
                         )
                     }
-                    (DataKind::Columns, Scope::Root(root)) => RpcRequest::DataColumnsByRoot(
+                    (DataKind::Columns, Scope::Root { root, .. }) => RpcRequest::DataColumnsByRoot(
                         RpcRequest::data_columns_by_root(&mut producer, &root, columns).unwrap(),
                     ),
                 };

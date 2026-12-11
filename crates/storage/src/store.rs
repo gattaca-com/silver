@@ -533,6 +533,7 @@ pub(super) fn envelope_path(store_dir: &str, slot: u64) -> PathBuf {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Head {
     pub(super) slot: u64,
+    pub(super) wall_slot: Option<u64>,
     pub(super) root: B256,
     pub(super) payload_full: bool,
     pub(super) finalized_slot: u64,
@@ -751,6 +752,10 @@ impl Store {
 
     pub(super) fn sync_update(&mut self, sync_update: SyncUpdate) {
         self.sync_target = sync_update;
+    }
+
+    pub(super) fn set_wall_slot(&mut self, slot: u64) {
+        self.head.wall_slot = Some(slot);
     }
 
     /// Update fork-choice head and finalization watermark from a Status. On a

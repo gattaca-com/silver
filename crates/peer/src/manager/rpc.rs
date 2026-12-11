@@ -40,8 +40,8 @@ const RPC_ERR_RESOURCE_UNAVAILABLE: u8 = 0x03;
 /// expected). All RpcResponse::Error events at this layer are responses to
 /// requests **we** initiated (the inbound branch handles request parsing
 /// errors separately via the network tile), so direction is always
-/// "outgoing-from-us"; what stays conditional is `owed`, because backfill asks
-/// for history a peer may lawfully have dropped.
+/// "outgoing-from-us". Whether the peer owed the data depends on the request
+/// and the peer's Status.
 fn severity_for_error_response(
     code: u8,
     protocol: StreamProtocol,
@@ -124,44 +124,51 @@ impl PeerManager {
     fn holds_slots_from(&self, peer: PeerConnectionId, asking_for: u64) -> bool {
         match self.database.earliest_available_slot(peer) {
             Some(earliest) if asking_for < earliest => {
-                silver_log::trace!(?peer, asking_for, earliest, "peer pruned the slots asked");
+                silver_log::trace!(
+                    ?peer,
+                    asking_for,
+                    earliest,
+                    "request precedes peer's earliest slot"
+                );
                 false
             }
             _ => true,
         }
     }
 
-    fn serves(&self, peer: PeerConnectionId, request: &SyncRequest) -> bool {
-        if request.origin == Origin::Live &&
-            request.kind != DataKind::Columns &&
-            matches!(request.scope, Scope::Root(_))
-        {
-            return true;
-        }
-        self.holds_slots_from(peer, self.first_slot_asked(request))
-    }
-
     /// Whether `peer` was obliged to hold what request `request_id` asked it
     /// for.
-    fn owed_the_request(&self, peer: PeerConnectionId, request_id: u64) -> bool {
-        let Some(attempt) =
-            self.outbound_attempts.iter().find(|a| a.request_id == request_id && a.peer_id == peer)
-        else {
-            return true;
+    fn owed_the_request(
+        &self,
+        peer: PeerConnectionId,
+        request_id: u64,
+        protocol: StreamProtocol,
+    ) -> bool {
+        let Some(attempt) = self.outbound_attempts.iter().find(|attempt| {
+            attempt.request_id == request_id &&
+                attempt.peer_id == peer &&
+                attempt.request.protocol() == protocol
+        }) else {
+            return protocol != StreamProtocol::BeaconBlocksByRoot;
         };
+
+        if protocol == StreamProtocol::BeaconBlocksByRoot {
+            let Scope::Root { root, .. } = attempt.request.scope else { return false };
+            // Status gives an exact slot only for the advertised head root.
+            return self.database.peer_status_bytes(peer).is_some_and(|status| {
+                StatusView::head_root(status) == &root &&
+                    StatusView::earliest_available_slot(status)
+                        .is_some_and(|earliest| earliest <= StatusView::head_slot(status))
+            });
+        }
+
         if attempt.request.origin == Origin::Live {
             return true;
         }
-        self.database
-            .earliest_available_slot(peer)
-            .is_some_and(|earliest| self.first_slot_asked(&attempt.request) >= earliest)
-    }
-
-    fn first_slot_asked(&self, request: &SyncRequest) -> u64 {
-        match request.scope {
-            Scope::Range { start, .. } => start,
-            Scope::Root(_) => self.local_head_imported_slot,
-        }
+        // A historical root may be from another fork even within the peer's advertised
+        // range.
+        let Scope::Range { start, .. } = attempt.request.scope else { return false };
+        self.database.earliest_available_slot(peer).is_some_and(|earliest| start >= earliest)
     }
 
     /// Peers that advertise the protocol, hold the slots asked for, and custody
@@ -170,9 +177,9 @@ impl PeerManager {
     fn collect_column_candidates(&self, request: &SyncRequest, out: &mut Vec<ColumnCandidate>) {
         // By-range only: a peer whose claimed head is below the range start
         // could not cover one requested slot, so its `Complete` proves nothing.
-        let min_head = match request.scope {
-            Scope::Range { start, .. } => start,
-            Scope::Root(_) => 0,
+        let (first_slot, min_head) = match request.scope {
+            Scope::Range { start, .. } => (start, start),
+            Scope::Root { slot, .. } => (slot, 0),
         };
         out.clear();
         out.extend(self.database.live_peers_supporting(request.protocol()).filter_map(|p| {
@@ -182,7 +189,7 @@ impl PeerManager {
             {
                 return None;
             }
-            if !self.serves(p, request) {
+            if !self.holds_slots_from(p, first_slot) {
                 return None;
             }
             let custody = self.database.data_column_custody_groups_intersection(p, request.columns);
@@ -443,11 +450,10 @@ impl PeerManager {
                             "rpc error response"
                         );
 
-                        if let Some(severity) = severity_for_error_response(
-                            error,
-                            stream_id.protocol(),
-                            self.owed_the_request(stream_id.peer(), application_id),
-                        ) {
+                        let protocol = stream_id.protocol();
+                        let owed = error != RPC_ERR_RESOURCE_UNAVAILABLE ||
+                            self.owed_the_request(stream_id.peer(), application_id, protocol);
+                        if let Some(severity) = severity_for_error_response(error, protocol, owed) {
                             self.handle_event(
                                 PeerEvent::RpcMisbehaviour {
                                     p2p_peer: stream_id.peer(),
@@ -502,18 +508,20 @@ impl PeerManager {
             (DataKind::Columns, Scope::Range { start, count }) => {
                 rpc(RpcRequest::data_columns_by_range(start, count, request.columns))
             }
-            (DataKind::Block, Scope::Root(block_root)) => {
+            (DataKind::Block, Scope::Root { root: block_root, .. }) => {
                 PeerControl::P2pBlockByRootRequest { app_id: request_id, peer, block_root }
             }
-            (DataKind::Envelope, Scope::Root(block_root)) => {
+            (DataKind::Envelope, Scope::Root { root: block_root, .. }) => {
                 PeerControl::P2pEnvelopeByRootRequest { app_id: request_id, peer, block_root }
             }
-            (DataKind::Columns, Scope::Root(block_root)) => PeerControl::P2pDataColumnsRequest {
-                app_id: request_id,
-                peer,
-                block_root,
-                columns: request.columns,
-            },
+            (DataKind::Columns, Scope::Root { root: block_root, .. }) => {
+                PeerControl::P2pDataColumnsRequest {
+                    app_id: request_id,
+                    peer,
+                    block_root,
+                    columns: request.columns,
+                }
+            }
         }
     }
 
@@ -561,7 +569,7 @@ impl PeerManager {
     }
 
     fn column_root_requests_saturated(&self, request: &SyncRequest) -> bool {
-        let Scope::Root(root) = request.scope else { return false };
+        let Scope::Root { root, .. } = request.scope else { return false };
         if request.kind != DataKind::Columns {
             return false;
         }
@@ -573,7 +581,7 @@ impl PeerManager {
             if held.kind != DataKind::Columns {
                 continue;
             }
-            let Scope::Root(held_root) = held.scope else { continue };
+            let Scope::Root { root: held_root, .. } = held.scope else { continue };
             if held_root == root {
                 return true;
             }
@@ -599,6 +607,10 @@ impl PeerManager {
         emit: &mut impl FnMut(PeerControl),
     ) -> bool {
         let (protocol, tokens) = (request.protocol(), request.tokens());
+        let first_slot = match request.scope {
+            Scope::Range { start, .. } => start,
+            Scope::Root { slot, .. } => slot,
+        };
         // A forward range has to come from a peer claiming the chain we are
         // chasing; backfill and by-root only need a peer that can serve it.
         let peer = match request.scope {
@@ -607,7 +619,7 @@ impl PeerManager {
             }
             _ => self.best_peer_for(protocol, |i| {
                 Some(i) != exclude &&
-                    self.serves(i, &request) &&
+                    self.holds_slots_from(i, first_slot) &&
                     self.outbound_has_capacity(
                         i,
                         protocol,
@@ -627,11 +639,23 @@ impl PeerManager {
     #[timed]
     fn place_across_custody(
         &mut self,
-        request: SyncRequest,
+        mut request: SyncRequest,
         request_id: u64,
         now: Instant,
         emit: &mut impl FnMut(PeerControl),
     ) -> bool {
+        let retention_start = self.column_retention_start;
+        match request.scope {
+            Scope::Range { start, count } if start < retention_start => {
+                let count = count.saturating_sub(retention_start - start);
+                if count == 0 {
+                    return false;
+                }
+                request.scope = Scope::Range { start: retention_start, count };
+            }
+            Scope::Root { slot, .. } if slot < retention_start => return false,
+            _ => {}
+        }
         let mut remaining = request.columns;
         let mut placed = false;
         let mut candidates = mem::take(&mut self.column_candidates);
@@ -991,7 +1015,7 @@ mod tests {
             let request = SyncRequest {
                 kind: DataKind::Columns,
                 origin,
-                scope: Scope::Root([seq as u8 + 1; 32]),
+                scope: Scope::Root { root: [seq as u8 + 1; 32], slot: 1 },
                 columns,
             };
             let id = RequestId::next(DataKind::Columns, origin, &mut seq);
@@ -1027,7 +1051,7 @@ mod tests {
         SyncRequest {
             kind: DataKind::Columns,
             origin: Origin::Live,
-            scope: Scope::Root(root),
+            scope: Scope::Root { root, slot: 1 },
             columns: 0b1,
         }
     }
@@ -1145,8 +1169,6 @@ mod tests {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         connect_column_peer_pruned_below(&mut mgr, &mut cap, 100, now);
-        // Following at the tip while backfill walks the bottom of the chain.
-        mgr.set_local_head_imported(9_000);
         cap.0.clear();
 
         assert!(
@@ -1163,7 +1185,6 @@ mod tests {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         connect_column_peer_pruned_below(&mut mgr, &mut cap, 100, now);
-        mgr.set_local_head_imported(9_000);
         cap.0.clear();
 
         assert!(
@@ -1173,60 +1194,88 @@ mod tests {
         assert_eq!(mgr.outbound_attempts.len(), 1);
     }
 
-    /// The floor is a column-custody start: chasing columns below it asks a
-    /// peer for what it said it lacks. On kurtosis, three unanswerable genesis
-    /// chases retried every 3 s across every peer.
     #[test]
-    fn live_column_chase_stays_gated_by_a_peers_earliest_slot() {
+    fn by_root_requests_are_gated_by_the_requested_slot() {
         let now = Instant::now();
-        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect_column_peer_pruned_below(&mut mgr, &mut cap, 32, now);
-        let mut identify = Identify::default();
-        identify.protocols |= 1 << StreamProtocol::DataColumnSidecarsByRoot.ordinal();
-        mgr.handle_event(
-            PeerEvent::P2pPeerIdentity { p2p_peer: connection_id(1), identify },
-            now,
-            &mut |c| cap.0.push(c),
-        );
-        mgr.set_local_head_imported(0);
-        cap.0.clear();
+        for origin in [Origin::Live, Origin::Backfill] {
+            let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+            let earliest = 32;
+            connect_column_peer_pruned_below(&mut mgr, &mut cap, earliest, now);
+            let mut identify = Identify::default();
+            identify.protocols |= 1 << StreamProtocol::BeaconBlocksByRoot.ordinal();
+            identify.protocols |= 1 << StreamProtocol::DataColumnSidecarsByRoot.ordinal();
+            identify.protocols |= 1 << StreamProtocol::ExecutionPayloadEnvelopesByRoot.ordinal();
+            mgr.handle_event(
+                PeerEvent::P2pPeerIdentity { p2p_peer: connection_id(1), identify },
+                now,
+                &mut |c| cap.0.push(c),
+            );
 
-        let request = SyncRequest {
-            kind: DataKind::Columns,
-            origin: Origin::Live,
-            scope: Scope::Root([3; 32]),
-            columns: 0b11,
-        };
-        assert!(!mgr.place(request, 1, None, now, &mut |c| cap.0.push(c)), "nothing goes out");
-        assert!(mgr.outbound_attempts.is_empty());
+            for kind in DataKind::ALL {
+                for (slot, placed) in [(earliest - 1, false), (earliest, true)] {
+                    let request = SyncRequest {
+                        kind,
+                        origin,
+                        scope: Scope::Root { root: [3; 32], slot },
+                        columns: 0b11,
+                    };
+                    let id = u64::from(RequestId { kind, origin, seq: slot });
+                    assert_eq!(
+                        mgr.place(request, id, None, now, &mut |c| cap.0.push(c)),
+                        placed,
+                        "{origin:?} {kind:?} at slot {slot}"
+                    );
+                }
+            }
+        }
     }
 
-    /// Kurtosis at genesis: every Lighthouse peer advertised 32 while we sat at
-    /// head 0, so no parent chase ever placed and gossip import wedged.
     #[test]
-    fn live_block_chase_is_placed_below_a_peers_earliest_slot() {
+    fn column_requests_use_the_later_of_peer_and_retention_slots() {
         let now = Instant::now();
-        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
-        let mut identify = Identify::default();
-        identify.protocols |= 1 << StreamProtocol::BeaconBlocksByRoot.ordinal();
-        mgr.handle_event(
-            PeerEvent::P2pPeerIdentity { p2p_peer: connection_id(1), identify },
-            now,
-            &mut |c| cap.0.push(c),
-        );
-        let mut ssz = status_v2_ssz([0u8; 4], [0u8; 32], 0, [7u8; 32], 40);
-        ssz[84..92].copy_from_slice(&32u64.to_le_bytes());
-        send_status(&mut mgr, &mut cap, connection_id(1), PeerStatus::V2(ssz));
-        cap.0.clear();
+        for (earliest, retention_start) in [(32, 64), (64, 32)] {
+            let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+            connect_column_peer_pruned_below(&mut mgr, &mut cap, earliest, now);
+            mgr.set_column_retention_start(retention_start);
+            let mut identify = Identify::default();
+            identify.protocols |= 1 << StreamProtocol::DataColumnSidecarsByRange.ordinal();
+            identify.protocols |= 1 << StreamProtocol::DataColumnSidecarsByRoot.ordinal();
+            mgr.handle_event(
+                PeerEvent::P2pPeerIdentity { p2p_peer: connection_id(1), identify },
+                now,
+                &mut |c| cap.0.push(c),
+            );
 
-        let request = SyncRequest {
-            kind: DataKind::Block,
-            origin: Origin::Live,
-            scope: Scope::Root([3; 32]),
-            columns: 0,
-        };
-        assert!(mgr.place(request, 1, None, now, &mut |c| cap.0.push(c)), "chase placed");
+            let floor = earliest.max(retention_start);
+            let mut seq = 0;
+            for (slot, placed) in [(floor - 1, false), (floor, true)] {
+                for scope in
+                    [Scope::Range { start: slot, count: 1 }, Scope::Root { root: [3; 32], slot }]
+                {
+                    let request = SyncRequest {
+                        kind: DataKind::Columns,
+                        origin: Origin::Live,
+                        scope,
+                        columns: 0b11,
+                    };
+                    let id = RequestId::next(request.kind, request.origin, &mut seq);
+                    assert_eq!(mgr.place(request, id, None, now, &mut |c| cap.0.push(c)), placed);
+                }
+            }
+
+            if retention_start > earliest {
+                let request = SyncRequest {
+                    origin: Origin::Live,
+                    ..backfill_column_range(retention_start - 1)
+                };
+                let id = RequestId::next(request.kind, request.origin, &mut seq);
+                assert!(mgr.place(request, id, None, now, &mut |c| cap.0.push(c)));
+                assert_eq!(mgr.outbound_attempts.last().unwrap().request.scope, Scope::Range {
+                    start: retention_start,
+                    count: 63
+                });
+            }
+        }
     }
 
     /// A column range, for tests that build attempts directly.
@@ -1252,11 +1301,57 @@ mod tests {
         let request = SyncRequest {
             kind: DataKind::Block,
             origin: Origin::Live,
-            scope: Scope::Root([3; 32]),
+            scope: Scope::Root { root: [3; 32], slot: 1 },
             columns: 0,
         };
         assert!(mgr.place(request, request_id, None, now, &mut |c| cap.0.push(c)), "chase placed");
         assert_eq!(mgr.outbound_attempts.len(), 1, "tracked like a range");
+    }
+
+    #[test]
+    fn resource_unavailable_by_root_only_penalizes_an_advertised_head() {
+        let now = Instant::now();
+        let peer = connection_id(1);
+        let protocol = StreamProtocol::BeaconBlocksByRoot;
+        let id = u64::from(RequestId { kind: DataKind::Block, origin: Origin::Live, seq: 5 });
+        let mut status = status_v2_ssz([0; 4], [0; 32], 0, [3; 32], 1);
+        status[84..92].copy_from_slice(&1u64.to_le_bytes());
+        let other_root = status_v2_ssz([0; 4], [0; 32], 0, [7; 32], 1);
+        let status_v1 = PeerStatus::V1(StatusView::as_v1(&status).try_into().unwrap());
+
+        for (status, tracked, penalty) in [
+            (None, true, 0.0),
+            (Some(status_v1), true, 0.0),
+            (Some(PeerStatus::V2(other_root)), true, 0.0),
+            (Some(PeerStatus::V2(status)), false, 0.0),
+            (Some(PeerStatus::V2(status)), true, -200.0),
+        ] {
+            let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+            if tracked {
+                issue_by_root(&mut mgr, &mut cap, id, now);
+            } else {
+                connect(&mut mgr, &mut cap, peer, 1, now);
+            }
+            if let Some(status) = status {
+                send_status(&mut mgr, &mut cap, peer, status);
+            }
+            let before = mgr.peers[&peer].application_score;
+            mgr.on_rpc_inbound(
+                RpcInbound::Response(RpcResponseInbound {
+                    application_id: id,
+                    stream_id: P2pStreamId::new(peer, 13, protocol, false),
+                    response: RpcResponse::Error {
+                        error: RPC_ERR_RESOURCE_UNAVAILABLE,
+                        msg: [0; 256],
+                        len: 0,
+                    },
+                }),
+                now,
+                &mut |c| cap.0.push(c),
+            );
+            assert_eq!(mgr.peers[&peer].application_score, before + penalty);
+            assert!(mgr.outbound_attempts.is_empty());
+        }
     }
 
     /// The engine holds an in-flight slot per by-root chase and releases it on

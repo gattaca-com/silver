@@ -1636,6 +1636,54 @@ fn first_prefill(store: &mut super::Store) -> Prefill {
 }
 
 #[test]
+fn advertised_slot_moves_to_oldest_block_when_sidecars_are_complete() {
+    use std::sync::Arc;
+
+    use silver_common::{PeerEvent, TCache};
+
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().to_str().unwrap();
+    let spec = Arc::new(super::SpecConfig {
+        fulu_fork_epoch: 0,
+        gloas_fork_epoch: u64::MAX,
+        min_epochs_for_data_column_sidecars_requests: 1,
+        ..super::SpecConfig::mainnet()
+    });
+    let (oldest, missing, finalized) = (32, 112, 128);
+    let bottom = blob_block(oldest, [0x31; 32]);
+    let bottom_root = block_root_fulu(&bottom);
+    let middle = blob_block(missing, bottom_root);
+    let middle_root = block_root_fulu(&middle);
+    let top = bare_block(finalized, middle_root);
+    let top_root = block_root_fulu(&top);
+    place_block(path, oldest, &bottom, bottom_root);
+    place_block(path, missing, &middle, middle_root);
+    place_block(path, finalized, &top, top_root);
+
+    let mut store =
+        super::Store::load(path.to_owned(), spec, CustodyChange::from_genesis(1)).unwrap();
+    store.set_wall_slot(finalized);
+    following(&mut store, finalized, top_root);
+    let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
+    let mut advertised = |store: &mut super::Store| {
+        let mut claim = None;
+        store
+            .file_io(|_| [0; 4], &mut producer, &mut |event| {
+                if let IoEvent::PeerEvent(PeerEvent::EarliestSlot(slot)) = event {
+                    claim = Some(slot);
+                }
+            })
+            .unwrap();
+        claim
+    };
+    assert_eq!((0..4).filter_map(|_| advertised(&mut store)).last(), Some(missing + 1));
+
+    place_column(path, missing, 0);
+    store.finalized.column_landed(missing, 0);
+    assert_eq!(advertised(&mut store), Some(oldest));
+}
+
+#[test]
 fn custody_change_rebuilds_and_misses_only_the_new_columns() {
     let store_path = format!("/tmp/test_store_custody_change_{}", rand::random::<u32>());
     let _ = std::fs::remove_dir_all(&store_path);
