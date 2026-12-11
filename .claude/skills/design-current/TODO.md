@@ -115,8 +115,15 @@ Each item: what it is, then why it waits or the signal that it is needed.
 
 - **Rename `design-drafter build` to `design-drafter draw`**, so the two commands that draw pictures share one verb.
   It touches every mode file, the rules, the state lines and the notes keys, so it is its own change.
-- **A silver extractor, so `design-drafter draw-from-code` and `design-drafter drift` run on silver.**
-  It replaces `CURRENT/HAND`; it waits until the skill flow settles on skill folders.
+- **Stage 2: silver's L0 who-view drawn from the facts, and L1 and L2 facts.**
+  L1 reads one tile's fields, queue ports and tcache ports; L2 reads types. They reuse the rules of `facts.yml`, which an agent runs by hand today.
+  It waits because `mapgen.py` cuts views for skills only, and the L0 cut for silver is still undecided.
+- **Stage 2: a `Path` per L1 part, so drift compares edges below L0.**
+  It maps each L1 part to its code, as a reflexion model does. It needs the L1 extractor.
+- **Stage 3: a committed edge snapshot in silver, and a `just` recipe that fails on an unlisted tile edge.**
+  It works like `just log-check`, and reuses the edge diff of `drafterlib/edges.py`. It edits silver, so it is its own change.
+- **Stage 4: the built design stays the standing current design after `Sent`.**
+  The as-built work in silver's copy of the skills must land first.
 - **A split by entry for a system over the component cap.**
   Wait for the first real system that does not fit one L0.
 - **`design-drafter drift --doc`: new arrows coloured, removed parts as ghosts.**

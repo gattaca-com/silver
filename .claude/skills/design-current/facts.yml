@@ -1,0 +1,86 @@
+# One fact per line, with file:line, from one silver file: `ast-grep scan -r facts.yml --report-style short <file.rs>`.
+# `field` fires on the struct of the file's `impl Tile<SilverSpine>` only; macro arguments are token trees, hence the second `tcache` arm.
+id: field
+language: rust
+severity: info
+message: "$F: $TY"
+rule:
+  kind: field_declaration
+  all:
+    - has: {field: name, pattern: $F}
+    - has: {field: type, pattern: $TY}
+    - inside:
+        stopBy: end
+        kind: struct_item
+        has: {field: name, pattern: $T}
+        inside: {kind: source_file, has: {pattern: "impl Tile<SilverSpine> for $T { $$$ }"}}
+---
+id: queue-in
+language: rust
+severity: info
+message: "$M"
+rule:
+  any:
+    - pattern: "$R.consume(|$$$P: $M, $$$| $$$B)"
+    - pattern: "$R.consume_one(|$$$P: $M, $$$| $$$B)"
+    - pattern: $R.subscribe_broadcast::<$M>()
+  not: {inside: {stopBy: end, kind: mod_item, follows: {kind: attribute_item, regex: "cfg\\(test\\)"}}}
+---
+id: tcache
+language: rust
+severity: info
+message: "$ID"
+rule:
+  any:
+    - {kind: scoped_identifier, pattern: TCacheId::$ID}
+    - kind: identifier
+      pattern: $ID
+      inside: {kind: token_tree}
+      follows: {regex: "^::$", follows: {kind: identifier, regex: "^TCacheId$"}}
+  not: {inside: {stopBy: end, kind: mod_item, follows: {kind: attribute_item, regex: "cfg\\(test\\)"}}}
+---
+id: type
+language: rust
+severity: info
+message: "$NAME"
+rule:
+  any: [{kind: struct_item}, {kind: enum_item}]
+  has: {field: name, pattern: $NAME}
+---
+id: method
+language: rust
+severity: info
+message: "$IMPL::$FN$PARAMS"
+rule:
+  kind: identifier
+  pattern: $FN
+  inside:
+    kind: function_item
+    field: name
+    has: {field: parameters, pattern: $PARAMS}
+    inside: {kind: declaration_list, inside: {kind: impl_item, has: {field: type, pattern: $IMPL}}}
+  not: {inside: {stopBy: end, kind: mod_item, follows: {kind: attribute_item, regex: "cfg\\(test\\)"}}}
+---
+id: assert
+language: rust
+severity: info
+message: "$IMPL: $A"
+rule:
+  kind: macro_invocation
+  pattern: $A
+  has: {field: macro, regex: "^(debug_)?assert(_eq|_ne)?$"}
+  inside: {stopBy: end, kind: impl_item, has: {field: type, pattern: $IMPL}}
+  not: {inside: {stopBy: end, kind: mod_item, follows: {kind: attribute_item, regex: "cfg\\(test\\)"}}}
+---
+id: free-assert
+language: rust
+severity: info
+message: "$A"
+rule:
+  kind: macro_invocation
+  pattern: $A
+  has: {field: macro, regex: "^(debug_)?assert(_eq|_ne)?$"}
+  not:
+    any:
+      - {inside: {stopBy: end, kind: impl_item}}
+      - {inside: {stopBy: end, kind: mod_item, follows: {kind: attribute_item, regex: "cfg\\(test\\)"}}}

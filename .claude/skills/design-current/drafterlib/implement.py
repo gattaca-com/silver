@@ -464,6 +464,9 @@ def conform(design, repo, revisions):
         print(f"  {label} {kind} {name}{f'  {where}' if where else ''}  {cover or 'UNLOGGED'}")
     if unnamed:
         print(f"  UNCHECKED {unnamed} rows with no code name")
+    if (Path(repo) / "crates/common/src/spine.rs").exists():
+        from .edges import edge_drift
+        unlogged += edge_drift(design, repo, revisions, decisions)
     by_file = {}
     for name, _, where, _ in module:
         by_file.setdefault(where.rsplit(":", 1)[0], []).append(name)

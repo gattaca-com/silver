@@ -16,7 +16,8 @@ Two steps form a loop. Draw reads the code and the notes, and lists every gap in
 | `Drawn` | a fresh read receipt | nothing, until someone edits the code |
 
 1. **Draw.** Run `design-drafter draw-from-code <folder> <design>`, adding `--with <folder>` for each other skill folder of the same system. It draws every view from the code and the notes, and prints each gap with its format.
-   - Today it reads skill folders: their agents and files from the `SKILL.md` tables, their modes and numbered steps, the commands each step runs, and the program's modules and imports.
+   - It reads skill folders: their agents and files from the `SKILL.md` tables, their modes and numbered steps, the commands each step runs, and the program's modules and imports.
+   - It also reads a silver checkout's L0: its tiles, spine queues and tcaches, and the edges between them (`CURRENT/SILVER`).
    - A gap is a `MISSING`, `STALE`, `ORPHAN`, `UNKNOWN SECTION` or `FAIL` line. Each names its key, its rule and the fix (`GUARD/FORMAT`).
    - A `FOLD` line is no gap. It names a relation a view could not hold (`CURRENT/FOLD`).
    - **Gate:** `design-drafter draw-from-code` refuses a folder it cannot read (`CURRENT/EXTRACTOR`). It exits 1 while a gap is left.
@@ -59,9 +60,12 @@ Two steps form a loop. Draw reads the code and the notes, and lists every gap in
    - **Gate:** `design-drafter draw-from-code` in step 1 finds no gap (`GUARD/RETRY`).
    - Then repeat step 1.
 
-**Silver, until its extractor exists.** `design-drafter draw-from-code` refuses a folder with no `SKILL.md` (`CURRENT/EXTRACTOR`). Draw a silver current design by hand, in the current-design format (`CURRENT/HAND`):
-run [facts.sh](facts.sh), write the inventory with every row `existing` and its `file:line`, and write the specs with `shows` lines.
-`<design>.doc.yaml` has `current:` in place of `goals`, with an `overview` and the `terms`. Its `source` reads `hand-written from facts.sh at <commit>`. Each view's `lines` take `parts` rows, one per box.
-The readers of each tcache are written by hand there, as a skill's `Read by` column states them. Cut L0 by `SYSTEM/BOX` and `SYSTEM/BOUNDARY`. Then `design-drafter build <design>`, and [show.md](show.md).
+**Silver.** `design-drafter draw-from-code <silver> <design>` writes the facts and the L0 inventory, every row `existing` with its `file:line` (`CURRENT/SILVER`).
+It draws no view yet and exits 0. Each `UNRESOLVED` line names a call site it could not tie to a tile or a spine queue; read that code.
+Then write the rest by hand, in the current-design format (`CURRENT/HAND`): the `Role` and `Purpose` cells, each `Carries`, and the specs with `shows` lines.
+L1 and deeper rows come from `ast-grep scan -r <this folder>/facts.yml --report-style short <file.rs>`, run from the repository root.
+It prints one fact per line with `file:line`: a tile's fields and ports, and each type's methods and asserts. Keep the rows of the tile or type you draw.
+`<design>.doc.yaml` has `current:` in place of `goals`, with an `overview` and the `terms`. Its `source` reads `L0 extracted at <commit>, the rest hand-written`. Each view's `lines` take `parts` rows, one per box.
+Cut L0 by `SYSTEM/BOX` and `SYSTEM/BOUNDARY`. Then `design-drafter build <design>`, and [show.md](show.md).
 
 The skills draw their own current design: `design-drafter draw-from-code . example/dvskill/dvskill --with ../design-diff`, run in this folder. Its `example/dvskill/` folder is the baseline a change to either skill is drawn against.

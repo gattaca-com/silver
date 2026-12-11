@@ -5,8 +5,10 @@ Run it when the user asks to see the design, says it is agreed, or wants a drawn
 Start at **Baseline** when the design's folder is empty, and at **Change** when it holds a design.
 
 1. **Baseline.** Record what exists, as a current design in the design's folder ([SKILL.md](SKILL.md)) with the prefix `base`.
-   - Where an extractor reads the code, today a skill folder: run `design-drafter draw-from-code <folder> <folder of the design>/base`. When a current design of the same code exists, copy its notes file to `base.notes.yaml` first, so its wording is kept.
-   - Otherwise run [facts.sh](../design-current/facts.sh) from the repository root: `facts.sh system`, `facts.sh tile <tile.rs>` or `facts.sh type <file.rs> <Type>`. It lists tiles, queues with sizes, consumers, producers (approximate), tcaches and owned fields, with `file:line`. Read code for what it can't see. Record the facts in the inventory's `Facts` section, and say so in its `source` (`CURRENT/HAND`).
+   - For a skill folder: run `design-drafter draw-from-code <folder> <folder of the design>/base`. When a current design of the same code exists, copy its notes file to `base.notes.yaml` first, so its wording is kept.
+   - For silver: run `design-drafter draw-from-code <repo> <folder of the design>/base` first. It writes L0: tiles, spine queues, tcaches and their edges, with `file:line`.
+     For deeper levels, run the rules in [facts.yml](../design-current/facts.yml) from the repository root: `ast-grep scan -r <design-current folder>/facts.yml --report-style short <file.rs>`. Read code for what they can't see.
+     Record those facts in the inventory's `Facts` section, and say so in its `source` (`CURRENT/HAND`).
    - Start the inventory from `base.design.md`: drop its generated header, then add `PRs`, `Decisions` and `Open questions`.
    - **Gate:** `design-drafter draw-from-code` exits 0 once no gap is left. A hand-written baseline has no gate.
 2. **Change.** Write the change as edits to the inventory, `<design>.design.md`: add, remove, rename or move a part; change an interface; add a state or an event.
@@ -18,7 +20,7 @@ Start at **Baseline** when the design's folder is empty, and at **Change** when 
      A response queue rides its request's line: write what it returns as `back` on the edge, or `answer` on the stub (`LINK/PAIR`).
    - Update every part the edits touch, so no part is left half-changed:
      - the ports, messages and tcache readers on the far side of each changed interface;
-     - every consumer of a changed event (`facts.sh` lists them); add a variant rather than change what an existing one means;
+     - every consumer of a changed event (the Interfaces table lists them); add a variant rather than change what an existing one means;
      - the `Role` of each part whose job changed, and the `Carries` of each queue whose cargo changed;
      - the goals in `<design>.doc.yaml`, when the change touches what the design is for;
      - the PR that owns each changed part.

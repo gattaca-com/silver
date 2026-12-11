@@ -44,7 +44,7 @@ class Facts:
     def dump(self):
         return {"system": self.system, "source": self.source,
                 "nodes": sorted(self.nodes.values(), key=lambda n: n["id"]),
-                "edges": sorted(self.edges, key=lambda e: (e["from"], e["to"], e["kind"], e.get("via", ""))), "flow": self.flow}
+                "edges": sorted(self.edges, key=lambda e: (e["from"], e["to"], e["kind"], e.get("via", ""))), "flow": self.flow, "problems": self.problems}
 
     def write(self, path):
         Path(path).write_text(yaml.safe_dump(self.dump(), sort_keys=False, allow_unicode=True, width=200))

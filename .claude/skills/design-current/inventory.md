@@ -52,7 +52,8 @@ A diff adds `PRs`, `Decisions` and `Open questions`, and the statuses `proposed`
 <!-- Only in a current design, written by `design-drafter draw-from-code`: every fact a view folds, as `- <view>: <fact>` (CURRENT/FOLD). The doc does not repeat them. -->
 
 ## Facts
-<!-- facts.sh output that the views rely on, trimmed, with file:line. -->
+<!-- The facts the views rely on, with file:line. For silver, `design-drafter draw-from-code` writes the counts, the commit and each UNRESOLVED site.
+     L1 and deeper facts come from the `ast-grep` rules in `facts.yml`, trimmed. -->
 
 ## Versions
 | v | Change | Why |
@@ -62,7 +63,7 @@ A diff adds `PRs`, `Decisions` and `Open questions`, and the statuses `proposed`
 
 Both are `design-drafter check` findings.
 
-- **[C] INV/SOURCE.** An existing part has a `file:line`, except an `external`. A proposed part names the decision that introduced it.
+- **[C] INV/SOURCE.** An existing part has a `file:line`, except an `external`. An extracted silver row carries the repo-relative `file:line`. A proposed part names the decision that introduced it.
 - **[C] INV/HOME.** `design-drafter check` computes each part's home: a picture, the lines, or the record only. A part with an `Id` appears in at least one view. Every box name and queue chip drawn is found in the inventory text.
 
 ## Where roles and cargo come from
