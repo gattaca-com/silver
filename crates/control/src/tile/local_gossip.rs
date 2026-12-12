@@ -1,9 +1,10 @@
 use std::time::{Duration, Instant};
 
+use flux::spine::SpineProducers;
 use fxhash::FxHashMap;
 use silver_common::{
-    BeaconApiResponse, BroadcastValidation, GossipTopic, LocalGossipFailure, LocalGossipResult,
-    MessageId, Nanos, SilverSpineProducers, TCacheRead,
+    BeaconApiResponse, BroadcastValidation, GossipTopic, IngestionTime, LocalGossipFailure,
+    LocalGossipResult, MessageId, Nanos, NewGossipMsg, SilverSpineProducers, TCacheRead,
 };
 use silver_gossip::GossipHandler;
 
@@ -36,7 +37,7 @@ impl LocalGossipHandler {
         producers: &mut SilverSpineProducers,
     ) {
         let request_id = message.request_id;
-        let Some(msg_id) = Self::inject(message, gossip_handler) else {
+        let Some(msg) = Self::inject(message, gossip_handler) else {
             produce_response(producers, request_id, Err(LocalGossipFailure::Internal));
             return;
         };
@@ -44,23 +45,33 @@ impl LocalGossipHandler {
         self.next_deadline = Some(
             self.next_deadline.map_or(request.deadline, |deadline| deadline.min(request.deadline)),
         );
-        self.pending.entry(msg_id).or_default().push(request);
+        self.pending.entry(msg.msg_hash).or_default().push(request);
+        producers.produce_with_ingestion(msg, IngestionTime::now());
     }
 
-    pub(super) fn publish_unawaited(message: LocalMessage<'_>, gossip_handler: &mut GossipHandler) {
+    pub(super) fn publish_unawaited(
+        message: LocalMessage<'_>,
+        gossip_handler: &mut GossipHandler,
+        producers: &SilverSpineProducers,
+    ) {
         silver_log::info!(
             request_id = message.request_id,
             slot = message.slot,
             topic = ?message.topic,
             "publishing a message whose lock committed after its request was answered"
         );
-        Self::inject(message, gossip_handler);
+        if let Some(msg) = Self::inject(message, gossip_handler) {
+            producers.produce_with_ingestion(msg, IngestionTime::now());
+        }
     }
 
-    fn inject(message: LocalMessage<'_>, gossip_handler: &mut GossipHandler) -> Option<MessageId> {
+    fn inject(
+        message: LocalMessage<'_>,
+        gossip_handler: &mut GossipHandler,
+    ) -> Option<NewGossipMsg> {
         let LocalMessage { request_id, topic, ssz, ssz_read, slot, validation } = message;
         match gossip_handler.inject_local(topic, ssz, ssz_read, validation, Nanos::now()) {
-            Ok(Some(msg_id)) => Some(msg_id),
+            Ok(Some(message)) => Some(message),
             Ok(None) => {
                 silver_log::warn!(
                     request_id,
@@ -160,7 +171,6 @@ pub(super) mod tests {
         NewGossipMsg, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheTable,
         ssz_view::SIGNED_AGG_PROOF_MIN,
     };
-    use silver_gossip::GossipHandlerEvent;
     use tempfile::TempDir;
 
     use super::*;
@@ -187,6 +197,7 @@ pub(super) mod tests {
             let mut adapter = SpineAdapter::connect_tile(&TestTile, &mut spine);
             // The consumer attaches at the current head on its first read.
             adapter.consume(|_: BeaconApiResponse, _| panic!("unexpected initial response"));
+            adapter.subscribe_broadcast::<NewGossipMsg>();
             let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 12);
             let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 12);
             let mut gossip = GossipHandler::new(
@@ -208,10 +219,12 @@ pub(super) mod tests {
         }
 
         pub(in crate::tile) fn pop_gossip(&mut self) -> NewGossipMsg {
-            match self.gossip.pop_event().expect("message enters validation") {
-                GossipHandlerEvent::NewGossip(message) => message,
-                _ => panic!("unexpected gossip event"),
-            }
+            self.try_pop_gossip().expect("message enters validation")
+        }
+        pub(in crate::tile) fn try_pop_gossip(&mut self) -> Option<NewGossipMsg> {
+            let mut msg = None;
+            self.adapter.consume_n(1, |m, _| msg = Some(m));
+            msg
         }
 
         pub(in crate::tile) fn responses(&mut self) -> Vec<(u64, LocalGossipResult)> {

@@ -52,23 +52,18 @@ impl RecentDelivery {
 }
 
 impl PeerManager {
-    /// One IHAVE frame: `received` counts its ids, seen or not; `wanted` holds
-    /// the ones we have not seen. Trims `wanted` to what we IWANT and records
-    /// a promise for each id kept.
-    ///
-    /// Over-cap ids are ignored without penalty, as in reference gossipsub: P7
-    /// for gossip abuse comes from broken promises. Below the gossip threshold
-    /// nothing is asked: `on_outbound_iwant` would drop the frame, and a
-    /// promise without a sent IWANT can only expire.
+    /// Count every advertised ID, including the ones we have seen. Request
+    /// unseen IDs within the peer's budget. Only a queued IWANT starts a
+    /// promise.
     pub fn on_ihave(
         &mut self,
         conn: PeerConnectionId,
         received: usize,
-        wanted: &mut Vec<MessageId>,
+        wanted: &[MessageId],
         now: Instant,
+        queue_iwant: impl FnOnce(&[MessageId]) -> bool,
     ) {
         let Some(peer) = self.peers.get_mut(&conn) else {
-            wanted.clear();
             return;
         };
         let max_ids = self.params.max_ihave_length;
@@ -85,7 +80,10 @@ impl PeerManager {
                 .saturating_sub(ihaves_before)
                 .min(max_ids.saturating_sub(peer.iwant_ids_sent)),
         };
-        wanted.truncate(usize::from(budget));
+        let wanted = &wanted[..wanted.len().min(usize::from(budget))];
+        if wanted.is_empty() || !queue_iwant(wanted) {
+            return;
+        }
         peer.iwant_ids_sent = peer.iwant_ids_sent.saturating_add(wanted.len() as u16);
 
         // Same peer IHAVEing the same id twice is one outstanding promise.
@@ -553,7 +551,7 @@ mod tests {
             mgr.params.gossip_threshold - 1.0;
 
         let hash = silver_common::MessageId { id: [7u8; 20] };
-        mgr.on_ihave(connection_id(1), 1, &mut vec![hash], now);
+        mgr.on_ihave(connection_id(1), 1, &[hash], now, |_| true);
         assert!(mgr.promises.is_empty());
     }
 
@@ -567,14 +565,14 @@ mod tests {
 
         let ids =
             |from: u8| (from..from + 5).map(|i| MessageId { id: [i; 20] }).collect::<Vec<_>>();
-        let mut wanted = ids(0);
-        mgr.on_ihave(connection_id(1), 5, &mut wanted, now);
-        assert_eq!(wanted[..], ids(0)[..3], "asked up to the budget");
+        let wanted = ids(0);
+        mgr.on_ihave(connection_id(1), 5, &wanted, now, |queued| {
+            assert_eq!(queued, &wanted[..3], "asked up to the budget");
+            true
+        });
         assert_eq!(mgr.promises.len(), 3);
 
-        let mut wanted = ids(10);
-        mgr.on_ihave(connection_id(1), 5, &mut wanted, now);
-        assert!(wanted.is_empty(), "the heartbeat's budget is spent");
+        mgr.on_ihave(connection_id(1), 5, &ids(10), now, |_| panic!("the budget is spent"));
         assert_eq!(mgr.promises.len(), 3);
     }
 
@@ -587,9 +585,12 @@ mod tests {
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         for frame in 0..3u8 {
-            let mut wanted = vec![MessageId { id: [frame; 20] }];
-            mgr.on_ihave(connection_id(1), 1, &mut wanted, now);
-            assert_eq!(wanted.len(), usize::from(frame < 2), "frame {frame}");
+            let mut sent = false;
+            mgr.on_ihave(connection_id(1), 1, &[MessageId { id: [frame; 20] }], now, |_| {
+                sent = true;
+                true
+            });
+            assert_eq!(sent, frame < 2, "frame {frame}");
         }
     }
 
@@ -601,7 +602,7 @@ mod tests {
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         let hash = silver_common::MessageId { id: [7u8; 20] };
-        mgr.on_ihave(connection_id(1), 1, &mut vec![hash], now);
+        mgr.on_ihave(connection_id(1), 1, &[hash], now, |_| true);
         assert_eq!(mgr.promises.len(), 1);
 
         mgr.handle_event(
@@ -627,7 +628,7 @@ mod tests {
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         let hash = silver_common::MessageId { id: [7u8; 20] };
-        mgr.on_ihave(connection_id(1), 1, &mut vec![hash], now);
+        mgr.on_ihave(connection_id(1), 1, &[hash], now, |_| true);
 
         now += Duration::from_secs(4);
         mgr.run_tick(now, &mut |c| cap.0.push(c));
@@ -649,7 +650,7 @@ mod tests {
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         for _ in 0..8 {
-            mgr.on_ihave(connection_id(1), 1, &mut vec![], now);
+            mgr.on_ihave(connection_id(1), 1, &[], now, |_| true);
         }
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
         let s = mgr.score(connection_id(1)).unwrap();
@@ -665,7 +666,7 @@ mod tests {
         let (mut mgr, mut cap) = fixture(vec![], params);
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
-        mgr.on_ihave(connection_id(1), 1, &mut vec![], now);
+        mgr.on_ihave(connection_id(1), 1, &[], now, |_| true);
 
         now += Duration::from_secs(5);
         mgr.run_tick(now, &mut |c| cap.0.push(c));
@@ -753,7 +754,7 @@ mod tests {
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         let hash = silver_common::MessageId { id: [7u8; 20] };
-        mgr.on_ihave(connection_id(1), 1, &mut vec![hash], now);
+        mgr.on_ihave(connection_id(1), 1, &[hash], now, |_| true);
 
         now += Duration::from_secs(1);
         mgr.handle_event(
@@ -774,7 +775,7 @@ mod tests {
 
         connect(&mut mgr, &mut cap, connection_id(2), 2, now);
         let other = silver_common::MessageId { id: [8u8; 20] };
-        mgr.on_ihave(connection_id(2), 1, &mut vec![other], now);
+        mgr.on_ihave(connection_id(2), 1, &[other], now, |_| true);
         now += Duration::from_secs(5);
         mgr.run_tick(now, &mut |c| cap.0.push(c));
         let score_broken = mgr.score(connection_id(2)).unwrap();
@@ -799,8 +800,8 @@ mod tests {
         connect(&mut mgr, &mut cap, connection_id(2), 2, now);
 
         let hash = silver_common::MessageId { id: [42u8; 20] };
-        mgr.on_ihave(connection_id(1), 1, &mut vec![hash], now);
-        mgr.on_ihave(connection_id(2), 1, &mut vec![hash], now);
+        mgr.on_ihave(connection_id(1), 1, &[hash], now, |_| true);
+        mgr.on_ihave(connection_id(2), 1, &[hash], now, |_| true);
 
         now += Duration::from_secs(1);
         mgr.handle_event(
@@ -820,7 +821,7 @@ mod tests {
 
         connect(&mut mgr, &mut cap, connection_id(3), 3, now);
         let other = silver_common::MessageId { id: [99u8; 20] };
-        mgr.on_ihave(connection_id(3), 1, &mut vec![other], now);
+        mgr.on_ihave(connection_id(3), 1, &[other], now, |_| true);
         now += Duration::from_secs(5);
         mgr.run_tick(now, &mut |c| cap.0.push(c));
 

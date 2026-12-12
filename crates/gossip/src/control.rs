@@ -4,19 +4,19 @@ use buffa::{
     types::{bytes_encoded_len, encode_bytes, encode_string, string_encoded_len},
 };
 use silver_common::{
-    Error, GossipDomain, GossipTopic, MESSAGE_ID_LEN, MessageId, P2pStreamId, PeerConnectionId,
-    PeerEvent, TCacheProducer, TCacheRead, TProducer, cell_store::PartialColumnsMode,
+    Error, GossipDomain, GossipTopic, MESSAGE_ID_LEN, MessageId, P2pStreamId, PeerEvent,
+    TCacheProducer, TCacheRead, TProducer, cell_store::PartialColumnsMode,
 };
 
 use crate::{
-    GossipHandlerEvent,
+    GossipHandlerEvent, GossipTx, SpinEvent,
     dedup::DedupCache,
     field_budget::MAX_RPC_FIELDS,
     generated::{
         ControlGraftView, ControlIDontWantView, ControlIHaveView, ControlIWantView,
         ControlPruneView, rpc::SubOptsView,
     },
-    handler::ActiveDomains,
+    handler::{ActiveDomains, Dispatch},
     mcache::MessageCache,
     topic_preview,
 };
@@ -142,7 +142,7 @@ pub(super) fn handle_prunes<'a>(
 // A frame's fields besides its ids: control, ihave, topic_id.
 const MAX_IHAVE_IDS: usize = MAX_RPC_FIELDS as usize - 3;
 // control, then iwant or idontwant.
-const MAX_WANT_IDS: usize = MAX_RPC_FIELDS as usize - 2;
+pub(super) const MAX_WANT_IDS: usize = MAX_RPC_FIELDS as usize - 2;
 
 pub(super) fn handle_iwants<'a>(
     stream_id: &P2pStreamId,
@@ -195,20 +195,18 @@ pub(super) fn handle_idontwants<'a>(
     }
 }
 
-/// `on_ihave` is handed the frame's id count and its unseen ids, and keeps
-/// those to IWANT.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn handle_ihaves<'a>(
+/// Count all advertised IDs and offer the unseen ones to the peer manager.
+pub(super) fn handle_ihaves<'a, I, F>(
     stream_id: &P2pStreamId,
     haves: &RepeatedView<'a, ControlIHaveView<'a>>,
     domains: &ActiveDomains,
     mcache: &MessageCache,
     dedup: &DedupCache,
-    mcache_publish: &mut TProducer,
-    emit: &mut impl FnMut(GossipHandlerEvent),
-    on_ihave: &mut impl FnMut(PeerConnectionId, usize, &mut Vec<MessageId>),
+    out: &mut Dispatch<'_, I, F>,
     scratch_buffer: &mut Vec<MessageId>,
-) {
+) where
+    F: FnMut(SpinEvent<'_>, &mut GossipTx, Option<&mut I>),
+{
     if haves.is_empty() {
         return;
     }
@@ -220,7 +218,7 @@ pub(super) fn handle_ihaves<'a>(
                 continue;
             }
             for have in &ihave.message_ids {
-                let Some(hash) = message_id(have, stream_id, emit) else {
+                let Some(hash) = message_id(have, stream_id, &mut |e| out.emit(e)) else {
                     continue;
                 };
                 received += 1;
@@ -230,16 +228,7 @@ pub(super) fn handle_ihaves<'a>(
             }
         }
     }
-    on_ihave(stream_id.peer(), received, scratch_buffer);
-    if scratch_buffer.is_empty() {
-        return;
-    }
-    if let Ok(cache_read) = copy_iwants_to_protobuf_output(mcache_publish, scratch_buffer.iter()) {
-        emit(GossipHandlerEvent::PeerEvent(PeerEvent::OutboundIWant {
-            p2p_peer: stream_id.peer(),
-            iwant: cache_read,
-        }));
-    }
+    out.dispatch(SpinEvent::IHave { peer: stream_id.peer(), received, wanted: scratch_buffer });
 }
 
 /// Encode an `RPC { control: ControlMessage { ihave: [ ControlIHave { topic_id,
@@ -608,7 +597,9 @@ fn message_id(
 #[cfg(test)]
 mod tests {
     use buffa::{MessageView, encoding::decode_varint};
-    use silver_common::{GossipDomain, TCache, TCacheId, TReadMode, test_util::TestReader};
+    use silver_common::{
+        GossipDomain, PeerConnectionId, TCache, TCacheId, TReadMode, test_util::TestReader,
+    };
 
     use super::*;
     use crate::generated::RPCView;
@@ -714,8 +705,7 @@ mod tests {
         assert!(rpc_within_field_budget(&read_bytes(read, &producer)));
     }
 
-    /// The IWANT carries only the ids `on_ihave` keeps; seen ids are counted
-    /// but never offered.
+    /// Count seen IDs but offer only unseen ones for a request.
     #[test]
     fn iwant_carries_only_the_ids_kept() {
         use buffa::Message;
@@ -749,53 +739,36 @@ mod tests {
             silver_common::StreamProtocol::GossipSub,
             true,
         );
-        let mut producer = TCache::producer(TCacheId::ControlGossip, 1 << 16);
+        let producer = TCache::producer(TCacheId::ControlGossip, 1 << 16);
 
         let mut iwant = None;
+        let mut tx = GossipTx::new(producer);
         handle_ihaves(
             &stream_id,
             ihave,
             &domains,
             &MessageCache::new(),
             &dedup,
-            &mut producer,
-            &mut |event| {
-                if let GossipHandlerEvent::PeerEvent(PeerEvent::OutboundIWant {
-                    p2p_peer,
-                    iwant: read,
-                }) = event
-                {
-                    assert_eq!(p2p_peer, stream_id.peer());
-                    iwant = Some(read);
-                }
-            },
-            &mut |peer, received, wanted| {
+            &mut Dispatch::new(&mut tx, None::<&mut TProducer>, |event, tx, _| {
+                let SpinEvent::IHave { peer, received, wanted } = event else {
+                    panic!("unexpected event");
+                };
                 assert_eq!((peer, received), (stream_id.peer(), 5));
-                assert_eq!(wanted[..], ids[1..], "the seen id is not offered");
-                wanted.truncate(2);
-            },
+                assert_eq!(wanted, &ids[1..], "the seen id is not offered");
+                assert!(iwant.replace(tx.encode_iwant(peer, &wanted[..2]).unwrap()).is_none());
+            }),
             &mut Vec::new(),
         );
-
-        let frame = read_bytes(iwant.expect("IWANT sent"), &producer);
+        let iwant = iwant.expect("IWANT sent");
+        assert_eq!(
+            (iwant.peer_id, iwant.traffic),
+            (stream_id.peer(), silver_common::GossipTraffic::IWANT)
+        );
+        let frame = read_bytes(iwant.tcache, &tx.writer);
         let rpc = RPCView::decode_view(&frame).unwrap();
         let sent = rpc.control.as_option().unwrap().iwant.iter().next().unwrap();
         let sent: Vec<_> = sent.message_ids.iter().map(|id| id.to_vec()).collect();
         assert_eq!(sent, [ids[1].id.to_vec(), ids[2].id.to_vec()]);
-
-        let mut events = 0;
-        handle_ihaves(
-            &stream_id,
-            ihave,
-            &domains,
-            &MessageCache::new(),
-            &dedup,
-            &mut producer,
-            &mut |_| events += 1,
-            &mut |_, _, wanted| wanted.clear(),
-            &mut Vec::new(),
-        );
-        assert_eq!(events, 0, "nothing kept, no IWANT");
     }
 
     /// Data-column subscriptions carry partial capability flags with the
