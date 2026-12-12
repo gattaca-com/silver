@@ -1,5 +1,4 @@
 use std::{
-    collections::VecDeque,
     io::Write,
     str,
     time::{Duration, Instant},
@@ -8,18 +7,18 @@ use std::{
 use buffa::MessageView;
 use flux::spine::SpineAdapter;
 use silver_common::{
-    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn,
-    GossipMsgOut, GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
-    MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId, PeerControl, PeerEvent,
-    RpcOffence, RpcSeverity, SelfBuiltGossip, SilverSpine, StreamProtocol, TCacheError, TCacheId,
-    TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode, TileId,
+    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn, GossipTopic,
+    GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, NewGossipMsg,
+    P2pStreamId, PeerConnectionId, PeerEvent, RpcOffence, RpcSeverity, SelfBuiltGossip,
+    SilverSpine, SilverSpineProducers, StreamProtocol, TCacheError, TCacheId, TCacheProducer,
+    TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode, TileId,
     cell_store::PartialColumnsMode, msg_id_valid_snappy,
 };
 
 use crate::{
-    ColumnIngress, GossipHandlerEvent, PartialInbound, PartialMetadataReceived,
+    ColumnIngress, GossipHandlerEvent, GossipTx, PartialInbound, PartialMetadataReceived,
     control::{
-        self, copy_ihaves_to_protobuf_output, handle_grafts, handle_idontwants, handle_ihaves,
+        copy_ihaves_to_protobuf_output, handle_grafts, handle_idontwants, handle_ihaves,
         handle_iwants, handle_prunes, handle_subscriptions, idontwant_entries_len,
         ihave_entries_len, iwant_entries_len,
     },
@@ -45,11 +44,10 @@ pub struct GossipHandler {
     domains: ActiveDomains,
     dedup_cache: DedupCache,
 
-    // publisher of gossip message protobufs.
-    pub mcache_publish: TProducer,
+    pub tx: GossipTx,
     mcache: MessageCache,
 
-    // scratch buffer for iwant meessage ids.
+    // Scratch buffer for IWANT message IDs.
     iwant_buffer: Vec<MessageId>,
 
     // snappy block-compression for locally published messages.
@@ -59,17 +57,45 @@ pub struct GossipHandler {
     extensions: ExtensionTracker,
     publish_budget: PublishBudget,
     disconnected: Vec<PeerConnectionId>,
-    partial_columns: PartialColumnsMode,
-
-    /// Our `(topic, digest)` subscriptions, and the SUBSCRIBE frame announcing
-    /// them, encoded once per change rather than per connection.
-    subscriptions: Vec<(GossipTopic, [u8; 4])>,
-    subscriptions_frame: Vec<u8>,
-
-    events: VecDeque<GossipHandlerEvent>,
 
     // Last: the mcache's acquired reads point into it.
     reader: TCacheReader,
+}
+
+pub enum SpinEvent<'a> {
+    Event(&'a GossipHandlerEvent),
+    Partial(PartialInbound<'a>),
+    /// Offer the unseen IDs for an immediate IWANT.
+    IHave {
+        peer: PeerConnectionId,
+        received: usize,
+        wanted: &'a [MessageId],
+    },
+}
+
+/// The decoder and the callback take turns borrowing the same writer and column
+/// ingress.
+pub(crate) struct Dispatch<'a, I, F> {
+    pub(crate) tx: &'a mut GossipTx,
+    pub(crate) columns: Option<&'a mut I>,
+    callback: F,
+}
+
+impl<'a, I, F> Dispatch<'a, I, F>
+where
+    F: FnMut(SpinEvent<'_>, &mut GossipTx, Option<&mut I>),
+{
+    pub(crate) fn new(tx: &'a mut GossipTx, columns: Option<&'a mut I>, callback: F) -> Self {
+        Self { tx, columns, callback }
+    }
+
+    pub(crate) fn dispatch(&mut self, event: SpinEvent<'_>) {
+        (self.callback)(event, self.tx, self.columns.as_deref_mut())
+    }
+
+    pub(crate) fn emit(&mut self, event: GossipHandlerEvent) {
+        self.dispatch(SpinEvent::Event(&event));
+    }
 }
 
 impl GossipHandler {
@@ -86,18 +112,14 @@ impl GossipHandler {
             incoming_gossip_publish: ssz_gossip_publish,
             domains: ActiveDomains::new(domain),
             dedup_cache: DedupCache::default(),
-            mcache_publish: protobuf_gossip_publish,
+            tx: GossipTx::new(protobuf_gossip_publish),
             mcache,
             extensions: ExtensionTracker::default(),
             publish_budget: PublishBudget::new(slot_duration),
             disconnected: Vec::new(),
-            partial_columns: PartialColumnsMode::Off,
-            subscriptions: Vec::new(),
-            subscriptions_frame: Vec::new(),
             iwant_buffer: Vec::with_capacity(256),
             snap_encoder: snap::raw::Encoder::new(),
             snap_scratch: Vec::new(),
-            events: VecDeque::with_capacity(64),
             reader: TCacheReader::new(tcaches),
         })
     }
@@ -119,12 +141,19 @@ impl GossipHandler {
         Ok(())
     }
 
-    fn generate_ihave_messages(&mut self, now: Instant, emit: &mut impl FnMut(GossipHandlerEvent)) {
-        if self.mcache.generate_ihaves(now) {
+    fn generate_ihave_messages<I, F>(
+        mcache: &mut MessageCache,
+        domains: &ActiveDomains,
+        now: Instant,
+        out: &mut Dispatch<'_, I, F>,
+    ) where
+        F: FnMut(SpinEvent<'_>, &mut GossipTx, Option<&mut I>),
+    {
+        if mcache.generate_ihaves(now) {
             let mut seen = [[false; GOSSIP_TOPIC_COUNTER_SLOTS]; 2];
-            for &(topic, domain) in self.mcache.topics() {
+            for &(topic, domain) in mcache.topics() {
                 // A drained domain's leftover entries advertise nothing.
-                let Some((lane, hex)) = self.domains.index_hex(domain) else {
+                let Some((lane, hex)) = domains.index_hex(domain) else {
                     continue;
                 };
                 if seen[lane][topic.counter_slot()] {
@@ -132,15 +161,15 @@ impl GossipHandler {
                 }
                 seen[lane][topic.counter_slot()] = true;
 
-                let msgs_iter = self.mcache.get_ihaves(topic, domain);
+                let msgs_iter = mcache.get_ihaves(topic, domain);
                 let (msg_count, _) = msgs_iter.size_hint(); // exact size iterator
                 if msg_count > 0 {
                     if let Ok(tcache) = copy_ihaves_to_protobuf_output(
-                        &mut self.mcache_publish,
+                        &mut out.tx.writer,
                         &topic.to_wire(hex),
                         msgs_iter,
                     ) {
-                        emit(GossipHandlerEvent::PeerEvent(PeerEvent::OutboundIHave {
+                        out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::OutboundIHave {
                             digest: domain.digest(),
                             topic,
                             msg_count,
@@ -194,21 +223,18 @@ impl GossipHandler {
         if !self.dedup_cache.insert(fast_hash, msg_id) {
             return None;
         }
-        let read = copy_compressed_to_protobuf_output(
-            &mut self.mcache_publish,
-            &self.snap_scratch[..n],
-            &wire,
-        )
-        .inspect_err(|e| silver_log::error!(?e, ?topic, "publish protobuf write failed"))
-        .ok()?;
+        let read =
+            copy_compressed_to_protobuf_output(&mut self.tx.writer, &self.snap_scratch[..n], &wire)
+                .inspect_err(|e| silver_log::error!(?e, ?topic, "publish protobuf write failed"))
+                .ok()?;
         self.mcache.insert(msg_id, topic, domain, read, &mut self.reader);
         Some(SelfBuiltGossip { msg_id, domain, protobuf: read })
     }
 
     /// Inject a locally-originated, not-yet-validated SSZ message at the same
-    /// boundary as decoded inbound gossip. The queued TCache references are
-    /// retained by `NewGossipMsg` until Beacon State accepts or rejects it;
-    /// mcache insertion remains on the accepted `PeerEvent::SendGossip` path.
+    /// boundary as decoded inbound gossip. Return the committed TCache
+    /// references for the caller to publish to Beacon State. An accepted
+    /// `PeerEvent::SendGossip` inserts the message into the mcache.
     ///
     /// Local submissions deliberately bypass inbound deduplication so every
     /// API request receives a Beacon State validation outcome. `Ok(None)`
@@ -220,7 +246,7 @@ impl GossipHandler {
         ssz_read: Option<TCacheRead>,
         validation: BroadcastValidation,
         recv_ts: Nanos,
-    ) -> Result<Option<MessageId>, Error> {
+    ) -> Result<Option<NewGossipMsg>, Error> {
         let Some(state) = &self.domains.current else {
             return Ok(None);
         };
@@ -256,7 +282,7 @@ impl GossipHandler {
         let inserted =
             fast_hash.is_some_and(|fast_hash| self.dedup_cache.insert(fast_hash, msg_id));
         let protobuf =
-            match copy_compressed_to_protobuf_output(&mut self.mcache_publish, compressed, &wire) {
+            match copy_compressed_to_protobuf_output(&mut self.tx.writer, compressed, &wire) {
                 Ok(protobuf) => protobuf,
                 Err(error) => {
                     if inserted {
@@ -272,7 +298,7 @@ impl GossipHandler {
             return Err(error.into());
         }
 
-        self.events.push_back(GossipHandlerEvent::NewGossip(NewGossipMsg {
+        Ok(Some(NewGossipMsg {
             stream_id: LOCAL_GOSSIP_STREAM_ID,
             topic,
             domain,
@@ -282,8 +308,7 @@ impl GossipHandler {
             ssz: ssz_read,
             protobuf: Some(protobuf),
             validation,
-        }));
-        Ok(Some(msg_id))
+        }))
     }
 
     fn compress(&mut self, ssz: &[u8]) -> Result<usize, snap::Error> {
@@ -303,13 +328,7 @@ impl GossipHandler {
 
     pub fn loop_start(&mut self) {
         self.incoming_gossip_publish.loop_start();
-        self.mcache_publish.loop_start();
-    }
-
-    pub fn handle_peer_control(&mut self, peer_control: PeerControl) {
-        let mut events = std::mem::take(&mut self.events);
-        self.handle_peer_control_inner(peer_control, &mut |e| events.push_back(e));
-        self.events = events;
+        self.tx.writer.loop_start();
     }
 
     pub fn current_domain(&self) -> Option<GossipDomain> {
@@ -326,168 +345,42 @@ impl GossipHandler {
         self.mcache.insert(id, topic, domain, protobuf, &mut self.reader);
     }
 
-    pub fn pop_event(&mut self) -> Option<GossipHandlerEvent> {
-        self.events.pop_front()
-    }
-
     pub fn set_partial_columns_mode(&mut self, mode: PartialColumnsMode) {
-        if self.partial_columns != mode {
-            self.partial_columns = mode;
-        }
+        self.tx.partial_columns = mode;
     }
 
     pub fn set_subscriptions(
         &mut self,
         subscriptions: impl IntoIterator<Item = (GossipTopic, [u8; 4])>,
     ) {
-        self.subscriptions_frame.clear();
-        for (topic, digest) in subscriptions {
-            let partial = (matches!(topic, GossipTopic::DataColumnSidecar(_)) &&
-                self.partial_columns.supports_sending())
-            .then_some(self.partial_columns);
-            let wire = topic.to_wire(&hex::encode(digest));
-            control::append_subscription(&mut self.subscriptions_frame, &wire, partial);
-        }
+        self.tx.set_subscriptions(subscriptions);
     }
 
-    fn handle_peer_control_inner(
-        &mut self,
-        peer_control: PeerControl,
-        emit: &mut impl FnMut(GossipHandlerEvent),
-    ) {
-        match peer_control {
-            PeerControl::P2pGossipSubscribe { p2p: _, p2p_connection, topic, digest } => {
-                let wire = topic.to_wire(&hex::encode(digest));
-                let mode = if matches!(topic, GossipTopic::DataColumnSidecar(_)) {
-                    self.partial_columns
-                } else {
-                    PartialColumnsMode::Off
-                };
-                if let Ok(tcache) =
-                    control::copy_subscriptions(&mut self.mcache_publish, &[&wire], mode)
-                {
-                    silver_log::debug!(?p2p_connection, ?topic, "Emit new gossip subscribe");
-                    emit(GossipHandlerEvent::SendGossip(GossipMsgOut {
-                        peer_id: p2p_connection,
-                        tcache,
-                        traffic: GossipTraffic::CONTROL,
-                    }));
-                }
-            }
-            PeerControl::P2pGossipAnnounceSubscriptions { p2p_connection } => {
-                if self.subscriptions_frame.is_empty() {
-                    return;
-                }
-                match control::copy_encoded(&mut self.mcache_publish, &self.subscriptions_frame) {
-                    Ok(tcache) => {
-                        silver_log::debug!(
-                            ?p2p_connection,
-                            subscriptions = self.subscriptions.len(),
-                            "Emit gossip subscriptions"
-                        );
-                        emit(GossipHandlerEvent::SendGossip(GossipMsgOut {
-                            peer_id: p2p_connection,
-                            tcache,
-                            traffic: GossipTraffic::CONTROL,
-                        }));
-                    }
-                    Err(e) => {
-                        silver_log::warn!(?p2p_connection, ?e, "subscriptions frame not sent")
-                    }
-                }
-            }
-            PeerControl::P2pGossipUnsubscribe { p2p: _, p2p_connection, topic, digest } => {
-                let wire = topic.to_wire(&hex::encode(digest));
-                if let Ok(tcache) =
-                    control::copy_unsubscribes_to_protobuf_output(&mut self.mcache_publish, &[
-                        &wire,
-                    ])
-                {
-                    silver_log::debug!(?p2p_connection, ?topic, "Emit new gossip unsubscribe");
-                    emit(GossipHandlerEvent::SendGossip(GossipMsgOut {
-                        peer_id: p2p_connection,
-                        tcache,
-                        traffic: GossipTraffic::CONTROL,
-                    }));
-                }
-            }
-            PeerControl::P2pGossipGraft { p2p: _, p2p_connection, topic, digest } => {
-                let wire = topic.to_wire(&hex::encode(digest));
-                if let Ok(tcache) =
-                    control::copy_grafts_to_protobuf_output(&mut self.mcache_publish, &[&wire])
-                {
-                    silver_log::debug!(?p2p_connection, ?topic, "Emit new gossip graft");
-                    emit(GossipHandlerEvent::SendGossip(GossipMsgOut {
-                        peer_id: p2p_connection,
-                        tcache,
-                        traffic: GossipTraffic::CONTROL,
-                    }));
-                }
-            }
-            PeerControl::P2pGossipPrune {
-                p2p: _,
-                p2p_connection,
-                topic,
-                digest,
-                backoff_seconds,
-            } => {
-                let wire = topic.to_wire(&hex::encode(digest));
-                if let Ok(tcache) = control::copy_prunes_to_protobuf_output(
-                    &mut self.mcache_publish,
-                    &[&wire],
-                    backoff_seconds,
-                ) {
-                    silver_log::debug!(?p2p_connection, ?topic, "Emit new gossip prune");
-                    emit(GossipHandlerEvent::SendGossip(GossipMsgOut {
-                        peer_id: p2p_connection,
-                        tcache,
-                        traffic: GossipTraffic::CONTROL,
-                    }));
-                }
-            }
-            _ => {} // no_ops for this tile
-        }
-    }
-
-    /// `on_ihave` gets each IHAVE frame's id count and unseen ids, and keeps
-    /// the ones to IWANT.
-    pub fn spin(
-        &mut self,
-        adapter: &mut SpineAdapter<SilverSpine>,
-        data_columns: Option<&mut TProducer>,
-        on_ihave: &mut impl FnMut(PeerConnectionId, usize, &mut Vec<MessageId>),
-    ) -> bool {
-        self.spin_columns(adapter, data_columns, on_ihave)
-    }
-
-    pub fn spin_columns<I: ColumnIngress>(
-        &mut self,
-        adapter: &mut SpineAdapter<SilverSpine>,
-        data_columns: Option<&mut I>,
-        on_ihave: &mut impl FnMut(PeerConnectionId, usize, &mut Vec<MessageId>),
-    ) -> bool {
-        let mut events = std::mem::take(&mut self.events);
-        let did_work =
-            self.spin_inner(adapter, data_columns, &mut |e| events.push_back(e), on_ihave);
-        self.events = events;
-        did_work
-    }
-
-    fn spin_inner<I: ColumnIngress>(
+    pub fn spin<I: ColumnIngress, F>(
         &mut self,
         adapter: &mut SpineAdapter<SilverSpine>,
         mut data_columns: Option<&mut I>,
-        emit: &mut impl FnMut(GossipHandlerEvent),
-        on_ihave: &mut impl FnMut(PeerConnectionId, usize, &mut Vec<MessageId>),
-    ) -> bool {
-        let mut did_work = false;
+        emit: &mut F,
+    ) where
+        F: FnMut(SpinEvent<'_>, &mut GossipTx, Option<&mut I>, &mut SilverSpineProducers),
+    {
         let now = Instant::now();
         self.dedup_cache.maybe_rotate(now);
         self.mcache.maybe_rotate(now);
-        self.generate_ihave_messages(now, emit);
+        Self::generate_ihave_messages(
+            &mut self.mcache,
+            &self.domains,
+            now,
+            &mut Dispatch::new(&mut self.tx, data_columns.as_deref_mut(), |event, tx, columns| {
+                emit(event, tx, columns, &mut adapter.producers)
+            }),
+        );
 
         adapter.consume(|msg: GossipMsgIn, producers| {
-            did_work = true;
+            let mut out =
+                Dispatch::new(&mut self.tx, data_columns.as_deref_mut(), |event, tx, columns| {
+                    emit(event, tx, columns, producers)
+                });
 
             let acquired = self.reader.acquire(msg.tcache);
             let Ok((mut buffer, recv_ts)) = acquired.buffer() else {
@@ -505,7 +398,7 @@ impl GossipHandler {
 
             let gossip_proto = if !rpc_within_field_budget(buffer) {
                 silver_log::warn!(?stream_id, len = buffer.len(), "RPC field budget exceeded");
-                emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidFrame {
+                out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidFrame {
                     p2p_peer: stream_id.peer(),
                 }));
                 None
@@ -528,12 +421,17 @@ impl GossipHandler {
                         .unwrap_or(false)
                 };
                 if let Some(partial_messages) = self.extensions.first_rpc(stream_id, announced) {
-                    emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipExtensions {
+                    out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipExtensions {
                         p2p_peer: stream_id.peer(),
                         partial_messages,
                     }));
                 }
-                handle_subscriptions(stream_id, gossip_proto.subscriptions, &self.domains, emit);
+                handle_subscriptions(
+                    stream_id,
+                    gossip_proto.subscriptions,
+                    &self.domains,
+                    &mut |e| out.emit(e),
+                );
 
                 if let Some(partial) = gossip_proto.partial.as_option() &&
                     let Some(message) = partial.partial_message &&
@@ -545,22 +443,22 @@ impl GossipHandler {
                     counted += message.len();
                 }
 
-                if self.partial_columns.supports_sending() &&
+                // Receiving cells can advance the slot used to check this frame's metadata.
+                if out.tx.partial_columns.requests() &&
+                    stream_id.protocol() == StreamProtocol::GossipSubV13 &&
+                    let Some(partial) = gossip_proto.partial.as_option() &&
+                    let Some(message) =
+                        PartialInbound::decode(partial, *stream_id, recv_ts, &self.domains)
+                {
+                    out.dispatch(SpinEvent::Partial(message));
+                }
+
+                if out.tx.partial_columns.supports_sending() &&
                     let Some(partial) = gossip_proto.partial.as_option() &&
                     let Some(metadata) =
                         PartialMetadataReceived::decode(partial, *stream_id, &self.domains)
                 {
-                    emit(GossipHandlerEvent::PartialMetadata(metadata));
-                }
-
-                if self.partial_columns.requests() &&
-                    stream_id.protocol() == StreamProtocol::GossipSubV13 &&
-                    let Some(partial) = gossip_proto.partial.as_option() &&
-                    let Some(message) =
-                        PartialInbound::decode(partial, *stream_id, recv_ts, &self.domains) &&
-                    let Some(ingress) = data_columns.as_deref_mut()
-                {
-                    ingress.receive_partial(message, producers);
+                    out.emit(GossipHandlerEvent::PartialMetadata(metadata));
                 }
 
                 if let Some(control) = gossip_proto.control.as_option() {
@@ -571,19 +469,19 @@ impl GossipHandler {
                     GossipTrafficBytes::Recv.add(GossipTraffic::IWANT, iwant);
                     GossipTrafficBytes::Recv.add(GossipTraffic::IDONTWANT, idontwant);
                     counted += ihave + iwant + idontwant;
-                    handle_grafts(stream_id, &control.graft, &self.domains, emit);
-                    handle_prunes(stream_id, &control.prune, &self.domains, emit);
-                    handle_iwants(stream_id, &control.iwant, &mut self.mcache, emit);
-                    handle_idontwants(stream_id, &control.idontwant, emit);
+                    handle_grafts(stream_id, &control.graft, &self.domains, &mut |e| out.emit(e));
+                    handle_prunes(stream_id, &control.prune, &self.domains, &mut |e| out.emit(e));
+                    handle_iwants(stream_id, &control.iwant, &mut self.mcache, &mut |e| {
+                        out.emit(e)
+                    });
+                    handle_idontwants(stream_id, &control.idontwant, &mut |e| out.emit(e));
                     handle_ihaves(
                         stream_id,
                         &control.ihave,
                         &self.domains,
                         &self.mcache,
                         &self.dedup_cache,
-                        &mut self.mcache_publish,
-                        emit,
-                        on_ihave,
+                        &mut out,
                         &mut self.iwant_buffer,
                     );
                 }
@@ -602,7 +500,7 @@ impl GossipHandler {
                                 entries = publish.len(),
                                 "gossip publish budget exceeded"
                             );
-                            emit(GossipHandlerEvent::PeerEvent(PeerEvent::RpcMisbehaviour {
+                            out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::RpcMisbehaviour {
                                 p2p_peer: stream_id.peer(),
                                 severity: RpcSeverity::Fatal,
                                 offence: RpcOffence::GossipPublishSpam,
@@ -618,7 +516,7 @@ impl GossipHandler {
                         gossip_msg.from.is_some()
                     {
                         // Spec violation
-                        emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidFrame {
+                        out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidFrame {
                             p2p_peer: stream_id.peer(),
                         }));
                         continue;
@@ -638,9 +536,7 @@ impl GossipHandler {
                             recv_ts,
                             &mut self.dedup_cache,
                             &mut self.incoming_gossip_publish,
-                            data_columns.as_deref_mut().map(ColumnIngress::producer_mut),
-                            &mut self.mcache_publish,
-                            emit,
+                            &mut out,
                         ) {
                             silver_log::error!(
                                 ?e,
@@ -662,8 +558,6 @@ impl GossipHandler {
 
         // Free read data.
         self.reader.free();
-
-        did_work
     }
 }
 
@@ -768,7 +662,8 @@ impl ExtensionTracker {
 #[cfg(test)]
 mod tests {
     use silver_common::{
-        ForkName, TCache, TCacheId, TCacheProducer, TCacheTable, ssz_view::SINGLE_ATT_SIZE,
+        ForkName, GossipMsgOut, PeerControl, TCache, TCacheId, TCacheProducer, TCacheTable,
+        ssz_view::SINGLE_ATT_SIZE,
     };
 
     use super::*;
@@ -857,8 +752,7 @@ mod tests {
         handler.set_partial_columns_mode(PartialColumnsMode::Enabled);
 
         let announce = PeerControl::P2pGossipAnnounceSubscriptions { p2p_connection: PEER };
-        handler.handle_peer_control(announce);
-        assert!(handler.pop_event().is_none(), "nothing to announce");
+        assert!(handler.tx.encode_peer_control(announce).is_none());
 
         let column = GossipTopic::DataColumnSidecar(3);
         handler.set_subscriptions([
@@ -867,13 +761,11 @@ mod tests {
             (column, [1; 4]),
         ]);
 
-        handler.handle_peer_control(announce);
-        let Some(GossipHandlerEvent::SendGossip(GossipMsgOut { peer_id: PEER, tcache, .. })) =
-            handler.pop_event()
+        let Some(GossipMsgOut { peer_id: PEER, tcache, .. }) =
+            handler.tx.encode_peer_control(announce)
         else {
-            panic!("expected a frame to the subscribing peer")
+            panic!("expected a single frame to the subscribing peer")
         };
-        assert!(handler.pop_event().is_none());
 
         let read = output.acquire(tcache);
         let mut buf = read.buffer().unwrap().0;
@@ -953,42 +845,23 @@ mod tests {
         let topic = GossipTopic::BeaconAttestation(7);
         let ssz = [42; SINGLE_ATT_SIZE];
 
-        let msg_id = handler
+        let message = handler
             .inject_local(topic, &ssz, None, BroadcastValidation::Gossip, Nanos::now())
             .expect("local injection")
             .expect("new message");
-        let message = match handler.pop_event().expect("new gossip event") {
-            GossipHandlerEvent::NewGossip(message) => message,
-            GossipHandlerEvent::PartialMetadata(_) |
-            GossipHandlerEvent::PeerEvent(_) |
-            GossipHandlerEvent::SendGossip(_) => {
-                panic!("unexpected local injection event")
-            }
-        };
-
+        let msg_id = message.msg_hash;
         assert_eq!(message.stream_id, LOCAL_GOSSIP_STREAM_ID);
         assert_eq!(message.topic, topic);
-        assert_eq!(message.msg_hash, msg_id);
         assert_eq!(ssz_consumer.acquire(message.ssz).buffer().unwrap().0, ssz);
         let protobuf = message.protobuf.expect("local gossip has a relay copy");
         assert!(!protobuf_consumer.acquire(protobuf).buffer().unwrap().0.is_empty());
         assert!(handler.dedup_cache.has(&msg_id));
         assert!(!handler.mcache.has(&msg_id));
 
-        assert_eq!(
-            handler
-                .inject_local(topic, &ssz, None, BroadcastValidation::Gossip, Nanos::now())
-                .unwrap(),
-            Some(msg_id)
-        );
-        let duplicate = match handler.pop_event().expect("duplicate local gossip event") {
-            GossipHandlerEvent::NewGossip(message) => message,
-            GossipHandlerEvent::PartialMetadata(_) |
-            GossipHandlerEvent::PeerEvent(_) |
-            GossipHandlerEvent::SendGossip(_) => {
-                panic!("unexpected duplicate local injection event")
-            }
-        };
+        let duplicate = handler
+            .inject_local(topic, &ssz, None, BroadcastValidation::Gossip, Nanos::now())
+            .expect("local injection")
+            .expect("duplicate message");
         assert_eq!(duplicate.msg_hash, msg_id);
 
         handler.mcache_insert(msg_id, topic, message.domain, protobuf);

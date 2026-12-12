@@ -3,7 +3,7 @@ use silver_common::{
     cell_store::{AssemblyRequest, ColumnGroupKey, HeaderValidationRequest},
     ssz_view::partial_column::{bitlist_bytes, write_bitlist_u128},
 };
-use silver_gossip::{ColumnIngress, PartialInbound};
+use silver_gossip::PartialInbound;
 
 use super::*;
 

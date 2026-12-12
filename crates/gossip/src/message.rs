@@ -12,12 +12,15 @@ use silver_common::{
     msg_id_valid_snappy,
 };
 
-use crate::{GossipHandlerEvent, control::copy_idontwants_to_protobuf_output, dedup::DedupCache};
+use crate::{
+    ColumnIngress, GossipHandlerEvent, GossipTx, SpinEvent,
+    control::copy_idontwants_to_protobuf_output, dedup::DedupCache, handler::Dispatch,
+};
 
 const IDONTWANT_MESSAGE_LEN_THRESHOLD: usize = 1000;
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn handle_incoming(
+pub(super) fn handle_incoming<I: ColumnIngress, F>(
     topic_string: &str,
     parsed: Result<(GossipTopic, GossipDomain), Error>,
     snappy_data: &[u8],
@@ -25,13 +28,14 @@ pub(super) fn handle_incoming(
     recv_ts: Nanos,
     dedup_cache: &mut DedupCache,
     incoming_gossip_publish: &mut TProducer,
-    data_columns_publish: Option<&mut TProducer>,
-    mcache_publish: &mut TProducer,
-    emit: &mut impl FnMut(GossipHandlerEvent),
-) -> Result<(), Error> {
+    out: &mut Dispatch<'_, I, F>,
+) -> Result<(), Error>
+where
+    F: FnMut(SpinEvent<'_>, &mut GossipTx, Option<&mut I>),
+{
     validate_compressed_payload_size(snappy_data.len()).inspect_err(|_| {
         silver_log::warn!(?stream_id, topic_string, "invalid gossip frame");
-        emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidFrame {
+        out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidFrame {
             p2p_peer: stream_id.peer(),
         }));
     })?;
@@ -41,7 +45,7 @@ pub(super) fn handle_incoming(
         Ok(fast_hash) => fast_hash,
         Err(msg_id) => {
             let (topic, _) = parsed?;
-            emit(GossipHandlerEvent::PeerEvent(PeerEvent::GossipDuplicate {
+            out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::GossipDuplicate {
                 p2p_peer: stream_id.peer(),
                 topic,
                 hash: msg_id,
@@ -59,7 +63,7 @@ pub(super) fn handle_incoming(
         let hash = msg_id_invalid_snappy(topic_string, snappy_data);
         if dedup_cache.insert(fast_id, hash) {
             silver_log::warn!(?stream_id, ?topic, ?e, "gossip rejected: bad snappy length");
-            emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidMsg {
+            out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidMsg {
                 p2p_peer: stream_id.peer(),
                 topic,
                 hash,
@@ -68,7 +72,10 @@ pub(super) fn handle_incoming(
     })?;
 
     // Serving retention must not prevent ordinary full-sidecar validation.
-    let retained = data_columns_publish
+    let retained = out
+        .columns
+        .as_deref_mut()
+        .map(ColumnIngress::producer_mut)
         .filter(|_| matches!(topic, GossipTopic::DataColumnSidecar(_)))
         .and_then(|producer| {
             producer.reserve(len, false).map(|reservation| (producer, reservation))
@@ -91,46 +98,47 @@ pub(super) fn handle_incoming(
         }
     };
 
-    let decompressed =
-        decompress_to_reservation(publish, snappy_data, &mut reservation, topic_string)
-            .inspect_err(|e| {
-                if !matches!(e, Error::SnappyError(_)) {
+    let msg_id =
+        match decompress_to_reservation(publish, snappy_data, &mut reservation, topic_string) {
+            Ok(msg_id) => msg_id,
+            Err(e) => {
+                publish.abort(reservation);
+                if matches!(&e, Error::SnappyError(_)) {
+                    let hash = msg_id_invalid_snappy(topic_string, snappy_data);
+                    if dedup_cache.insert(fast_id, hash) {
+                        silver_log::warn!(
+                            ?stream_id,
+                            ?topic,
+                            ?e,
+                            "gossip rejected: bad snappy body"
+                        );
+                        out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidMsg {
+                            p2p_peer: stream_id.peer(),
+                            topic,
+                            hash,
+                        }));
+                    }
+                } else {
                     silver_log::error!(
                         ?stream_id,
+                        ?topic,
                         ?e,
                         topic_string,
                         "failed to decompress gossip msg"
                     );
-                    return;
                 }
-                let hash = msg_id_invalid_snappy(topic_string, snappy_data);
-                if dedup_cache.insert(fast_id, hash) {
-                    silver_log::warn!(?stream_id, ?topic, ?e, "gossip rejected: bad snappy body");
-                    emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidMsg {
-                        p2p_peer: stream_id.peer(),
-                        topic,
-                        hash,
-                    }));
-                }
-            });
-    let msg_id = match decompressed {
-        Ok(msg_id) => msg_id,
-        Err(e) => {
-            publish.abort(reservation);
-            return Err(e);
-        }
-    };
-
+                return Err(e);
+            }
+        };
+    // Different Snappy encodings can decompress to the same message.
     if !dedup_cache.insert(fast_id, msg_id) {
-        // Second dedup check. Different snappy bytes can decompress to the same message
-        // bytes so this second check is required.
-        emit(GossipHandlerEvent::PeerEvent(PeerEvent::GossipDuplicate {
+        publish.abort(reservation);
+        out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::GossipDuplicate {
             p2p_peer: stream_id.peer(),
             topic,
             hash: msg_id,
             recv_ts,
         }));
-        publish.abort(reservation);
         return Ok(());
     }
 
@@ -138,18 +146,19 @@ pub(super) fn handle_incoming(
     // and stays deduplicated, so other peers' copies count as duplicates
     // rather than retrying the copy.
     let mcache_read =
-        match copy_compressed_to_protobuf_output(mcache_publish, snappy_data, topic_string) {
+        match copy_compressed_to_protobuf_output(&mut out.tx.writer, snappy_data, topic_string) {
             Ok(read) => Some(read),
             Err(Error::BufferTooSmall) => {
                 silver_log::error!(?stream_id, ?topic, "gossip relay cache full; not relaying");
                 None
             }
             Err(e) => {
+                publish.abort(reservation);
                 silver_log::error!(?e, "failed to write incoming gossip protobuf");
                 let hash = msg_id_invalid_snappy(topic_string, snappy_data);
                 if dedup_cache.insert(fast_id, hash) {
                     silver_log::warn!(?stream_id, ?topic, ?e, "gossip rejected: bad snappy frame");
-                    emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidMsg {
+                    out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidMsg {
                         p2p_peer: stream_id.peer(),
                         topic,
                         hash,
@@ -163,7 +172,7 @@ pub(super) fn handle_incoming(
     reservation.flush()?;
     let ssz_read = reservation.read();
 
-    emit(GossipHandlerEvent::NewGossip(NewGossipMsg {
+    out.emit(GossipHandlerEvent::NewGossip(NewGossipMsg {
         stream_id: *stream_id,
         topic,
         domain,
@@ -182,7 +191,7 @@ pub(super) fn handle_incoming(
     // Best effort, like the relay copy: a full cache must not hide the
     // message's arrival from the peer manager.
     let idontwant = if message_len > IDONTWANT_MESSAGE_LEN_THRESHOLD {
-        match copy_idontwants_to_protobuf_output(mcache_publish, std::iter::once(&msg_id)) {
+        match copy_idontwants_to_protobuf_output(&mut out.tx.writer, std::iter::once(&msg_id)) {
             Ok(read) => Some(read),
             Err(Error::BufferTooSmall) => None,
             Err(e) => return Err(e),
@@ -190,7 +199,7 @@ pub(super) fn handle_incoming(
     } else {
         None
     };
-    emit(GossipHandlerEvent::PeerEvent(PeerEvent::NewGossip {
+    out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::NewGossip {
         p2p_peer: stream_id.peer(),
         topic,
         msg_hash: msg_id,
@@ -287,6 +296,15 @@ mod tests {
     const PEER_A: PeerConnectionId = PeerConnectionId::new(1, 1);
     const PEER_B: PeerConnectionId = PeerConnectionId::new(2, 1);
 
+    fn collect_events(
+        events: &mut Vec<GossipHandlerEvent>,
+    ) -> impl FnMut(SpinEvent<'_>, &mut GossipTx, Option<&mut TProducer>) {
+        |event, _, _| match event {
+            SpinEvent::Event(event) => events.push(*event),
+            _ => panic!("unexpected event while decoding a publication"),
+        }
+    }
+
     fn snappy_length_prefix(len: usize) -> Vec<u8> {
         let mut buf = [0; 10];
         let encoded = encode_varint(len as u64, &mut buf).unwrap();
@@ -332,7 +350,7 @@ mod tests {
         let mut corrupt = snappy_length_prefix(topic.min_uncompressed_size() + 64);
         corrupt.extend_from_slice(&[0xFF; 16]);
         let mut ssz = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let mut protobuf = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
+        let mut protobuf = GossipTx::new(TCache::producer(TCacheId::NetworkIngress, 1 << 16));
         let stream = P2pStreamId::new(PEER_A, 3, StreamProtocol::GossipSubV13, true);
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
         let wire = topic.to_wire("00000000");
@@ -348,9 +366,7 @@ mod tests {
                 Nanos::now(),
                 &mut dedup,
                 &mut ssz,
-                None,
-                &mut protobuf,
-                &mut |event| events.push(event),
+                &mut Dispatch::new(&mut protobuf, None, collect_events(&mut events)),
             );
             events
         };
@@ -375,7 +391,7 @@ mod tests {
             reservation.flush().unwrap();
         }
         let mut ssz = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let mut protobuf = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
+        let mut protobuf = GossipTx::new(TCache::producer(TCacheId::NetworkIngress, 1 << 16));
         let topic = GossipTopic::DataColumnSidecar(0);
         let bytes = vec![0x33; topic.min_uncompressed_size() + 2048 + 96];
         let compressed = snap::raw::Encoder::new().compress_vec(&bytes).unwrap();
@@ -391,13 +407,11 @@ mod tests {
             Nanos::now(),
             &mut DedupCache::default(),
             &mut ssz,
-            Some(&mut columns),
-            &mut protobuf,
-            &mut |event| {
-                if let GossipHandlerEvent::NewGossip(msg) = event {
-                    message = Some(msg);
+            &mut Dispatch::new(&mut protobuf, Some(&mut columns), |event, _, _| {
+                if let SpinEvent::Event(GossipHandlerEvent::NewGossip(msg)) = event {
+                    message = Some(*msg);
                 }
-            },
+            }),
         )
         .unwrap();
         let message = message.unwrap();
@@ -411,7 +425,7 @@ mod tests {
     fn rejected_bodies_return_their_ssz_reservation() {
         let mut ssz = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
         let _held = Box::new(TCacheReader::single(ssz.cache_ref(), "", TReadMode::Strict).unwrap());
-        let mut protobuf = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
+        let mut protobuf = GossipTx::new(TCache::producer(TCacheId::NetworkIngress, 1 << 16));
         let topic = GossipTopic::DataColumnSidecar(0);
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
         let wire = topic.to_wire("00000000");
@@ -427,9 +441,7 @@ mod tests {
                 Nanos::now(),
                 &mut dedup,
                 ssz,
-                None,
-                &mut protobuf,
-                &mut |event| events.push(event),
+                &mut Dispatch::new(&mut protobuf, None, collect_events(&mut events)),
             );
             (result, events)
         };
@@ -490,6 +502,7 @@ mod tests {
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
         let wire = topic.to_wire("00000000");
         let mut dedup = DedupCache::default();
+        let mut relay = GossipTx::new(relay);
 
         let mut deliver = |peer| {
             let mut events = Vec::new();
@@ -501,9 +514,7 @@ mod tests {
                 Nanos::now(),
                 &mut dedup,
                 &mut ssz,
-                None,
-                &mut relay,
-                &mut |event| events.push(event),
+                &mut Dispatch::new(&mut relay, None, collect_events(&mut events)),
             )
             .unwrap();
             events

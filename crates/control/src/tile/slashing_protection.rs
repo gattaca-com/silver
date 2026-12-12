@@ -63,7 +63,7 @@ impl PendingRequest {
         producers: &mut SilverSpineProducers,
     ) {
         if self.answered {
-            LocalGossipHandler::publish_unawaited(message, gossip_handler);
+            LocalGossipHandler::publish_unawaited(message, gossip_handler, producers);
         } else {
             local_gossip.submit(message, now, gossip_handler, producers);
         }
@@ -930,7 +930,7 @@ mod tests {
 
         submit_block(handler, harness, &mut submissions, 3, &block_bytes(11, 4, 2), now);
         assert_eq!(harness.responses(), [(3, Err(LocalGossipFailure::ConflictingProposal))]);
-        assert!(harness.gossip.pop_event().is_none());
+        assert!(harness.try_pop_gossip().is_none());
         assert_eq!(locked_proposals(harness), 0, "a refused block's contents go nowhere");
 
         submit_block(handler, harness, &mut submissions, 4, &block_bytes(11, 5, 2), now);
@@ -951,7 +951,7 @@ mod tests {
 
         reveal_block(handler, harness, &mut submissions, 1, &block_bytes(11, 4, 1), now);
         assert_eq!(harness.responses(), [(1, Ok(()))]);
-        assert!(harness.gossip.pop_event().is_none(), "the sidecar publishes it");
+        assert!(harness.try_pop_gossip().is_none(), "the sidecar publishes it");
         assert_eq!(locked_proposals(harness), 0, "and its columns");
 
         reveal_block(handler, harness, &mut submissions, 2, &block_bytes(11, 4, 1), now);
@@ -963,7 +963,7 @@ mod tests {
             (3, Err(LocalGossipFailure::ConflictingProposal)),
             (4, Err(LocalGossipFailure::ConflictingProposal)),
         ]);
-        assert!(harness.gossip.pop_event().is_none());
+        assert!(harness.try_pop_gossip().is_none());
     }
 
     #[test]
@@ -1008,7 +1008,7 @@ mod tests {
             now,
         );
         assert_eq!(harness.responses(), [(2, Err(LocalGossipFailure::ConflictingProposal))]);
-        assert!(harness.gossip.pop_event().is_none());
+        assert!(harness.try_pop_gossip().is_none());
     }
 
     #[test]
@@ -1033,7 +1033,7 @@ mod tests {
         handler.cluster.as_mut().unwrap().campaign().unwrap();
 
         submit_block(&mut handler, &mut harness, &mut submissions, 1, &block_bytes(11, 4, 1), now);
-        assert!(harness.gossip.pop_event().is_none(), "nothing leaves before the lock commits");
+        assert!(harness.try_pop_gossip().is_none(), "nothing leaves before the lock commits");
         assert_eq!(locked_proposals(&mut harness), 0);
         assert_eq!(handler.pending_blocks.len(), 1);
 
@@ -1195,7 +1195,7 @@ mod tests {
         spin_past_deadline(&mut handler, &mut harness, &mut submissions, now);
 
         assert_eq!(harness.responses(), [(1, Err(LocalGossipFailure::LockPending))]);
-        assert!(harness.gossip.pop_event().is_none());
+        assert!(harness.try_pop_gossip().is_none());
         assert!(handler.pending_attestations.is_empty() && handler.pending_blocks.is_empty());
     }
 
@@ -1255,7 +1255,7 @@ mod tests {
         );
 
         assert_eq!(harness.responses(), [(1, Ok(()))]);
-        assert!(harness.gossip.pop_event().is_none());
+        assert!(harness.try_pop_gossip().is_none());
         assert_eq!(locked_proposals(&mut harness), 0);
     }
 
@@ -1360,7 +1360,7 @@ mod tests {
             (3, Err(LocalGossipFailure::SurroundVote)),
             (4, Err(LocalGossipFailure::Invalid)),
         ]);
-        assert!(standalone.harness.gossip.pop_event().is_none());
+        assert!(standalone.harness.try_pop_gossip().is_none());
 
         standalone.submit_vote(5, 7, 2, 170, now);
         standalone.harness.pop_gossip();
@@ -1389,7 +1389,7 @@ mod tests {
             3,
             Err(LocalGossipFailure::ConflictingAttestation)
         )]);
-        assert!(standalone.harness.gossip.pop_event().is_none());
+        assert!(standalone.harness.try_pop_gossip().is_none());
 
         standalone.harness.complete(message.msg_hash, Ok(()));
         assert_eq!(standalone.harness.responses(), [(1, Ok(())), (2, Ok(()))]);
@@ -1400,7 +1400,7 @@ mod tests {
             4,
             Err(LocalGossipFailure::ConflictingAttestation)
         )]);
-        assert!(standalone.harness.gossip.pop_event().is_none());
+        assert!(standalone.harness.try_pop_gossip().is_none());
         standalone.submit(5, 11, 7, 1, now);
         assert_eq!(standalone.harness.pop_gossip().msg_hash, message.msg_hash);
         assert!(standalone.harness.responses().is_empty());
@@ -1439,7 +1439,7 @@ mod tests {
             (7, Err(LocalGossipFailure::ConflictingAttestation)),
             (8, Err(LocalGossipFailure::ConflictingAttestation)),
         ]);
-        assert!(standalone.harness.gossip.pop_event().is_none());
+        assert!(standalone.harness.try_pop_gossip().is_none());
     }
 
     #[test]
@@ -1471,7 +1471,7 @@ mod tests {
                 2,
                 Err(LocalGossipFailure::ConflictingAttestation)
             )]);
-            assert!(standalone.harness.gossip.pop_event().is_none());
+            assert!(standalone.harness.try_pop_gossip().is_none());
         }
     }
 
@@ -1489,7 +1489,7 @@ mod tests {
             (2, Err(LocalGossipFailure::BeforeStartupFloor)),
             (3, Err(LocalGossipFailure::Future)),
         ]);
-        assert!(standalone.harness.gossip.pop_event().is_none());
+        assert!(standalone.harness.try_pop_gossip().is_none());
 
         standalone.handler.on_status(11, true);
         standalone.submit(4, 11, 7, 2, now);
@@ -1507,7 +1507,7 @@ mod tests {
         assert_eq!(standalone.handler.admission.validate(11, 43), Ok(()));
         standalone.submit(6, 11, 7, 2, now);
         assert_eq!(standalone.harness.responses(), [(6, Err(LocalGossipFailure::TooOld))]);
-        assert!(standalone.harness.gossip.pop_event().is_none());
+        assert!(standalone.harness.try_pop_gossip().is_none());
     }
 
     #[test]
@@ -1590,7 +1590,7 @@ mod tests {
             &mut harness.adapter.producers,
         );
         assert_eq!(harness.responses(), [(2, Err(LocalGossipFailure::Internal))]);
-        assert!(harness.gossip.pop_event().is_none());
+        assert!(harness.try_pop_gossip().is_none());
         assert!(harness.local_gossip.is_empty());
     }
 }

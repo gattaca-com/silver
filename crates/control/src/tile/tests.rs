@@ -72,6 +72,15 @@ impl GossipPublications {
     }
 
     fn attach_on(topic: GossipTopic, bytes: &[u8], domain: Option<GossipDomain>) -> Self {
+        Self::attach_with_scores(topic, bytes, domain, Default::default())
+    }
+
+    fn attach_with_scores(
+        topic: GossipTopic,
+        bytes: &[u8],
+        domain: Option<GossipDomain>,
+        scores: silver_config::ScoreParams,
+    ) -> Self {
         let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
         let cluster_in = TCache::producer(TCacheId::ClusterInbound, 1 << 16);
         let rpc = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
@@ -95,7 +104,7 @@ impl GossipPublications {
                 PeerId::default(),
                 vec![],
                 vec![topic],
-                Default::default(),
+                scores,
                 SyncingConfig::default(),
                 [0; 4],
                 [0; METADATA_SIZE],
@@ -122,8 +131,8 @@ impl GossipPublications {
         controller.open_tcaches().unwrap();
         let dir = ShmemDir::new().unwrap();
         let mut spine = Box::new(SilverSpine::new_with_base_dir(dir.path(), None));
-        let adapter = SpineAdapter::connect_tile(&controller, &mut *spine);
         let mut observer = SpineAdapter::connect_tile(&Observer, &mut *spine);
+        let adapter = SpineAdapter::connect_tile(&controller, &mut *spine);
         observer.consume(|_: P2pSend, _| {});
         Self {
             controller,
@@ -622,7 +631,7 @@ fn assert_column_publication(origin: ColumnOrigin) {
     .unwrap();
     receiver.open_tcaches().unwrap();
     let mut receiver_adapter = SpineAdapter::connect_tile(&Observer, &mut capture._spine);
-    receiver.spin(&mut receiver_adapter, None, &mut |_, _, _| {});
+    receiver.spin(&mut receiver_adapter, None::<&mut TProducer>, &mut |_, _, _, _| {});
     let stream = P2pStreamId::new(PEER_2, 0, StreamProtocol::GossipSub, true);
     let mut message = None;
     let mut encoded = Vec::new();
@@ -633,12 +642,12 @@ fn assert_column_publication(origin: ColumnOrigin) {
         packet.extend_from_slice(&frame[offset..]);
         let tcache = write_bytes(&mut capture.incoming, &packet);
         capture.observer.produce(GossipMsgIn { p2p_id: stream, tcache });
-        receiver.spin(&mut receiver_adapter, None, &mut |_, _, _| {});
-        while let Some(event) = receiver.pop_event() {
+        receiver.spin(&mut receiver_adapter, None::<&mut TProducer>, &mut |action, _, _, _| {
+            let SpinEvent::Event(event) = action else { return };
             match event {
                 GossipHandlerEvent::NewGossip(received) => {
                     encoded = frame.clone();
-                    message = Some(received);
+                    message = Some(*received);
                 }
                 // The first RPC on a peer stream reports its (absent) extension
                 // state; a decoded message also notifies the peer manager.
@@ -647,7 +656,7 @@ fn assert_column_publication(origin: ColumnOrigin) {
                 ) => {}
                 _ => panic!("unexpected event from the receiver"),
             }
-        }
+        });
     }
     let message = message.expect("publication must decode as a gossip message");
     assert_eq!(message.topic, topic);
@@ -780,7 +789,7 @@ fn publish_spam_is_dropped_and_reported_once() {
     .unwrap();
     receiver.open_tcaches().unwrap();
     let mut receiver_adapter = SpineAdapter::connect_tile(&Observer, &mut capture._spine);
-    receiver.spin(&mut receiver_adapter, None, &mut |_, _, _| {});
+    receiver.spin(&mut receiver_adapter, None::<&mut TProducer>, &mut |_, _, _, _| {});
 
     // Empty publish entries: one field each, so a frame stays in the field
     // budget. Four frames fit a slot's 64 Ki entries; the fifth does not.
@@ -791,19 +800,19 @@ fn publish_spam_is_dropped_and_reported_once() {
     for _ in 0..6 {
         let tcache = write_bytes(&mut incoming, &packet);
         capture.observer.produce(GossipMsgIn { p2p_id: stream, tcache });
-        receiver.spin(&mut receiver_adapter, None, &mut |_, _, _| {});
         let mut reported = 0;
-        while let Some(event) = receiver.pop_event() {
+        receiver.spin(&mut receiver_adapter, None::<&mut TProducer>, &mut |action, _, _, _| {
+            let SpinEvent::Event(event) = action else { return };
             if let GossipHandlerEvent::PeerEvent(PeerEvent::RpcMisbehaviour {
                 p2p_peer,
                 severity: RpcSeverity::Fatal,
                 offence: RpcOffence::GossipPublishSpam,
             }) = event
             {
-                assert_eq!(p2p_peer, PEER_2);
+                assert_eq!(*p2p_peer, PEER_2);
                 reported += 1;
             }
-        }
+        });
         spam.push(reported);
     }
     assert_eq!(spam, [0, 0, 0, 0, 1, 0], "reported once, when the budget runs out");
