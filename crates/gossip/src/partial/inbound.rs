@@ -1,4 +1,4 @@
-use silver_common::{Nanos, P2pStreamId, SilverSpineProducers, TProducer};
+use silver_common::{Nanos, P2pStreamId, TProducer};
 
 use super::metadata::PartialGroup;
 use crate::{ColumnGroupKey, generated::PartialMessagesExtensionView, handler::ActiveDomains};
@@ -26,12 +26,10 @@ impl<'a> PartialInbound<'a> {
 
 pub trait ColumnIngress {
     fn producer_mut(&mut self) -> &mut TProducer;
-    fn receive_partial(&mut self, message: PartialInbound<'_>, producers: &SilverSpineProducers);
 }
 
 impl ColumnIngress for TProducer {
     fn producer_mut(&mut self) -> &mut TProducer {
         self
     }
-    fn receive_partial(&mut self, _: PartialInbound<'_>, _: &SilverSpineProducers) {}
 }

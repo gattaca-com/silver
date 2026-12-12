@@ -493,9 +493,6 @@ impl PeerManager {
             PeerEvent::OutboundIHave { topic, digest, msg_count: _, protobuf } => {
                 self.on_outbound_ihave(topic, digest, protobuf, partial_serving, emit);
             }
-            PeerEvent::OutboundIWant { p2p_peer, iwant } => {
-                self.on_outbound_iwant(p2p_peer, iwant, emit);
-            }
             PeerEvent::SendGossip {
                 originator_stream_id,
                 topic,

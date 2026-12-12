@@ -137,8 +137,14 @@ impl ColumnIngress for CellIngress {
     fn producer_mut(&mut self) -> &mut TProducer {
         self.producer_mut()
     }
+}
 
-    fn receive_partial(&mut self, message: PartialInbound<'_>, producers: &SilverSpineProducers) {
+impl CellIngress {
+    pub fn receive_partial(
+        &mut self,
+        message: PartialInbound<'_>,
+        producers: &SilverSpineProducers,
+    ) {
         let now = Instant::now();
         self.spin(now, producers);
 
@@ -200,9 +206,7 @@ impl ColumnIngress for CellIngress {
         }
         self.stage_cells(&parsed, group, slot, peer, origin, deadline, now, producers);
     }
-}
 
-impl CellIngress {
     fn admits(&mut self, peer: PeerConnectionId, group: ColumnGroupKey) -> bool {
         group.domain.format() >= ForkName::Fulu &&
             group.column < 128 &&

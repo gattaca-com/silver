@@ -832,10 +832,6 @@ pub enum PeerEvent {
         msg_count: usize,
         protobuf: TCacheRead,
     },
-    OutboundIWant {
-        p2p_peer: PeerConnectionId,
-        iwant: TCacheRead,
-    },
     /// Emitted in order to trigger sending of a gossip message.
     /// Peer manager will generate select peers to send to.
     SendGossip {

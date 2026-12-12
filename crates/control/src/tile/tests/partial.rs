@@ -149,16 +149,16 @@ fn partial_network_reader(capture: &GossipPublications, columns: &TProducer) -> 
 fn assert_requested_gloas_cell(
     capture: &mut GossipPublications,
     network_reader: &mut TCacheReader,
-) {
+) -> IngestionTime {
     let mut sent = None;
-    capture.observer.consume(|event: P2pSend, _| {
-        if let P2pSend::SegmentedGossip { peer_id, frame, partial_cells, .. } = event {
+    capture.observer.consume_internal_message::<P2pSend, _>(|msg, _| {
+        if let P2pSend::SegmentedGossip { peer_id, frame, partial_cells, .. } = *msg.data() {
             assert_eq!(peer_id, PEER_1);
             assert_eq!(partial_cells, Some(1));
-            assert!(sent.replace(frame).is_none());
+            assert!(sent.replace((frame, msg.ingestion_time())).is_none());
         }
     });
-    let frame = sent.expect("metadata must reach the exchange coordinator");
+    let (frame, ingestion) = sent.expect("metadata must reach the exchange coordinator");
     let view = frame.acquire(network_reader, Instant::now()).unwrap();
     let descriptor = view.descriptor_range();
     let mut wire = Vec::new();
@@ -176,6 +176,7 @@ fn assert_requested_gloas_cell(
     assert_eq!(PartialDataColumnSidecarGloasView::check_size(payload, 2), Some(2));
     assert_eq!(PartialDataColumnSidecarGloasView::cells(payload), &[0x22; BYTES_PER_CELL]);
     assert_eq!(PartialDataColumnSidecarGloasView::proofs(payload), &[0x44; BYTES_PER_KZG_PROOF]);
+    ingestion
 }
 
 #[test]
@@ -203,9 +204,13 @@ fn metadata_crosses_ingress_control_and_segmented_send_spine_queues() {
     capture.controller.gossip_handler.set_domains(domain, None);
     capture.crank();
     capture.observer.produce(CellStoreEvent::Available(column));
-    queue_partial_advert(&mut capture, 0, false);
+    queue_partial_frame(&mut capture, 0, FrameParts::Metadata);
+    let unrelated = P2pStreamId::new(PEER_2, 0, StreamProtocol::GossipSub, true);
+    let unrelated_ingestion = capture.observer.ingestion_t();
+    queue_gossip(&mut capture, unrelated, &[]);
     capture.crank();
-    assert_requested_gloas_cell(&mut capture, &mut network_reader);
+    let reply = assert_requested_gloas_cell(&mut capture, &mut network_reader);
+    assert_ne!(reply, unrelated_ingestion);
     // No successful-send feedback is needed to suppress duplicate responses.
     capture.crank();
     capture
@@ -436,6 +441,24 @@ fn subscription_graft_precedes_iwant_from_the_same_rpc() {
 }
 
 #[test]
+fn iwant_is_attributed_to_the_control_tile() {
+    let topic = GossipTopic::BeaconBlock;
+    let mut tile = GossipPublications::attach(topic, &[]);
+    connect_gossip_peer(&mut tile);
+    queue_ihave(&mut tile, &topic.to_wire("00000000"), vec![vec![1; MESSAGE_ID_LEN]], false);
+    tile.crank();
+
+    let control_id = tile.adapter.producers.timestamp().tile_id();
+    assert_ne!(control_id, 0);
+    assert!(tile.observer.consume_internal_message_one::<P2pSend, _>(|msg, _| {
+        assert!(
+            matches!(msg.data(), P2pSend::Gossip(frame) if frame.traffic == GossipTraffic::IWANT)
+        );
+        assert_eq!(msg.tile_id(), control_id);
+    }));
+}
+
+#[test]
 fn iwant_cache_failure_preserves_only_the_promise_for_the_queued_frame() {
     let topic = GossipTopic::BeaconBlock;
     let followup = Duration::from_secs(3);
@@ -506,7 +529,14 @@ fn gloas_cell_config() -> CellStoreConfig {
     CellStoreConfig::new(spec, 1, Duration::from_secs(11)).unwrap()
 }
 
-fn queue_partial_advert(tile: &mut GossipPublications, slot: u64, with_payload: bool) {
+#[derive(Clone, Copy)]
+enum FrameParts {
+    Payload,
+    Metadata,
+    Both,
+}
+
+fn queue_partial_frame(tile: &mut GossipPublications, slot: u64, parts: FrameParts) {
     let topic = GossipTopic::DataColumnSidecar(0);
     let plan = PartialSidecarPlan::new(PartialLayout::Gloas, 1, 2).unwrap();
     let mut payload = vec![0; plan.ssz_len()];
@@ -531,8 +561,10 @@ fn queue_partial_advert(tile: &mut GossipPublications, slot: u64, with_payload: 
         partial: buffa::MessageField::some(protobuf::PartialMessagesExtension {
             topic_id: Some(topic.to_wire("00000000").into_bytes()),
             group_id: Some(gloas_group_id(&[7; 32], slot).to_vec()),
-            partial_message: with_payload.then_some(payload),
-            parts_metadata: Some(metadata),
+            partial_message: matches!(parts, FrameParts::Payload | FrameParts::Both)
+                .then_some(payload),
+            parts_metadata: matches!(parts, FrameParts::Metadata | FrameParts::Both)
+                .then_some(metadata),
             ..Default::default()
         }),
         ..Default::default()
@@ -548,7 +580,7 @@ fn combined_partial_metadata_sees_the_slot_of_its_payload() {
         GossipPublications::attach_on(topic, &[], Some(GossipDomain::new([0; 4], ForkName::Gloas)));
     tile.controller.gossip_handler.set_partial_columns_mode(PartialColumnsMode::Enabled);
     tile.adapter.subscribe_broadcast::<GossipMsgIn>();
-    queue_partial_advert(&mut tile, 10, true);
+    queue_partial_frame(&mut tile, 10, FrameParts::Both);
 
     let config = gloas_cell_config();
     let columns = TCache::producer(TCacheId::ControlSlot, config.cache_capacity());
@@ -577,8 +609,8 @@ fn combined_partial_metadata_sees_the_slot_of_its_payload() {
 }
 
 #[test]
-fn partial_request_survives_rollover_until_its_cells_are_available() {
-    for with_payload in [true, false] {
+fn partial_rollover_recovers_the_old_slot_and_preserves_new_requests() {
+    for parts in [FrameParts::Payload, FrameParts::Metadata, FrameParts::Both] {
         let topic = GossipTopic::DataColumnSidecar(0);
         let domain = GossipDomain::new([0; 4], ForkName::Gloas);
         let mut tile = GossipPublications::new(topic, &[]);
@@ -593,7 +625,25 @@ fn partial_request_survives_rollover_until_its_cells_are_available() {
             .unwrap();
         tile.controller.gossip_handler.set_domains(domain, None);
         tile.adapter.subscribe_broadcast::<CellStoreEvent>();
-        queue_partial_advert(&mut tile, 10, with_payload);
+        let old_request = AssemblyRequest {
+            id: 1,
+            context: CommitmentContext {
+                block_root: [8; 32],
+                slot: 9,
+                format: ForkName::Gloas,
+                blob_count: 2,
+            },
+            domain,
+            columns: 1,
+        };
+        tile.controller.partial_exchange.as_mut().unwrap().context(
+            old_request,
+            boundary,
+            slot_start,
+        );
+        tile.observer.subscribe_broadcast::<SyncNeed>();
+        let frame_ingestion = tile.observer.ingestion_t();
+        queue_partial_frame(&mut tile, 10, parts);
 
         // The loop began in slot 9. This inbound frame is the first to see slot 10.
         assert_eq!(tile.controller.cell_ingress.as_ref().unwrap().slot_window().0, 9);
@@ -601,6 +651,13 @@ fn partial_request_survives_rollover_until_its_cells_are_available() {
         let ingress = tile.controller.cell_ingress.as_mut().unwrap();
         let (slot, expires) = ingress.slot_window();
         assert_eq!(slot, 10);
+        assert!(tile.observer.consume_internal_message_one::<SyncNeed, _>(|msg, _| {
+            assert_eq!(msg.data(), &SyncNeed::missing_columns([8; 32], 9, 1));
+            assert_ne!(msg.ingestion_time(), frame_ingestion);
+        }));
+        if matches!(parts, FrameParts::Payload) {
+            continue;
+        }
 
         // Only the next iteration learns that the requested cell is available.
         let column = full_gloas_column(ingress.producer_mut(), domain, slot, expires);
@@ -640,7 +697,7 @@ fn validation_handoff_precedes_partial_ingress_in_the_next_frame() {
 
     let stream = P2pStreamId::new(PEER_1, 2, StreamProtocol::GossipSubV13, true);
     queue_gossip(&mut tile, stream, rpc_body(wire));
-    queue_partial_advert(&mut tile, 10, true);
+    queue_partial_frame(&mut tile, 10, FrameParts::Both);
     tile.crank();
 
     let mut publication = None;

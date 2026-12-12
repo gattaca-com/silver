@@ -131,8 +131,8 @@ impl GossipPublications {
         controller.open_tcaches().unwrap();
         let dir = ShmemDir::new().unwrap();
         let mut spine = Box::new(SilverSpine::new_with_base_dir(dir.path(), None));
-        let adapter = SpineAdapter::connect_tile(&controller, &mut *spine);
         let mut observer = SpineAdapter::connect_tile(&Observer, &mut *spine);
+        let adapter = SpineAdapter::connect_tile(&controller, &mut *spine);
         observer.consume(|_: P2pSend, _| {});
         Self {
             controller,

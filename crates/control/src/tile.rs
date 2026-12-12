@@ -26,7 +26,7 @@ use silver_common::{
     },
     ticker::SlotTicker,
 };
-use silver_gossip::{ColumnIngress, GossipHandler, GossipHandlerEvent, GossipTx, SpinEvent};
+use silver_gossip::{GossipHandler, GossipHandlerEvent, GossipTx, SpinEvent};
 use silver_peer::{PeerManager, SweepOutput};
 
 use self::{
@@ -471,24 +471,33 @@ impl Controller {
                 SpinEvent::IHave { peer, received, wanted } => {
                     peer_manager.on_ihave(peer, received, wanted, now, |ids| {
                         let Some(iwant) = tx.encode_iwant(peer, ids) else { return false };
-                        producers.p2p_send.produce(&P2pSend::Gossip(iwant).into());
+                        producers
+                            .produce_with_ingestion(P2pSend::Gossip(iwant), IngestionTime::now());
                         true
                     });
                 }
-                SpinEvent::Event(GossipHandlerEvent::PartialMetadata(metadata)) => {
-                    if let (Some(exchange), Some(ingress)) = (&mut self.partial_exchange, ingress) {
-                        let wall_now = Instant::now();
-                        if wall_now >= ingress.slot_window().1 {
-                            ingress.spin(wall_now, producers);
-                            advance_partial_exchange(
-                                exchange,
-                                ingress,
-                                peer_manager,
-                                &mut tx.writer,
-                                now,
-                                producers,
-                            );
-                        }
+                SpinEvent::Partial(_) |
+                SpinEvent::Event(GossipHandlerEvent::PartialMetadata(_)) => {
+                    let Some(ingress) = ingress else { return };
+                    let slot = ingress.slot_window().0;
+                    if let SpinEvent::Partial(payload) = event {
+                        ingress.receive_partial(payload, producers);
+                    } else {
+                        ingress.spin(Instant::now(), producers);
+                    }
+
+                    let Some(exchange) = &mut self.partial_exchange else { return };
+                    if slot != ingress.slot_window().0 {
+                        advance_partial_exchange(
+                            exchange,
+                            ingress,
+                            peer_manager,
+                            &mut tx.writer,
+                            now,
+                            producers,
+                        );
+                    }
+                    if let SpinEvent::Event(GossipHandlerEvent::PartialMetadata(metadata)) = event {
                         exchange.metadata(*metadata, ingress, peer_manager, now);
                     }
                 }
@@ -506,25 +515,6 @@ impl Controller {
                 }
                 SpinEvent::Event(GossipHandlerEvent::NewGossip(message)) => {
                     producers.produce_with_ingestion(*message, IngestionTime::now())
-                }
-                SpinEvent::Partial(message) => {
-                    if let Some(ingress) = ingress {
-                        let slot = ingress.slot_window().0;
-                        ingress.receive_partial(message, producers);
-                        // Retire the old exchange before this frame's metadata can open a new one.
-                        if slot != ingress.slot_window().0 &&
-                            let Some(exchange) = &mut self.partial_exchange
-                        {
-                            advance_partial_exchange(
-                                exchange,
-                                ingress,
-                                peer_manager,
-                                &mut tx.writer,
-                                now,
-                                producers,
-                            );
-                        }
-                    }
                 }
             },
         );
@@ -1074,8 +1064,8 @@ impl Tile<SilverSpine> for Controller {
                 &self.peer_manager,
                 &mut self.gossip_handler.tx.writer,
                 now,
-                &mut |send| adapter.producers.produce(send),
-                &mut |need| adapter.producers.produce(need),
+                &mut |send| adapter.producers.produce_with_ingestion(send, IngestionTime::now()),
+                &mut |need| adapter.producers.produce_with_ingestion(need, IngestionTime::now()),
             ) {
                 adapter.mark_work();
             }
@@ -1117,8 +1107,8 @@ fn advance_partial_exchange(
         peers,
         writer,
         now,
-        &mut |send| producers.produce(send),
-        &mut |need| producers.produce(need),
+        &mut |send| producers.produce_with_ingestion(send, IngestionTime::now()),
+        &mut |need| producers.produce_with_ingestion(need, IngestionTime::now()),
     );
 }
 
