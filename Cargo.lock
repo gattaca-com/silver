@@ -5058,6 +5058,7 @@ dependencies = [
  "silver_chain_spec",
  "silver_columns",
  "silver_common",
+ "silver_config",
  "silver_gossip",
  "silver_log",
  "silver_peer",

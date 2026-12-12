@@ -26,7 +26,7 @@ use silver_common::{
     },
     ticker::SlotTicker,
 };
-use silver_gossip::{GossipHandler, GossipHandlerEvent};
+use silver_gossip::{ColumnIngress, GossipHandler, GossipHandlerEvent, GossipTx, SpinEvent};
 use silver_peer::{PeerManager, SweepOutput};
 
 use self::{
@@ -315,7 +315,7 @@ impl Controller {
         );
     }
 
-    fn publish_originated(&mut self) {
+    fn publish_originated(&mut self, producers: &SilverSpineProducers) {
         let mut originated = std::mem::take(&mut self.originated);
         originated.retain(|&(topic, ssz_read)| {
             let acquired = self.reader.acquire(ssz_read);
@@ -325,7 +325,10 @@ impl Controller {
             };
             let validation = BroadcastValidation::Gossip;
             match self.gossip_handler.inject_local(topic, ssz, None, validation, Nanos::now()) {
-                Ok(Some(_)) => false,
+                Ok(Some(msg)) => {
+                    producers.produce_with_ingestion(msg, IngestionTime::now());
+                    false
+                }
                 Ok(None) | Err(Error::BufferTooSmall) => true,
                 Err(error) => {
                     silver_log::warn!(?error, ?topic, "failed to inject originated message");
@@ -354,7 +357,7 @@ impl Controller {
         producers: &mut SilverSpineProducers,
     ) {
         let emit = &mut |evt| {
-            handle_peer_control(&mut self.gossip_handler, &mut self.rpc_producer, evt, producers)
+            handle_peer_control(&mut self.gossip_handler.tx, &mut self.rpc_producer, evt, producers)
         };
         let Some(changes) = self.subnet_duties.advance(wall_slot) else {
             return;
@@ -424,7 +427,12 @@ impl Controller {
         producers: &mut SilverSpineProducers,
     ) {
         self.peer_manager.grow_custody(custody_group_count, columns, &mut |event| {
-            handle_peer_control(&mut self.gossip_handler, &mut self.rpc_producer, event, producers)
+            handle_peer_control(
+                &mut self.gossip_handler.tx,
+                &mut self.rpc_producer,
+                event,
+                producers,
+            )
         });
         self.sync_engine.grow_custody(columns);
         if let Some(ingress) = &mut self.cell_ingress {
@@ -454,6 +462,74 @@ impl Controller {
         self.gossip_handler.set_subscriptions(self.peer_manager.our_subscriptions());
     }
 
+    fn spin_gossip(&mut self, adapter: &mut SpineAdapter<SilverSpine>, now: Instant) {
+        let peer_manager = &mut self.peer_manager;
+        self.gossip_handler.spin(
+            adapter,
+            self.cell_ingress.as_mut(),
+            &mut |event, tx, ingress, producers| match event {
+                SpinEvent::IHave { peer, received, wanted } => {
+                    peer_manager.on_ihave(peer, received, wanted, now, |ids| {
+                        let Some(iwant) = tx.encode_iwant(peer, ids) else { return false };
+                        producers.p2p_send.produce(&P2pSend::Gossip(iwant).into());
+                        true
+                    });
+                }
+                SpinEvent::Event(GossipHandlerEvent::PartialMetadata(metadata)) => {
+                    if let (Some(exchange), Some(ingress)) = (&mut self.partial_exchange, ingress) {
+                        let wall_now = Instant::now();
+                        if wall_now >= ingress.slot_window().1 {
+                            ingress.spin(wall_now, producers);
+                            advance_partial_exchange(
+                                exchange,
+                                ingress,
+                                peer_manager,
+                                &mut tx.writer,
+                                now,
+                                producers,
+                            );
+                        }
+                        exchange.metadata(*metadata, ingress, peer_manager, now);
+                    }
+                }
+                SpinEvent::Event(GossipHandlerEvent::PeerEvent(peer_event)) => {
+                    self.sync_engine.on_peer_event(*peer_event, peer_manager.our_fork_digest());
+                    if let Some(exchange) = &mut self.partial_exchange {
+                        exchange.peer_event(peer_event, now);
+                    }
+                    let serving = ingress
+                        .and_then(|ingress| ingress.serving_column(peer_event, now))
+                        .is_some();
+                    peer_manager.handle_event_with_partial(*peer_event, now, serving, &mut |pc| {
+                        handle_peer_control(tx, &mut self.rpc_producer, pc, producers);
+                    });
+                }
+                SpinEvent::Event(GossipHandlerEvent::NewGossip(message)) => {
+                    producers.produce_with_ingestion(*message, IngestionTime::now())
+                }
+                SpinEvent::Partial(message) => {
+                    if let Some(ingress) = ingress {
+                        let slot = ingress.slot_window().0;
+                        ingress.receive_partial(message, producers);
+                        // Retire the old exchange before this frame's metadata can open a new one.
+                        if slot != ingress.slot_window().0 &&
+                            let Some(exchange) = &mut self.partial_exchange
+                        {
+                            advance_partial_exchange(
+                                exchange,
+                                ingress,
+                                peer_manager,
+                                &mut tx.writer,
+                                now,
+                                producers,
+                            );
+                        }
+                    }
+                }
+            },
+        );
+    }
+
     pub fn set_attestation_subnet_assignment(
         &mut self,
         node: silver_common::NodeId,
@@ -472,7 +548,12 @@ impl Controller {
         }
         self.gossip_handler.set_domains(update.current, update.other);
         self.peer_manager.set_active_gossip_domains(update.current, update.other, &mut |event| {
-            handle_peer_control(&mut self.gossip_handler, &mut self.rpc_producer, event, producers)
+            handle_peer_control(
+                &mut self.gossip_handler.tx,
+                &mut self.rpc_producer,
+                event,
+                producers,
+            )
         });
         if let Some((node, count, configured)) = self.attestation_assignment {
             let attnets =
@@ -485,7 +566,7 @@ impl Controller {
             }
             self.peer_manager.advertise_attnets(attnets.to_le_bytes(), &mut |event| {
                 handle_peer_control(
-                    &mut self.gossip_handler,
+                    &mut self.gossip_handler.tx,
                     &mut self.rpc_producer,
                     event,
                     producers,
@@ -518,7 +599,7 @@ impl Controller {
         if !activate.is_empty() {
             self.peer_manager.activate_topics(activate, &mut |event| {
                 handle_peer_control(
-                    &mut self.gossip_handler,
+                    &mut self.gossip_handler.tx,
                     &mut self.rpc_producer,
                     event,
                     producers,
@@ -538,7 +619,7 @@ impl Controller {
         if !deactivate.is_empty() {
             self.peer_manager.deactivate_topics(deactivate, now, &mut |event| {
                 handle_peer_control(
-                    &mut self.gossip_handler,
+                    &mut self.gossip_handler.tx,
                     &mut self.rpc_producer,
                     event,
                     producers,
@@ -594,7 +675,7 @@ impl Controller {
                 self.gossip_handler.set_domains(domain, None);
                 self.peer_manager.set_active_gossip_domains(domain, None, &mut |event| {
                     handle_peer_control(
-                        &mut self.gossip_handler,
+                        &mut self.gossip_handler.tx,
                         &mut self.rpc_producer,
                         event,
                         producers,
@@ -636,6 +717,8 @@ impl Tile<SilverSpine> for Controller {
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         self.gossip_handler.loop_start();
+        // Timers can write a gossip frame without consuming a spine message.
+        let gossip_seq = self.gossip_handler.tx.writer.next_seq();
         self.rpc_producer.loop_start();
         self.slashing_protection.loop_start();
         if let Some(ingress) = &mut self.cell_ingress {
@@ -650,13 +733,13 @@ impl Tile<SilverSpine> for Controller {
         if let Some(ingress) = &mut self.cell_ingress {
             ingress.spin(now, &adapter.producers);
             if let Some(exchange) = &mut self.partial_exchange {
-                exchange.advance(
+                advance_partial_exchange(
+                    exchange,
                     ingress,
                     &self.peer_manager,
-                    &mut self.gossip_handler.mcache_publish,
+                    &mut self.gossip_handler.tx.writer,
                     now,
-                    &mut |send| adapter.producers.produce(send),
-                    &mut |need| adapter.producers.produce(need),
+                    &adapter.producers,
                 );
             }
             adapter.consume(|event: CellStoreEvent, producers| {
@@ -715,7 +798,7 @@ impl Tile<SilverSpine> for Controller {
                 _ => {}
             }
         });
-        self.publish_originated();
+        self.publish_originated(&adapter.producers);
 
         let wall_slot =
             self.gossip_schedule.as_ref().map(|schedule| schedule.ticker.current_slot());
@@ -793,7 +876,12 @@ impl Tile<SilverSpine> for Controller {
                 &mut self.gossip_handler,
                 &mut self.peer_manager,
                 &mut |evt, gossip_handler| {
-                    handle_peer_control(gossip_handler, &mut self.rpc_producer, evt, producers)
+                    handle_peer_control(
+                        &mut gossip_handler.tx,
+                        &mut self.rpc_producer,
+                        evt,
+                        producers,
+                    )
                 },
             );
         });
@@ -824,7 +912,7 @@ impl Tile<SilverSpine> for Controller {
             let partial_serving = serving_column.is_some();
             self.peer_manager.handle_event_with_partial(event, now, partial_serving, &mut |evt| {
                 handle_peer_control(
-                    &mut self.gossip_handler,
+                    &mut self.gossip_handler.tx,
                     &mut self.rpc_producer,
                     evt,
                     producers,
@@ -843,7 +931,7 @@ impl Tile<SilverSpine> for Controller {
             }
             self.peer_manager.on_rpc_inbound(rpc, now, &mut |evt| {
                 handle_peer_control(
-                    &mut self.gossip_handler,
+                    &mut self.gossip_handler.tx,
                     &mut self.rpc_producer,
                     evt,
                     producers,
@@ -875,7 +963,7 @@ impl Tile<SilverSpine> for Controller {
             );
             self.peer_manager.activate_topics(long_lived.topics(), &mut |evt| {
                 handle_peer_control(
-                    &mut self.gossip_handler,
+                    &mut self.gossip_handler.tx,
                     &mut self.rpc_producer,
                     evt,
                     &mut adapter.producers,
@@ -911,13 +999,18 @@ impl Tile<SilverSpine> for Controller {
         let rpc_producer = &mut self.rpc_producer;
         self.sync_engine.drive_requests(now, &mut |action| {
             handle_sync_action(peer_manager, action, now, &mut |pc| {
-                handle_peer_control(gossip_handler, rpc_producer, pc, &mut adapter.producers)
+                handle_peer_control(
+                    &mut gossip_handler.tx,
+                    rpc_producer,
+                    pc,
+                    &mut adapter.producers,
+                )
             })
         });
 
         self.peer_manager.poll_dial_addresses(&mut |evt| {
             handle_peer_control(
-                &mut self.gossip_handler,
+                &mut self.gossip_handler.tx,
                 &mut self.rpc_producer,
                 evt,
                 &mut adapter.producers,
@@ -927,7 +1020,7 @@ impl Tile<SilverSpine> for Controller {
         if mem::take(&mut self.redial_due) {
             self.peer_manager.redial_known_peers(now, &mut |evt| {
                 handle_peer_control(
-                    &mut self.gossip_handler,
+                    &mut self.gossip_handler.tx,
                     &mut self.rpc_producer,
                     evt,
                     &mut adapter.producers,
@@ -964,67 +1057,22 @@ impl Tile<SilverSpine> for Controller {
 
         let Self { peer_manager, gossip_handler, rpc_producer, .. } = self;
         peer_manager.sweep(now, &mut |output| match output {
-            SweepOutput::Control(evt) => {
-                handle_peer_control(gossip_handler, rpc_producer, evt, &mut adapter.producers)
-            }
+            SweepOutput::Control(evt) => handle_peer_control(
+                &mut gossip_handler.tx,
+                rpc_producer,
+                evt,
+                &mut adapter.producers,
+            ),
             SweepOutput::Scores(scores) => adapter.produce(PeerStats::Scores(scores)),
             SweepOutput::TopicScores(scores) => adapter.produce(PeerStats::Topic(scores)),
         });
 
-        let peer_manager = &mut self.peer_manager;
-        if self.gossip_handler.spin_columns(
-            adapter,
-            self.cell_ingress.as_mut(),
-            &mut |peer, received, wanted| peer_manager.on_ihave(peer, received, wanted, now),
-        ) {
-            adapter.mark_work();
-        }
-        while let Some(event) = self.gossip_handler.pop_event() {
-            adapter.set_ingestion_time(IngestionTime::now());
-
-            match event {
-                GossipHandlerEvent::PartialMetadata(metadata) => {
-                    if let (Some(exchange), Some(ingress)) =
-                        (&mut self.partial_exchange, &self.cell_ingress)
-                    {
-                        exchange.metadata(metadata, ingress, &self.peer_manager, now);
-                    }
-                }
-                GossipHandlerEvent::PeerEvent(peer_event) => {
-                    self.sync_engine.on_peer_event(peer_event, self.peer_manager.our_fork_digest());
-                    if let Some(exchange) = &mut self.partial_exchange {
-                        exchange.peer_event(&peer_event, now);
-                    }
-                    let partial_serving = self
-                        .cell_ingress
-                        .as_ref()
-                        .and_then(|ingress| ingress.serving_column(&peer_event, now))
-                        .is_some();
-                    self.peer_manager.handle_event_with_partial(
-                        peer_event,
-                        now,
-                        partial_serving,
-                        &mut |evt| {
-                            handle_peer_control(
-                                &mut self.gossip_handler,
-                                &mut self.rpc_producer,
-                                evt,
-                                &mut adapter.producers,
-                            )
-                        },
-                    );
-                }
-                GossipHandlerEvent::NewGossip(new_gossip_msg) => adapter.produce(new_gossip_msg),
-                GossipHandlerEvent::SendGossip(gossip_msg_out) => {
-                    adapter.produce(P2pSend::Gossip(gossip_msg_out))
-                }
-            }
-        }
+        self.spin_gossip(adapter, now);
         if let (Some(exchange), Some(ingress)) = (&mut self.partial_exchange, &self.cell_ingress) {
             if exchange.spin(
                 ingress,
                 &self.peer_manager,
-                &mut self.gossip_handler.mcache_publish,
+                &mut self.gossip_handler.tx.writer,
                 now,
                 &mut |send| adapter.producers.produce(send),
                 &mut |need| adapter.producers.produce(need),
@@ -1034,6 +1082,9 @@ impl Tile<SilverSpine> for Controller {
             for peer in exchange.take_penalties() {
                 self.peer_manager.on_broken_partial_offer(peer);
             }
+        }
+        if self.gossip_handler.tx.writer.next_seq() != gossip_seq {
+            adapter.mark_work();
         }
     }
 
@@ -1053,13 +1104,33 @@ impl Tile<SilverSpine> for Controller {
     }
 }
 
+fn advance_partial_exchange(
+    exchange: &mut PartialExchange,
+    ingress: &CellIngress,
+    peers: &PeerManager,
+    writer: &mut TProducer,
+    now: Instant,
+    producers: &SilverSpineProducers,
+) {
+    exchange.advance(
+        ingress,
+        peers,
+        writer,
+        now,
+        &mut |send| producers.produce(send),
+        &mut |need| producers.produce(need),
+    );
+}
+
 fn handle_peer_control(
-    gossip_handler: &mut GossipHandler,
+    tx: &mut GossipTx,
     rpc_producer: &mut TProducer,
     pc: PeerControl,
     producers: &mut SilverSpineProducers,
 ) {
-    gossip_handler.handle_peer_control(pc);
+    if let Some(gossip) = tx.encode_peer_control(pc) {
+        producers.produce_with_ingestion(P2pSend::Gossip(gossip), IngestionTime::now());
+    }
 
     match pc {
         PeerControl::P2pSend(send) => {
