@@ -441,11 +441,12 @@ impl StreamState {
                                             rpc: RpcIn::WriteResponse(RpcWriteResponse::Idle),
                                         })
                                     }
-                                    InboundRpcAdmission::RateLimited => Ok(Self::IncomingRpc {
+                                    InboundRpcAdmission::RateLimited => Self::IncomingRpc {
                                         rpc: RpcIn::WriteResponse(RpcWriteResponse::new(
                                             AcquiredRpcResponse::rate_limited(),
                                         )?),
-                                    }),
+                                    }
+                                    .spin(io, id, context, Some(codec), now, inbound_limits, emit),
                                     InboundRpcAdmission::Drop => {
                                         io.close_write(id.stream_id())?;
                                         Ok(Self::Finished)
