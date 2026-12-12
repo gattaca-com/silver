@@ -327,31 +327,6 @@ impl PeerManager {
         self.subscribers.rotate_left(digest, topic, visited);
     }
 
-    /// Compression tile has prepared an IWANT frame for a peer that just
-    /// sent us IHAVE. Forward it to the network tile provided the peer is
-    /// still live and scoring above `gossip_threshold` (mirrors rust-libp2p,
-    /// which ignores IHAVE — and therefore doesn't send the IWANT reply —
-    /// for peers below that threshold).
-    #[timed]
-    pub(super) fn on_outbound_iwant(
-        &mut self,
-        conn: PeerConnectionId,
-        tcache: TCacheRead,
-        emit: &mut impl FnMut(PeerControl),
-    ) {
-        let Some(peer) = self.peers.get(&conn) else {
-            return;
-        };
-        if peer.gossip_gate_score() < self.params.gossip_threshold {
-            return;
-        }
-        emit(PeerControl::P2pSend(P2pSend::Gossip(GossipMsgOut {
-            peer_id: conn,
-            tcache,
-            traffic: GossipTraffic::IWANT,
-        })));
-    }
-
     #[timed]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn on_send_gossip(
@@ -943,23 +918,6 @@ mod tests {
             "below-threshold peer should not receive IHAVE, got {:?}",
             cap.0
         );
-    }
-
-    /// The IWANT we send in reply to an IHAVE is counted as IWANT traffic.
-    #[test]
-    fn outbound_iwant_is_tagged_iwant() {
-        let now = Instant::now();
-        let (mut mgr, mut cap) = fixture(vec![GossipTopic::BeaconBlock], ScoreParams::default());
-        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
-        cap.0.clear();
-        mgr.handle_event(
-            PeerEvent::OutboundIWant { p2p_peer: connection_id(1), iwant: mk_tcache_read() },
-            now,
-            &mut |c| cap.0.push(c),
-        );
-        assert!(matches!(cap.0.as_slice(), [PeerControl::P2pSend(P2pSend::Gossip(
-            GossipMsgOut { peer_id, traffic: GossipTraffic::IWANT, .. }
-        ))] if *peer_id == connection_id(1)));
     }
 
     /// The IDONTWANT fanned out for a received message is counted as
