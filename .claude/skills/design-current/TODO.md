@@ -53,8 +53,8 @@ Each item: what it is, then why it waits or the signal that it is needed.
 
 - **Judge `DOC/BUDGET` and `LAYOUT/SCREEN` on a real silver current design.**
   Keep the formulas only if they catch a real problem there.
-- **Test `SCOPE/*` on the next real diff.**
-  The rules are untested on a design that is not the self-design.
+- **Cut silver diffs from a design file.**
+  Skill diffs are cut from `<design>.design.yaml`; silver diffs still take hand view specs.
 - **Drop `GUARD/NAMED`, `GUARD/BARE`, and the `On disk` and `Guard` columns of the Flow tables.**
   Wait until a run shows nobody reads them.
 - **`SYSTEM/APART`, `SYSTEM/SPAN`, `SYSTEM/WHOLE`, `SYSTEM/CLOSED` back.**

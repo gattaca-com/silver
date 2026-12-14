@@ -8,19 +8,21 @@ from pathlib import Path
 
 import yaml
 
-from .check import Report, check_design, check_picture, check_previews
-from .design import DRIFT, Design, doc_errors, is_drift, is_current, spec_errors
+from .check import Report, check_design, check_picture, check_previews, design_file_errors
+from .design import DRIFT, GRAPH, Design, digest, doc_errors, is_drift, is_current, spec_errors
 from .doc import render_doc
 from .implement import Drift, agree, attach, brief, conform, frozen, pr_body
 from .kinds import make_view
-from .scope import Scope
 from .svg import Refusal, write_atomic
 
 USAGE = """design-drafter: specs in, pictures, doc and checks out.
 
-  design-drafter build <design> [--skeleton]       a diff's scope report, then every view, the doc, every check and the state line;
+  design-drafter template <design>                 write an empty <design>.design.yaml over base.facts.yaml: the only file a diff edits
+  design-drafter build <design> [--skeleton]       with a design file, merge it over base.facts.yaml and base.notes.yaml, refuse what it cannot hold,
+                                                   cut each Problem's view, the doc spec and the inventory, and list each MISSING word with its format;
+                                                   then every view, the doc, every check and the state line;
                                                    --skeleton draws each view without roles, cargo, notes, labels and far ends, and stops
-  design-drafter check <design|view.yaml|svg>...   schema, inventory, scope, roles and cargo, goals and sentences, a current design's overview, purposes, terms,
+  design-drafter check <design|view.yaml|svg>...   schema, inventory, a version bump, roles and cargo, goals and sentences, a current design's overview, purposes, terms,
                                                    zoom and word budget, text budget, geometry, PNG previews
   design-drafter rename OLD NEW [<design>]         whole-name replace in the sources, then build; --dry-run prints the counts
   design-drafter bump <design>                     copy the sources to <design>-history/v<N>/ and add a Versions row stub
@@ -29,7 +31,8 @@ USAGE = """design-drafter: specs in, pictures, doc and checks out.
                                                    draw the current design from the code of skill folders and the notes; list every gap
                                                    in the notes with its format; --accept marks reworded entries as fresh;
                                                    on a silver checkout, write its L0 facts and inventory, and draw no view
-  design-drafter agree <design>                    on the user's yes after a recorded read: record the agreed design in <design>.drafter.lock
+  design-drafter agree <design>                    on the user's yes after a recorded read: record the agreed design in <design>.drafter.lock;
+                                                   refuses a Problem with no price, and a new link between components with no signature
   design-drafter brief <design>                    the allowed surface for the implementer: changed Parts, proposed Interfaces, L2 signatures;
                                                    refuses a design that is not agreed, or that changed since
   design-drafter drift <design> <folder|built>     where the built code differs from the agreed inventory, with the decisions log, and the drift doc;
@@ -73,20 +76,56 @@ def write_doc(design, specs):
 
 def print_state(design, gaps=None):
     """`FLOW/STATE`: the state line, just before the `design-drafter check:` line. `gaps` counts the notes gaps `draw-from-code` found."""
-    state = f"Gaps {gaps} → fill them in {design.name}.notes.yaml, then design-drafter draw-from-code" if gaps else design.state()
+    fill = f"{design.name}.design.yaml, then design-drafter build" if design.design_path.exists() else f"{design.name}.notes.yaml, then design-drafter draw-from-code"
+    state = f"Gaps {gaps} → fill them in {fill}" if gaps else design.state()
     if state:
         print(f"state: {state}")
 
 
+def template(args):
+    from .extract_skill import VOCABULARY
+    from .facts import DesignFile, Facts
+    design = Design.at(args.design)
+    base = design.dir / "base.facts.yaml"
+    if design.design_path.exists():
+        raise Refusal("DESIGN/TEMPLATE", f"{design.design_path.name} exists; edit it")
+    write_atomic(design.design_path, DesignFile.template(Facts.load(base, VOCABULARY), digest(base.read_text())))
+    print(f"wrote {design.design_path}; fill the delta, then each word, then `design-drafter build {design.name}`")
+    return 0
+
+
+def cut(design):
+    """`DESIGN/*`: merge the design file over the base, cut views, doc spec and inventory from it, and list each word still missing."""
+    from .facts import DesignFile
+    from .mapgen import DiffDesign
+    dfile = DesignFile(design.design_path).over_base()
+    errors = dfile.errors or design_file_errors(dfile)
+    if errors:
+        print("\n".join(f"  REFUSED {error}" for error in errors))
+        raise Refusal("DESIGN", f"{len(errors)} refusals above; fix {dfile.path.name}, then build")
+    drawn = DiffDesign(dfile.facts, dfile.notes, design.dir / design.name, dfile)
+    views = drawn.write()
+    print(f"design {dfile.path.name}: {len(dfile.items)} changes, {len(dfile.problems)} Problems → {', '.join(views)}")
+    for id, (chain, view) in drawn.homes.items():
+        print(f"  {id} home: {'/'.join(drawn.node(x)['name'] for x in chain) or 'system'} → {view}")
+    for line in drawn.folds:
+        print(f"  FOLD {line}")
+    missing = dfile.ask(dfile.notes)
+    if missing:
+        dfile.write()
+    for line in dict.fromkeys(missing):
+        print(f"  MISSING {line}; write it in {dfile.path.name}")
+    return len(set(missing))
+
+
 def build(args):
     design, started = Design.at(args.design), time.perf_counter()
-    scope = Scope(design.inventory) if design.inventory and not is_current(design.doc) and not is_drift(design.doc) else None
-    if scope:
-        print("\n".join(scope.report()))
+    if design.design_path.exists():
+        args.gaps = cut(design)
+        design = Design.at(args.design)
     specs = [load_spec(design.spec_path(view)) for view in design.doc.get("views", [])]
     if not specs:
-        start = f"; start the doc at {', '.join(scope.top_views())}" if scope and scope.top is not None else ""
-        raise Refusal("DOC/SECTION", f"{design.doc_spec_path.name} is missing or lists no views{start}")
+        raise Refusal("DOC/SECTION", f"{design.doc_spec_path.name} is missing or lists no views")
     if args.skeleton:
         for spec in specs:
             view = make_view(spec, design, True)
@@ -171,6 +210,18 @@ def rename(args):
 
 def bump(args):
     design = Design.at(args.design)
+    if design.design_path.exists():
+        from .facts import DesignFile
+        dfile, target = DesignFile(design.design_path), design.dir / f"{design.name}-history" / f"v{design.version}"
+        if any(not v.get("why") for v in dfile.data.get("versions") or []):
+            raise Refusal("DOC/VERSION", "a `versions` entry has no `why`; say why before the next bump")
+        target.mkdir(parents=True, exist_ok=True)
+        for source in design.sources():
+            shutil.copy2(source, target / source.name)
+        dfile.data.setdefault("versions", []).append({"v": dfile.version + 1, "why": ""})
+        dfile.write()
+        print(f"copied {len(design.sources())} sources to {target}; fill `why` of v{dfile.version} in {dfile.path.name}, then build")
+        return 0
     if not design.inventory:
         raise Refusal("DOC/VERSION", f"no {design.name}.design.md: its Versions table holds the version")
     if any("TODO" in " ".join(row.values()) for row in design.inventory.versions):
@@ -201,6 +252,7 @@ def explained(args):
     for key in ["_doc"] + (args.views or views):
         lock[key] = now[key]
         print(f"{'title and goals' if key == '_doc' else key}: read recorded ({now[key]})")
+    lock[GRAPH] = {"v": design.version, "graph": design.graph()}
     kept = {key: value for key, value in lock.items() if key in now or key.startswith("_")}
     write_atomic(design.lock_path, yaml.safe_dump(kept, sort_keys=True))
     return 0
@@ -314,6 +366,9 @@ def draw_from_code(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="design-drafter", description=USAGE, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
+    p = commands.add_parser("template")
+    p.add_argument("design")
+    p.set_defaults(run=template)
     p = commands.add_parser("build")
     p.add_argument("design")
     p.add_argument("--skeleton", action="store_true")

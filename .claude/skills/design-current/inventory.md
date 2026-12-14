@@ -2,8 +2,8 @@
 
 The sources of one design share the prefix `<design>` in one folder. It is the session scratchpad for a current design, and the design's folder for a diff ([design-diff](../design-diff/SKILL.md)):
 
-- `<design>.design.md`, the inventory: the written record of the design. A current design's is written by `design-drafter draw-from-code`; a diff's by you ([design-diff](../design-diff/inventory.md)).
-- `<design>.doc.yaml` and one `<design>.<view>.view.yaml` per view: what `design-drafter` draws.
+- `<design>.design.md`, the inventory: the written record of the design. A current design's is written by `design-drafter draw-from-code`, a skill diff's by `design-drafter build` from its design file, and a silver diff's by you ([design-diff](../design-diff/inventory.md)).
+- `<design>.doc.yaml` and one `<design>.<view>.view.yaml` per view: what `design-drafter` draws. You write them only for silver.
 
 A picture never holds a fact the inventory lacks. [example/](example/bprime.design.md) holds a full set.
 
@@ -15,27 +15,26 @@ A diff adds `PRs`, `Decisions` and `Open questions`, and the statuses `proposed`
 # <design name>
 
 ## Parts
-| Id | Role | Level | Part | Kind | Status | Owner | Source | Guard | Purpose |
-<!-- Id: the name as drawn, and the name specs use. — for a part kept on record only.
+| Id | Role | Part | Kind | Status | Owner | Source | Guard | Purpose |
+<!-- Id: the name as drawn, and the name specs use.
      Role: what the part does, drawn under its name (SHAPE/ROLE). Verb first, at most six plain words.
            — for a part that is never a box: a state, an event, a field, an invariant.
-     Level: L0 system · L1 tile · L2 subcomponent.
      Part: the full description. Free text about the status goes here.
      Kind: tile · subcomponent · tcache · queue · state · event · type · field · invariant · external.
      Status: existing in a current design.
      Source: file:line.
-     Guard: only in a design of an agentic system (GUARD/KIND). One of
+     Guard: only in a design of an agentic system. One of
             `deterministic · <command>`, `checked · <command> · <rule IDs> · <checker>`,
             `agent-only · <rule IDs> · <checker>`, or — where no guard applies.
             A checker is reader, reviewer or user.
-     Purpose: only in a current design, written by `design-drafter draw-from-code` as the last column: what the part is for. The doc shows it only for a box that a deeper view opens (DOC/PARTS). -->
+     Purpose: only in a current design, written by `design-drafter draw-from-code` as the last column: what the part is for. The doc shows it only for a box that a deeper view opens. -->
 
 ## Interfaces
 | From | To | Via | Carries | Variants | Status | Guard |
 <!-- From, To: Ids. To may list several, comma separated. Give a consumer its own row when it gets other cargo.
      Via: a queue field (`sync_needs`), `write` or `ref` for a tcache, or a method.
      Carries: what moves, drawn beside the queue chip (LINK/CARRIES). At most three plain words. — for `write` and `ref`.
-              A command's row reads `returns <reply>`: what its caller gets back (LINK/PAIR). It is never drawn as cargo.
+              A command's row reads `returns <reply>`: what its caller gets back. It is never drawn as cargo.
      Variants: the message variants, or `TCacheRead`. On record only.
      Status: existing in a current design.
      Guard: as in Parts. A command edge is deterministic. A hand-off to an agent takes its step's guard.
@@ -64,7 +63,6 @@ A diff adds `PRs`, `Decisions` and `Open questions`, and the statuses `proposed`
 Both are `design-drafter check` findings.
 
 - **[C] INV/SOURCE.** An existing part has a `file:line`, except an `external`. An extracted silver row carries the repo-relative `file:line`. A proposed part names the decision that introduced it.
-- **[C] INV/HOME.** `design-drafter check` computes each part's home: a picture, the lines, or the record only. A part with an `Id` appears in at least one view. Every box name and queue chip drawn is found in the inventory text.
 
 ## Where roles and cargo come from
 

@@ -9,8 +9,9 @@ from pathlib import Path
 
 import yaml
 
-from .check import chrome, inline_page, run_chrome
+from .check import agree_errors, chrome, inline_page, run_chrome
 from .design import AGREED, AGREED_V, BRIEF, DRIFT as DRIFT_RECEIPT, EMPTY, GUARDS, Design, interface_keys, is_drift, is_current, part_key, split_row, validate
+from .facts import DesignFile
 from .svg import Refusal, plain, write_atomic
 
 CHANGED = {"proposed", "removed"}
@@ -54,6 +55,9 @@ def agree(design):
     if stale:
         names = ", ".join("the doc head" if key == "_doc" else key for key in stale)
         raise Refusal("FLOW/STATE", f"the newcomer read of {names} is not recorded; run it and `design-drafter explained`, show the user, then ask again")
+    errors = agree_errors(DesignFile(design.design_path).over_base()) if design.design_path.exists() else []
+    if errors:
+        raise Refusal("DESIGN", "; ".join(errors) + "; back to Change, then show the user again")
     version, hashed = design.inventory.version, design.inventory.agreed_hash()
     design.record({AGREED: hashed, AGREED_V: version})
     return f"agreed: {design.name}.design.md v{version} {hashed}"
@@ -70,10 +74,12 @@ def brief(design, specs):
              "Add or widen only what is listed here. Never stop to ask: make each call the design left open,",
              f"and log it in `{design.name}.decisions.yaml` (`IMPL/DECISIONS`). That covers anything else that is `pub`,",
              "crosses a tile or adds a spine variant. Make one commit per `PRs` unit, each compiling on its own.", "",
-             "## Parts", "", "| Id | Level | Part | Kind | Status | Owner |", "| --- | --- | --- | --- | --- | --- |"]
-    lines += [f"| {p.get('Id', '—')} | {p.get('Level', '')} | {p.get('Part', '')} | {p.get('Kind', '')} | {p['Status']} | {p.get('Owner', '')} |" for p in parts]
+             "## Parts", "", "| Id | Part | Kind | Status | Owner |", "| --- | --- | --- | --- | --- |"]
+    lines += [f"| {p.get('Id', '—')} | {p.get('Part', '')} | {p.get('Kind', '')} | {p['Status']} | {p.get('Owner', '')} |" for p in parts]
     lines += ["", "## Interfaces", "", "| From | To | Via | Variants |", "| --- | --- | --- | --- |"]
     lines += [f"| {r.get('From', '')} | {r.get('To', '')} | {r.get('Via', '')} | {r.get('Variants', '')} |" for r in links]
+    signed = DesignFile(design.design_path).over_base().links if design.design_path.exists() else []
+    lines += ["", "## Signatures", ""] + [f"- {entry['from']} > {entry['to']}: `{entry['signature']}`" for entry, _ in signed if entry.get("signature")] if signed else []
     for spec in (s for s in specs if s.get("code")):
         lines += ["", f"## {spec['view']} signatures", "", "```rust", spec["code"].rstrip(), "```"]
     # A hand-off is one brief out and a few lines back: facts go to files, and the report only points at them.

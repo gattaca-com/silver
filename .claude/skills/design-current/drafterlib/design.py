@@ -12,8 +12,9 @@ STATUSES = ("existing", "proposed", "removed")
 DRAWN = {"existing", "proposed"}
 ROLE_WORDS, CARGO_WORDS, PURPOSE_WORDS = 6, 3, 20
 EMPTY = ("", "—", "-")
-# The receipts in `<design>.drafter.lock` beside the reader hashes (`FLOW/STATE`); `_drift` holds {agreed, unlogged, decisions}.
-AGREED, AGREED_V, BRIEF, DRIFT = "_agreed", "_agreed_v", "_brief", "_drift"
+# The receipts in `<design>.drafter.lock` beside the reader hashes (`FLOW/STATE`); `_drift` holds {agreed, unlogged, decisions},
+# `_graph` the parts and links of the version the reader last read, {v, graph} (`DESIGN/BUMP`).
+AGREED, AGREED_V, BRIEF, DRIFT, GRAPH = "_agreed", "_agreed_v", "_brief", "_drift", "_graph"
 
 # `role` (`SHAPE/ROLE`) and `carries` (`LINK/CARRIES`) are optional in a spec: the inventory's `Role` and `Carries` columns answer first.
 ROW = {"text": str, "status?": DRAWN, "part?": str, "kind?": {"helper"}}
@@ -34,7 +35,7 @@ SCHEMAS = {
         # `GUARD/KIND`: `label` is a step's kind label, else its guard's; `gate` names the command that checks a `checked` step.
         "areas": [{"name": str, "role?": str, "note?": str, "guard?": GUARDS, "label?": str, "gate?": str, "tag?": str,
                    "waits?": [(str, {"name": str, "skip?": str, "side?": {"above", "below"}, "status?": DRAWN})],
-                   "col?": int, "row?": int, "status?": DRAWN}],
+                   "col?": int, "row?": int, "status?": DRAWN, "changed?": bool}],
         # `FLOW/HANDOVER`: a `hand` input enters from a sibling, a `hand` output leaves for one; neither has a chip.
         "in": [({"queues": [str], "to": (str, {"*": str}), "carries?": str, "far?": str, "status?": DRAWN},
                 {"hand": str, "to": str, "carries?": str, "status?": DRAWN},
@@ -71,7 +72,9 @@ VIEW_SCHEMA = {
     # A diff doc's view carries its decisions (`LEVEL/DECISION`); a current-design doc's view says what it shows (`CURRENT/LINES`).
     # A drift doc's view adds what differs from the agreed design (`DRIFT/*`), and the decisions that touch it (`IMPL/DECISIONS`).
     # `parts` is the list under the picture: what a box is for (`DOC/PARTS`).
-    "lines": ({"problem?": str, "decision?": str, "pairs?": [{"problem": str, "decision": str}], "expected": str, "goals": [int], "parts?": [PART]},
+    # A diff cut from a design file gives each Problem's `net`, and `below` names each Problem homed deeper with its view and net.
+    "lines": ({"problem?": str, "decision?": str, "net?": str, "pairs?": [{"problem": str, "decision": str, "net?": str}], "expected?": str, "goals": [int],
+               "parts?": [PART], "below?": [str]},
               {"shows": str, "drift?": str, "parts?": [PART], "closed?": [{"reason": str, "names": [str]}],
                "decisions?": [{"id": str, "decided": str, "why": str, "instead": str, "at": str}]}),
     "picture": dict, "code?": str,
@@ -322,7 +325,7 @@ class Design:
         prefix = Path(prefix)
         if prefix.name.endswith(".view.yaml"):
             return cls.of_view(prefix)
-        return cls(prefix.parent, re.sub(r"\.(design\.md|doc\.yaml)$", "", prefix.name))
+        return cls(prefix.parent, re.sub(r"\.(design\.md|design\.yaml|doc\.yaml)$", "", prefix.name))
 
     @classmethod
     def of_view(cls, spec_path):
@@ -335,6 +338,19 @@ class Design:
     @property
     def version(self):
         return self.inventory.version if self.inventory else 1
+
+    @property
+    def design_path(self):
+        """`<design>.design.yaml`: when it exists, every other source is generated from it."""
+        return self.dir / f"{self.name}.design.yaml"
+
+    def graph(self):
+        """`DESIGN/BUMP`: each part and link the inventory holds, without status or words."""
+        if not self.inventory:
+            return []
+        parts = [name + (f" in {owner}" if owner else "") for p in self.inventory.parts if p.get("Status") != "removed" for _, owner, name in [part_key(p)]]
+        links = [f"{a} > {b} via {via}" for row in self.inventory.interfaces if row.get("Status") != "removed" for a, b, via in interface_keys(row)]
+        return sorted(set(parts + links))
 
     @property
     def orange(self):
@@ -428,7 +444,7 @@ class Design:
         return "Built, reviewed → design-drafter pr on the user's go"
 
     def sources(self):
-        paths = [self.dir / f"{self.name}.design.md", self.doc_spec_path] + [self.spec_path(v) for v in self.doc.get("views", [])]
+        paths = [self.design_path, self.dir / f"{self.name}.design.md", self.doc_spec_path] + [self.spec_path(v) for v in self.doc.get("views", [])]
         return [p for p in paths if p.exists()]
 
     def specs(self):

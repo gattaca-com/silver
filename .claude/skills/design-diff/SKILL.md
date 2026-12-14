@@ -10,7 +10,7 @@ A diff is drawn with [design-current](../design-current/SKILL.md)'s tool, zoom m
 When a current design of the same code exists, the diff starts from its inventory.
 
 The doc can go into a pull request as it is. Every goal opens with what the reviewer saw go wrong today.
-The doc starts at the highest level where something visible changes (`SCOPE/TOP`); a level above it is never drawn for context.
+Each Problem is drawn at its home, the lowest owner of all its changes. A level with no home is never drawn for context.
 
 ## Flow
 
@@ -30,7 +30,7 @@ The implementer never stops to ask. It makes each call the design left open and 
 
 ## Invariants
 
-1. Proposed parts are orange; nothing else marks them (`BUDGET/COLOUR`, `LINK/PROPOSED`). The inventory's `Status` decides it.
+1. Proposed parts are orange; nothing else marks them (`BUDGET/COLOUR`). The status of each node and link in the merged facts decides it.
 2. Every other invariant of [design-current](../design-current/SKILL.md) holds: facts from code, one question per diagram, `design-drafter check` exits 0, the newcomer read before showing, the reader's result first.
 3. Nothing is written while a design is only discussed (`FLOW/DISCUSS`). The sources are written when the user asks to see the design, or says it is agreed.
 4. A command refuses out of state (`FLOW/STATE`).
@@ -43,9 +43,10 @@ The files sit beside design-current's files of one design, with the same `<desig
 
 | File | Role | Written by | Read by |
 | --- | --- | --- | --- |
-| `<design>.design.md` | the inventory: parts with their roles, interfaces with their cargo, lifecycle, decisions, versions | you | `design-drafter` |
-| `<design>.doc.yaml` | title, goals, view order | you | `design-drafter` |
-| `<design>.<view>.view.yaml` | one view: caption, problem/decision (or pairs), Expected, picture | you | `design-drafter` |
+| `<design>.design.yaml` | the design file: the delta, Problems with their cost, PRs, decisions, open questions, versions, goals | you | `design-drafter` |
+| `<design>.design.md` | the inventory: a record of the merged facts, with Problems, PRs, decisions and versions | `design-drafter build`, you | `design-drafter`, the user |
+| `<design>.doc.yaml` | title, goals, view order | `design-drafter build`, you | `design-drafter` |
+| `<design>.<view>.view.yaml` | one view: caption, problem/decision (or pairs), Net, Expected, picture | `design-drafter build`, you | `design-drafter` |
 | `base.*` | the current design of what exists, the baseline | `design-drafter draw-from-code` | `design-drafter` |
 | `built.*` | the current design of the built tree, with the baseline's wording | `design-drafter drift` | `design-drafter` |
 | `<design>.drafter.lock` | four receipts: the read, the agreed design, the brief and the drift | `design-drafter explained`, `design-drafter agree`, `design-drafter brief`, `design-drafter drift` | `design-drafter` |
@@ -55,7 +56,7 @@ The files sit beside design-current's files of one design, with the same `<desig
 | `<design>.pr.md` | the doc as a PR body | `design-drafter pr` | the user |
 | `<design>-pr/<design>-<view>.png` | pictures to attach to the PR | `design-drafter pr` | the user |
 
-[inventory.md](inventory.md) gives what a diff's inventory adds to a current design's, the decisions log, and the goals doc spec.
+[inventory.md](inventory.md) gives the design file, a silver diff's hand inventory, the decisions log, and the goals doc spec.
 
 ## Outside the design's folder
 
@@ -69,16 +70,17 @@ The files sit beside design-current's files of one design, with the same `<desig
 
 | Command | Does |
 | --- | --- |
-| `design-drafter bump <design>` | copies the sources to `<design>-history/v<N>/` and adds a `Versions` row stub |
-| `design-drafter agree <design>` | at Brief, after a recorded read: records the agreed design (`IMPL/FROZEN`, `FLOW/STATE`) |
-| `design-drafter brief <design>` | the allowed surface for an implementer: changed Parts, proposed Interfaces, L2 signatures; refuses a design that is not agreed, or that changed since |
+| `design-drafter template <design>` | writes an empty `<design>.design.yaml`, with the owner paths and kinds its delta may use |
+| `design-drafter bump <design>` | copies the sources to `<design>-history/v<N>/` and adds a `versions` entry, or a `Versions` row stub for silver |
+| `design-drafter agree <design>` | at Brief, after a recorded read: records the agreed design (`IMPL/FROZEN`, `FLOW/STATE`); refuses a Problem without cost and a link between components without its signature |
+| `design-drafter brief <design>` | the allowed surface for an implementer: changed Parts, proposed Interfaces, L2 signatures, the signed links; refuses a design that is not agreed, or that changed since |
 | `design-drafter drift <design> <folder> [--with <folder>]` | draws the current design of a built skill folder into `built` with the baseline's wording, lists where it differs from the agreed inventory and the decisions that cover it, and draws the drift doc |
 | `design-drafter drift <design> --git <repo> <base>..<head>` | the diff's added `pub` items, fields, spine variants and files that the inventory never names. On silver, also each uncovered tile edge to a spine queue or tcache |
 | `design-drafter pr <design> [VIEW=URL…]` | the doc as a PR body with attachment placeholders, plus 2x PNGs to upload; with URLs, fills the placeholders |
 
 ## Modes
 
-The two modes share one record of the design, the inventory.
+The two modes share one record of the design: the design file, or the inventory for silver.
 
 | Mode | When | Does |
 | --- | --- | --- |
@@ -91,7 +93,7 @@ diff ends with `<design>.v<N>.md` and one SVG per view. implement ends with the 
 
 | Agent | Count | For | Gets | Returns |
 | --- | --- | --- | --- | --- |
-| Agent | 1 | inventory, the cut, specs, goals, roles and cargo, wording, the reply | — | — |
+| Agent | 1 | the design file: the delta, Problems, goals, roles and cargo; the reply | — | — |
 | Reader | 1 per build that changes what a reader sees | the newcomer read ([show.md](../design-current/show.md)) | `brief` | `answers` |
 | Implementer | 1 per implement run | the code as commits and the decisions log, from the brief | `build brief` | `report` |
 | Reviewer | 2 per implement run | the shape review with `/design-review`, and the lifecycle review | `review brief` | `findings` |
