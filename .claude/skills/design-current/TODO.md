@@ -132,6 +132,22 @@ Each item: what it is, then why it waits or the signal that it is needed.
   Statuses are set by hand today; wait until that costs a real diff time.
 - **Redraw the current design of the open `skill-workflow` design under the new cut.**
   Do it when that design is picked up again.
+- **Idea: `design-drafter` hands the Agent a template to fill, for current designs and diffs.**
+  The template comes from the drafter, so structure is a deterministic rule there, not prose the Agent must follow.
+  The Agent fills only the words: roles, cargo, purposes, goals and lines.
+  Rules the template enforces can then be dropped from the skill's prose, so the Agent reads fewer rules.
+  Signal: the build keeps refusing a doc for structure rules, such as `GOAL/FLOW` after a schema change or `FOCUS/FIT` layouts.
+- **Idea: one layered design file per diff, `<design>.design.yaml`, and every picture cut from it.** Extends the template idea above to diffs.
+  Root cause it targets: a diff is written twice, in the inventory and in view specs, and every hard gate checks only the picture.
+  So the Agent changes the design to pass fit: costplan v2 dropped the Implementer from L0 and invented a link to pass `SYSTEM/FIT`.
+  - Keys: `system` (parts with a system kind), `inside: <owner path>` (parts under one owner, any depth), `problems`, `prs`, `decisions`, `open`, `versions`.
+  - Kind puts a part at L0; its owner path puts it lower. A stack or crate is a group, never an owner. `DESIGN/KIND` checks the two agree.
+  - A Problem lists the parts it `changes` and its `cost`. design-drafter puts it on the lowest owner of all of them, so a change inside one tile adds no L0 Problem.
+  - Fit rules warn, never refuse. `agree` refuses a link between components with no signature, or a Problem with no cost.
+  - Drawn as the `design-file` design (v2, Shown, not agreed): `~/.claude/projects/-arch-home-alexey-development-silver/designs/design-file/`; the proposal, layer rule and an example file are in its `research/`.
+  - Open: today's grid cannot draw its own L0 within 920 px; "changed inside" outlines and "From below" lines do not exist yet; orange marks changed parts as well as new ones.
+  Signal: test before building. Write costplan v2 as the design file, merge it into base facts with a throwaway script, and run today's cut.
+  Pass if L0 holds Planner and Implementer with no hand edit, and each of the v2 session's fit refusals becomes a warning, a word slot or nothing.
 
 ## Correctness misses
 
