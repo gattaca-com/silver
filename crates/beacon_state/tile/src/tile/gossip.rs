@@ -1342,7 +1342,7 @@ impl BeaconStateTile {
     }
 
     pub(super) fn defer_aggregate(&mut self, aggregate: NewGossipMsg, producers: &mut Producers) {
-        let pin = self.reader.acquire(aggregate.ssz);
+        let pin = self.reader.acquire_in::<PersistCaches>(aggregate.ssz);
         self.aggregates.batch.push(BatchedVote { vote: aggregate, pin });
         if self.aggregates.batch.len() >= AGGREGATE_BATCH_CAP {
             self.flush_aggregates(producers);

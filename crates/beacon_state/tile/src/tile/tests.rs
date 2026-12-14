@@ -545,6 +545,7 @@ fn justified_balances_wait_for_their_own_step_when_following() {
     assert!(!tile.justified_balances_pending);
 }
 
+#[cfg(feature = "ef_tests")]
 #[test]
 fn deposit_signature_verdicts_outlive_an_unfinalized_gloas_head() {
     let (pre, block, _) = sanity_fixture("empty_epoch_transition");
