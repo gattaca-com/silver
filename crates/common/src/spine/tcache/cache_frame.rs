@@ -4,7 +4,7 @@ use flux::type_hash_derive::TypeHash;
 
 use super::{
     AcquiredRange, AcquiredRead, Producer, SubReservationRef, TCacheId, TCacheProducer, TCacheRead,
-    TCacheReader,
+    TCacheReader, routes::Network, typed::Reader,
 };
 use crate::MAX_GOSSIP_FRAME_SIZE;
 
@@ -145,13 +145,14 @@ impl CacheFrameRef {
 
     pub fn acquire(
         self,
-        reader: &mut TCacheReader,
+        reader: &mut Reader<Network>,
         now: Instant,
     ) -> Result<CacheFrameView, CacheFrameError> {
         if now >= self.expires {
             return Err(CacheFrameError::Expired);
         }
         let consumer = reader
+            .inner
             .get(self.descriptor.id)
             .filter(|consumer| consumer.is_strict())
             .ok_or(CacheFrameError::InvalidDescriptor)?;
@@ -230,8 +231,8 @@ impl CacheFrameView {
         self.read.with_range(0, self.descriptor_len()).expect("acquired descriptor")
     }
 
-    pub fn acquire_segments(self, reader: &mut TCacheReader) -> Option<AcquiredCacheFrame> {
-        AcquiredCacheFrame::new(self, reader)
+    pub fn acquire_segments(self, reader: &mut Reader<Network>) -> Option<AcquiredCacheFrame> {
+        AcquiredCacheFrame::new(self, &mut reader.inner)
     }
 
     pub fn segments(&self) -> impl ExactSizeIterator<Item = CacheFrameSegment> + '_ {
@@ -277,7 +278,11 @@ impl CacheFrameSegment {
         })
     }
 
-    pub fn acquire(&self, reader: &mut TCacheReader) -> Option<AcquiredRange> {
+    pub fn acquire(&self, reader: &mut Reader<Network>) -> Option<AcquiredRange> {
+        self.acquire_range(&mut reader.inner)
+    }
+
+    fn acquire_range(&self, reader: &mut TCacheReader) -> Option<AcquiredRange> {
         if !matches!(self.kind, 1..=3) || !self.seq.is_multiple_of(super::ALIGN as u64) {
             return None;
         }
@@ -286,7 +291,7 @@ impl CacheFrameSegment {
         if self.kind == 3 {
             let reference =
                 SubReservationRef { read, header_bytes: (self.metadata >> 32) as usize };
-            let acquired = reference.acquire(reader).ok()?;
+            let acquired = reference.acquire_strict(reader).ok()?;
             let [first, second] = acquired.ranges(((self.metadata as u32) >> 1) as usize)?;
             let range = if self.metadata & 1 == 0 { first } else { second };
             range.slice(self.offset, self.length)

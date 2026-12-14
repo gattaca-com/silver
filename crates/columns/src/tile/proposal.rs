@@ -5,7 +5,7 @@ use flux_profiler::timed;
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BroadcastValidation, ColumnOrigin, DataColumnsEvent,
     ForkName, GossipDomain, GossipTopic, IngestionTime, LocalGossipFailure, PayloadFrame,
-    ProposedPayload, SilverSpineProducers, SszCache, TCacheProducer, TCacheRead, TProducer, TRead,
+    ProposedPayload, SilverSpineProducers, TCacheProducer, TProducer,
     block_contents::SignedBlockContents,
     cell_store::{CommitmentContext, ContextData},
     column_util::{
@@ -13,12 +13,14 @@ use silver_common::{
         kzg_verify_batch_multi,
     },
     envelope_contents::SignedEnvelopeContents,
+    routes,
     ssz_hash::hash_beacon_block_header_bytes,
     ssz_view::{
         BYTES_PER_BLOB, BYTES_PER_CELL, BYTES_PER_KZG_PROOF, BeaconBlockBodyFuluView,
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, NUMBER_OF_COLUMNS,
         SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView,
     },
+    typed,
 };
 
 use super::DataColumnsTile;
@@ -32,7 +34,7 @@ struct HeldBlock {
     slot: u64,
     domain: GossipDomain,
     blob_count: usize,
-    sidecars: [TCacheRead; NUMBER_OF_COLUMNS],
+    sidecars: [typed::Read<routes::ProposedColumns>; NUMBER_OF_COLUMNS],
 }
 
 struct HeldBlocks([Option<HeldBlock>; MAX_HELD]);
@@ -87,7 +89,7 @@ impl ProposedBlocks {
         blobs: &[u8],
         proofs: &[u8],
         kzg_scratch: &mut KzgScratch,
-    ) -> Result<[TCacheRead; NUMBER_OF_COLUMNS], LocalGossipFailure> {
+    ) -> Result<[typed::Read<routes::ProposedColumns>; NUMBER_OF_COLUMNS], LocalGossipFailure> {
         let slot = context.slot;
         let blob_count = context.blob_count;
         if !data.valid_for(context) ||
@@ -152,7 +154,7 @@ impl ProposedBlocks {
 
         Ok(reservations.map(|mut reservation| {
             reservation.increment_offset(len);
-            reservation.read()
+            typed::Read::produced(reservation.read())
         }))
     }
 
@@ -183,7 +185,7 @@ impl DataColumnsTile {
     #[timed]
     pub(super) fn hold_proposal_columns(
         &mut self,
-        contents: TRead,
+        contents: typed::Pin<routes::BoundaryProcessing, routes::Columns>,
         producers: &mut SilverSpineProducers,
     ) {
         let Some(contents) =
@@ -253,10 +255,11 @@ impl DataColumnsTile {
         proposal: ProposedPayload,
         producers: &mut SilverSpineProducers,
     ) -> Result<(), LocalGossipFailure> {
-        let signed_read = self.reader.acquire(proposal.ssz);
-        let acquired = self.reader.acquire(proposal.contents);
+        let signed_read = self.reader.acquire_in::<routes::BeaconStateHandoff>(proposal.ssz);
+        let acquired = self.reader.acquire_in::<routes::BoundaryProcessing>(proposal.contents);
         let bytes = acquired.buffer().map_err(|_| LocalGossipFailure::Internal)?.0;
-        let payload = proposal.payload.map(|read| self.reader.acquire(read));
+        let payload =
+            proposal.payload.map(|read| self.reader.acquire_in::<routes::BoundaryProcessing>(read));
         let (signed, blobs, proofs) = if let Some(payload) = &payload {
             let frame =
                 PayloadFrame::parse(payload.buffer().map_err(|_| LocalGossipFailure::Internal)?.0)
@@ -277,7 +280,8 @@ impl DataColumnsTile {
         let block_root = *ExecutionPayloadEnvelopeView::beacon_block_root(envelope);
         let slot =
             ExecutionPayloadView::slot_number(ExecutionPayloadEnvelopeView::payload(envelope));
-        let commitments = self.reader.acquire(proposal.commitments);
+        let commitments =
+            self.reader.acquire_in::<routes::BeaconStateHandoff>(proposal.commitments);
         let commitments = commitments.buffer().map_err(|_| LocalGossipFailure::Internal)?.0;
         let blob_count = commitments.len() / 48;
         let domain = self.validator.domain_at(slot).ok_or(LocalGossipFailure::Unverifiable)?;
@@ -292,7 +296,7 @@ impl DataColumnsTile {
         producers.produce(BeaconApiRequest::LocalGossip {
             request_id: proposal.request_id,
             topic: GossipTopic::ExecutionPayload,
-            ssz: signed_read.to_read(),
+            ssz: signed_read.to_read().into_untyped(),
             validation: BroadcastValidation::Gossip,
         });
         Ok(())
@@ -312,9 +316,8 @@ impl DataColumnsTile {
         for (column_index, ssz) in (0..).zip(sidecars) {
             if self.tracker.is_custody(slot, column_index) {
                 producers.produce(DataColumnsEvent::Persist {
-                    ssz,
+                    ssz: silver_common::PersistColumn::Proposed(ssz),
                     origin: ColumnOrigin::Assembly,
-                    ssz_cache: SszCache::ProposedColumns,
                     domain: Some(domain),
                     block_root,
                     column_index,

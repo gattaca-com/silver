@@ -35,7 +35,7 @@ pub enum ReadMode {
     Strict,
 }
 
-/// The only way to read a TCache: one consumer per id, routed by
+/// Internal storage for a typed reader. One consumer per id, routed by
 /// `TCacheRead::id`. Consumers live inline and `AcquiredRead` points at them,
 /// so the reader must not move while reads are held (box it if it must).
 pub struct TCacheReader {
@@ -49,6 +49,7 @@ impl TCacheReader {
     }
 
     /// A reader over one cache, opened.
+    #[cfg(any(test, feature = "test-util"))]
     pub fn single(cache: TCacheRef, name: &'static str, mode: ReadMode) -> Result<Self, Error> {
         let mut reader = Self::new(TCacheTable::from_iter([cache]));
         reader.open(cache.id(), name, mode)?;
@@ -109,6 +110,7 @@ impl TCacheReader {
         self.consumers[id as usize].is_some()
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     pub fn close(&mut self, id: TCacheId) {
         debug_assert_eq!(
             self.consumers[id as usize].as_ref().map_or(0, RandomAccessConsumer::active_count),

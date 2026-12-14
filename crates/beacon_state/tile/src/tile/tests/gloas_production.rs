@@ -30,7 +30,7 @@ struct ProductionRig {
     adapter: SpineAdapter<SilverSpine>,
     sink: SpineAdapter<SilverSpine>,
     _spine: TestSpine,
-    _rpc: TProducer,
+    boundary: TProducer,
 }
 
 impl ProductionRig {
@@ -72,7 +72,8 @@ impl ProductionRig {
         let signed = offsets.signed_bid().unwrap();
         let bid = stf::decode_bid(signed).unwrap();
         let signature = *SignedExecutionPayloadBidView::signature(signed);
-        let (mut tile, gossip, rpc, mut spine, adapter) = tile_with_producers_on(slot, state, spec);
+        let (mut tile, boundary, gossip, mut spine, adapter) =
+            tile_for_production(slot, state, spec);
         let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
         engine_requests(&mut sink);
         produced_blocks(&mut sink);
@@ -87,7 +88,7 @@ impl ProductionRig {
             builder_config_hash: None,
         };
         let tile = Box::new(tile);
-        Self { tile, proposal, bid, signature, gossip, adapter, sink, _spine: spine, _rpc: rpc }
+        Self { tile, proposal, bid, signature, gossip, adapter, sink, _spine: spine, boundary }
     }
 
     fn pool_bid(&mut self) {
@@ -154,7 +155,7 @@ impl ProductionRig {
     }
 
     fn respond(&mut self, id: u64, frame: &[u8]) {
-        let data = Some(publish_block_bytes(&mut self.gossip, frame).1);
+        let data = Some(publish_block_bytes(&mut self.boundary, frame).1);
         self.tile.on_payload(EngineGetPayloadResp { id, data }, &mut self.adapter.producers);
     }
 

@@ -341,8 +341,8 @@ mod tests {
     use std::io::Write;
 
     use silver_common::{
-        TCache, TCacheId, TCacheProducer, TCacheReader, TReadMode, block_root, block_root_fulu,
-        body_offsets::BodyFork,
+        TCache, TCacheId, TCacheProducer, TReadMode, block_root, block_root_fulu,
+        body_offsets::BodyFork, test_util::TestReader,
     };
 
     use super::*;
@@ -365,7 +365,7 @@ mod tests {
         let ssz = res.read();
         // Declared before the queue so parked reads drop first (their release
         // dereferences the consumer).
-        let mut consumer = TCacheReader::single(
+        let mut consumer = TestReader::single(
             producer.cache_ref(),
             "backfill_gloas_link_cons",
             TReadMode::Sliding,

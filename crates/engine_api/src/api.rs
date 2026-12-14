@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 use flux::spine::SpineAdapter;
 use mio::{Events, Registry};
 use silver_common::{
-    ClientVersion, ELSyncStatus, EngineHealthEvent, EngineReq, SilverSpine, TCacheError, TCacheId,
-    TCacheReader, TCacheTable, TProducer, TReadMode, TapeScratch, TileId,
+    ClientVersion, ELSyncStatus, EngineHealthEvent, EngineReq, SilverSpine, TCacheError,
+    TCacheTable, TProducer, TapeScratch, routes, typed,
 };
 use silver_config::EngineConfig;
 use silver_httpcore::TokenRange;
@@ -25,7 +25,7 @@ pub struct EngineApi {
     /// `None` in unsafe no-EL testing mode — see
     /// [`EngineConfig::unsafe_no_el`].
     pub client: Option<EngineClient>,
-    reader: TCacheReader,
+    reader: typed::Reader<routes::Engine>,
     scratch: TapeScratch,
     custody_columns: Option<u128>,
 
@@ -71,7 +71,7 @@ impl EngineApi {
         };
         Self {
             client,
-            reader: TCacheReader::new(tcaches),
+            reader: typed::Reader::new(tcaches),
 
             first_run: true,
             drained: true,
@@ -93,19 +93,7 @@ impl EngineApi {
     }
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
-        self.reader.open(
-            TCacheId::ControlProcessing,
-            "eng_control_processing",
-            TReadMode::Sliding,
-        )?;
-        self.reader.open(
-            TCacheId::NetworkProcessing,
-            "eng_network_processing",
-            TReadMode::Sliding,
-        )?;
-        self.reader.declare(TCacheId::ControlProcessing, &[TileId::BeaconState]);
-        self.reader.declare(TCacheId::NetworkProcessing, &[TileId::BeaconState]);
-        Ok(())
+        self.reader.open()
     }
 
     /// Last status the EL reported to `eth_syncing`; `Unknown` until the

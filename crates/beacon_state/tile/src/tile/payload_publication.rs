@@ -3,6 +3,7 @@ use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BroadcastValidation, GossipTopic,
     LocalGossipFailure, PayloadFrame, ProposedPayload, TCacheProducer, TCacheRead,
     envelope_contents::SignedEnvelopeContents,
+    routes,
     ssz_view::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, SignedExecutionPayloadEnvelopeView,
     },
@@ -46,7 +47,7 @@ impl BeaconStateTile {
         if self.sync_target.is_syncing() {
             return Err(LocalGossipFailure::NotSynced);
         }
-        let acquired = self.reader.acquire(ssz);
+        let acquired = self.reader.acquire_in::<routes::BoundaryProcessing>(ssz);
         let (bytes, _) = acquired.buffer().map_err(|_| LocalGossipFailure::Internal)?;
         let contents = if blob_data_included {
             Some(SignedEnvelopeContents::parse(bytes).ok_or(LocalGossipFailure::Invalid)?)
@@ -101,7 +102,7 @@ impl BeaconStateTile {
             None
         } else {
             let cached = cached.expect("stateful publication has a cached payload");
-            let frame_read = self.reader.acquire(cached.payload);
+            let frame_read = self.reader.acquire_in::<routes::BoundaryProcessing>(cached.payload);
             let frame = PayloadFrame::parse(
                 frame_read.buffer().map_err(|_| LocalGossipFailure::Internal)?.0,
             )
@@ -114,7 +115,7 @@ impl BeaconStateTile {
             {
                 return Err(LocalGossipFailure::Invalid);
             }
-            Some(frame_read.to_read())
+            Some(frame_read.to_read().into_untyped())
         };
         // Break the boundary-cache forwarding cycle before Control injects gossip.
         let ssz = self
@@ -138,7 +139,7 @@ impl BeaconStateTile {
             producers.produce(BeaconStateEvent::ProposedPayload(ProposedPayload {
                 request_id,
                 ssz,
-                contents: acquired.to_read(),
+                contents: acquired.to_read().into_untyped(),
                 payload,
                 commitments,
             }));

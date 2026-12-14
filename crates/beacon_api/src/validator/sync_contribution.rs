@@ -1,5 +1,5 @@
 use silver_beacon_state_data::{B256, Slot};
-use silver_common::{BeaconApiRequest, SYNC_COMMITTEE_SUBNETS, TCacheRead, TCacheReader};
+use silver_common::{BeaconApiRequest, SYNC_COMMITTEE_SUBNETS, TCacheRead, routes, typed};
 
 use crate::{
     ctx::ApiCtx,
@@ -60,12 +60,12 @@ impl SyncCommitteeContributionRequest {
         self,
         resp: &mut Response<'_>,
         ssz: Option<TCacheRead>,
-        reader: &mut TCacheReader,
+        reader: &mut typed::Reader<routes::BeaconApi>,
     ) {
         let Some(ssz) = ssz else {
             return resp.error(404, "no matching contribution found");
         };
-        let posted = reader.acquire(ssz);
+        let posted = reader.acquire_in::<routes::BeaconStateHandoff>(ssz);
         match posted.buffer() {
             Ok((bytes, _)) => {
                 let contribution = bytes.try_into().expect("the pool serves whole contributions");

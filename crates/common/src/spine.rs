@@ -15,7 +15,7 @@ mod cluster_admin;
 mod messages;
 mod stream_id;
 mod stream_protocol;
-mod tcache;
+pub(crate) mod tcache;
 
 #[from_spine("silver", per_producer_consumer_timers)]
 #[derive(Debug)]

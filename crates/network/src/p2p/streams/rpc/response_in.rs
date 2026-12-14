@@ -410,7 +410,7 @@ mod tests {
         let mut wire = vec![3u8, msg.len() as u8];
         wire.extend_from_slice(&body);
 
-        let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
+        let mut producer = TCache::producer(TCacheId::RpcColumns, 1 << 16);
         let p2p_id = P2pStreamId::new(
             PeerConnectionId::new(0, 0),
             16,
@@ -463,7 +463,7 @@ mod tests {
     /// responder never sends.
     #[test]
     fn zero_length_error_message_completes() {
-        let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
+        let mut producer = TCache::producer(TCacheId::RpcColumns, 1 << 16);
         let p2p_id = P2pStreamId::new(
             PeerConnectionId::new(0, 0),
             16,
@@ -495,7 +495,7 @@ mod tests {
         wire.truncate(1 + varint_len);
         wire.extend_from_slice(&body);
 
-        let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
+        let mut producer = TCache::producer(TCacheId::RpcColumns, 1 << 16);
         let p2p_id = P2pStreamId::new(
             PeerConnectionId::new(0, 0),
             16,
@@ -541,7 +541,7 @@ mod tests {
         wire.extend_from_slice(&[0u8; CHECKSUM_LEN]); // crc (unchecked)
         wire.extend(std::iter::repeat_n(0xCD, data_len));
 
-        let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
+        let mut producer = TCache::producer(TCacheId::RpcColumns, 1 << 16);
         let p2p_id = P2pStreamId::new(
             PeerConnectionId::new(0, 0),
             16,

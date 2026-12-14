@@ -4,8 +4,8 @@ use std::{
 };
 
 use silver_common::{
-    TCache, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheRef, TCacheTable, TProducer,
-    TRead, TReadMode, TReservation,
+    TCache, TCacheId, TCacheProducer, TCacheRead, TCacheRef, TCacheTable, TProducer, TRead,
+    TReadMode, TReservation, test_util::TestReader,
 };
 
 pub const CAPACITY: usize = 256 * 1024;
@@ -43,7 +43,7 @@ struct Open {
 pub struct Node {
     pub name: &'static str,
     // Boxed: acquired reads point into it and nodes live in a Vec.
-    pub reader: Box<TCacheReader>,
+    pub reader: Box<TestReader>,
     pub writers: Vec<Writer>,
     held: Vec<(TRead, Msg)>,
     consumed: HashMap<TCacheId, u64>,
@@ -181,7 +181,7 @@ impl Node {
     pub fn new(name: &'static str, tcaches: TCacheTable) -> Self {
         Self {
             name,
-            reader: Box::new(TCacheReader::new(tcaches)),
+            reader: Box::new(TestReader::new(tcaches)),
             writers: Vec::new(),
             held: Vec::new(),
             consumed: HashMap::new(),

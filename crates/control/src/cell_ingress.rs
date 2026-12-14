@@ -4,11 +4,13 @@ use flux::spine::SpineProducers;
 use fxhash::FxHashMap;
 use silver_common::{
     ColumnOrigin, DataColumnsEvent, ForkName, GossipTopic, PeerControl, PeerEvent,
-    SilverSpineProducers, SszCache, TCacheProducer, TCacheReader, TProducer,
+    SilverSpineProducers, SszCache, TProducer,
     cell_store::{
         CellKey, CellStoreConfig, CellStoreEvent, ColumnAvailability, PendingCell, StoreError,
     },
+    routes,
     ssz_view::{BYTES_PER_CELL, BYTES_PER_KZG_PROOF},
+    typed,
 };
 use silver_gossip::GossipHandler;
 use silver_peer::PeerManager;
@@ -20,7 +22,7 @@ use partial::{PartialBudget, ProvisionalClaims};
 
 pub(super) fn handle_data_column_event<F>(
     event: DataColumnsEvent,
-    reader: &mut TCacheReader,
+    reader: &mut typed::Reader<routes::Control>,
     cell_ingress: Option<&mut CellIngress>,
     gossip_handler: &mut GossipHandler,
     peer_manager: &mut PeerManager,
@@ -28,29 +30,39 @@ pub(super) fn handle_data_column_event<F>(
 ) where
     F: FnMut(PeerControl, &mut GossipHandler),
 {
-    let (ssz, ssz_cache, domain, column_index) = match event {
-        DataColumnsEvent::Persist { ssz, origin, ssz_cache, domain, column_index, .. } => {
+    use silver_common::{PersistColumn, ValidatedColumn};
+
+    let (ssz, domain, column_index) = match event {
+        DataColumnsEvent::Persist { ssz, origin, domain, column_index, .. } => {
             if origin == ColumnOrigin::Gossip {
                 return;
             }
-            (ssz, ssz_cache, domain, column_index)
+            (ssz, domain, column_index)
         }
         DataColumnsEvent::Publish { ssz, domain, column_index } => {
-            (ssz, SszCache::ProposedColumns, Some(domain), column_index)
+            (PersistColumn::Proposed(ssz), Some(domain), column_index)
         }
         DataColumnsEvent::Available { .. } | DataColumnsEvent::Validated { .. } => return,
     };
-    let read = match ssz_cache {
-        SszCache::Rpc | SszCache::ProposedColumns => Some(reader.acquire(ssz)),
-        SszCache::DataColumns => None,
-        SszCache::Gossip => return,
-    };
-    let bytes = match read.as_ref() {
-        Some(read) => read.buffer().map(|(bytes, _)| bytes),
-        None => {
-            let Some(ingress) = cell_ingress else { return };
-            ingress.producer_mut().read_buffer(ssz)
+    let pin;
+    let bytes = match ssz {
+        PersistColumn::Validated(ValidatedColumn::Rpc(read)) => {
+            pin = reader.acquire(read).into_inner();
+            pin.buffer().map(|(bytes, _)| bytes)
         }
+        PersistColumn::Proposed(read) => {
+            pin = reader.acquire(read).into_inner();
+            pin.buffer().map(|(bytes, _)| bytes)
+        }
+        PersistColumn::Validated(ValidatedColumn::Assembled(read)) => {
+            let Some(ingress) = cell_ingress else { return };
+            read.read_buffer(ingress.producer_mut())
+        }
+        PersistColumn::Validated(ValidatedColumn::Retained(read)) => {
+            let Some(ingress) = cell_ingress else { return };
+            read.read_buffer(ingress.producer_mut())
+        }
+        PersistColumn::Validated(ValidatedColumn::Gossip(_)) => return,
     };
     let topic = GossipTopic::DataColumnSidecar(column_index);
     match bytes {

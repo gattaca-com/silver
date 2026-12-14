@@ -1,6 +1,6 @@
 use std::io::ErrorKind;
 
-use silver_common::{P2pStreamId, RpcRequest, TProducer, decode_varint};
+use silver_common::{P2pStreamId, RpcRequest, TProducer, decode_varint, routes};
 
 use crate::p2p::streams::{
     StreamError, StreamIo,
@@ -19,7 +19,7 @@ pub enum RpcReadRequest {
     /// Stream Snappy decompressing the chunk payload into a handler buffer.
     ReadingBody { reservation: RpcReservation, remaining: usize },
     /// Request read completed
-    Complete { msg: RpcRequest },
+    Complete { msg: RpcRequest<routes::NetworkProcessing> },
 }
 
 impl Default for RpcReadRequest {
@@ -154,8 +154,8 @@ mod tests {
 
     use quinn_proto::StreamId;
     use silver_common::{
-        PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheReader,
-        TReadMode, ssz_view::PING_SIZE,
+        PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheProducer, TReadMode,
+        ssz_view::PING_SIZE,
     };
 
     use super::*;
@@ -238,7 +238,7 @@ mod tests {
         wire.extend_from_slice(&body);
 
         let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
-        let mut consumer = TCacheReader::single(
+        let mut consumer = silver_common::test_util::reader::<routes::Backfill>(
             producer.cache_ref(),
             "test_rpc_by_root_req",
             TReadMode::SlidingManualFree,

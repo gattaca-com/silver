@@ -13,8 +13,9 @@ use silver_beacon_state_data::{SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
     BeaconApiResponse, BlockLookup, CustodyChange, Enr, P2pSend, P2pStreamId, PayloadResolution,
     PeerConnectionId, PeerEvent, RpcOutbound, RpcRequestInbound, RpcResponse, RpcResponseOutbound,
-    ServedBlock, SyncUpdate, TCacheRead, TCacheReader, TRead,
+    ServedBlock, SyncUpdate, TCacheRead, TRead,
     merkle::B256,
+    routes,
     rpc_rate_limit::{RPC_ERR_RATE_LIMITED, RPC_RATE_LIMITED_MSG},
     ssz_view::{
         BeaconBlocksByRangeRequestView, BeaconBlocksByRootRequestView,
@@ -22,6 +23,7 @@ use silver_common::{
         DataColumnsByRootRequestView, ExecutionPayloadEnvelopesByRangeRequestView,
         ExecutionPayloadEnvelopesByRootRequestView, MAX_REQUEST_BLOCKS_DENEB,
     },
+    typed,
 };
 
 use crate::{StorageCounters, tile::IoEvent};
@@ -424,6 +426,7 @@ impl PendingQuery {
     ) -> bool {
         match self.source {
             RequestSource::Peer(stream_id) => {
+                let ssz = typed::Read::produced(ssz);
                 let response = match unit {
                     QueryUnit::CheckColumnCommitments { .. } => unreachable!("internal block read"),
                     QueryUnit::Block { .. } | QueryUnit::UnfinalizedBlock { .. } => {
@@ -877,7 +880,7 @@ impl Store {
     #[timed]
     pub(super) fn rpc_request(
         &mut self,
-        rpc_consumer: &mut TCacheReader,
+        rpc_consumer: &mut typed::Reader<routes::Backfill>,
         request: RpcRequestInbound,
     ) {
         let stream_id = request.stream_id;
@@ -1187,8 +1190,8 @@ fn ensure_dir(store_dir: &str, name: &str) -> Result<PathBuf, Error> {
 }
 
 fn with_root_request(
-    rpc_consumer: &mut TCacheReader,
-    read: TCacheRead,
+    rpc_consumer: &mut typed::Reader<routes::Backfill>,
+    read: typed::Read<routes::NetworkProcessing>,
     check_size: fn(&[u8]) -> bool,
     resolve: impl FnOnce(&[u8]),
 ) {

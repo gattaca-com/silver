@@ -6,9 +6,11 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
-    SyncNeed, SyncUpdate, TCacheRead, TRead, hex32,
+    SyncNeed, SyncUpdate, TCacheRead, hex32,
+    routes::{BlockPin, BlockRead, EnvelopePin, PayloadCaches, StorageDelivery},
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{self, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView},
+    typed::Read,
 };
 
 use super::{
@@ -94,7 +96,7 @@ impl AppliedBlock {
 pub(super) struct StagedBlock {
     pub(super) parsed: ParsedBlock,
     applied: AppliedBlock,
-    pub(super) ssz: TRead,
+    pub(super) ssz: BlockPin,
     pub(super) source: BlockSource,
     pub(super) el_valid: bool,
 }
@@ -108,7 +110,7 @@ impl StagedBlock {
     pub(super) fn with_state_id(
         parsed: ParsedBlock,
         id: StateId,
-        ssz: TRead,
+        ssz: BlockPin,
         source: BlockSource,
     ) -> Self {
         let applied = AppliedBlock {
@@ -141,7 +143,7 @@ impl BeaconStateTile {
     pub(super) fn apply_block(
         &mut self,
         data: &[u8],
-        ssz: &TRead,
+        ssz: &BlockPin,
         source: BlockSource,
         pre_verified: bool,
         producers: &mut Producers,
@@ -201,8 +203,16 @@ impl BeaconStateTile {
         }
 
         if !parsed.fork.since_gloas() {
+            let Some(payload) = ssz.try_to_read::<PayloadCaches>() else {
+                silver_log::error!(
+                    ?source,
+                    slot,
+                    "pre-Gloas block outside the engine's payload caches"
+                );
+                return Feedback::Ignore;
+            };
             producers.produce(EngineReq::NewPayload(EngineNewPayloadReq {
-                data: ssz.to_read(),
+                data: payload,
                 block_root: parsed.block_root,
                 slot,
                 block_source: source,
@@ -249,7 +259,7 @@ impl BeaconStateTile {
         block_root: B256,
         slot: Slot,
         data: &[u8],
-        ssz: TCacheRead,
+        ssz: BlockRead,
         source: BlockSource,
         producers: &mut Producers,
     ) {
@@ -336,7 +346,7 @@ impl BeaconStateTile {
     }
 
     pub(super) fn replay_block(&mut self, read: TCacheRead, emit: impl FnMut(BeaconStateEvent)) {
-        let acquired = self.reader.acquire(read);
+        let acquired = self.reader.acquire(Read::<StorageDelivery>::produced(read));
         let Some((data, _)) = acquired.buffer().ok() else {
             return;
         };
@@ -370,13 +380,13 @@ impl BeaconStateTile {
     }
 
     pub(super) fn replay_envelope(&mut self, read: TCacheRead, emit: impl FnMut(BeaconStateEvent)) {
-        let acquired = self.reader.acquire(read);
-        self.apply_disk_envelope(acquired, emit);
+        let acquired = self.reader.acquire(Read::<StorageDelivery>::produced(read));
+        self.apply_disk_envelope(acquired.into(), emit);
     }
 
     pub(super) fn apply_disk_envelope(
         &mut self,
-        acquired: TRead,
+        acquired: EnvelopePin,
         emit: impl FnMut(BeaconStateEvent),
     ) {
         let Some((data, _)) = acquired.buffer().ok() else {
@@ -467,7 +477,7 @@ impl BeaconStateTile {
         &mut self,
         parsed: ParsedBlock,
         data: &[u8],
-        hold: Option<(TRead, BlockSource)>,
+        hold: Option<(BlockPin, BlockSource)>,
         emit: impl FnMut(BeaconStateEvent),
     ) -> Feedback {
         let applied = match self.apply_or_reject(&parsed, data) {

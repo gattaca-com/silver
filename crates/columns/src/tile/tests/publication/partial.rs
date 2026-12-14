@@ -7,9 +7,8 @@ use crate::validate::{ColumnOutcome, HeaderOutcome};
 
 impl Rig {
     fn full_outcome(&mut self, bytes: &[u8]) -> ColumnOutcome {
-        let ssz = tcache_write(&mut self.rpc_p, bytes);
         let column = PendingColumn {
-            sidecar: self.tile.reader.acquire(ssz),
+            sidecar: self.rpc_pin(bytes),
             source: ColumnSource::rpc(P2pStreamId::new(
                 PEER_A,
                 0,

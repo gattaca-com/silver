@@ -290,7 +290,7 @@ fn conf_change_type(value: i32) -> Result<ConfChangeType, DecodeError> {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use silver_common::{TCache, TCacheId, TCacheProducer, TCacheReader, TReadMode};
+    use silver_common::{TCache, TCacheId, TCacheProducer, TReadMode, test_util::TestReader};
 
     use super::*;
 
@@ -340,7 +340,7 @@ mod tests {
 
         let expected = message.clone();
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 14);
-        let mut consumer = TCacheReader::single(
+        let mut consumer = TestReader::single(
             producer.cache_ref(),
             "cluster_wire_test_consumer",
             TReadMode::Strict,

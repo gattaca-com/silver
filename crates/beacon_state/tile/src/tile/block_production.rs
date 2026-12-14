@@ -15,8 +15,9 @@ use silver_common::{
     BeaconApiResponse, BidPolicy, BuilderBid, BuilderBidsRequest, BuilderBidsResponse,
     EngineGetPayloadReq, EngineGetPayloadResp, EnginePreparePayloadReq, EnginePreparePayloadResp,
     EngineReq, PayloadFrame, ProduceBlockFailure, ProducedBlock, ProducedEnvelope,
-    SidecarBidRequest, SidecarBidResponse, TCacheProducer, TCacheRead, TRead,
+    SidecarBidRequest, SidecarBidResponse, TCacheProducer, TCacheRead,
     block_contents::BLOCK_CONTENTS_FIXED,
+    routes,
     ssz_hash::{BlockFork, HashedBody},
     ssz_hash_gloas::{ExecutionRequestsView, RequestsLayout},
     ssz_view::{
@@ -24,7 +25,7 @@ use silver_common::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, SYNC_AGGREGATE_SIZE,
         SignedBuilderBidFuluView, SignedExecutionPayloadBidView,
     },
-    wei_saturating,
+    typed, wei_saturating,
 };
 use silver_slashing::Selection;
 use silver_ssz::block_body::{BeaconBlockBodyFulu, BeaconBlockBodyGloas, EMPTY_SYNC_AGGREGATE};
@@ -47,6 +48,8 @@ use attestation_rewards::AttestationRewards;
 use bid_weight::BidWeight;
 use local_payloads::LocalPayloads;
 use submitted_body::SubmittedBody;
+
+type BoundaryPin = typed::Pin<routes::BoundaryProcessing, routes::BeaconState>;
 
 /// Requests with equal proposals are served one block.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,7 +90,7 @@ struct BlockBuild {
     engine_id: u64,
     stage: PayloadStage,
     context: Option<PayloadContext>,
-    local: Option<Result<TRead, ProduceBlockFailure>>,
+    local: Option<Result<BoundaryPin, ProduceBlockFailure>>,
     payload_deadline: Option<Instant>,
     parent_hash: B256,
     bid: SidecarBid,
@@ -96,7 +99,7 @@ struct BlockBuild {
 enum SidecarBid {
     NotAsked,
     Awaiting,
-    Answered(Option<TRead>),
+    Answered(Option<BoundaryPin>),
 }
 
 impl BlockBuild {
@@ -216,7 +219,7 @@ struct WeighedBid<'a> {
 struct BuiltBlock {
     proposal: Proposal,
     block: ProducedBlock,
-    payload: Option<TRead>,
+    payload: Option<BoundaryPin>,
     block_fork: BlockFork,
     block_root: B256,
     post_state: Option<AppliedBlock>,
@@ -408,7 +411,7 @@ impl BeaconStateTile {
                 return None;
             }
             let (parent_hash, _) = self.execution_parent(slot, parent_root).ok()?;
-            let payload = self.reader.acquire(envelope.payload);
+            let payload = self.reader.acquire_in::<routes::BoundaryProcessing>(envelope.payload);
             let frame = PayloadFrame::parse(payload.buffer().ok()?.0)?;
             if *ExecutionPayloadView::parent_hash(frame.execution_payload) != parent_hash {
                 return None;
@@ -603,7 +606,9 @@ impl BeaconStateTile {
         }) else {
             return;
         };
-        pending.bids = SidecarBid::Answered(response.bids.map(|bids| self.reader.acquire(bids)));
+        pending.bids = SidecarBid::Answered(
+            response.bids.map(|bids| self.reader.acquire_in::<routes::BoundaryProcessing>(bids)),
+        );
         self.serve_complete(producers);
     }
 
@@ -756,7 +761,7 @@ impl BeaconStateTile {
         build.local = Some(
             response
                 .data
-                .map(|data| self.reader.acquire(data))
+                .map(|data| self.reader.acquire_in::<routes::BoundaryProcessing>(data))
                 .ok_or(ProduceBlockFailure::PayloadUnavailable),
         );
         self.serve_complete(producers);
@@ -792,7 +797,9 @@ impl BeaconStateTile {
         }) else {
             return;
         };
-        build.bid = SidecarBid::Answered(answer.signed_bid.map(|bid| self.reader.acquire(bid)));
+        build.bid = SidecarBid::Answered(
+            answer.signed_bid.map(|bid| self.reader.acquire_in::<routes::BoundaryProcessing>(bid)),
+        );
         self.serve_complete(producers);
     }
 
@@ -827,7 +834,11 @@ impl BeaconStateTile {
                     branch == Ok((context.head_block_hash, context.full_parent))
                 })
             });
-            let block = self.produce_gloas_block(pending.proposal, bids, local.map(TRead::to_read));
+            let block = self.produce_gloas_block(
+                pending.proposal,
+                bids,
+                local.map(|pin| pin.to_read().into_untyped()),
+            );
             answer(producers, pending.request_id, block);
         }
         self.block_production.building = Some(build);
@@ -864,7 +875,8 @@ impl BeaconStateTile {
             (Ok(payload), _) => {
                 let mut packed = mem::take(&mut self.block_production.packed);
                 self.pack_operations(&proposal, false, &mut packed);
-                let block = self.block_for(proposal, payload.to_read(), packed.operations());
+                let block =
+                    self.block_for(proposal, payload.to_read().into_untyped(), packed.operations());
                 self.block_production.packed = packed;
                 block
             }
@@ -976,7 +988,7 @@ impl BeaconStateTile {
         if let Some(built) =
             self.block_production.built.as_ref().filter(|b| b.proposal.slot == slot) &&
             let Ok(header) = self.events_producer.read_buffer(built.block.header) &&
-            let Ok(payload) = built.payload.as_ref().map(TRead::buffer).transpose() &&
+            let Ok(payload) = built.payload.as_ref().map(BoundaryPin::buffer).transpose() &&
             built.block.has_body(header, payload.map(|(payload, _)| payload), body)
         {
             return Some(HashedBody { root: built.block.body_root, fork: built.block_fork });
@@ -985,7 +997,7 @@ impl BeaconStateTile {
     }
 
     pub(super) fn hold_submitted_body(&mut self, submission: TCacheRead, hashed: HashedBody) {
-        let submission = self.reader.acquire(submission);
+        let submission = self.reader.acquire_in::<routes::BoundaryProcessing>(submission);
         self.block_production.submitted.hold(submission, hashed);
     }
 
@@ -1280,7 +1292,7 @@ impl BeaconStateTile {
         proposal: &Proposal,
         payload: TCacheRead,
     ) -> Result<(BidCommitment, bool), ProduceBlockFailure> {
-        let acquired = self.reader.acquire(payload);
+        let acquired = self.reader.acquire_in::<routes::BoundaryProcessing>(payload);
         let (bytes, _) = acquired.buffer().map_err(|_| ProduceBlockFailure::Internal)?;
         let frame = PayloadFrame::parse(bytes).ok_or(ProduceBlockFailure::Invalid)?;
         let execution = frame.execution_payload;
@@ -1402,7 +1414,7 @@ impl BeaconStateTile {
         operations: Operations<'_>,
     ) -> Result<BuiltBlock, ProduceBlockFailure> {
         let slot = proposal.slot;
-        let acquired = self.reader.acquire(payload);
+        let acquired = self.reader.acquire_in::<routes::BoundaryProcessing>(payload);
         let Ok((frame, _)) = acquired.buffer() else {
             silver_log::error!(slot, "payload overwritten before the block was assembled");
             return Err(ProduceBlockFailure::Internal);
@@ -1466,7 +1478,7 @@ impl BeaconStateTile {
             block: ProducedBlock {
                 header: contents,
                 payload_at,
-                payload: Some(acquired.to_read()),
+                payload: Some(acquired.to_read().into_untyped()),
                 envelope_header: None,
                 execution_payload_value: frame.block_value,
                 consensus_block_value: wei_from_gwei(post_state.proposer_reward().into()),
@@ -1524,7 +1536,9 @@ impl BeaconStateTile {
         };
         let (block_root, mut post_state) = self.seal(&mut header, parent, offsets, block_fork)?;
         let execution_parent = self.execution_parent(slot, proposal.parent_root)?;
-        let payload = commitment.local.map(|payload| self.reader.acquire(payload));
+        let payload = commitment
+            .local
+            .map(|payload| self.reader.acquire_in::<routes::BoundaryProcessing>(payload));
         let envelope_header = if let Some(payload) = &payload {
             let (bytes, _) = payload.buffer().map_err(|_| ProduceBlockFailure::Internal)?;
             let frame = PayloadFrame::parse(bytes).ok_or(ProduceBlockFailure::Invalid)?;
@@ -1562,7 +1576,7 @@ impl BeaconStateTile {
             block: ProducedBlock {
                 header: block,
                 payload_at: (BEACON_BLOCK_FIXED + encoded.len()) as u32,
-                payload: payload.as_ref().map(TRead::to_read),
+                payload: payload.as_ref().map(|pin| pin.to_read().into_untyped()),
                 envelope_header,
                 execution_payload_value: commitment.value,
                 consensus_block_value: wei_from_gwei(post_state.proposer_reward().into()),
@@ -1791,7 +1805,7 @@ impl BeaconStateTile {
     }
 }
 
-fn local_payload(payload: &TRead) -> Option<LocalPayload> {
+fn local_payload(payload: &BoundaryPin) -> Option<LocalPayload> {
     let frame = PayloadFrame::parse(payload.buffer().ok()?.0)?;
     Some(LocalPayload {
         value: frame.block_value,

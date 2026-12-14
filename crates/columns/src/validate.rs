@@ -7,13 +7,15 @@ use flux_profiler::timed;
 use fxhash::FxHashMap;
 use silver_beacon_state_data::{BeaconStateReader, Checkpoint, SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
-    GossipDomain, IngestionTime, P2pStreamId, SszCache, TRead, column_util as util,
+    GossipDomain, IngestionTime, P2pStreamId, TRead, ValidatedColumn, column_util as util,
+    routes::{Cells, Columns, ControlProcessing, ControlSlot, RpcColumns},
     ssz_view::{
         BYTES_PER_CELL, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF,
         DATA_COLUMN_SIDECAR_GLOAS_MIN, DataColumnSidecarFuluView, DataColumnSidecarGloasView,
         NUMBER_OF_COLUMNS, SidecarLayout, StatusView,
     },
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
+    typed::Pin,
 };
 
 use crate::{BlockRoot, availability::ColumnTracker, sync::SyncStatus};
@@ -23,19 +25,53 @@ mod partial;
 use fulu_header::{FuluHeader, ProposerCheck, SignatureError};
 pub(crate) use partial::HeaderOutcome;
 
+/// The same pin moves through the pending queue and the KZG batch.
+/// Only the cell reader owns strict pins.
+pub(crate) enum Sidecar {
+    Gossip(Pin<ControlProcessing, Columns>),
+    Rpc(Pin<RpcColumns, Columns>),
+    Retained(Pin<ControlSlot, Cells>),
+}
+
+impl AsRef<TRead> for Sidecar {
+    fn as_ref(&self) -> &TRead {
+        match self {
+            Self::Gossip(pin) => pin.as_ref(),
+            Self::Rpc(pin) => pin.as_ref(),
+            Self::Retained(pin) => pin.as_ref(),
+        }
+    }
+}
+
+impl Sidecar {
+    pub(crate) fn descriptor(&self) -> silver_common::TCacheRead {
+        match self {
+            Self::Gossip(pin) => pin.to_read().into_untyped(),
+            Self::Rpc(pin) => pin.to_read().into_untyped(),
+            Self::Retained(pin) => pin.to_read().into_untyped(),
+        }
+    }
+
+    pub(crate) fn to_read(&self) -> ValidatedColumn {
+        match self {
+            Self::Gossip(pin) => ValidatedColumn::Gossip(pin.to_read()),
+            Self::Rpc(pin) => ValidatedColumn::Rpc(pin.to_read()),
+            Self::Retained(pin) => ValidatedColumn::Retained(pin.to_read()),
+        }
+    }
+}
+
 /// A sidecar with the provenance its validation needs. Carrying `recv_ts` is
 /// what lets a column buffered before its block still report its own receive
 /// time rather than the drain's.
 pub(crate) struct PendingColumn {
-    pub(crate) sidecar: TRead,
+    pub(crate) sidecar: Sidecar,
     pub(crate) source: ColumnSource,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct ColumnSource {
     pub(crate) stream_id: P2pStreamId,
-    /// Which cache the sidecar lives in, for the persist consumer.
-    pub(crate) ssz_cache: SszCache,
     pub(crate) domain: Option<GossipDomain>,
     pub(crate) gossip_subnet: Option<u64>,
     pub(crate) recv_ts: IngestionTime,
@@ -43,13 +79,7 @@ pub(crate) struct ColumnSource {
 
 impl ColumnSource {
     pub(crate) fn rpc(stream_id: P2pStreamId) -> Self {
-        Self {
-            stream_id,
-            ssz_cache: SszCache::Rpc,
-            domain: None,
-            gossip_subnet: None,
-            recv_ts: IngestionTime::now(),
-        }
+        Self { stream_id, domain: None, gossip_subnet: None, recv_ts: IngestionTime::now() }
     }
 }
 

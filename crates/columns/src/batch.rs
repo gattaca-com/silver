@@ -1,11 +1,13 @@
 use silver_common::{
-    GossipDomain, IngestionTime, MessageId, P2pStreamId, PeerEvent, SszCache, SubValidation, TRead,
+    GossipDomain, IngestionTime, MessageId, P2pStreamId, PeerEvent, SubValidation,
     cell_store::CellValidationRequest,
     column_util::KzgBatchEntry,
+    routes,
     ssz_view::{
         BYTES_PER_KZG_COMMITMENT, DataColumnSidecarFuluView, DataColumnSidecarGloasView,
         NUMBER_OF_COLUMNS,
     },
+    typed,
 };
 
 use crate::{
@@ -37,14 +39,13 @@ pub(crate) type PreparedCells = [Option<PendingCellKzg>; 128];
 pub(crate) struct GossipSidecarFrame {
     pub domain: GossipDomain,
     pub msg_hash: MessageId,
-    pub protobuf: TRead,
+    pub protobuf: typed::Pin<routes::ControlGossip, routes::Columns>,
 }
 
 /// A sidecar that passed every per-sidecar check and awaits the end-of-pass
 /// KZG batch. Holds its `TRead` so the buffer stays acquired until flush.
 pub(crate) struct PendingKzg {
-    pub sidecar: TRead,
-    pub ssz_cache: SszCache,
+    pub sidecar: crate::validate::Sidecar,
     pub domain: Option<GossipDomain>,
     pub context_eligible: bool,
     pub stream_id: P2pStreamId,
@@ -124,7 +125,7 @@ pub(crate) fn kzg_entry<'a>(
     p: &'a PendingKzg,
     validator: &'a ColumnValidator,
 ) -> Option<KzgBatchEntry<'a>> {
-    let (buf, _) = p.sidecar.buffer().ok()?;
+    let (buf, _) = p.sidecar.as_ref().buffer().ok()?;
     Some(if p.is_gloas {
         KzgBatchEntry {
             column: DataColumnSidecarGloasView::column(buf),

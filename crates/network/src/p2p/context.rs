@@ -1,8 +1,9 @@
 use fxhash::FxHashMap;
 use silver_common::{
-    PeerConnectionId, PeerId, ProtoIdentify, StreamProtocol, TCacheError, TCacheId, TCacheProducer,
-    TCacheReader, TProducer, TReadMode, TileId,
+    PeerConnectionId, PeerId, ProtoIdentify, StreamProtocol, TCacheError, TCacheProducer,
+    TProducer, routes,
     ssz_view::{DATA_COLUMN_SIDECAR_MAX, MAX_PAYLOAD_SIZE},
+    typed,
 };
 
 use crate::{RemotePeer, p2p::streams::gossip_in::MAX_GOSSIP_RESERVATION_LEN};
@@ -21,23 +22,16 @@ pub struct Context {
     pub evict_ingress: Option<u64>,
     /// Opens the retained data-columns consumer for partial column sends.
     pub partial_columns: bool,
-    pub reader: TCacheReader,
+    pub reader: typed::Reader<routes::Network>,
 }
 
 impl Context {
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
-        self.reader.open(TCacheId::ControlGossip, "p2p_control_gossip", TReadMode::Strict)?;
-        self.reader.open(TCacheId::ControlRpc, "p2p_control_rpc", TReadMode::Sliding)?;
-        self.reader.open(TCacheId::StorageDelivery, "p2p_storage_delivery", TReadMode::Sliding)?;
-        self.reader.open(
-            TCacheId::ClusterOutbound,
-            "network_cluster_outbound",
-            TReadMode::Strict,
-        )?;
+        self.reader.open()?;
+        // A negotiated capability. Frame segments are checked dynamically.
         if self.partial_columns {
-            self.reader.open(TCacheId::ControlSlot, "p2p_control_slot", TReadMode::Strict)?;
+            self.reader.open_partial_columns()?;
         }
-        self.reader.declare(TCacheId::ControlGossip, &[TileId::Control, TileId::Columns]);
         Ok(())
     }
 

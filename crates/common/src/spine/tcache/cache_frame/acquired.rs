@@ -35,7 +35,7 @@ impl AcquiredCacheFrame {
             Self { view, reader: NonNull::from(&mut *reader), next: 0, acquired_end: 0 };
         for segment in frame.view.segments() {
             if segment.kind != 0 {
-                let range = segment.acquire(reader)?;
+                let range = segment.acquire_range(reader)?;
                 // No fallible work separates forgetting this owner and recording
                 // its count in the frame's acquired prefix.
                 mem::forget(range);

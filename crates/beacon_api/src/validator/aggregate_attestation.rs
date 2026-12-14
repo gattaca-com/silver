@@ -1,5 +1,5 @@
 use silver_beacon_state_data::{B256, SpecConfig};
-use silver_common::{BeaconApiRequest, TCacheRead, TCacheReader};
+use silver_common::{BeaconApiRequest, TCacheRead, routes, typed};
 
 use crate::{
     ctx::ApiCtx,
@@ -45,13 +45,13 @@ impl AggregateRequest {
         self,
         resp: &mut Response<'_>,
         ssz: Option<TCacheRead>,
-        reader: &mut TCacheReader,
+        reader: &mut typed::Reader<routes::BeaconApi>,
         spec: &SpecConfig,
     ) {
         let Some(ssz) = ssz else {
             return resp.error(404, "no matching aggregate found");
         };
-        let posted = reader.acquire(ssz);
+        let posted = reader.acquire_in::<routes::BeaconStateHandoff>(ssz);
         match posted.buffer() {
             Ok((bytes, _)) => {
                 let version = spec.fork_at_slot(self.committee.slot).name();

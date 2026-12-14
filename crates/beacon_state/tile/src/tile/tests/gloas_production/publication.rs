@@ -1,6 +1,6 @@
 use silver_common::{
-    BroadcastValidation, LocalGossipFailure, ProposedPayload,
-    ssz_view::SignedExecutionPayloadEnvelopeView,
+    BroadcastValidation, LocalGossipFailure, ProposedPayload, routes,
+    ssz_view::SignedExecutionPayloadEnvelopeView, typed,
 };
 
 use super::*;
@@ -52,7 +52,7 @@ impl ProductionRig {
 
     fn import_block(&mut self, signed_block: &[u8]) {
         let (_, read) = publish_block_bytes(&mut self.gossip, signed_block);
-        let acquired = self.tile.reader.acquire(read);
+        let acquired = self.tile.reader.acquire_in::<routes::PersistCaches>(read);
         let feedback = self.tile.apply_block(
             signed_block,
             &acquired,
@@ -113,7 +113,7 @@ impl ProductionRig {
         included: bool,
         validation: BroadcastValidation,
     ) -> Vec<ProposedPayload> {
-        let (_, read) = publish_block_bytes(&mut self.gossip, bytes);
+        let (_, read) = publish_block_bytes(&mut self.boundary, bytes);
         self.tile.publish_payload_envelope(
             42,
             read,
@@ -212,7 +212,7 @@ fn blobless_envelope_reaches_engine_and_storage_through_gossip() {
     };
     assert_eq!(rig.tile.events_producer.read_buffer(ssz).unwrap(), signed);
     let (_, read) = publish_block_bytes(&mut rig.gossip, &signed);
-    let acquired = rig.tile.reader.acquire(read);
+    let acquired = rig.tile.reader.acquire_in::<routes::EnvelopeCaches>(read);
     let feedback = rig.tile.handle_execution_payload_envelope(
         acquired,
         &signed,
@@ -302,7 +302,7 @@ impl ProductionRig {
 
     fn receive_envelope(&mut self, signed: &[u8], source: BlockSource) -> Feedback {
         let (_, read) = publish_block_bytes(&mut self.gossip, signed);
-        let acquired = self.tile.reader.acquire(read);
+        let acquired = self.tile.reader.acquire_in::<routes::EnvelopeCaches>(read);
         self.tile.handle_execution_payload_envelope(
             acquired,
             signed,
@@ -327,10 +327,9 @@ impl ProductionRig {
                 available.push(ssz);
             }
         });
-        available
-            .into_iter()
-            .map(|ssz| self.tile.reader.acquire(ssz).buffer().unwrap().0.to_vec())
-            .collect()
+        let mut engine = typed::Reader::<routes::Engine>::new(*self.tile.reader.table());
+        engine.open().unwrap();
+        available.into_iter().map(|ssz| engine.acquire(ssz).buffer().unwrap().0.to_vec()).collect()
     }
 
     fn sync_needs(&mut self) -> Vec<SyncNeed> {
@@ -474,7 +473,7 @@ fn finalized_block_below_its_epoch_start_accepts_its_envelope() {
     assert_eq!(tile.fork_choice.finalized_checkpoint(), Checkpoint { epoch, root });
     assert_eq!(tile.head_state_slot(), boundary);
     let (_, read) = publish_block_bytes(&mut gossip, &signed);
-    let acquired = tile.reader.acquire(read);
+    let acquired = tile.reader.acquire_in::<routes::EnvelopeCaches>(read);
     assert_eq!(
         tile.handle_execution_payload_envelope(
             acquired,
@@ -862,7 +861,7 @@ impl ProductionRig {
         const JUNK_BYTES: usize = 1 << 12;
         for _ in 0..2 * TEST_RING_BYTES / JUNK_BYTES {
             let (_, read) = publish_block_bytes(&mut self.gossip, &[0; JUNK_BYTES]);
-            drop(self.tile.reader.acquire(read));
+            drop(self.tile.reader.dynamic().acquire(read));
             self.tile.reader.free();
         }
     }

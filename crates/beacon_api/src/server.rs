@@ -11,10 +11,12 @@ use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockStage, ClientVersion,
     DataColumnsEvent, ELSyncStatus, EngineResp, Enr, ForkName, GossipTopic, HeadChange, Identify,
     Keypair, LocalGossipFailure, LocalGossipResult, PayloadValidationStatus, PeerEvent,
-    PreparedPayloadAttributes, SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead,
-    TCacheReader, TCacheTable, TProducer, TReadMode, TileId, block_root,
+    PreparedPayloadAttributes, SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable,
+    TProducer, block_root,
     column_util::kzg_commitments_from_sidecar,
+    routes,
     ssz_view::{SignedBeaconBlockView, StatusView},
+    typed,
 };
 use silver_httpcore::{
     AfterResponse, Bind, ChunkedResponse, ClientResponse, Closed, Listener, ParsedRequest,
@@ -668,7 +670,7 @@ pub struct BeaconApi {
     ctx: ApiCtx,
     next_request_id: u64,
     head_verdict: HeadVerdict,
-    reader: TCacheReader,
+    reader: typed::Reader<routes::BeaconApi>,
     payload_attributes_wanted: bool,
     latest_payload_attributes: LatestPayloadAttributes,
     /// Connections whose published block still awaits its import.
@@ -740,7 +742,7 @@ impl BeaconApi {
             ctx: ApiCtx::new(keypair, &local_enr, identify, spec, state, has_sidecar, version),
             next_request_id: 0,
             head_verdict: HeadVerdict::default(),
-            reader: TCacheReader::new(tcaches),
+            reader: typed::Reader::new(tcaches),
             payload_attributes_wanted: false,
             latest_payload_attributes: LatestPayloadAttributes::default(),
             awaiting_import: Vec::new(),
@@ -751,36 +753,7 @@ impl BeaconApi {
     }
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
-        self.reader.open(
-            TCacheId::ControlProcessing,
-            "api_control_processing",
-            TReadMode::Sliding,
-        )?;
-        self.reader.open(
-            TCacheId::NetworkProcessing,
-            "api_network_processing",
-            TReadMode::Sliding,
-        )?;
-        self.reader.open(TCacheId::ControlSlot, "api_control_slot", TReadMode::Sliding)?;
-        self.reader.open(TCacheId::RpcColumns, "api_rpc_columns", TReadMode::Sliding)?;
-        self.reader.open(TCacheId::StorageDelivery, "api_storage_delivery", TReadMode::Sliding)?;
-        self.reader.open(
-            TCacheId::BeaconStateHandoff,
-            "api_beacon_state_handoff",
-            TReadMode::SlidingManualFree,
-        )?;
-        self.reader.open(
-            TCacheId::BoundaryProcessing,
-            "api_boundary_processing",
-            TReadMode::SlidingManualFree,
-        )?;
-        let forwarders = [TileId::BeaconState, TileId::Columns];
-        self.reader.declare(TCacheId::ControlProcessing, &forwarders);
-        self.reader.declare(TCacheId::NetworkProcessing, &forwarders);
-        self.reader.declare(TCacheId::ControlSlot, &[TileId::Columns]);
-        self.reader.declare(TCacheId::RpcColumns, &[TileId::Columns]);
-        self.reader.declare(TCacheId::BoundaryProcessing, &[TileId::Control, TileId::BeaconState]);
-        Ok(())
+        self.reader.open()
     }
 
     pub fn local_addrs(&self) -> Vec<Bind> {
@@ -873,7 +846,7 @@ impl BeaconApi {
                 }
             }
             BeaconStateEvent::AttestersShuffling { id, indices } => {
-                let posted = self.reader.acquire(indices);
+                let posted = self.reader.acquire_in::<routes::BeaconStateHandoff>(indices);
                 match posted.buffer() {
                     Ok((bytes, _)) => self.ctx.shufflings.record(id, bytes),
                     Err(e) => {
@@ -884,7 +857,7 @@ impl BeaconApi {
             BeaconStateEvent::PoolChange(change) => {
                 let reader = &mut self.reader;
                 self.ctx.pools.apply(change, |ssz| {
-                    let handed_off = reader.acquire(ssz);
+                    let handed_off = reader.acquire_in::<routes::BeaconStateHandoff>(ssz);
                     match handed_off.buffer() {
                         Ok((bytes, _)) => Some(bytes.into()),
                         Err(e) => {
@@ -907,7 +880,9 @@ impl BeaconApi {
     /// Rendered with no subscriber too, for one that arrives before the next
     /// announcement.
     fn publish_payload_attributes(&mut self, attributes: &PreparedPayloadAttributes) {
-        let acquired = attributes.withdrawals.map(|ssz| self.reader.acquire(ssz));
+        let acquired = attributes
+            .withdrawals
+            .map(|ssz| self.reader.acquire_in::<routes::BeaconStateHandoff>(ssz));
         let withdrawals = match acquired.as_ref().map(|acquired| acquired.buffer()) {
             None => &[][..],
             Some(Ok((withdrawals, _))) => withdrawals,
@@ -1033,7 +1008,7 @@ impl BeaconApi {
         if !self.has_subscriber(Channel::SingleAttestation) {
             return;
         }
-        let attestation = self.reader.acquire(ssz);
+        let attestation = self.reader.acquire_in::<routes::PersistCaches>(ssz);
         match attestation.buffer() {
             Ok((buf, _)) => match buf.try_into() {
                 Ok(buf) => self.publish(Channel::SingleAttestation, "single_attestation", |json| {
@@ -1048,7 +1023,7 @@ impl BeaconApi {
     }
 
     fn publish_relayed_proposer_preferences(&mut self, ssz: TCacheRead) {
-        let preferences = self.reader.acquire(ssz);
+        let preferences = self.reader.acquire_in::<routes::PersistCaches>(ssz);
         match preferences.buffer() {
             Ok((buf, _)) => match buf.try_into() {
                 Ok(buf) => {
@@ -1094,7 +1069,7 @@ impl BeaconApi {
         if !self.has_subscriber(Channel::BlockGossip) {
             return;
         }
-        let block = self.reader.acquire(ssz);
+        let block = self.reader.acquire_in::<routes::PersistCaches>(ssz);
         match block.buffer() {
             Ok((buf, _)) => {
                 let slot = SignedBeaconBlockView::slot(buf);
@@ -1107,7 +1082,7 @@ impl BeaconApi {
 
     pub fn handle_data_columns_event(&mut self, event: DataColumnsEvent) {
         if let DataColumnsEvent::Validated { block_root, column_index, slot, ssz, .. } = event {
-            let sidecar = self.reader.acquire(ssz);
+            let sidecar = ssz.acquire(&mut self.reader);
             match sidecar.buffer() {
                 Ok((bytes, _)) => self.publish_data_column_sidecar(
                     &block_root,
@@ -1762,6 +1737,7 @@ mod tests {
         HeadRoots, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MessageId, Nanos, P2pStreamId,
         PayloadFrame, PayloadResolution, PeerConnectionId, ProduceBlockFailure, ProducedBlock,
         ServedBlock, SszCache, StreamProtocol, TCache, TCacheId, TCacheProducer, TProducer,
+        TReadMode, TileId,
         block_body::{BeaconBlockBodyFulu, EMPTY_SYNC_AGGREGATE},
         body_root,
         ssz_view::{
@@ -1770,7 +1746,7 @@ mod tests {
             SIGNED_BEACON_BLOCK_MIN, SINGLE_ATT_SIZE, STATUS_V2_SIZE,
             SYNC_COMMITTEE_CONTRIBUTION_SIZE,
         },
-        test_util::empty_signed_envelope,
+        test_util::{TestReader, empty_signed_envelope},
     };
     use silver_httpcore::Readiness;
 
@@ -1795,6 +1771,7 @@ mod tests {
         api: BeaconApi,
         /// Stands in for the `outgoing_rpc` tcache storage serves from.
         served: TProducer,
+        handoff: TProducer,
         /// Stands in for the `beacon_api_requests` queue.
         requests: Vec<BeaconApiRequest>,
         /// Stands in for the boundary tile's producer handlers publish into.
@@ -1819,18 +1796,22 @@ mod tests {
             let keypair = Keypair::from_secret(&[1u8; 32]).unwrap();
             let local_enr = Enr::empty(keypair.secret_key()).unwrap();
             let cache = TCache::producer(TCacheId::StorageDelivery, 1 << 16);
+            let handoff = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 16);
             let submissions = TCache::producer(TCacheId::BoundaryProcessing, 1 << 20);
             let tcaches = TCacheTable::from_iter(
                 [
                     TCacheId::ControlProcessing,
                     TCacheId::NetworkProcessing,
                     TCacheId::ControlSlot,
-                    TCacheId::BeaconStateHandoff,
                     TCacheId::RpcColumns,
                 ]
                 .map(|id| TCache::producer(id, 1 << 16).cache_ref())
                 .into_iter()
-                .chain([cache.cache_ref(), submissions.cache_ref()]),
+                .chain([
+                    cache.cache_ref(),
+                    submissions.cache_ref(),
+                    handoff.cache_ref(),
+                ]),
             );
             let mut api = BeaconApi::new(
                 readiness.registry(),
@@ -1854,6 +1835,7 @@ mod tests {
                 readiness,
                 api,
                 served: cache,
+                handoff,
                 requests: Vec::new(),
                 submissions,
                 sidecar: Vec::new(),
@@ -1864,7 +1846,9 @@ mod tests {
 
         /// A finalized, canonical block; empty `bytes` answer the facts alone.
         fn serve_block(&mut self, request_id: u64, slot: u64, root: [u8; 32], bytes: &[u8]) {
-            let ssz = (!bytes.is_empty()).then(|| self.serve_bytes(bytes));
+            let ssz = (!bytes.is_empty()).then(|| {
+                self.served.write_with(bytes.len(), |out| out.copy_from_slice(bytes)).unwrap()
+            });
             let block = Some(ServedBlock { slot, root, finalized: true, canonical: true, ssz });
             self.answer(BeaconApiResponse::Block { request_id, block });
         }
@@ -1881,11 +1865,8 @@ mod tests {
             );
         }
 
-        fn serve_bytes(&mut self, bytes: &[u8]) -> TCacheRead {
-            let mut reservation = self.served.reserve(bytes.len(), true).unwrap();
-            reservation.write_all(bytes).unwrap();
-            reservation.flush().unwrap();
-            reservation.read()
+        fn state_bytes(&mut self, bytes: &[u8]) -> TCacheRead {
+            self.handoff.write_with(bytes.len(), |out| out.copy_from_slice(bytes)).unwrap()
         }
 
         fn pump(&mut self) -> bool {
@@ -2756,11 +2737,7 @@ mod tests {
                 ColumnOrigin::Gossip,
                 TCache::producer(TCacheId::ControlProcessing, 1 << 16),
             ),
-            (
-                SszCache::Rpc,
-                ColumnOrigin::Rpc,
-                TCache::producer(TCacheId::NetworkProcessing, 1 << 16),
-            ),
+            (SszCache::Rpc, ColumnOrigin::Rpc, TCache::producer(TCacheId::RpcColumns, 1 << 16)),
             (
                 SszCache::DataColumns,
                 ColumnOrigin::Assembly,
@@ -2769,12 +2746,12 @@ mod tests {
         ];
         let outgoing_rpc = TCache::producer(TCacheId::StorageDelivery, 1 << 16);
         let beacon_state = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 16);
-        let rpc_columns = TCache::producer(TCacheId::RpcColumns, 1 << 16);
-        server.api.reader = TCacheReader::new(TCacheTable::from_iter(
+        let network = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
+        server.api.reader = typed::Reader::new(TCacheTable::from_iter(
             sources.iter().map(|(_, _, producer)| producer.cache_ref()).chain([
                 outgoing_rpc.cache_ref(),
                 beacon_state.cache_ref(),
-                rpc_columns.cache_ref(),
+                network.cache_ref(),
                 server.submissions.cache_ref(),
             ]),
         ));
@@ -2784,6 +2761,8 @@ mod tests {
         let reader = read_events_until_marker(client);
         pump_until(&mut server, "subscribed", |server| subscribers(server) == 1);
 
+        let mut columns =
+            silver_common::test_util::column_forwarder(&[&sources[0].2, &sources[1].2]);
         let mut expected = Vec::new();
         for (index, (cache, origin, producer)) in sources.iter_mut().enumerate() {
             let byte = index as u8 + 1;
@@ -2814,7 +2793,18 @@ mod tests {
                 let mut reservation = producer.reserve(bytes.len(), true).unwrap();
                 reservation.write_all(&bytes).unwrap();
                 reservation.flush().unwrap();
-                let ssz = reservation.read();
+                let ssz = match cache {
+                    SszCache::DataColumns => silver_common::ValidatedColumn::Assembled(
+                        typed::Read::produced(reservation.read()),
+                    ),
+                    SszCache::Gossip => silver_common::ValidatedColumn::Gossip(
+                        columns.acquire(typed::Read::produced(reservation.read())).to_read(),
+                    ),
+                    SszCache::Rpc => silver_common::ValidatedColumn::Rpc(
+                        columns.acquire(typed::Read::produced(reservation.read())).to_read(),
+                    ),
+                    _ => unreachable!(),
+                };
                 let block_root = [byte; 32];
                 let slot = 40 + index as u64;
                 server
@@ -2825,8 +2815,7 @@ mod tests {
                     column_index: index as u64,
                     slot,
                     origin: *origin,
-                    ssz,
-                    ssz_cache: *cache,
+                    ssz: silver_common::PersistColumn::Validated(ssz),
                     domain: None,
                 });
                 server.api.handle_data_columns_event(DataColumnsEvent::Validated {
@@ -2835,7 +2824,6 @@ mod tests {
                     slot,
                     origin: *origin,
                     ssz,
-                    ssz_cache: *cache,
                 });
                 expected.push((
                     block_root,
@@ -2901,7 +2889,7 @@ mod tests {
     fn local_gloas_block_relay_reads_control_forwarded_boundary_cache() {
         let mut server = server_with(64, LONG_TIMEOUT);
         server.api.ctx.spec.gloas_fork_epoch = 0;
-        let mut control = TCacheReader::new(*server.api.reader.table());
+        let mut control = TestReader::new(*server.api.reader.table());
         control
             .open_forwarder(TileId::Control, TCacheId::BoundaryProcessing, TReadMode::Sliding)
             .unwrap();
@@ -2932,7 +2920,16 @@ mod tests {
         let reader = read_events_until_marker(client);
         pump_until(&mut server, "subscribed", |server| subscribers(server) == 1);
 
-        let ssz = server.submissions.write_with(1, |out| out[0] = 0).unwrap();
+        let mut gossip = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
+        let mut state =
+            typed::Reader::<routes::BeaconState>::new(TCacheTable::from_iter([gossip.cache_ref()]));
+        state
+            .dynamic()
+            .open_forwarder(TileId::BeaconState, TCacheId::ControlProcessing, TReadMode::Sliding)
+            .unwrap();
+        let ssz = state
+            .acquire_in::<routes::PayloadCaches>(gossip.write_with(1, |out| out[0] = 0).unwrap())
+            .to_read();
         for (slot, block_root, newly_verified) in
             [(10, [0xab; 32], true), (11, [0xcd; 32], true), (10, [0xab; 32], false)]
         {
@@ -2971,10 +2968,11 @@ mod tests {
     fn relayed_attestations_render_as_the_posted_json() {
         let mut server = server_with(64, LONG_TIMEOUT);
         let mut gossip = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
-        server.api.reader = TCacheReader::new(TCacheTable::from_iter([gossip.cache_ref()]));
+        server.api.reader = typed::Reader::new(TCacheTable::from_iter([gossip.cache_ref()]));
         server
             .api
             .reader
+            .dynamic()
             .open(TCacheId::ControlProcessing, "api_test", TReadMode::Sliding)
             .unwrap();
         let mut client = connect(tcp_addr(&server));
@@ -3085,10 +3083,11 @@ mod tests {
         server.api.ctx.spec.fulu_fork_epoch = 0;
         server.api.ctx.spec.gloas_fork_epoch = 2;
         let mut handoff = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 16);
-        server.api.reader = TCacheReader::new(TCacheTable::from_iter([handoff.cache_ref()]));
+        server.api.reader = typed::Reader::new(TCacheTable::from_iter([handoff.cache_ref()]));
         server
             .api
             .reader
+            .dynamic()
             .open(TCacheId::BeaconStateHandoff, "api_test", TReadMode::Sliding)
             .unwrap();
         let mut client = connect(tcp_addr(&server));
@@ -3197,8 +3196,8 @@ mod tests {
             server.api.ctx.spec.gloas_fork_epoch = 1;
             server.api.handle_beacon_state_event(status(31, 0xab, false));
             let mut gossip = TCache::producer(cache, 1 << 16);
-            server.api.reader = TCacheReader::new(TCacheTable::from_iter([gossip.cache_ref()]));
-            server.api.reader.open(cache, "api_test", TReadMode::Sliding).unwrap();
+            server.api.reader = typed::Reader::new(TCacheTable::from_iter([gossip.cache_ref()]));
+            server.api.reader.dynamic().open(cache, "api_test", TReadMode::Sliding).unwrap();
 
             let bytes = preferences::signed_preferences(32, 0x11);
             let early = gossip.write_with(bytes.len(), |out| out.copy_from_slice(&bytes)).unwrap();
@@ -3243,7 +3242,7 @@ mod tests {
         server.api.ctx.spec.gloas_fork_epoch = 1;
         server.api.handle_sync_update(SyncUpdate::Following);
         server.api.handle_beacon_state_event(status(31, 0xab, false));
-        let mut control = TCacheReader::new(*server.api.reader.table());
+        let mut control = TestReader::new(*server.api.reader.table());
         control
             .open_forwarder(TileId::Control, TCacheId::BoundaryProcessing, TReadMode::Sliding)
             .unwrap();
@@ -4328,7 +4327,7 @@ mod tests {
         let request_id = get_aggregate(&mut server, &client);
         server.api.ctx.spec = SpecConfig { electra_fork_epoch: 0, ..SpecConfig::mainnet() };
 
-        let ssz = server.serve_bytes(&aggregate_bytes(submission::SLOT));
+        let ssz = server.state_bytes(&aggregate_bytes(submission::SLOT));
         server.answer(BeaconApiResponse::AggregateAttestation { request_id, ssz: Some(ssz) });
         let reader = std::thread::spawn(move || read_to_eof(client));
         let response = serve(&mut server, reader, "aggregate response");
@@ -4367,7 +4366,7 @@ mod tests {
         let client = connect(tcp_addr(&server));
         let request_id = get_produced_block(&mut server, &client);
 
-        let header = server.serve_bytes(b"up to the payload|bls changes");
+        let header = server.state_bytes(b"up to the payload|bls changes");
         let after_payload = [
             [0x33; BYTES_PER_KZG_COMMITMENT].as_slice(),
             &[0x11; PayloadFrame::CELL_PROOFS_PER_BLOB_LEN],
@@ -4444,7 +4443,7 @@ mod tests {
                 .submissions
                 .write_with(frame.len(), |out| out.copy_from_slice(&frame))
                 .unwrap();
-            let header = server.serve_bytes(block);
+            let header = server.state_bytes(block);
             server.answer(BeaconApiResponse::ProducedBlock {
                 request_id,
                 block: Ok(ProducedBlock {
@@ -4556,7 +4555,7 @@ mod tests {
             server.api.ctx.spec.gloas_fork_epoch = gloas_fork_epoch;
 
             let beacon_block = b"a whole beacon block";
-            let header = server.serve_bytes(beacon_block);
+            let header = server.state_bytes(beacon_block);
             let mut execution_payload_value = [0; 32];
             execution_payload_value[0] = 7;
             let mut consensus_block_value = [0; 32];
@@ -4654,7 +4653,7 @@ mod tests {
         contribution[40..48].copy_from_slice(&1u64.to_le_bytes());
         contribution[48] = 0b0000_0101;
         contribution[64..].fill(0x44);
-        let ssz = server.serve_bytes(&contribution);
+        let ssz = server.state_bytes(&contribution);
         server.answer(BeaconApiResponse::SyncCommitteeContribution { request_id, ssz: Some(ssz) });
         let reader = std::thread::spawn(move || read_to_eof(client));
         let response = serve(&mut server, reader, "contribution response");

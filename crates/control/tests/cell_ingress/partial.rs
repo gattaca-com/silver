@@ -98,7 +98,12 @@ fn optimistic_cells_reuse_final_positions_after_context_in_both_forks() {
         }
         let complete = rig.store.refresh_column(&ROOT, 0, &mut rig.columns).unwrap();
         assert!(complete.column_completed);
-        let read = rig.columns.acquire_strict(complete.complete_read.unwrap()).unwrap();
+        let read = rig
+            .columns
+            .acquire_strict_in::<silver_common::routes::ControlSlot>(
+                complete.complete_read.unwrap(),
+            )
+            .unwrap();
         assert_eq!(read.buffer().unwrap().0.len(), rig.full_bytes(0).len());
     }
 }

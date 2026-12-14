@@ -241,7 +241,6 @@ fn incomplete_el_rows_wait_for_allocation_and_merge_with_gossip_on_both_forks() 
                 ssz,
                 origin,
                 domain: persisted_domain,
-                ssz_cache,
                 column_index,
                 ..
             } = event
@@ -249,10 +248,15 @@ fn incomplete_el_rows_wait_for_allocation_and_merge_with_gossip_on_both_forks() 
                 unreachable!()
             };
             assert_eq!(origin, ColumnOrigin::Assembly);
-            assert_eq!(ssz_cache, SszCache::DataColumns);
+            let silver_common::PersistColumn::Validated(silver_common::ValidatedColumn::Assembled(
+                ssz,
+            )) = ssz
+            else {
+                panic!("expected assembled column")
+            };
             assert_eq!(persisted_domain, Some(domain));
             assert_eq!(
-                allocator.producer().read_buffer(ssz).unwrap(),
+                ssz.read_buffer(allocator.producer()).unwrap(),
                 full_column(format, column_index, &block, &blobs),
             );
         }
@@ -300,7 +304,6 @@ fn complete_el_response_uses_assemblies_for_current_and_late_contexts_on_both_fo
                 let DataColumnsEvent::Persist {
                     ssz,
                     origin,
-                    ssz_cache,
                     domain: persisted_domain,
                     column_index,
                     ..
@@ -309,10 +312,15 @@ fn complete_el_response_uses_assemblies_for_current_and_late_contexts_on_both_fo
                     unreachable!()
                 };
                 assert_eq!(origin, ColumnOrigin::Assembly);
-                assert_eq!(ssz_cache, SszCache::DataColumns);
+                let silver_common::PersistColumn::Validated(
+                    silver_common::ValidatedColumn::Assembled(ssz),
+                ) = ssz
+                else {
+                    panic!("expected assembled column")
+                };
                 assert_eq!(persisted_domain, Some(domain));
                 assert_eq!(
-                    allocator.producer().read_buffer(ssz).unwrap(),
+                    ssz.read_buffer(allocator.producer()).unwrap(),
                     full_column(format, column_index, &block, &blobs)
                 );
             }

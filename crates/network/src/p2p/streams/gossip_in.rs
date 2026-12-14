@@ -350,7 +350,7 @@ mod tests {
 
     use quinn_proto::StreamId;
     use silver_common::{
-        PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheReader, TRead, TReadMode,
+        PeerConnectionId, StreamProtocol, TCache, TCacheId, TRead, TReadMode, test_util::TestReader,
     };
 
     use super::*;
@@ -591,7 +591,7 @@ mod tests {
         let mut limits = InboundRateLimits::new(InboundLimits::default(), Instant::now());
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 17);
         let mut consumer =
-            TCacheReader::single(producer.cache_ref(), "", TReadMode::Sliding).unwrap();
+            TestReader::single(producer.cache_ref(), "", TReadMode::Sliding).unwrap();
         let slow_id =
             P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let fast_id =
@@ -955,7 +955,7 @@ mod tests {
             let mut limits = InboundRateLimits::new(InboundLimits::default(), Instant::now());
             let mut producer = TCache::producer(TCacheId::NetworkIngress, CAPACITY);
             let mut consumer =
-                TCacheReader::single(producer.cache_ref(), "", TReadMode::Sliding).unwrap();
+                TestReader::single(producer.cache_ref(), "", TReadMode::Sliding).unwrap();
             let slow_id =
                 P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
             let fast_id =

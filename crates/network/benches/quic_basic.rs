@@ -14,7 +14,7 @@ use quinn_proto::{Endpoint, EndpointConfig};
 use rand::{Rng, RngCore, SeedableRng};
 use silver_common::{
     GossipMsgOut, GossipTraffic, Keypair, P2pStreamId, PeerConnectionId, TCache, TCacheId,
-    TCacheProducer, TCacheReader, TCacheTable,
+    TCacheProducer, TCacheTable, typed,
 };
 use silver_discovery::Discovery;
 use silver_network::{
@@ -85,7 +85,7 @@ pub fn broadcast(c: &mut Criterion) {
                                 cluster_inbound_producer: cluster_in,
                                 evict_ingress: None,
                                 partial_columns: false,
-                                reader: TCacheReader::new(tcaches),
+                                reader: typed::Reader::new(tcaches),
                             };
 
                             let p2p = P2p::new(
@@ -164,7 +164,7 @@ pub fn broadcast(c: &mut Criterion) {
                                 cluster_inbound_producer: cluster_in,
                                 evict_ingress: None,
                                 partial_columns: false,
-                                reader: TCacheReader::new(tcaches),
+                                reader: typed::Reader::new(tcaches),
                             };
 
                             let addr = format!("127.0.0.1:{}", 20002 + n);

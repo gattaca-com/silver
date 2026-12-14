@@ -11,9 +11,9 @@ use silver_common::{
     BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn,
     GossipMsgOut, GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
     MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId, PeerControl, PeerEvent,
-    RpcOffence, RpcSeverity, SelfBuiltGossip, SilverSpine, StreamProtocol, TCacheError, TCacheId,
-    TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode, TileId,
-    cell_store::PartialColumnsMode, msg_id_valid_snappy,
+    RpcOffence, RpcSeverity, SelfBuiltGossip, SilverSpine, StreamProtocol, TCacheError,
+    TCacheProducer, TCacheRead, TCacheTable, TProducer, cell_store::PartialColumnsMode,
+    msg_id_valid_snappy, routes, typed,
 };
 
 use crate::{
@@ -69,7 +69,7 @@ pub struct GossipHandler {
     events: VecDeque<GossipHandlerEvent>,
 
     // Last: the mcache's acquired reads point into it.
-    reader: TCacheReader,
+    reader: typed::Reader<routes::Gossip>,
 }
 
 impl GossipHandler {
@@ -98,7 +98,7 @@ impl GossipHandler {
             snap_encoder: snap::raw::Encoder::new(),
             snap_scratch: Vec::new(),
             events: VecDeque::with_capacity(64),
-            reader: TCacheReader::new(tcaches),
+            reader: typed::Reader::new(tcaches),
         })
     }
 
@@ -109,14 +109,7 @@ impl GossipHandler {
     }
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
-        self.reader.open(TCacheId::NetworkIngress, "gossip_network_ingress", TReadMode::Sliding)?;
-        self.reader.open_forwarder(
-            TileId::Control,
-            TCacheId::ControlGossip,
-            TReadMode::SlidingManualFree,
-        )?;
-        self.reader.declare(TCacheId::ControlGossip, &[TileId::Columns]);
-        Ok(())
+        self.reader.open()
     }
 
     fn generate_ihave_messages(&mut self, now: Instant, emit: &mut impl FnMut(GossipHandlerEvent)) {
@@ -489,7 +482,7 @@ impl GossipHandler {
         adapter.consume(|msg: GossipMsgIn, producers| {
             did_work = true;
 
-            let acquired = self.reader.acquire(msg.tcache);
+            let acquired = self.reader.acquire_in::<routes::NetworkIngress>(msg.tcache);
             let Ok((mut buffer, recv_ts)) = acquired.buffer() else {
                 return;
             };
@@ -768,7 +761,8 @@ impl ExtensionTracker {
 #[cfg(test)]
 mod tests {
     use silver_common::{
-        ForkName, TCache, TCacheId, TCacheProducer, TCacheTable, ssz_view::SINGLE_ATT_SIZE,
+        ForkName, TCache, TCacheId, TCacheProducer, TCacheTable, TReadMode,
+        ssz_view::SINGLE_ATT_SIZE, test_util::TestReader,
     };
 
     use super::*;
@@ -801,7 +795,7 @@ mod tests {
         let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
         let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 16);
         let mut output =
-            Box::new(TCacheReader::single(protobuf.cache_ref(), "", TReadMode::Sliding).unwrap());
+            Box::new(TestReader::single(protobuf.cache_ref(), "", TReadMode::Sliding).unwrap());
         let mut handler = GossipHandler::new(
             TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
             TCache::producer(TCacheId::ControlProcessing, 1 << 16),
@@ -844,7 +838,7 @@ mod tests {
         let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
         let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 16);
         let mut output =
-            Box::new(TCacheReader::single(protobuf.cache_ref(), "", TReadMode::Sliding).unwrap());
+            Box::new(TestReader::single(protobuf.cache_ref(), "", TReadMode::Sliding).unwrap());
         let mut handler = GossipHandler::new(
             TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
             TCache::producer(TCacheId::ControlProcessing, 1 << 16),
@@ -927,14 +921,14 @@ mod tests {
         let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 12);
 
         let ssz_producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
-        let mut ssz_consumer = TCacheReader::single(
+        let mut ssz_consumer = TestReader::single(
             ssz_producer.cache_ref(),
             "inject_local_ssz_test",
             TReadMode::Sliding,
         )
         .expect("ssz consumer");
         let protobuf_producer = TCache::producer(TCacheId::ControlGossip, 1 << 12);
-        let mut protobuf_consumer = TCacheReader::single(
+        let mut protobuf_consumer = TestReader::single(
             protobuf_producer.cache_ref(),
             "inject_local_protobuf_test",
             TReadMode::Sliding,

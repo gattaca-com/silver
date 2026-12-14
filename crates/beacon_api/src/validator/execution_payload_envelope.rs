@@ -1,6 +1,6 @@
 use silver_beacon_state_data::{B256, Slot, SpecConfig};
 use silver_common::{
-    BeaconApiRequest, PayloadFrame, ProducedEnvelope, TCacheReader, json_fields::parse_uint64,
+    BeaconApiRequest, PayloadFrame, ProducedEnvelope, json_fields::parse_uint64, routes, typed,
 };
 
 use crate::{
@@ -47,13 +47,13 @@ impl EnvelopeRequest {
         self,
         resp: &mut Response<'_>,
         envelope: Option<ProducedEnvelope>,
-        reader: &mut TCacheReader,
+        reader: &mut typed::Reader<routes::BeaconApi>,
         spec: &SpecConfig,
     ) {
         let Some(envelope) = envelope else {
             return resp.error(404, "no cached execution payload envelope for this slot and root");
         };
-        let acquired = reader.acquire(envelope.payload);
+        let acquired = reader.acquire_in::<routes::BoundaryProcessing>(envelope.payload);
         let Ok((frame, _)) = acquired.buffer() else {
             return resp.error(404, "cached execution payload is no longer available");
         };

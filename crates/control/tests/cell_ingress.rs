@@ -13,16 +13,17 @@ use silver_chain_spec::{ForkName, SpecConfig};
 use silver_columns::cell_store::CellStore;
 use silver_common::{
     GossipDomain, GossipTopic, Nanos, P2pStreamId, PeerConnectionId, SilverSpine, StreamProtocol,
-    SubReservationError, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheRef,
-    TReadMode, TReservation,
+    SubReservationError, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheRef, TReadMode,
+    TReservation,
     cell_store::{
         CellKey, CellOrigin, CellSource, CellStoreConfig, CellStoreEvent, CellValidationOutcome,
         CellValidationRequest, ColumnRef, CommitmentContext, ContextData, RetentionEvent,
         StoreError,
     },
     column_util::data_column_sidecar_prefix_fulu,
+    routes::Cells,
     ssz_view::{BYTES_PER_CELL, BYTES_PER_KZG_PROOF},
-    test_util::follow_producer_floor,
+    test_util::{follow_producer_floor, reader},
 };
 use silver_control::cell_ingress::CellIngress;
 use tempfile::TempDir;
@@ -43,8 +44,8 @@ impl Tile<SilverSpine> for Endpoint {
 struct Rig {
     control: CellIngress,
     store: CellStore,
-    columns: Box<TCacheReader>,
-    network: Box<TCacheReader>,
+    columns: Box<silver_common::typed::Reader<Cells>>,
+    network: Box<silver_common::typed::Reader<Cells>>,
     adapters: [SpineAdapter<SilverSpine>; 3],
     cache: TCacheRef,
     now: Instant,
@@ -88,8 +89,8 @@ impl Rig {
         let config = CellStoreConfig::new(spec, 7, Duration::from_secs(11)).unwrap();
         let producer = TCache::producer(TCacheId::ControlSlot, config.cache_capacity());
         let cache = producer.cache_ref();
-        let columns = Box::new(TCacheReader::single(cache, "", TReadMode::Strict).unwrap());
-        let network = Box::new(TCacheReader::single(cache, "", TReadMode::Strict).unwrap());
+        let columns = Box::new(reader::<Cells>(cache, "", TReadMode::Strict).unwrap());
+        let network = Box::new(reader::<Cells>(cache, "", TReadMode::Strict).unwrap());
         let now = Instant::now();
         let directory = tempfile::tempdir().unwrap();
         let mut spine = Box::new(SilverSpine::new_with_base_dir(directory.path(), None));
@@ -177,7 +178,7 @@ impl Rig {
         let mut boundary = None;
         self.adapters[1].consume(|event: RetentionEvent, _| {
             assert!(boundary.is_none());
-            follow_producer_floor(&mut self.columns);
+            follow_producer_floor(self.columns.dynamic());
             boundary = Some(event);
         });
         boundary.unwrap()
@@ -185,7 +186,7 @@ impl Rig {
 
     fn network_boundaries(&mut self) {
         self.adapters[2].consume(|_: RetentionEvent, _| {
-            follow_producer_floor(&mut self.network);
+            follow_producer_floor(self.network.dynamic());
         });
     }
 
@@ -235,7 +236,7 @@ fn gossip_full_sidecars_and_cells_share_one_cache_through_validation_and_expiry(
         let columns = rig.reservations();
         assert_eq!(columns.len(), 3);
         assert!(columns[0].reservation.read().seq() > full_read.seq());
-        let validation = rig.columns.acquire_strict(full_read).unwrap();
+        let validation = rig.columns.dynamic().acquire_strict(full_read).unwrap();
         assert_eq!(validation.buffer().unwrap().0, bytes);
         drop(validation);
         // Cryptographic validation is outside this ownership fixture.
@@ -327,8 +328,8 @@ fn gossip_full_sidecars_and_cells_share_one_cache_through_validation_and_expiry(
 
         for _ in 0..rig.cache.capacity() / 8192 / 2 {
             let newer = rig.write(8192, 0xcc);
-            drop(rig.columns.acquire_strict(newer).unwrap());
-            drop(rig.network.acquire_strict(newer).unwrap());
+            drop(rig.columns.dynamic().acquire_strict(newer).unwrap());
+            drop(rig.network.dynamic().acquire_strict(newer).unwrap());
         }
         rig.now = expires - Duration::from_nanos(1);
         rig.control.spin(rig.now, &rig.adapters[0].producers);
@@ -422,10 +423,13 @@ fn delayed_expiry_preserves_next_slot_data_and_newer_events_recover_missed_ones(
     let next = rig.write(32, 0x22);
     for _ in 0..8 {
         let newer = rig.write(8192, 0x33);
-        drop(rig.network.acquire_strict(newer).unwrap());
+        drop(rig.network.dynamic().acquire_strict(newer).unwrap());
     }
     rig.network_boundaries();
-    assert_eq!(rig.network.acquire_strict(next).unwrap().buffer().unwrap().0, &[0x22; 32]);
+    assert_eq!(
+        rig.network.dynamic().acquire_strict(next).unwrap().buffer().unwrap().0,
+        &[0x22; 32]
+    );
     rig.now += SLOT;
     rig.expire();
     for _ in 0..8 {
@@ -434,7 +438,7 @@ fn delayed_expiry_preserves_next_slot_data_and_newer_events_recover_missed_ones(
     rig.now += SLOT;
     rig.expire();
     // The latest floor is what the network follows; no per-boundary events.
-    follow_producer_floor(&mut rig.network);
+    follow_producer_floor(rig.network.dynamic());
     for _ in 0..20 {
         rig.write(8192, 0x44);
     }
@@ -478,7 +482,7 @@ fn active_writers_validators_and_sends_survive_expiry_without_store_pins() {
     // The closed writer lets the floor move; a reserve publishes it, and the
     // readers follow it over their next passes.
     let _ = rig.reserve(8192);
-    follow_producer_floor(&mut rig.network);
-    follow_producer_floor(&mut rig.columns);
+    follow_producer_floor(rig.network.dynamic());
+    follow_producer_floor(rig.columns.dynamic());
     assert!(rig.reserve(8192).is_ok());
 }

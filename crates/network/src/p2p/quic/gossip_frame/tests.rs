@@ -9,8 +9,8 @@ use std::{
 use quinn_proto::StreamId;
 use silver_common::{
     CacheFrameRef, CacheSegment, GossipTopic, GossipTraffic, GossipTrafficBytes, P2pStreamId,
-    StreamProtocol, SubLayout, SubReservationRef, TCache, TCacheId, TCacheProducer, TCacheReader,
-    TCacheTable, TProducer, test_util::follow_producer_floor,
+    StreamProtocol, SubLayout, SubReservationRef, TCache, TCacheId, TCacheProducer, TCacheTable,
+    TProducer, test_util::follow_producer_floor, typed,
 };
 
 use super::*;
@@ -76,7 +76,7 @@ impl Harness {
             cluster_inbound_producer: TCache::producer(TCacheId::ClusterInbound, 1 << 16),
             evict_ingress: None,
             partial_columns: true,
-            reader: TCacheReader::new(TCacheTable::from_iter(
+            reader: typed::Reader::new(TCacheTable::from_iter(
                 [&gossip, &columns, &rpc_out, &control_rpc, &cluster].map(|p| p.cache_ref()),
             )),
         });
@@ -106,7 +106,13 @@ impl Harness {
             .write(&[0xab; 64], &[0xcd; 8])
             .unwrap();
         if accept {
-            pending.acquire(&mut self.context.reader).unwrap().accept().unwrap();
+            let mut validator = silver_common::test_util::reader(
+                self.columns.cache_ref(),
+                "validation",
+                silver_common::TReadMode::Strict,
+            )
+            .unwrap();
+            pending.acquire(&mut validator).unwrap().accept().unwrap();
         }
         let frame = CacheFrameRef::write(
             &mut self.gossip,
@@ -278,8 +284,15 @@ fn segments_are_allocated_lazily_and_blocked_retries_survive_expiry() {
     let mut frame = h.acquire(reference).unwrap();
     frame.partial_cells = Some(1);
     assert_eq!(ALLOCATIONS.with(Cell::get) - before, 0);
-    let cell_ptr =
-        assembly.acquire(&mut h.context.reader).unwrap().ranges(0).unwrap()[0].as_ref().as_ptr();
+    let cell_ptr = {
+        let mut observer = silver_common::test_util::reader(
+            h.columns.cache_ref(),
+            "observer",
+            silver_common::TReadMode::Strict,
+        )
+        .unwrap();
+        assembly.acquire(&mut observer).unwrap().ranges(0).unwrap()[0].as_ref().as_ptr()
+    };
     let mut io = MockIo::new(OutboundGossip::Segmented(frame, GossipTraffic::CONTROL), 7);
     let before = ALLOCATIONS.with(Cell::get);
     let mut state = GossipWriteState::Idle.spin(&mut io, &stream()).unwrap();
@@ -295,7 +308,7 @@ fn segments_are_allocated_lazily_and_blocked_retries_survive_expiry() {
     h.columns.view_sub_reservation(assembly).unwrap().close();
     h.columns.retain_from(h.columns.next_seq());
     h.columns.loop_start();
-    follow_producer_floor(&mut h.context.reader);
+    follow_producer_floor(h.context.reader.dynamic());
     assert!(h.acquire(reference).is_none());
     let mut filled = 0;
     while let Some(mut reservation) = h.columns.reserve(8192, true) {
@@ -328,7 +341,7 @@ fn segments_are_allocated_lazily_and_blocked_retries_survive_expiry() {
     assert_eq!(h.wheel.active_count(), 0);
     h.columns.retain_from(h.columns.next_seq());
     h.columns.loop_start();
-    follow_producer_floor(&mut h.context.reader);
+    follow_producer_floor(h.context.reader.dynamic());
     assert!(h.columns.reserve(8192, true).is_some());
 }
 
@@ -516,7 +529,7 @@ fn partial_length_prefix_and_mixed_frames_preserve_boundaries() {
     assert!(matches!(state, GossipWriteState::WritingSegments(..)));
     let mut write = h.gossip.reserve(4, true).unwrap();
     write.write_all(b"\x03end").unwrap();
-    let read = h.context.reader.acquire_strict(write.read()).unwrap();
+    let read = h.context.reader.dynamic().acquire_strict(write.read()).unwrap();
     io.pending =
         Some(OutboundGossip::Contiguous(h.wheel.leased(read, h.now), GossipTraffic::CONTROL));
     io.budget = 0;
@@ -543,7 +556,7 @@ fn written_bytes_count_toward_the_frame_traffic() {
     let before = GossipTrafficBytes::Sent.get(traffic);
     let mut reservation = h.gossip.reserve(302, true).unwrap();
     reservation.write_all(&[0xab; 302]).unwrap();
-    let read = h.context.reader.acquire_strict(reservation.read()).unwrap();
+    let read = h.context.reader.dynamic().acquire_strict(reservation.read()).unwrap();
     let mut io = MockIo::new(OutboundGossip::Contiguous(h.wheel.leased(read, h.now), traffic), 7);
     let mut state = GossipWriteState::Idle;
     for _ in 0..100 {
@@ -561,7 +574,7 @@ fn contiguous_baseline_uses_one_owner_per_write_attempt() {
     let mut h = Harness::new();
     let mut reservation = h.gossip.reserve(64, true).unwrap();
     reservation.write_all(&[0xab; 64]).unwrap();
-    let read = h.context.reader.acquire_strict(reservation.read()).unwrap();
+    let read = h.context.reader.dynamic().acquire_strict(reservation.read()).unwrap();
     let mut io = MockIo::new(
         OutboundGossip::Contiguous(h.wheel.leased(read, h.now), GossipTraffic::CONTROL),
         7,

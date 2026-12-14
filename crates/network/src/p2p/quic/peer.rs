@@ -1713,8 +1713,8 @@ mod tests {
     use silver_common::{
         CacheFrameError, CacheSegment, GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME, GossipMsgOut, Keypair,
         MAX_GOSSIP_FRAME_SIZE, P2pSend, RpcOutbound, RpcResponse, RpcResponseOutbound, TCache,
-        TCacheId, TCacheProducer, TCacheReader, TCacheTable, TConsumer, TProducer, TReadMode,
-        test_util::follow_producer_floor,
+        TCacheId, TCacheProducer, TCacheTable, TConsumer, TProducer, TReadMode, routes,
+        test_util::follow_producer_floor, typed,
     };
 
     use super::*;
@@ -1897,14 +1897,19 @@ mod tests {
                 [&gossip_out_p, &rpc_out_producer, &cluster_out_producer, &columns]
                     .map(|p| p.cache_ref()),
             );
-            let mut reader = TCacheReader::new(tcaches);
+            let mut reader = typed::Reader::<routes::Network>::new(tcaches);
             reader
+                .dynamic()
                 .open(TCacheId::ControlGossip, "peer_gossip_out", TReadMode::SlidingManualFree)
                 .unwrap();
             reader
+                .dynamic()
                 .open(TCacheId::StorageDelivery, "peer_rpc_out", TReadMode::SlidingManualFree)
                 .unwrap();
-            reader.open(TCacheId::ClusterOutbound, "peer_cluster_out", TReadMode::Strict).unwrap();
+            reader
+                .dynamic()
+                .open(TCacheId::ClusterOutbound, "peer_cluster_out", TReadMode::Strict)
+                .unwrap();
 
             Self {
                 context: Context {
@@ -1929,8 +1934,8 @@ mod tests {
         }
 
         fn reopen(&mut self, id: TCacheId, mode: TReadMode) {
-            self.context.reader.close(id);
-            self.context.reader.open(id, "", mode).unwrap();
+            self.context.reader.dynamic().close(id);
+            self.context.reader.dynamic().open(id, "", mode).unwrap();
         }
 
         /// Stage `payload` for outbound delivery on `stream_id`. Reserves
@@ -1947,7 +1952,7 @@ mod tests {
             res.write_all(&prefix[..prefix_len]).unwrap();
             res.write_all(payload).unwrap();
             assert!(res.is_committed());
-            let read = self.context.reader.acquire(res.read());
+            let read = self.context.reader.dynamic().acquire(res.read());
             peer.send_gossip(
                 read,
                 GossipTraffic::CONTROL,
@@ -1959,7 +1964,7 @@ mod tests {
         fn send_cluster(&mut self, payload: &[u8], peer: &mut Peer) -> SendResult {
             let mut reservation = self.cluster_out_producer.reserve(payload.len(), true).unwrap();
             reservation.write_all(payload).unwrap();
-            let read = self.context.reader.acquire_strict(reservation.read()).unwrap();
+            let read = self.context.reader.dynamic().acquire_strict(reservation.read()).unwrap();
             peer.send_cluster(read, &mut self.rpc_codec_pool)
         }
 
@@ -2625,7 +2630,7 @@ mod tests {
         assert!(pair.client_peer.outbound_gossip.is_none());
         let mut res = client_h.gossip_out_producer.reserve(4, true).unwrap();
         res.write_all(b"late").unwrap();
-        let late = client_h.context.reader.acquire(res.read());
+        let late = client_h.context.reader.dynamic().acquire(res.read());
         assert!(matches!(
             pair.client_peer.send_gossip(
                 late,
@@ -3150,7 +3155,12 @@ mod tests {
         let mut client_h = PeerHarness::new();
         let mut server_h = PeerHarness::new();
         client_h.reopen(TCacheId::ControlGossip, TReadMode::Strict);
-        client_h.context.reader.open(TCacheId::ControlSlot, "", TReadMode::Strict).unwrap();
+        client_h
+            .context
+            .reader
+            .dynamic()
+            .open(TCacheId::ControlSlot, "", TReadMode::Strict)
+            .unwrap();
         let mut limits = Box::new(SegmentedGossipLimits::new(2));
         let mut pair = PeerPair::new();
         // RPC.subscriptions = [{ subscribe: true, topicID: "t" }].
@@ -3187,7 +3197,7 @@ mod tests {
         ));
         client_h.columns.retain_from(client_h.columns.next_seq());
         client_h.columns.loop_start();
-        follow_producer_floor(&mut client_h.context.reader);
+        follow_producer_floor(client_h.context.reader.dynamic());
         wait_for(&mut pair, &mut client_h, &mut server_h, 200, |_, s| !s.received.is_empty());
         let wire: Vec<_> = server_h.received.values().flatten().copied().collect();
         let mut expected = vec![0x1a, 4, 0x32, 2, 0x50, 1];
@@ -3504,7 +3514,10 @@ mod tests {
         let read = reservation.read();
         let first = RpcOutbound::Response(RpcResponseOutbound {
             stream_id,
-            response: RpcResponse::BeaconBlock { fork_digest: [1; 4], ssz: read },
+            response: RpcResponse::BeaconBlock {
+                fork_digest: [1; 4],
+                ssz: typed::Read::produced(read),
+            },
         });
         assert!(matches!(endpoint.enqueue_rpc_out(first, &mut h.context), SendResult::Ok));
 
@@ -3866,7 +3879,7 @@ mod tests {
 
         let mut ep_cb = |h, e| pair.client_ep.handle_event(h, e);
         for _ in 0..80 {
-            let read = client_h.context.reader.acquire(frame_ref);
+            let read = client_h.context.reader.dynamic().acquire(frame_ref);
             pair.client_peer.send_gossip(
                 read,
                 GossipTraffic::CONTROL,

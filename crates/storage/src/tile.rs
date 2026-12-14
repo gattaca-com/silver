@@ -15,9 +15,11 @@ use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, CustodyChange, DataColumnsEvent,
     DataKind, Origin, P2pSend, PayloadResolution, PeerControl, PeerEvent, PersistedCustody,
     RaisedCustody, ReplayBlock, RequestId, RpcInbound, SilverSpine, SilverSpineProducers, SyncNeed,
-    SyncUpdate, SyncingStrategy, TCacheError, TCacheId, TCacheProducer, TCacheReader, TCacheTable,
-    TILE_IDLE_WAIT, TProducer, TReadMode, TileId,
+    SyncUpdate, SyncingStrategy, TCacheError, TCacheProducer, TCacheTable, TILE_IDLE_WAIT,
+    TProducer,
+    routes::{Backfill, Persist},
     ssz_view::{SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView, StatusView},
+    typed::Reader,
 };
 
 use crate::{
@@ -103,8 +105,8 @@ pub struct StorageTile {
 
     // Last: the store's acquired reads point into them. Persisted reads are
     // long-lived, so they track their own tails.
-    reader: TCacheReader,
-    persist_reader: TCacheReader,
+    reader: Reader<Backfill>,
+    persist_reader: Reader<Persist>,
 }
 
 impl StorageTile {
@@ -153,8 +155,8 @@ impl StorageTile {
             syncing_strategy: None,
             peers_loaded: false,
             io_worker_cores,
-            reader: TCacheReader::new(tcaches),
-            persist_reader: TCacheReader::new(tcaches),
+            reader: Reader::new(tcaches),
+            persist_reader: Reader::new(tcaches),
         })
     }
 
@@ -167,49 +169,8 @@ impl StorageTile {
     }
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
-        self.reader.open(
-            TCacheId::NetworkProcessing,
-            "ds_network_processing",
-            TReadMode::Sliding,
-        )?;
-        self.reader.open(TCacheId::RpcColumns, "ds_rpc_columns", TReadMode::Sliding)?;
-        self.persist_reader.open(
-            TCacheId::ControlProcessing,
-            "ds_persist_control_processing",
-            TReadMode::Sliding,
-        )?;
-        self.persist_reader.open(
-            TCacheId::NetworkProcessing,
-            "ds_persist_network_processing",
-            TReadMode::Sliding,
-        )?;
-        self.persist_reader.open(
-            TCacheId::BoundaryProcessing,
-            "ds_persist_boundary_processing",
-            TReadMode::Sliding,
-        )?;
-        self.persist_reader.open(
-            TCacheId::ControlSlot,
-            "ds_persist_control_slot",
-            TReadMode::Sliding,
-        )?;
-        self.persist_reader.open(
-            TCacheId::ProposedColumns,
-            "ds_persist_proposed_columns",
-            TReadMode::Sliding,
-        )?;
-        self.persist_reader.open(
-            TCacheId::RpcColumns,
-            "ds_persist_rpc_columns",
-            TReadMode::Sliding,
-        )?;
-        let forwarders = [TileId::BeaconState, TileId::Columns];
-        self.persist_reader.declare(TCacheId::ControlProcessing, &forwarders);
-        self.persist_reader.declare(TCacheId::NetworkProcessing, &forwarders);
-        self.persist_reader.declare(TCacheId::BoundaryProcessing, &[TileId::BeaconState]);
-        self.persist_reader.declare(TCacheId::ControlSlot, &[TileId::Columns]);
-        self.persist_reader.declare(TCacheId::RpcColumns, &[TileId::Columns]);
-        Ok(())
+        self.reader.open()?;
+        self.persist_reader.open()
     }
 
     fn drive_replay(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
@@ -338,7 +299,7 @@ impl StorageTile {
                 match t_read.buffer() {
                     Ok((buf, _)) => {
                         let parent_root = *SignedBeaconBlockView::parent_root(buf);
-                        self.store.add_block(block_root, t_read, slot, parent_root);
+                        self.store.add_block(block_root, t_read.into_inner(), slot, parent_root);
                     }
                     Err(e) => {
                         silver_log::error!(
@@ -360,7 +321,7 @@ impl StorageTile {
                 let t_read = self.persist_reader.acquire(ssz);
                 match t_read.buffer() {
                     Ok((buf, _)) if SignedExecutionPayloadEnvelopeView::check_size(buf) => {
-                        self.store.add_envelope(block_root, t_read);
+                        self.store.add_envelope(block_root, t_read.into_inner());
                     }
                     Ok(_) => silver_log::error!(slot, "envelope available: bad ssz size"),
                     Err(e) => {
@@ -439,7 +400,7 @@ impl Tile<SilverSpine> for StorageTile {
                         if id.is(DataKind::Block, Origin::Backfill) =>
                     {
                         let t_read = self.reader.acquire(ssz);
-                        self.store.backfill_block(t_read);
+                        self.store.backfill_block(t_read.into_inner());
                     }
                     silver_common::RpcResponse::DataColumnSidecar { fork_digest: _, ssz }
                         if id.is(DataKind::Columns, Origin::Backfill) =>
@@ -447,7 +408,7 @@ impl Tile<SilverSpine> for StorageTile {
                         silver_log::debug!("backfill data column sidecar over rpc");
                         let t_read = self.reader.acquire(ssz);
                         self.store.backfill_data_column(
-                            t_read,
+                            t_read.into_inner(),
                             rsp.stream_id.peer(),
                             Instant::now(),
                             &mut |io| io.produce(producers),
@@ -458,7 +419,9 @@ impl Tile<SilverSpine> for StorageTile {
                         ssz,
                     } if id.is(DataKind::Envelope, Origin::Backfill) => {
                         let t_read = self.reader.acquire(ssz);
-                        self.store.backfill_envelope(t_read, &mut |io| io.produce(producers));
+                        self.store.backfill_envelope(t_read.into_inner(), &mut |io| {
+                            io.produce(producers)
+                        });
                     }
                     silver_common::RpcResponse::Error { error, msg, len }
                         if id.origin == Origin::Backfill =>
@@ -487,12 +450,12 @@ impl Tile<SilverSpine> for StorageTile {
                 ssz, origin, block_root, column_index, slot, ..
             } = dc_event
             {
-                let sidecar_ssz = self.persist_reader.acquire(ssz);
+                let sidecar_ssz = ssz.acquire(&mut self.persist_reader);
                 match sidecar_ssz.buffer() {
                     Ok(_) => self.store.add_data_column(
                         block_root,
                         column_index,
-                        sidecar_ssz,
+                        sidecar_ssz.into_inner(),
                         slot,
                         false,
                     ),
@@ -603,7 +566,9 @@ mod tests {
     use std::io::Write;
 
     use silver_beacon_state_data::BeaconStateOwner;
-    use silver_common::{DataColumnsEvent, TCache, TCacheId, TCacheProducer, test_util::ShmemDir};
+    use silver_common::{
+        DataColumnsEvent, TCache, TCacheId, TCacheProducer, routes, test_util::ShmemDir, typed,
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -701,18 +666,21 @@ mod tests {
         let mut ring = TCache::producer(TCacheId::RpcColumns, 1 << 16);
         let mut table = *tile.reader.table();
         table.set(ring.cache_ref());
-        (tile.reader, tile.persist_reader) = (TCacheReader::new(table), TCacheReader::new(table));
+        (tile.reader, tile.persist_reader) = (Reader::new(table), Reader::new(table));
         tile.open_tcaches().unwrap();
-        let mut columns = TCacheReader::new(table);
-        columns.open_forwarder(TileId::Columns, TCacheId::RpcColumns, TReadMode::Sliding).unwrap();
-
-        let backfill = ring.write_with(7, |buf| buf.copy_from_slice(b"sidecar")).unwrap();
+        // The Columns reader also opens the gossip and handoff rings.
+        let gossip = TCache::producer(TCacheId::ControlGossip, 1 << 16);
+        let handoff = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 16);
+        table.set(gossip.cache_ref());
+        table.set(handoff.cache_ref());
+        let mut columns = Reader::<routes::Columns>::new(table);
+        columns.open().unwrap();
+        let backfill = typed::Read::<routes::RpcColumns>::produced(
+            ring.write_with(7, |buf| buf.copy_from_slice(b"sidecar")).unwrap(),
+        );
         let fetched = columns.acquire(backfill);
-        for (reader, read) in
-            [(&mut tile.reader, backfill), (&mut tile.persist_reader, fetched.to_read())]
-        {
-            assert_eq!(reader.acquire(read).buffer().unwrap().0, b"sidecar");
-        }
+        assert_eq!(tile.reader.acquire(backfill).buffer().unwrap().0, b"sidecar");
+        assert_eq!(tile.persist_reader.acquire(fetched.to_read()).buffer().unwrap().0, b"sidecar");
     }
 
     #[test]

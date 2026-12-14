@@ -2,12 +2,12 @@ use std::time::Duration;
 
 use silver_beacon_state_data::SLOTS_PER_EPOCH;
 use silver_common::{
-    Nanos, Pending, Released, SYNC_FETCH_CEILING, SszCache, Waiting, ssz_view::NUMBER_OF_COLUMNS,
+    Nanos, Pending, Released, SYNC_FETCH_CEILING, Waiting, ssz_view::NUMBER_OF_COLUMNS,
 };
 
 use crate::{
     BlockRoot,
-    validate::{ColumnSource, PendingColumn},
+    validate::{ColumnSource, PendingColumn, Sidecar},
 };
 
 const MAX_GOSSIP_KEYS: usize = 2 * SLOTS_PER_EPOCH as usize;
@@ -27,7 +27,7 @@ pub(super) struct ColumnMeta {
 /// Gossip opens at most its own quota of keys, so it never crowds out
 /// sidecars this node asked for.
 pub(super) struct PendingColumns {
-    waiting: Waiting<BlockRoot, ColumnMeta>,
+    waiting: Waiting<BlockRoot, ColumnMeta, Sidecar>,
     /// An epoch: range sync delivers a batch's blocks well within it, and a
     /// missing parent is fetched by root sooner still.
     hold: Duration,
@@ -57,7 +57,7 @@ impl PendingColumns {
             held.meta.block_root == block_root && held.meta.column_index == column_index
         });
         if let Some(held) = held {
-            if held.read.is_live() {
+            if held.read.as_ref().is_live() {
                 return false;
             }
             *held = pending;
@@ -79,14 +79,14 @@ impl PendingColumns {
         self.waiting.park(blocker, pending)
     }
 
-    pub(super) fn unblock(&mut self, blocker: &BlockRoot) -> Released<ColumnMeta> {
+    pub(super) fn unblock(&mut self, blocker: &BlockRoot) -> Released<ColumnMeta, Sidecar> {
         if !self.waiting.waiting_on(blocker).is_empty() {
             silver_log::info!(root = hex::encode(blocker), "draining data columns for root");
         }
         self.waiting.unblock(blocker)
     }
 
-    pub(super) fn recycle(&mut self, released: Released<ColumnMeta>) {
+    pub(super) fn recycle(&mut self, released: Released<ColumnMeta, Sidecar>) {
         self.waiting.recycle(released);
     }
 
@@ -101,19 +101,19 @@ impl PendingColumns {
         }
         self.swept_at = now;
         let hold = self.hold.as_nanos() as u64;
-        self.drop_where(|held| now.saturating_sub(held.read.acquired).0 >= hold, dropped);
+        self.drop_where(|held| now.saturating_sub(held.read.as_ref().acquired).0 >= hold, dropped);
     }
 
     pub(super) fn retain_from(&mut self, seq: u64, dropped: impl FnMut(&ColumnMeta)) {
         self.drop_where(
-            |held| held.meta.source.ssz_cache == SszCache::DataColumns && held.read.seq() < seq,
+            |held| matches!(held.read, Sidecar::Retained(_)) && held.read.as_ref().seq() < seq,
             dropped,
         );
     }
 
     fn drop_where(
         &mut self,
-        mut drop: impl FnMut(&Pending<ColumnMeta>) -> bool,
+        mut drop: impl FnMut(&Pending<ColumnMeta, Sidecar>) -> bool,
         mut dropped: impl FnMut(&ColumnMeta),
     ) {
         self.waiting.trim(|_, held| {

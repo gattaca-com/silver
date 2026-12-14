@@ -8,8 +8,8 @@ use std::{
 };
 
 use silver_common::{
-    AcquiredCacheSegment, CacheFrameRef, CacheSegment, TCache, TCacheId, TCacheProducer,
-    TCacheReader, TReadMode, test_util::follow_producer_floor,
+    AcquiredCacheSegment, CacheFrameRef, CacheSegment, TCache, TCacheId, TCacheProducer, TReadMode,
+    test_util::{TestReader, follow_producer_floor},
 };
 
 thread_local! {
@@ -75,8 +75,14 @@ fn separate_wrap_padding_allocates_nothing() {
 #[test]
 fn descriptor_construction_and_acquisition_allocate_nothing() {
     let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 18);
-    let mut consumer =
-        Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+    let mut consumer = Box::new(
+        silver_common::test_util::reader::<silver_common::routes::Network>(
+            producer.cache_ref(),
+            "",
+            TReadMode::Strict,
+        )
+        .unwrap(),
+    );
     let now = Instant::now();
     let before = ALLOCATION_EVENTS.with(Cell::get);
     for _ in 0..128 {
@@ -101,15 +107,21 @@ fn descriptor_construction_and_acquisition_allocate_nothing() {
 #[test]
 fn frame_acquisition_handoff_and_rollback_allocate_nothing() {
     let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 18);
-    let mut consumer =
-        Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+    let mut consumer = Box::new(
+        silver_common::test_util::reader::<silver_common::routes::Network>(
+            producer.cache_ref(),
+            "",
+            TReadMode::Strict,
+        )
+        .unwrap(),
+    );
     let source = {
         let mut reservation = producer.reserve(32, false).unwrap();
         reservation.write_all(&[0xab; 32]).unwrap();
         reservation.flush().unwrap();
         reservation.read()
     };
-    let _source_pin = consumer.acquire_strict(source).unwrap();
+    let _source_pin = consumer.dynamic().acquire_strict(source).unwrap();
     let now = Instant::now();
     let before = ALLOCATION_EVENTS.with(Cell::get);
     for _ in 0..32 {
@@ -162,7 +174,7 @@ fn frame_acquisition_handoff_and_rollback_allocate_nothing() {
 fn range_creation_cloning_and_dropping_allocates_nothing() {
     let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
     let mut consumer =
-        Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+        Box::new(TestReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
     let mut reservation = producer.reserve(2096, true).unwrap();
     reservation.buffer().unwrap().fill(0xab);
     reservation.increment_offset(2096);
@@ -194,7 +206,7 @@ fn range_creation_cloning_and_dropping_allocates_nothing() {
 fn slot_retention_acquisition_and_expiry_allocate_nothing_after_construction() {
     let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 18);
     let mut readers = array::from_fn::<_, 2, _>(|_| {
-        Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap())
+        Box::new(TestReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap())
     });
     let before = ALLOCATION_EVENTS.with(Cell::get);
 

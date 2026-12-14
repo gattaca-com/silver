@@ -16,7 +16,8 @@ use quinn_proto::Endpoint;
 use silver_beacon_state_data::SpecConfig;
 use silver_common::{
     Enr, Identify, Keypair, PeerId, ProtoIdentify, SilverSpine, TCache, TCacheId, TCacheProducer,
-    TCacheReader, TCacheTable, TConsumer, TProducer, TReadMode, ssz_view::METADATA_SIZE,
+    TCacheTable, TConsumer, TProducer, TReadMode, routes, ssz_view::METADATA_SIZE,
+    test_util::TestReader, typed,
 };
 use silver_config::{DiscoveryConfig, ScoreParams, SyncingConfig};
 use silver_control::{Controller, sync_engine::SyncEngine};
@@ -64,9 +65,9 @@ pub struct PublisherStack {
     /// Producer for inbound RPC payload bytes (the network tile reserves
     /// here as it decompresses chunks; the resulting `TCacheRead` rides
     /// inside `RpcResponse::BeaconBlock`/`DataColumnSidecar`). Exposed for
-    /// the multipart-RPC tests that need a `TCacheReader` peer of this
+    /// the multipart-RPC tests that need a `TestReader` peer of this
     /// cache; production-time the field is owned by `Context.rpc_producer`.
-    pub rpc_in_ra: TCacheReader,
+    pub rpc_in_ra: typed::Reader<routes::Backfill>,
     /// Producer for outbound RPC payload bytes — multipart-RPC tests
     /// reserve here, write SSZ, and reference the resulting `TCacheRead`
     /// in `RpcOutbound::Response(BeaconBlock { ssz })`. The network tile
@@ -83,7 +84,7 @@ pub struct EchoStack {
     pub peer_id: PeerId,
     pub spine: SilverSpine,
     pub network: NetworkTile,
-    pub ssz_consumer: TCacheReader,
+    pub ssz_consumer: TestReader,
     pub controller: Controller,
     pub network_adapter: SpineAdapter<SilverSpine>,
     pub controller_adapter: SpineAdapter<SilverSpine>,
@@ -125,7 +126,7 @@ pub struct EchoNetworkHalf {
 /// `NewGossipMsg` onto the spine.
 pub struct EchoCompressionHalf {
     pub stats_adapter: SpineAdapter<SilverSpine>,
-    pub ssz_consumer: TCacheReader,
+    pub ssz_consumer: TestReader,
     pub stats: Stats,
 }
 
@@ -164,12 +165,12 @@ struct StackKeepAlive {
     ssz_consumer: Option<TConsumer>,
     // Inbound gossip-bytes cache consumer (kept alive; compression owns the
     // consumer in the echo stack).
-    gossip_in_consumer: Option<TCacheReader>,
+    gossip_in_consumer: Option<TestReader>,
     // Publisher-side dummy RPC caches.
     rpc_in_consumer: Option<TConsumer>,
     rpc_out_producer: Option<TProducer>,
     // Gossip-out reader — alive on publisher side.
-    gossip_out_ra: Option<TCacheReader>,
+    gossip_out_ra: Option<TestReader>,
 }
 
 /// A port read back from a port-0 bind is free again before the stack binds
@@ -236,13 +237,13 @@ impl PublisherStack {
         // gossip_in: network writes raw inbound gossip here; nobody reads.
         let gossip_in_producer = TCache::producer(TCacheId::NetworkIngress, TCACHE_SIZE);
         let gossip_in_consumer =
-            TCacheReader::single(gossip_in_producer.cache_ref(), "e2e", TReadMode::Sliding).ok();
+            TestReader::single(gossip_in_producer.cache_ref(), "e2e", TReadMode::Sliding).ok();
 
         // gossip_out: network reads outbound bytes from here via its reader.
         // The publisher's mcache TCache IS the gossip_out source — same cache.
         let mcache_producer = TCache::producer(TCacheId::ControlGossip, TCACHE_SIZE);
         let gossip_out_ra =
-            TCacheReader::single(mcache_producer.cache_ref(), "e2e", TReadMode::Sliding)
+            TestReader::single(mcache_producer.cache_ref(), "e2e", TReadMode::Sliding)
                 .expect("random_access");
 
         // rpc_in: network writes inbound RPC payload bytes here; tests
@@ -250,9 +251,12 @@ impl PublisherStack {
         // attached for keep-alive.
         let rpc_in_producer = TCache::producer(TCacheId::NetworkProcessing, TCACHE_SIZE);
         let rpc_in_consumer = rpc_in_producer.cache_ref().consumer("e2e").ok();
-        let rpc_in_ra =
-            TCacheReader::single(rpc_in_producer.cache_ref(), "e2e", TReadMode::Sliding)
-                .expect("rpc_in random_access");
+        let rpc_in_ra = silver_common::test_util::reader(
+            rpc_in_producer.cache_ref(),
+            "e2e",
+            TReadMode::Sliding,
+        )
+        .expect("rpc_in random_access");
         // rpc_out: tests reserve here to inject outbound BeaconBlock
         // chunks; the network tile reads via its reader.
         let rpc_out_producer = TCache::producer(TCacheId::StorageDelivery, TCACHE_SIZE);
@@ -296,7 +300,7 @@ impl PublisherStack {
             cluster_inbound_producer: cluster_in_producer,
             evict_ingress: None,
             partial_columns: false,
-            reader: TCacheReader::new(network_tcaches),
+            reader: typed::Reader::new(network_tcaches),
         };
 
         let discovery = DiscV5::new(
@@ -407,9 +411,8 @@ impl EchoStack {
 
         // SSZ output: compression writes, stats-sink reads.
         let ssz_producer = TCache::producer(TCacheId::ControlProcessing, TCACHE_SIZE);
-        let ssz_consumer =
-            TCacheReader::single(ssz_producer.cache_ref(), "e2e", TReadMode::Sliding)
-                .expect("consumer");
+        let ssz_consumer = TestReader::single(ssz_producer.cache_ref(), "e2e", TReadMode::Sliding)
+            .expect("consumer");
 
         // Protobuf mcache: compression writes; network reads via its reader
         // when re-forwarding. Not exercised in one-way test but wiring must
@@ -456,7 +459,7 @@ impl EchoStack {
             cluster_inbound_producer: cluster_in_producer,
             evict_ingress: None,
             partial_columns: false,
-            reader: TCacheReader::new(network_tcaches),
+            reader: typed::Reader::new(network_tcaches),
         };
 
         let discovery = DiscV5::new(

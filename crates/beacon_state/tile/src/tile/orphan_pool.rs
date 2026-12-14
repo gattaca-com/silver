@@ -2,8 +2,9 @@ use flux::spine::SpineProducers;
 use silver_beacon_state_data::{B256, SLOTS_PER_EPOCH, Slot};
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, P2pStreamId, PeerEvent, Pending, RpcOffence,
-    RpcSeverity, SyncNeed, TCacheRead, Unblocked, hex32,
+    RpcSeverity, SyncNeed, Unblocked, hex32,
     metrics::timed,
+    routes::BlockPin,
     ssz_view::{ExecutionPayloadBidView, SignedBeaconBlockView},
 };
 
@@ -38,7 +39,7 @@ impl BeaconStateTile {
         &mut self,
         parent_root: B256,
         block_root: B256,
-        block: Pending<BlockArrival>,
+        block: Pending<BlockArrival, BlockPin>,
         proposer_slot: ProposerSlot,
         producers: &mut Producers,
     ) -> bool {
@@ -102,8 +103,8 @@ impl BeaconStateTile {
         &self,
         root: B256,
         proposer_slot: ProposerSlot,
-        block: Pending<BlockArrival>,
-    ) -> Pending<BlockMeta> {
+        block: Pending<BlockArrival, BlockPin>,
+    ) -> Pending<BlockMeta, BlockPin> {
         let Pending { read, meta: arrival } = block;
         let parked_at = self.ticker.current_slot();
         Pending { read, meta: BlockMeta::new(root, proposer_slot, arrival, parked_at) }
@@ -113,7 +114,7 @@ impl BeaconStateTile {
         &mut self,
         parent_root: B256,
         block_root: B256,
-        block: Pending<BlockArrival>,
+        block: Pending<BlockArrival, BlockPin>,
         proposer_slot: ProposerSlot,
         producers: &mut Producers,
     ) -> bool {
@@ -143,7 +144,7 @@ impl BeaconStateTile {
     fn replay_pending_block(
         &mut self,
         blocker: BlockBlocker,
-        child: Unblocked<BlockMeta>,
+        child: Unblocked<BlockMeta, BlockPin>,
         producers: &mut Producers,
     ) {
         let pre_verified = matches!(blocker, BlockBlocker::ParentPayloadVerified(_));
@@ -151,10 +152,10 @@ impl BeaconStateTile {
             Unblocked::Ready(Pending { read, meta }) => {
                 let replayed = match meta.arrival {
                     BlockArrival::Gossip(g) => {
-                        self.handle_gossip(read.to_read(), g, pre_verified, producers)
+                        self.handle_pinned_gossip(read, g, pre_verified, producers)
                     }
                     BlockArrival::Rpc(stream_id) => {
-                        self.handle_rpc_block(stream_id, read.to_read(), pre_verified, producers)
+                        self.handle_rpc_block(stream_id, read, pre_verified, producers)
                     }
                 };
                 if replayed {
@@ -175,7 +176,7 @@ impl BeaconStateTile {
     pub(super) fn park_block(
         &mut self,
         feedback: Feedback,
-        block: Pending<BlockArrival>,
+        block: Pending<BlockArrival, BlockPin>,
         data: &[u8],
         producers: &mut Producers,
     ) {
@@ -252,11 +253,10 @@ impl BeaconStateTile {
     pub(super) fn handle_rpc_block(
         &mut self,
         sender: P2pStreamId,
-        read: TCacheRead,
+        acquired: BlockPin,
         pre_verified: bool,
         producers: &mut Producers,
     ) -> bool {
-        let acquired = self.reader.acquire(read);
         let Some((data, _)) = acquired.buffer().ok() else {
             return false;
         };

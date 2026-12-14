@@ -4,7 +4,7 @@ use flux::type_hash_derive::TypeHash;
 
 use super::{
     AcquiredRead, Producer, SubReservationError, SubReservationRef, TCacheProducer, TCacheRead,
-    TCacheReader,
+    routes::Cells, typed::Reader,
 };
 
 const ENTRY_BYTES: usize = 16;
@@ -59,9 +59,10 @@ impl SubReservationList {
 
     pub fn acquire(
         self,
-        reader: &mut TCacheReader,
+        reader: &mut Reader<Cells>,
     ) -> Result<AcquiredSubReservationList, SubReservationError> {
         let consumer = reader
+            .inner
             .get(self.read.id)
             .filter(|consumer| consumer.strict)
             .ok_or(SubReservationError::WrongConsumer)?;
@@ -108,14 +109,15 @@ impl AcquiredSubReservationList {
 mod tests {
     use super::*;
     use crate::{
-        SubLayout, TCache, TCacheId, TCacheReader, TReadMode, test_util::follow_producer_floor,
+        SubLayout, TCache, TCacheId, TReadMode,
+        test_util::{follow_producer_floor, reader},
     };
 
     #[test]
     fn list_keeps_descriptors_in_one_cache_and_requires_live_strict_reads() {
         let mut producer = TCache::producer(TCacheId::ControlSlot, 1 << 16);
         let mut consumer =
-            Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+            Box::new(reader::<Cells>(producer.cache_ref(), "", TReadMode::Strict).unwrap());
         let layout = SubLayout { parts: 1, first_len: 4, second_len: 2 };
         let first = producer.sub_reservation(layout, b"", b"").unwrap();
         let second = producer.sub_reservation(layout, b"", b"").unwrap();
@@ -127,7 +129,7 @@ mod tests {
 
         let mut other = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
         let mut wrong =
-            Box::new(TCacheReader::single(other.cache_ref(), "", TReadMode::Strict).unwrap());
+            Box::new(reader::<Cells>(other.cache_ref(), "", TReadMode::Strict).unwrap());
         assert!(matches!(list.acquire(&mut wrong), Err(SubReservationError::WrongConsumer)));
         assert!(SubReservationList::write(&mut other, [first].into_iter()).is_err());
         assert!(
@@ -143,7 +145,7 @@ mod tests {
         padding.flush().unwrap();
         producer.retain_from(producer.next_seq());
         producer.loop_start();
-        follow_producer_floor(&mut consumer);
+        follow_producer_floor(consumer.dynamic());
         assert_eq!(acquired.entries().len(), 2);
         drop(acquired);
         consumer.free();

@@ -96,7 +96,7 @@ impl SyncRequest {
 /// pins that. The two cannot be one function: a peer may ask for many roots
 /// where we only ever ask for one, and the by-root arms deliberately count from
 /// the payload length rather than acquire it in the hot path.
-impl RpcRequest {
+impl<C: flux::type_hash::TypeHash> RpcRequest<C> {
     /// `rpc_in` is the producer that wrote the by-root payloads.
     pub fn rate_limit_tokens(&self, rpc_in: &impl TCacheProducer) -> Result<u64, TCacheError> {
         let tokens = match self {
@@ -107,20 +107,20 @@ impl RpcRequest {
             RpcRequest::MetaData => 1,
             RpcRequest::BlocksByRange(ssz) => BeaconBlocksByRangeRequestView::count(ssz),
             RpcRequest::BlockByRoot(read) => {
-                fixed_width_list_tokens(rpc_in.read_buffer(*read)?.len(), 32)
+                fixed_width_list_tokens(read.read_buffer(rpc_in)?.len(), 32)
             }
             RpcRequest::DataColumnsByRange { ssz, len } => {
                 let Some(buf) = ssz.get(..*len) else { return Ok(1) };
                 data_columns_by_range_tokens(buf)
             }
             RpcRequest::DataColumnsByRoot(read) => {
-                data_columns_by_root_tokens(rpc_in.read_buffer(*read)?)
+                data_columns_by_root_tokens(read.read_buffer(rpc_in)?)
             }
             RpcRequest::ExecutionPayloadEnvelopesByRange(ssz) => {
                 ExecutionPayloadEnvelopesByRangeRequestView::count(ssz)
             }
             RpcRequest::ExecutionPayloadEnvelopesByRoot(read) => {
-                fixed_width_list_tokens(rpc_in.read_buffer(*read)?.len(), 32)
+                fixed_width_list_tokens(read.read_buffer(rpc_in)?.len(), 32)
             }
         };
         Ok(tokens.max(1))
@@ -228,7 +228,7 @@ mod tests {
         {
             for kind in DataKind::ALL {
                 let request = SyncRequest { kind, origin: Origin::Live, scope, columns };
-                let encoded = match (kind, scope) {
+                let encoded: RpcRequest = match (kind, scope) {
                     (DataKind::Block, Scope::Range { start, count }) => {
                         RpcRequest::blocks_by_range(start, count)
                     }
@@ -306,7 +306,7 @@ mod tests {
         // Custody columns {3, 7} over [42, 42+5).
         let columns = (1u128 << 3) | (1u128 << 7);
         let RpcRequest::DataColumnsByRange { ssz, len } =
-            RpcRequest::data_columns_by_range(42, 5, columns)
+            RpcRequest::<crate::routes::ControlRpc>::data_columns_by_range(42, 5, columns)
         else {
             panic!("built onto another variant")
         };
@@ -320,7 +320,8 @@ mod tests {
         assert_eq!(u64::from_le_bytes(ssz[28..36].try_into().unwrap()), 7);
 
         // Empty custody set → header only, no column list.
-        let RpcRequest::DataColumnsByRange { len, .. } = RpcRequest::data_columns_by_range(0, 1, 0)
+        let RpcRequest::DataColumnsByRange { len, .. } =
+            RpcRequest::<crate::routes::ControlRpc>::data_columns_by_range(0, 1, 0)
         else {
             panic!("built onto another variant")
         };

@@ -277,8 +277,8 @@ fn read_message_length(msg: &[u8], gossip_topic: &GossipTopic) -> Result<usize, 
 #[cfg(test)]
 mod tests {
     use silver_common::{
-        ForkName, PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheReader, TReadMode,
-        encode_varint,
+        ForkName, PeerConnectionId, StreamProtocol, TCache, TCacheId, TReadMode, encode_varint,
+        test_util::TestReader,
     };
 
     use super::*;
@@ -369,7 +369,7 @@ mod tests {
     fn full_retention_cache_falls_back_to_normal_gossip_ingress() {
         let mut columns = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
         let _retained =
-            Box::new(TCacheReader::single(columns.cache_ref(), "", TReadMode::Strict).unwrap());
+            Box::new(TestReader::single(columns.cache_ref(), "", TReadMode::Strict).unwrap());
         while let Some(mut reservation) = columns.reserve(1024, false) {
             reservation.buffer().unwrap().fill(0);
             reservation.flush().unwrap();
@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn rejected_bodies_return_their_ssz_reservation() {
         let mut ssz = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let _held = Box::new(TCacheReader::single(ssz.cache_ref(), "", TReadMode::Strict).unwrap());
+        let _held = Box::new(TestReader::single(ssz.cache_ref(), "", TReadMode::Strict).unwrap());
         let mut protobuf = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
         let topic = GossipTopic::DataColumnSidecar(0);
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
@@ -466,7 +466,7 @@ mod tests {
     fn full_relay_cache_still_processes_the_message() {
         let mut relay = TCache::producer(TCacheId::ControlGossip, 1 << 16);
         let _sending =
-            Box::new(TCacheReader::single(relay.cache_ref(), "", TReadMode::Strict).unwrap());
+            Box::new(TestReader::single(relay.cache_ref(), "", TReadMode::Strict).unwrap());
         for size in [1024, 8] {
             while let Some(mut reservation) = relay.reserve(size, true) {
                 reservation.buffer().unwrap().fill(0);

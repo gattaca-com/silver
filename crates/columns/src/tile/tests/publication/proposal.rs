@@ -57,7 +57,10 @@ fn assert_every_column_published(rig: &mut Rig, root: BlockRoot) {
         };
         assert_eq!(block_root, root);
         assert!(CUSTODY_COLUMNS & (1 << column_index) != 0);
-        let sidecar = rig.tile.proposed.producer.read_buffer(ssz).unwrap();
+        let silver_common::PersistColumn::Proposed(ssz) = ssz else {
+            panic!("expected proposed column")
+        };
+        let sidecar = ssz.read_buffer(&rig.tile.proposed.producer).unwrap();
         assert!(
             verify_data_column_sidecar_kzg_proofs_fulu(sidecar, &mut scratch),
             "kzg, col {column_index}"

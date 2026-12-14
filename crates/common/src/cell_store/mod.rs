@@ -7,11 +7,12 @@ use silver_beacon_state_data::ForkName;
 use crate::{
     AcquiredRange, GossipDomain, GossipTopic, GossipTraffic, Nanos, P2pStreamId,
     PendingSubReservation, SubReservationError, SubReservationList, SubReservationRef, TCacheRead,
-    TCacheReader,
+    routes::{Cells, ControlSlot},
     ssz_view::{
         BYTES_PER_CELL, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF,
         partial_column::PARTIAL_HEADER_FIXED,
     },
+    typed::Reader,
 };
 
 mod config;
@@ -118,17 +119,20 @@ impl CellRef {
         }
     }
 
-    pub fn acquire(self, reader: &mut TCacheReader) -> Option<AcquiredCell> {
+    pub fn acquire(self, reader: &mut Reader<Cells>) -> Option<AcquiredCell> {
         let [cell, proof] = match self.source {
             CellSource::Assembly { reservation, row } => {
                 reservation.acquire(reader).ok()?.ranges(row)?
             }
             CellSource::Full { read, cell, proof } => {
-                if !reader.is_strict(read.id()) {
+                if read.id() != crate::TCacheId::ControlSlot || !reader.cells_open() {
                     return None;
                 }
-                let pin = reader.acquire_strict(read)?;
-                [pin.with_range(cell, BYTES_PER_CELL)?, pin.with_range(proof, BYTES_PER_KZG_PROOF)?]
+                let pin = reader.acquire_strict_in::<ControlSlot>(read)?;
+                [
+                    pin.as_ref().with_range(cell, BYTES_PER_CELL)?,
+                    pin.as_ref().with_range(proof, BYTES_PER_KZG_PROOF)?,
+                ]
             }
         };
         Some(AcquiredCell { cell, proof })
@@ -152,7 +156,7 @@ pub struct ColumnRef {
 impl ColumnRef {
     pub fn stage(
         self,
-        reader: &mut TCacheReader,
+        reader: &mut Reader<Cells>,
         row: usize,
         cell: &[u8; BYTES_PER_CELL],
         proof: &[u8; BYTES_PER_KZG_PROOF],

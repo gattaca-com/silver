@@ -21,17 +21,16 @@ struct PreparationRig {
     adapter: SpineAdapter<SilverSpine>,
     sink: SpineAdapter<SilverSpine>,
     _spine: TestSpine,
-    gossip: TProducer,
-    _rpc: TProducer,
+    boundary: TProducer,
 }
 
 impl PreparationRig {
     fn new(state: BeaconState, spec: SpecConfig, slot: Slot) -> Self {
-        let (tile, gossip, rpc, mut spine, adapter) = tile_with_producers_on(slot, state, spec);
+        let (tile, boundary, _, mut spine, adapter) = tile_for_production(slot, state, spec);
         let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
         engine_requests(&mut sink);
         sink.consume(|_: BeaconStateEvent, _| {});
-        Self { tile, adapter, sink, _spine: spine, gossip, _rpc: rpc }
+        Self { tile, adapter, sink, _spine: spine, boundary }
     }
 
     fn gloas(change: impl FnOnce(&mut StateWriterView)) -> Self {
@@ -261,7 +260,7 @@ fn late_registration_announces_its_fee_recipient() {
     let validator_index = head.epoch.proposer_at((1 - epoch_start) as usize).unwrap();
     let mut encoded = [0; ProposerPreparation::SIZE];
     ProposerPreparation { validator_index, fee_recipient: [7; 20] }.encode(&mut encoded);
-    let preparations = tcache_write(&mut rig.gossip, &encoded);
+    let preparations = tcache_write(&mut rig.boundary, &encoded);
     rig.tile.record_proposer_preparations(preparations, &mut rig.adapter.producers);
     assert_eq!(rig.announced_parents(), [(1, EMPTY_HASH, [7; 20])]);
 }

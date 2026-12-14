@@ -81,7 +81,7 @@ fn sanity_fixture(name: &str) -> (Vec<u8>, Vec<u8>) {
 
 struct BlockPublications {
     tile: BeaconStateTile,
-    handoff: TCacheReader,
+    handoff: TestReader,
     gossip: TProducer,
     rpc: TProducer,
     replay: TProducer,
@@ -101,7 +101,7 @@ impl BlockPublications {
         let (mut tile, gossip, rpc, replay) =
             make_tile_with_producers(wall_slot, state, fulu_from_genesis());
         tile.sync_target = target;
-        let handoff = TCacheReader::single(
+        let handoff = TestReader::single(
             tile.events_producer.cache_ref(),
             "block_publications_handoff",
             TReadMode::Sliding,
@@ -149,7 +149,7 @@ impl BlockPublications {
     /// Publishes what the tile loop would after this step.
     fn drain(&mut self) -> GossipPublications {
         self.tile.publish_slashings(&mut self.adapter.producers);
-        GossipPublications::drain(&mut self.sink, &mut self.tile.reader, &mut self.handoff)
+        GossipPublications::drain(&mut self.sink, self.tile.reader.dynamic(), &mut self.handoff)
     }
 
     fn signed_by(&self, mut block: Vec<u8>, signer: u64) -> Vec<u8> {

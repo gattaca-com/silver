@@ -17,7 +17,7 @@ use flux::tile::Tile;
 use silver_common::{
     P2pSend, P2pStreamId, PeerConnectionId, PeerEvent, RpcInbound, RpcOutbound, RpcRequest,
     RpcRequestInbound, RpcRequestOutbound, RpcResponse, RpcResponseInbound, RpcResponseOutbound,
-    StreamProtocol, TCacheProducer, ssz_view::BLOCKS_BY_RANGE_REQ_SIZE, test_util::ShmemDir,
+    StreamProtocol, TCacheProducer, ssz_view::BLOCKS_BY_RANGE_REQ_SIZE, test_util::ShmemDir, typed,
 };
 use silver_e2e::{PublisherStack, keypair_from_seed, on_free_loopback_ports};
 use tracing_subscriber::filter::LevelFilter;
@@ -188,7 +188,10 @@ fn silver_receives_multipart_blocks_by_range_response() {
         responder.injector_adapter.produce(P2pSend::Rpc(RpcOutbound::Response(
             RpcResponseOutbound {
                 stream_id: resp_stream_id,
-                response: RpcResponse::BeaconBlock { fork_digest: FORK_DIGEST, ssz: tcache },
+                response: RpcResponse::BeaconBlock {
+                    fork_digest: FORK_DIGEST,
+                    ssz: typed::Read::produced(tcache),
+                },
             },
         )));
     }

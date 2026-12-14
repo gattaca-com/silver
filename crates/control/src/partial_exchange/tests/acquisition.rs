@@ -1,5 +1,5 @@
 use silver_common::{
-    ColumnOrigin, DataKind, PeerConnectionId, SszCache,
+    ColumnOrigin, DataKind, PeerConnectionId,
     cell_store::CellKey,
     ssz_view::{DataColumnSidecarFuluView, DataColumnSidecarGloasView},
     test_util::follow_producer_floor,
@@ -73,17 +73,13 @@ impl Rig {
     }
 
     pub(super) fn complete(&mut self, column: u64) {
-        // Acquisition uses the completion identity, not the RPC sidecar bytes.
-        let mut ssz = self.output.reserve(0, false).unwrap();
-        ssz.flush().unwrap();
         self.exchange.validated(
             DataColumnsEvent::Validated {
                 block_root: ROOT,
                 column_index: column,
                 slot: self.ingress.slot_window().0,
                 origin: ColumnOrigin::Rpc,
-                ssz: ssz.read(),
-                ssz_cache: SszCache::Rpc,
+                ssz: self.rpc_completion,
             },
             self.now,
         );
@@ -161,7 +157,7 @@ fn verified_partial_rows_finish_the_canonical_sidecar_and_cancel_requests() {
             let bits = (1 << (row + 1)) - 1;
             assert!(rig.requests().contains(&(PEER_1, 1, bits, 15 & !bits)));
         }
-        let read = rig.columns.acquire_strict(complete.unwrap()).unwrap();
+        let read = rig.columns.dynamic().acquire_strict(complete.unwrap()).unwrap();
         let bytes = read.buffer().unwrap().0;
         let cells = if format == ForkName::Fulu {
             assert!(DataColumnSidecarFuluView::check_size(bytes));
@@ -393,8 +389,8 @@ fn live_fulu_to_gloas_cutover_uses_new_context_group_and_requests_without_a_head
     rig.now += Duration::from_secs(32 * 12);
     rig.ingress.allocator_mut().advance(rig.now, 0).unwrap();
     rig.store.advance(rig.now, 0, |_| {});
-    follow_producer_floor(&mut rig.network);
-    follow_producer_floor(&mut rig.columns);
+    follow_producer_floor(rig.network.dynamic());
+    follow_producer_floor(rig.columns.dynamic());
     assert!(rig.acquire().is_empty());
     rig.spin();
     let next_domain = GossipDomain::new([2; 4], ForkName::Gloas);

@@ -1,8 +1,10 @@
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, LocalGossipFailure, PayloadFrame, ProposedPayload,
     column_util::{KzgScratch, verify_data_column_sidecar_kzg_proofs_gloas},
+    routes,
     ssz_view::{ExecutionPayloadEnvelopeView, SignedExecutionPayloadEnvelopeView},
     test_util::empty_signed_envelope,
+    typed,
 };
 
 use super::*;
@@ -16,15 +18,16 @@ fn local_gloas_block_persistence_reads_boundary_cache() {
     let block = SynthBlock::gloas(SLOT, SynthBid::new(&commitments)).into_bytes();
     let root = block_root(&block, BodyFork::Gloas);
     let mut rig = Box::new(Rig::gloas(CUSTODY_COLUMNS));
-    let mut state = TCacheReader::new(*rig.tile.reader.table());
+    let mut state = typed::Reader::<routes::BeaconState>::new(*rig.tile.reader.table());
     state
+        .dynamic()
         .open_forwarder(TileId::BeaconState, TCacheId::BoundaryProcessing, TReadMode::Sliding)
         .unwrap();
     rig.turn();
     let ssz = tcache_write(&mut rig.engine_p, &block);
-    let block = state.acquire(ssz);
+    let block = state.acquire(typed::Read::<routes::BoundaryProcessing>::produced(ssz));
     rig.inj.produce(BeaconStateEvent::PersistBlock {
-        ssz: block.to_read(),
+        ssz: block.to_read().into(),
         source: BlockSource::Gossip,
         slot: SLOT,
         block_root: root,
@@ -103,21 +106,17 @@ fn cached_and_submitted_blobs_publish_every_gloas_column() {
         assert_eq!(out.receipts.len(), CUSTODY_COLUMNS.count_ones() as usize);
         let mut scratch = KzgScratch::default();
         for receipt in out.receipts {
-            let DataColumnsEvent::Persist {
-                ssz,
-                block_root,
-                slot,
-                column_index,
-                domain,
-                ssz_cache,
-                ..
-            } = receipt
+            let DataColumnsEvent::Persist { ssz, block_root, slot, column_index, domain, .. } =
+                receipt
             else {
                 unreachable!()
             };
-            assert_eq!((block_root, slot, ssz_cache), (ROOT, SLOT, SszCache::ProposedColumns));
+            assert_eq!((block_root, slot), (ROOT, SLOT));
+            let silver_common::PersistColumn::Proposed(ssz) = ssz else {
+                panic!("expected proposed column")
+            };
             assert_eq!(domain.unwrap().format(), ForkName::Gloas);
-            let sidecar = rig.tile.proposed.producer.read_buffer(ssz).unwrap();
+            let sidecar = ssz.read_buffer(&rig.tile.proposed.producer).unwrap();
             assert!(verify_data_column_sidecar_kzg_proofs_gloas(
                 sidecar,
                 &commitments,

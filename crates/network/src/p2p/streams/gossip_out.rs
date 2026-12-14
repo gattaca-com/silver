@@ -134,8 +134,8 @@ mod tests {
 
     use quinn_proto::StreamId;
     use silver_common::{
-        PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheReader,
-        TProducer, TRead, TReadMode,
+        PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheProducer, TProducer, TRead,
+        TReadMode, test_util::TestReader,
     };
 
     use super::*;
@@ -206,10 +206,10 @@ mod tests {
     /// The read holds a raw pointer to its consumer, and the consumer one to
     /// the producer's cache: box the consumer so its address survives the
     /// return, and order the tuple so the consumer drops before the producer.
-    fn queued_msg(name: &'static str) -> (Box<TCacheReader>, TProducer, TRead) {
+    fn queued_msg(name: &'static str) -> (Box<TestReader>, TProducer, TRead) {
         let mut producer = TCache::producer(TCacheId::ControlGossip, 1 << 16);
         let mut consumer = Box::new(
-            TCacheReader::single(producer.cache_ref(), name, TReadMode::SlidingManualFree).unwrap(),
+            TestReader::single(producer.cache_ref(), name, TReadMode::SlidingManualFree).unwrap(),
         );
         let mut reservation = producer.reserve(100, true).unwrap();
         reservation.write_all(&[0xaa; 100]).unwrap();
@@ -294,7 +294,7 @@ mod tests {
 
         let mut producer = TCache::producer(TCacheId::NetworkIngress, CAPACITY);
         let mut consumer =
-            Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+            Box::new(TestReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
         let payload: [u8; 513] = array::from_fn(|i| i as u8);
         let mut reservation = producer.reserve(payload.len(), true).unwrap();
         reservation.write_all(&payload).unwrap();

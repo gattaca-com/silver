@@ -9,14 +9,18 @@ use crate::{
 };
 
 /// Strict on the gossip cache; retained on `columns` when given.
-fn frame_reader(gossip: &Producer, columns: Option<&Producer>) -> TCacheReader {
+fn frame_reader(gossip: &Producer, columns: Option<&Producer>) -> Reader<Network> {
     let caches = std::iter::once(gossip.cache_ref()).chain(columns.map(TCacheProducer::cache_ref));
-    let mut reader = TCacheReader::new(TCacheTable::from_iter(caches));
-    reader.open(TCacheId::ControlGossip, "", TReadMode::Strict).unwrap();
+    let mut reader = Reader::<Network>::new(TCacheTable::from_iter(caches));
+    reader.dynamic().open(TCacheId::ControlGossip, "", TReadMode::Strict).unwrap();
     if columns.is_some() {
-        reader.open(TCacheId::ControlSlot, "", TReadMode::Strict).unwrap();
+        reader.dynamic().open(TCacheId::ControlSlot, "", TReadMode::Strict).unwrap();
     }
     reader
+}
+
+fn validator(columns: &Producer) -> Reader<crate::routes::Cells> {
+    crate::test_util::reader(columns.cache_ref(), "validator", TReadMode::Strict).unwrap()
 }
 
 fn write(producer: &mut Producer, bytes: &[u8]) -> TCacheRead {
@@ -111,7 +115,7 @@ fn shared_segments_expose_only_verified_subranges() {
     .unwrap();
     let view = frame.acquire(&mut reader, now).unwrap();
     assert!(view.segments().next().unwrap().acquire(&mut reader).is_none());
-    pending.acquire(&mut reader).unwrap().accept().unwrap();
+    pending.acquire(&mut validator(&columns)).unwrap().accept().unwrap();
     let ranges: Vec<_> =
         view.segments().map(|segment| segment.acquire(&mut reader).unwrap()).collect();
     assert_eq!(ranges[0].as_ref(), b"el");
@@ -119,7 +123,7 @@ fn shared_segments_expose_only_verified_subranges() {
     columns.view_sub_reservation(reference).unwrap().close();
     columns.retain_from(columns.next_seq());
     columns.loop_start();
-    follow_producer_floor(&mut reader);
+    follow_producer_floor(reader.dynamic());
     assert!(view.segments().next().unwrap().acquire(&mut reader).is_none());
     assert_eq!(ranges[0].as_ref(), b"el");
 }
@@ -129,8 +133,8 @@ fn descriptor_bounds_and_sources_are_checked() {
     let mut producer = TCache::producer(TCacheId::ControlGossip, 1 << 18);
     let mut other = TCache::producer(TCacheId::ControlProcessing, 1 << 18);
     let mut reader =
-        TCacheReader::new(TCacheTable::from_iter([producer.cache_ref(), other.cache_ref()]));
-    reader.open(TCacheId::ControlGossip, "", TReadMode::Strict).unwrap();
+        Reader::<Network>::new(TCacheTable::from_iter([producer.cache_ref(), other.cache_ref()]));
+    reader.dynamic().open(TCacheId::ControlGossip, "", TReadMode::Strict).unwrap();
     let other_read = write(&mut other, b"data");
     let expires = Instant::now() + Duration::from_secs(1);
     for segment in [
@@ -166,7 +170,7 @@ fn descriptor_bounds_and_sources_are_checked() {
     let view = frame.acquire(&mut reader, Instant::now()).unwrap();
     let segment = view.segments().next().unwrap();
     assert!(segment.acquire(&mut reader).is_none(), "source cache not open");
-    reader.open(TCacheId::ControlProcessing, "", TReadMode::Strict).unwrap();
+    reader.dynamic().open(TCacheId::ControlProcessing, "", TReadMode::Strict).unwrap();
     assert!(segment.acquire(&mut reader).is_none(), "range past the source bytes");
 
     for bytes in [&b"not a descriptor"[..], &b"SGFRAME1\xff\xff\xff\xff\x01\x00\x00\x00"[..]] {
@@ -183,7 +187,7 @@ fn owned_range_slices_check_bounds() {
     let mut producer = TCache::producer(TCacheId::ControlGossip, 1 << 16);
     let mut reader = frame_reader(&producer, None);
     let read = write(&mut producer, b"0123456789");
-    let acquired = reader.acquire_strict(read).unwrap();
+    let acquired = reader.dynamic().acquire_strict(read).unwrap();
     let range = acquired.with_range(2, 6).unwrap();
     assert_eq!(range.clone().slice(2, 3).unwrap().as_ref(), b"456");
     assert!(range.clone().slice(6, 0).unwrap().is_empty());
@@ -206,8 +210,8 @@ fn failed_acquisition_releases_every_successful_prefix_without_touching_other_re
     let mut reader = frame_reader(&producer, Some(&columns));
     let gossip = write(&mut producer, b"gossip");
     let column = write(&mut columns, b"column");
-    let gossip_guard = reader.acquire_strict(gossip).unwrap();
-    let column_guard = reader.acquire_strict(column).unwrap();
+    let gossip_guard = reader.dynamic().acquire_strict(gossip).unwrap();
+    let column_guard = reader.dynamic().acquire_strict(column).unwrap();
     let shared = columns
         .sub_reservation(SubLayout { parts: 2, first_len: 4, second_len: 2 }, b"", b"")
         .unwrap();
@@ -218,7 +222,7 @@ fn failed_acquisition_releases_every_successful_prefix_without_touching_other_re
         .unwrap()
         .write(b"cell", b"pf")
         .unwrap()
-        .acquire(&mut reader)
+        .acquire(&mut validator(&columns))
         .unwrap()
         .accept()
         .unwrap();
@@ -243,15 +247,23 @@ fn failed_acquisition_releases_every_successful_prefix_without_touching_other_re
         )
         .unwrap();
         assert!(frame.acquire(&mut reader, now).unwrap().acquire_segments(&mut reader).is_none());
-        assert_eq!(reader.active_count(TCacheId::ControlGossip), 1, "failed descriptor {failed}");
-        assert_eq!(reader.active_count(TCacheId::ControlSlot), 1, "failed descriptor {failed}");
+        assert_eq!(
+            reader.dynamic().active_count(TCacheId::ControlGossip),
+            1,
+            "failed descriptor {failed}"
+        );
+        assert_eq!(
+            reader.dynamic().active_count(TCacheId::ControlSlot),
+            1,
+            "failed descriptor {failed}"
+        );
         assert_eq!(gossip_guard.buffer().unwrap().0, b"gossip");
         assert_eq!(column_guard.buffer().unwrap().0, b"column");
     }
     drop(gossip_guard);
     drop(column_guard);
-    assert_eq!(reader.active_count(TCacheId::ControlGossip), 0);
-    assert_eq!(reader.active_count(TCacheId::ControlSlot), 0);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlGossip), 0);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlSlot), 0);
 }
 
 #[test]
@@ -278,25 +290,25 @@ fn handoff_transfers_counts_and_frame_drop_releases_only_the_remainder() {
     .unwrap();
     let mut frame =
         reference.acquire(&mut reader, now).unwrap().acquire_segments(&mut reader).unwrap();
-    assert_eq!(reader.active_count(TCacheId::ControlGossip), 2);
-    assert_eq!(reader.active_count(TCacheId::ControlSlot), 2);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlGossip), 2);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlSlot), 2);
     assert!(matches!(frame.take_next(), Some(AcquiredCacheSegment::Framing(_))));
     let Some(AcquiredCacheSegment::Data(gossip_range)) = frame.take_next() else { panic!() };
     let Some(AcquiredCacheSegment::Data(column_range)) = frame.take_next() else { panic!() };
-    assert_eq!(reader.active_count(TCacheId::ControlGossip), 2);
-    assert_eq!(reader.active_count(TCacheId::ControlSlot), 2);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlGossip), 2);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlSlot), 2);
     columns.retain_from(columns.next_seq());
     columns.loop_start();
-    follow_producer_floor(&mut reader);
+    follow_producer_floor(reader.dynamic());
     drop(frame);
-    assert_eq!(reader.active_count(TCacheId::ControlGossip), 1);
-    assert_eq!(reader.active_count(TCacheId::ControlSlot), 1);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlGossip), 1);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlSlot), 1);
     assert_eq!(gossip_range.as_ref(), b"gossip");
     assert_eq!(column_range.as_ref(), b"column");
     drop(gossip_range);
     drop(column_range);
-    assert_eq!(reader.active_count(TCacheId::ControlGossip), 0);
-    assert_eq!(reader.active_count(TCacheId::ControlSlot), 0);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlGossip), 0);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlSlot), 0);
 }
 
 #[test]
@@ -315,7 +327,7 @@ fn shared_handoff_survives_closure_without_exposing_unverified_gaps() {
             .unwrap()
             .write(&[part as u8; 4], &[part as u8 + 10; 2])
             .unwrap()
-            .acquire(&mut reader)
+            .acquire(&mut validator(&columns))
             .unwrap()
             .accept()
             .unwrap();
@@ -360,24 +372,24 @@ fn shared_handoff_survives_closure_without_exposing_unverified_gaps() {
     .unwrap();
     let mut frame =
         reference.acquire(&mut reader, now).unwrap().acquire_segments(&mut reader).unwrap();
-    assert_eq!(reader.active_count(TCacheId::ControlSlot), 4);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlSlot), 4);
     columns.view_sub_reservation(shared).unwrap().close();
     columns.retain_from(columns.next_seq());
     columns.loop_start();
-    follow_producer_floor(&mut reader);
+    follow_producer_floor(reader.dynamic());
     assert!(reference.acquire(&mut reader, now).unwrap().acquire_segments(&mut reader).is_none());
-    assert_eq!(reader.active_count(TCacheId::ControlSlot), 4);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlSlot), 4);
     for (index, expected) in [&[0; 3][..], &[2; 4], &[10; 2], &[12; 1]].into_iter().enumerate() {
         let Some(AcquiredCacheSegment::Data(range)) = frame.take_next() else { panic!() };
-        assert_eq!(reader.active_count(TCacheId::ControlSlot), 4 - index);
+        assert_eq!(reader.dynamic().active_count(TCacheId::ControlSlot), 4 - index);
         assert_eq!(range.as_ref(), expected);
         drop(range);
-        assert_eq!(reader.active_count(TCacheId::ControlSlot), 3 - index);
+        assert_eq!(reader.dynamic().active_count(TCacheId::ControlSlot), 3 - index);
     }
     assert!(frame.take_next().is_none());
     drop(frame);
-    assert_eq!(reader.active_count(TCacheId::ControlGossip), 0);
-    assert_eq!(reader.active_count(TCacheId::ControlSlot), 0);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlGossip), 0);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlSlot), 0);
 }
 
 #[test]
@@ -400,15 +412,15 @@ fn coalescing_transfers_one_pin_and_releases_redundant_pins() {
     .unwrap();
     let mut frame =
         reference.acquire(&mut reader, now).unwrap().acquire_segments(&mut reader).unwrap();
-    assert_eq!(reader.active_count(TCacheId::ControlGossip), 4);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlGossip), 4);
     let Some(AcquiredCacheSegment::Data(range)) = frame.take_next() else { panic!() };
-    assert_eq!(reader.active_count(TCacheId::ControlGossip), 2);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlGossip), 2);
     assert!(frame.take_next().is_none());
     drop(frame);
-    assert_eq!(reader.active_count(TCacheId::ControlGossip), 1);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlGossip), 1);
     assert_eq!(range.as_ref(), b"12345678");
     drop(range);
-    assert_eq!(reader.active_count(TCacheId::ControlGossip), 0);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlGossip), 0);
 }
 
 #[test]
@@ -433,8 +445,8 @@ fn unwinding_releases_untransferred_pins_but_not_the_handed_off_read() {
         panic!("abort a partially handed-off frame");
     }));
     assert!(result.is_err());
-    assert_eq!(reader.active_count(TCacheId::ControlGossip), 1);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlGossip), 1);
     assert_eq!(handed_off.as_ref().unwrap().as_ref(), b"data");
     drop(handed_off);
-    assert_eq!(reader.active_count(TCacheId::ControlGossip), 0);
+    assert_eq!(reader.dynamic().active_count(TCacheId::ControlGossip), 0);
 }

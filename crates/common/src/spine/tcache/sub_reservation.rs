@@ -8,7 +8,7 @@ use flux::type_hash_derive::TypeHash;
 
 use super::{
     AcquiredRange, AcquiredRead, Producer, Reservation, Slot, TCacheProducer, TCacheRead,
-    TCacheReader, TCacheRef,
+    TCacheReader, TCacheRef, routes::Cells, typed::Reader,
 };
 
 pub(super) const INCOMPLETE: u8 = 2;
@@ -163,6 +163,14 @@ impl SubReservationRef {
     }
 
     pub fn acquire(
+        self,
+        reader: &mut Reader<Cells>,
+    ) -> Result<AcquiredSubReservation, SubReservationError> {
+        self.acquire_strict(&mut reader.inner)
+    }
+
+    // A frame segment also pins a reservation, through Network's own reader.
+    pub(super) fn acquire_strict(
         self,
         reader: &mut TCacheReader,
     ) -> Result<AcquiredSubReservation, SubReservationError> {
@@ -512,7 +520,7 @@ impl PendingSubReservation {
         self.part
     }
 
-    pub fn acquire(self, reader: &mut TCacheReader) -> Result<SubValidation, SubReservationError> {
+    pub fn acquire(self, reader: &mut Reader<Cells>) -> Result<SubValidation, SubReservationError> {
         let acquired = self.reservation.acquire(reader)?;
         if acquired.view().header().initialization.load(Ordering::Acquire) != INITIALIZED {
             return Err(SubReservationError::Incomplete);
@@ -532,7 +540,7 @@ impl PendingSubReservation {
 
     /// Cancels queued work only; an active validator owns its bytes until it
     /// finishes.
-    pub fn cancel(self, reader: &mut TCacheReader) -> Result<bool, SubReservationError> {
+    pub fn cancel(self, reader: &mut Reader<Cells>) -> Result<bool, SubReservationError> {
         let acquired = self.reservation.acquire(reader)?;
         acquired.view().cancel(self)
     }

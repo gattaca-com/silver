@@ -160,7 +160,7 @@ fn batched_sidecar_failing_at_flush_is_owed_again() {
         } else {
             (Rig::new(CUSTODY_COLUMNS), unprovable_fulu_sidecar(3, SLOT))
         };
-        let sidecar = rig.tile.reader.acquire(tcache_write(&mut rig.rpc_columns_p, &bytes));
+        let sidecar = rig.rpc_pin(&bytes);
         let stream_id =
             P2pStreamId::new(PEER_A, 0, StreamProtocol::DataColumnSidecarsByRange, true);
         let column = PendingColumn { sidecar, source: ColumnSource::rpc(stream_id) };

@@ -182,7 +182,7 @@ mod tests {
     use silver_common::{
         BlockSource, BlockStage, ColumnOrigin, DataKind, EngineNewPayloadEnvelopeReq,
         EngineNewPayloadReq, EngineNewPayloadResp, MAX_BLOBS_PER_BLOCK, PayloadValidationStatus,
-        SszCache, TCache, TCacheId, TCacheProducer, TCacheRead,
+        TCache, TCacheId, TCacheProducer, routes, typed,
     };
 
     use super::*;
@@ -202,11 +202,21 @@ mod tests {
         InternalMessage::new(ts, data)
     }
 
-    fn unread_payload() -> TCacheRead {
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 12);
+    fn unread_payload() -> routes::PayloadRead {
+        use silver_common::{
+            TCacheTable, TReadMode, TileId,
+            routes::{BeaconState, PayloadCaches},
+            typed::Reader,
+        };
+        let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
+        let mut reader = Reader::<BeaconState>::new(TCacheTable::from_iter([producer.cache_ref()]));
+        reader
+            .dynamic()
+            .open_forwarder(TileId::BeaconState, TCacheId::ControlProcessing, TReadMode::Sliding)
+            .unwrap();
         let mut r = producer.reserve(1, true).expect("tcache reserve");
         r.increment_offset(1);
-        r.read()
+        reader.acquire_in::<PayloadCaches>(r.read()).to_read()
     }
 
     fn block_received(
@@ -255,13 +265,15 @@ mod tests {
     }
 
     fn validated(root: [u8; 32], slot: u64, column_index: u64) -> DataColumnsEvent {
+        let mut gossip = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
+        let mut columns = silver_common::test_util::column_forwarder(&[&gossip]);
+        let pin = columns.acquire(typed::Read::produced(gossip.write_with(1, |_| {}).unwrap()));
         DataColumnsEvent::Validated {
             block_root: root,
             column_index,
             slot,
             origin: ColumnOrigin::Gossip,
-            ssz: unread_payload(),
-            ssz_cache: SszCache::Gossip,
+            ssz: silver_common::ValidatedColumn::Gossip(pin.to_read()),
         }
     }
 

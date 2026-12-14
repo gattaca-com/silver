@@ -7,13 +7,16 @@ use super::{
     super::{Producer, TCacheProducer},
     *,
 };
-use crate::{TCache, TCacheId, TCacheReader, TReadMode, test_util::follow_producer_floor};
+use crate::{
+    TCache, TCacheId, TReadMode,
+    test_util::{follow_producer_floor, reader},
+};
 
 #[test]
 fn deferred_initialization_preserves_staged_cells_and_never_rewrites_published_bytes() {
     let mut producer = TCache::producer(TCacheId::ControlSlot, 1 << 16);
     let mut consumer =
-        Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+        Box::new(reader::<Cells>(producer.cache_ref(), "", TReadMode::Strict).unwrap());
     let reference = producer
         .uninitialized_sub_reservation(SubLayout { parts: 1, first_len: 4, second_len: 2 }, 3, 5)
         .unwrap();
@@ -28,7 +31,7 @@ fn deferred_initialization_preserves_staged_cells_and_never_rewrites_published_b
     let acquired = reference.acquire(&mut consumer).unwrap();
     assert_eq!(acquired.finish().unwrap_err(), SubReservationError::Incomplete);
     assert!(acquired.ranges(0).is_none());
-    let read = consumer.acquire_strict(reference.read()).unwrap();
+    let read = consumer.dynamic().acquire_strict(reference.read()).unwrap();
     assert!(read.buffer().is_err());
     assert!(read.with_range(0, 3).is_none());
     let view = producer.view_sub_reservation(reference).unwrap();
@@ -50,7 +53,7 @@ fn deferred_initialization_preserves_staged_cells_and_never_rewrites_published_b
 fn single_array_reservations_publish_without_a_second_payload() {
     let mut producer = TCache::producer(TCacheId::ControlSlot, 1 << 16);
     let mut reader =
-        Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+        Box::new(reader::<Cells>(producer.cache_ref(), "", TReadMode::Strict).unwrap());
     let reference = producer
         .sub_reservation(SubLayout { parts: 1, first_len: 6, second_len: 0 }, b"", b"")
         .unwrap();
@@ -74,7 +77,7 @@ fn single_array_reservations_publish_without_a_second_payload() {
 fn closing_a_deferred_reservation_denies_initialization_and_validation() {
     let mut producer = TCache::producer(TCacheId::ControlSlot, 1 << 16);
     let mut consumer =
-        Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+        Box::new(reader::<Cells>(producer.cache_ref(), "", TReadMode::Strict).unwrap());
     let reference = producer
         .uninitialized_sub_reservation(SubLayout { parts: 1, first_len: 4, second_len: 2 }, 3, 0)
         .unwrap();
@@ -94,7 +97,7 @@ fn closing_a_deferred_reservation_denies_initialization_and_validation() {
 struct Harness {
     owner: Option<SubReservation>,
     // Boxed: pins point at it and the harness moves after acquiring.
-    consumer: Box<TCacheReader>,
+    consumer: Box<Reader<Cells>>,
     producer: Producer,
 }
 
@@ -102,7 +105,7 @@ impl Harness {
     fn new(parts: usize) -> Self {
         let mut producer = TCache::producer(TCacheId::ControlSlot, 1 << 17);
         let mut consumer =
-            Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+            Box::new(reader::<Cells>(producer.cache_ref(), "", TReadMode::Strict).unwrap());
         let reference = producer
             .sub_reservation(SubLayout { parts, first_len: 4, second_len: 2 }, b"prefix", b"middle")
             .unwrap();
@@ -135,7 +138,7 @@ fn producer_returns_an_unpinned_descriptor() {
         .sub_reservation(SubLayout { parts: 1, first_len: 4, second_len: 2 }, b"prefix", b"middle")
         .unwrap();
     let mut consumer =
-        Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+        Box::new(reader::<Cells>(producer.cache_ref(), "", TReadMode::Strict).unwrap());
     drop(reference.acquire(&mut consumer).unwrap());
     drop(reference.acquire(&mut consumer).unwrap());
 
@@ -144,7 +147,7 @@ fn producer_returns_an_unpinned_descriptor() {
         let mut reservation = producer.reserve(4096, true).unwrap();
         reservation.buffer().unwrap().fill(0xcc);
         reservation.increment_offset(4096);
-        drop(consumer.acquire_strict(reservation.read()).unwrap());
+        drop(consumer.dynamic().acquire_strict(reservation.read()).unwrap());
         consumer.free();
     }
     assert!(matches!(reference.acquire(&mut consumer), Err(SubReservationError::Stale)));
@@ -154,7 +157,7 @@ fn producer_returns_an_unpinned_descriptor() {
 fn producer_views_stage_cancel_and_finish_without_local_pins() {
     let mut producer = TCache::producer(TCacheId::ControlSlot, 1 << 16);
     let mut consumer =
-        Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+        Box::new(reader::<Cells>(producer.cache_ref(), "", TReadMode::Strict).unwrap());
     let reference = producer
         .sub_reservation(SubLayout { parts: 1, first_len: 4, second_len: 2 }, b"prefix", b"middle")
         .unwrap();
@@ -190,7 +193,7 @@ fn producer_views_stage_cancel_and_finish_without_local_pins() {
     assert!(matches!(other.read_buffer(read), Err(super::super::Error::UnexpectedCacheRef)));
     producer.retain_from(producer.next_seq());
     producer.loop_start();
-    follow_producer_floor(&mut consumer);
+    follow_producer_floor(consumer.dynamic());
     for _ in 0..32 {
         let mut write = producer.reserve(4096, false).unwrap();
         write.buffer().unwrap().fill(0xcc);
@@ -198,7 +201,7 @@ fn producer_views_stage_cancel_and_finish_without_local_pins() {
         drop(write);
         producer.retain_from(producer.next_seq());
         producer.loop_start();
-        follow_producer_floor(&mut consumer);
+        follow_producer_floor(consumer.dynamic());
     }
     assert!(matches!(producer.view_sub_reservation(reference), Err(SubReservationError::Stale)));
     assert!(producer.read_buffer(read).is_err());
@@ -243,7 +246,7 @@ fn writing_does_not_publish_and_completion_excludes_the_sub_header() {
     assert_eq!(bytes, &[1; 4]);
     assert_eq!(proof.as_ref(), &[1; 2]);
     let full = h.owner().finish().unwrap();
-    let full = h.consumer.acquire_strict(full).unwrap();
+    let full = h.consumer.dynamic().acquire_strict(full).unwrap();
     assert_eq!(full.buffer().unwrap().0, b"prefix\0\0\0\0\x01\x01\x01\x01middle\0\0\x01\x01");
 }
 
@@ -302,7 +305,7 @@ fn closing_an_incomplete_record_unblocks_linear_consumers() {
         let mut producer = TCache::producer(TCacheId::ControlSlot, 4096);
         let mut linear = producer.cache_ref().consumer("").unwrap();
         let mut consumer =
-            Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+            Box::new(reader::<Cells>(producer.cache_ref(), "", TReadMode::Strict).unwrap());
         let reference = producer
             .sub_reservation(SubLayout { parts: 1, first_len: 4, second_len: 2 }, b"", b"")
             .unwrap();
@@ -385,8 +388,7 @@ fn cross_thread_writers_claim_once_and_validator_reads_published_input() {
         for _ in 0..3 {
             let barrier = barrier.clone();
             threads.push(scope.spawn(move || {
-                let mut consumer =
-                    Box::new(TCacheReader::single(cache, "", TReadMode::Strict).unwrap());
+                let mut consumer = Box::new(reader::<Cells>(cache, "", TReadMode::Strict).unwrap());
                 let acquired = reference.acquire(&mut consumer).unwrap();
                 barrier.wait();
                 let mut pending = Vec::new();
@@ -441,11 +443,10 @@ fn wrong_cache_and_non_strict_consumers_are_rejected() {
     let h = Harness::new(1);
     let reference = h.owner().reference();
     let mut non_strict =
-        Box::new(TCacheReader::single(h.producer.cache_ref(), "", TReadMode::Sliding).unwrap());
+        Box::new(reader::<Cells>(h.producer.cache_ref(), "", TReadMode::Sliding).unwrap());
     assert!(matches!(reference.acquire(&mut non_strict), Err(SubReservationError::WrongConsumer)));
     let other = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
-    let mut foreign =
-        Box::new(TCacheReader::single(other.cache_ref(), "", TReadMode::Strict).unwrap());
+    let mut foreign = Box::new(reader::<Cells>(other.cache_ref(), "", TReadMode::Strict).unwrap());
     assert!(matches!(reference.acquire(&mut foreign), Err(SubReservationError::WrongConsumer)));
     assert_eq!(size_of::<super::super::Slot>(), 32);
 }
@@ -489,7 +490,7 @@ fn writers_validators_and_ranges_pin_expired_storage_until_their_last_drop() {
         };
         reservation.buffer().unwrap().fill(0xcc);
         reservation.increment_offset(4096);
-        drop(h.consumer.acquire_strict(reservation.read()).unwrap());
+        drop(h.consumer.dynamic().acquire_strict(reservation.read()).unwrap());
     }
     assert!(blocked);
     assert_eq!(validation.buffers()[0], &[1; 4]);
@@ -506,7 +507,7 @@ fn writers_validators_and_ranges_pin_expired_storage_until_their_last_drop() {
         let mut reservation = h.producer.reserve(4096, true).unwrap();
         reservation.buffer().unwrap().fill(0xcc);
         reservation.increment_offset(4096);
-        drop(h.consumer.acquire_strict(reservation.read()).unwrap());
+        drop(h.consumer.dynamic().acquire_strict(reservation.read()).unwrap());
         h.consumer.free();
     }
     assert!(matches!(reference.acquire(&mut h.consumer), Err(SubReservationError::Stale)));

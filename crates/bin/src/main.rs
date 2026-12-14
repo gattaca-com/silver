@@ -19,12 +19,13 @@ use silver_common::metrics::CountingAllocator;
 use silver_common::{
     APP_NAME, ClientVersion, GossipTopic, Keypair, MAX_BLOBS_PER_BLOCK, MAX_CLUSTER_MESSAGE_BYTES,
     PeerId, PersistedCustody, ProtoIdentify, RPC_COLUMNS_BYTES, SilverSpine, TCache, TCacheId,
-    TCacheProducer, TCacheReader, TCacheTable,
+    TCacheProducer, TCacheTable,
     cell_store::{CellStoreConfig, GOSSIP_DELIVERY_RETENTION},
     column_util::data_column_sidecar_len,
     profiler::enable_profiler,
     ssz_view::NUMBER_OF_COLUMNS,
     tracing::initialise_tracing_log_in_background,
+    typed,
 };
 use silver_config::Genesis;
 use silver_control::{Controller, sync_engine::SyncEngine};
@@ -308,7 +309,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         cluster_inbound_producer,
         evict_ingress: None,
         partial_columns: partial_columns.supports_sending(),
-        reader: TCacheReader::new(tcaches),
+        reader: typed::Reader::new(tcaches),
     };
     p2p_context.assert_ingress_capacity();
     let network_tile = NetworkTile::new(discv5_addr, discv5, p2p_addr, p2p_endpoint, p2p_context)?;

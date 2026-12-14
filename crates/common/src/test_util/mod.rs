@@ -6,6 +6,8 @@ use flux::communication::cleanup_shmem;
 pub use synth_block::{SynthBid, SynthBlock};
 use tempfile::TempDir;
 
+/// Raw wiring for fixtures that model missing consumers or custom topologies.
+pub use crate::spine::tcache::reader::TCacheReader as TestReader;
 use crate::{ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS, ssz_view::EXECUTION_PAYLOAD_FIXED_GLOAS};
 
 pub fn empty_signed_envelope(slot: u64, block_root: [u8; 32]) -> Vec<u8> {
@@ -81,8 +83,35 @@ mod tests {
 /// Lets a reader follow its producer's published floor: the first drained
 /// pass clears the mark left by consumed reads, the second takes the
 /// snapshot, the third applies it and publishes the tail.
-pub fn follow_producer_floor(reader: &mut crate::TCacheReader) {
+pub fn follow_producer_floor(reader: &mut TestReader) {
     for _ in 0..3 {
         reader.free();
     }
+}
+
+/// Keep the emitter registered through consumption in fixtures that run
+/// without a Columns tile.
+pub fn column_forwarder(
+    caches: &[&crate::TProducer],
+) -> crate::typed::Reader<crate::routes::Columns> {
+    use crate::{TCacheProducer, TCacheTable, TReadMode, TileId, typed::Reader};
+    let mut columns = Reader::new(TCacheTable::from_iter(caches.iter().map(|p| p.cache_ref())));
+    for cache in caches {
+        columns
+            .dynamic()
+            .open_forwarder(TileId::Columns, cache.cache_ref().id(), TReadMode::Sliding)
+            .unwrap();
+    }
+    columns
+}
+
+/// A single-ring fixture. Production readers open their entire declaration.
+pub fn reader<R>(
+    cache: crate::TCacheRef,
+    name: &'static str,
+    mode: crate::TReadMode,
+) -> Result<crate::typed::Reader<R>, crate::TCacheError> {
+    let mut reader = crate::typed::Reader::new(crate::TCacheTable::from_iter([cache]));
+    reader.dynamic().open(cache.id(), name, mode)?;
+    Ok(reader)
 }

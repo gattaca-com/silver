@@ -2,8 +2,9 @@ use std::io::Write;
 
 use flux::{spine::SpineAdapter, tile::Tile};
 use silver_common::{
-    SilverSpine, TCache, TCacheId, TCacheProducer, TCacheReader, TCacheTable, TProducer, TReadMode,
+    SilverSpine, TCache, TCacheId, TCacheProducer, TProducer, TReadMode, routes,
     test_util::{ShmemDir, SynthBlock},
+    typed,
 };
 
 use super::*;
@@ -16,7 +17,7 @@ impl Tile<SilverSpine> for Endpoint {
 
 struct Rig {
     fetcher: ElBlobFetcher,
-    reader: TCacheReader,
+    reader: typed::Reader<routes::Columns>,
     response: TProducer,
     adapter: SpineAdapter<SilverSpine>,
     _spine: Box<SilverSpine>,
@@ -26,8 +27,8 @@ struct Rig {
 impl Rig {
     fn new() -> Self {
         let response = TCache::producer(TCacheId::BoundaryProcessing, 1 << 18);
-        let mut reader = TCacheReader::new(TCacheTable::from_iter([response.cache_ref()]));
-        reader.open(TCacheId::BoundaryProcessing, "", TReadMode::Sliding).unwrap();
+        let reader =
+            silver_common::test_util::reader(response.cache_ref(), "", TReadMode::Sliding).unwrap();
         let dir = ShmemDir::new().unwrap();
         let mut spine = Box::new(SilverSpine::new_with_base_dir(dir.path(), None));
         let mut adapter = SpineAdapter::connect_tile(&Endpoint, &mut spine);
@@ -170,7 +171,7 @@ fn forced_tail_advance_invalidates_a_queued_response_before_its_bytes_are_reused
     rig.response([2; 32], 7);
     let old = &rig.fetcher.responses[0].read;
     assert!(old.buffer().is_err(), "a read below the tail no longer yields bytes");
-    assert!(old.with_offset(0).is_none(), "re-acquisition also checks the consumer tail");
+    assert!(old.as_ref().with_offset(0).is_none(), "re-acquisition also checks the consumer tail");
     rig.fetcher.process_responses(
         None,
         &mut ColumnTracker::new(1, Duration::from_secs(60)),
