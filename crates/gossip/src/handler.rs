@@ -29,6 +29,7 @@ use crate::{
     mcache::MessageCache,
     message::{copy_compressed_to_protobuf_output, handle_incoming},
     publish_budget::{Admission, PublishBudget},
+    topic_preview,
 };
 
 /// Reads all incoming gossip protobuf messages (sequential consumer):
@@ -646,7 +647,8 @@ impl GossipHandler {
                             silver_log::error!(
                                 ?e,
                                 ?stream_id,
-                                topic = gossip_msg.topic,
+                                topic = topic_preview(gossip_msg.topic),
+                                topic_len = gossip_msg.topic.len(),
                                 "error handling incoming gossip message"
                             );
                         }

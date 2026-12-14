@@ -535,7 +535,7 @@ impl PeerManager {
             } => {
                 let user_agent =
                     self.peers.get(&p2p_peer).map(|p| p.user_agent).unwrap_or_default();
-                silver_log::info!(
+                silver_log::debug!(
                     ?p2p_peer,
                     ?protocol,
                     units_total,
