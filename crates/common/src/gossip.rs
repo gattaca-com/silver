@@ -64,6 +64,10 @@ impl GossipDomain {
     }
 }
 
+/// The current domain, the previous one while it drains and the next one
+/// during advance subscription.
+pub const MAX_ROUTABLE_GOSSIP_DOMAINS: usize = 3;
+
 /// Gossipsub 1.3 extensions announcement, sent as the first RPC on
 /// every stream we write to after negotiating meshsub 1.3. Length
 /// prefix 4, then `RPC { control(3) { extensions(6) {} } }` when no

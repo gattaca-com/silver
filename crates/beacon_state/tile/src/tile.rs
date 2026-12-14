@@ -32,7 +32,7 @@ use silver_slashing::{Offence, SlashingDetection, SlashingPool};
 
 use crate::{
     error::RejectReason,
-    fork_choice::{ExecutionStatus, ForkChoice},
+    fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
     ssz_hash, stf,
     tile::{
         attestation_pool::{AttestationPool, UnknownRootVotes},
@@ -507,15 +507,18 @@ impl BeaconStateTile {
     ) {
         let slot = self.state.state().slot_states.finalized_view().slot_number();
 
-        let (anchor_is_gloas, block_root, execution_block_hash) = {
+        let (block_root, anchor_payload) = {
             let rv = self.state.read_view(anchor);
             let slot_state = rv.slot.state();
-            let execution_block_hash = if rv.since_gloas() {
-                slot_state.latest_execution_payload_bid.block_hash
+            let anchor_payload = if rv.since_gloas() {
+                AnchorPayload::Gloas {
+                    latest_block_hash: slot_state.latest_block_hash,
+                    bid_block_hash: slot_state.latest_execution_payload_bid.block_hash,
+                }
             } else {
-                slot_state.latest_execution_payload_header.block_hash
+                AnchorPayload::PreGloas(slot_state.latest_execution_payload_header.block_hash)
             };
-            (rv.since_gloas(), slot_state.latest_block_root, execution_block_hash)
+            (slot_state.latest_block_root, anchor_payload)
         };
 
         let trusted = Checkpoint { epoch: slot.div_ceil(SLOTS_PER_EPOCH), root: block_root };
@@ -530,8 +533,7 @@ impl BeaconStateTile {
             header.slot,
             block_root,
             header.state_root,
-            execution_block_hash,
-            anchor_is_gloas,
+            anchor_payload,
             anchor,
             validators_capacity,
         );

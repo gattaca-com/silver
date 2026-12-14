@@ -11,8 +11,9 @@ use flux_profiler::timed;
 use fxhash::FxHashMap;
 use pending_announcements::PendingAnnouncements;
 use silver_common::{
-    AgentString, ForkName, GossipDomain, GossipTopic, P2pSend, PeerConnectionId, PeerControl,
-    PeerEvent, PeerId, RpcOutbound, RpcSeverity, StreamProtocol, SyncUpdate,
+    AgentString, ForkName, GossipDomain, GossipTopic, MAX_ROUTABLE_GOSSIP_DOMAINS, P2pSend,
+    PeerConnectionId, PeerControl, PeerEvent, PeerId, RpcOutbound, RpcSeverity, StreamProtocol,
+    SyncUpdate,
     ssz_view::{METADATA_SIZE, MetadataView, STATUS_V2_SIZE},
 };
 use silver_config::{ScoreParams, SyncingConfig, TrustedPeer};
@@ -120,10 +121,11 @@ pub struct PeerManager {
     /// it). Compared against the leading 4 bytes of an ENR's `eth2` field.
     our_fork_digest: Option<[u8; 4]>,
 
-    /// Current and optional neighbouring gossip domain, independent of
-    /// discovery history.
-    active_gossip_digests: [Option<[u8; 4]>; 2],
-    active_gossip_domains: [Option<GossipDomain>; 2],
+    /// Current and neighbouring gossip domains, independent of discovery
+    /// history.
+    active_gossip_digests: [Option<[u8; 4]>; MAX_ROUTABLE_GOSSIP_DOMAINS],
+    active_gossip_domains: [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS],
+    scheduled_gossip_domains: Vec<GossipDomain>,
 
     /// The digest we advertised before the last fork.
     previous_fork_digest: Option<[u8; 4]>,
@@ -283,8 +285,13 @@ impl PeerManager {
             remote_banned_peers: FxHashMap::with_capacity_and_hasher(128, Default::default()),
             pending_announcements: PendingAnnouncements::default(),
             our_fork_digest: Some(fork_digest),
-            active_gossip_digests: [Some(fork_digest), None],
-            active_gossip_domains: [Some(GossipDomain::new(fork_digest, ForkName::Fulu)), None],
+            active_gossip_digests: [Some(fork_digest), None, None],
+            active_gossip_domains: [
+                Some(GossipDomain::new(fork_digest, ForkName::Fulu)),
+                None,
+                None,
+            ],
+            scheduled_gossip_domains: Vec::new(),
             previous_fork_digest: None,
             rejected,
             syncing,

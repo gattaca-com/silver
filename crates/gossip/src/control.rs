@@ -4,8 +4,8 @@ use buffa::{
     types::{bytes_encoded_len, encode_bytes, encode_string, string_encoded_len},
 };
 use silver_common::{
-    Error, GossipTopic, MESSAGE_ID_LEN, MessageId, P2pStreamId, PeerConnectionId, PeerEvent,
-    TCacheProducer, TCacheRead, TProducer, cell_store::PartialColumnsMode,
+    Error, GossipDomain, GossipTopic, MESSAGE_ID_LEN, MessageId, P2pStreamId, PeerConnectionId,
+    PeerEvent, TCacheProducer, TCacheRead, TProducer, cell_store::PartialColumnsMode,
 };
 
 use crate::{
@@ -60,7 +60,7 @@ pub(super) fn handle_subscriptions<'a>(
         if let Some(topic) = subscription.topic_id &&
             let Some(subscribe) = subscription.subscribe
         {
-            let Ok((topic, digest)) = gossip_topic(topic, domains) else {
+            let Ok((topic, digest)) = gossip_topic(topic, domains.parse_subscription(topic)) else {
                 continue;
             };
             if subscribe {
@@ -100,7 +100,7 @@ pub(super) fn handle_grafts<'a>(
 ) {
     for graft in grafts {
         if let Some(topic) = graft.topic_id {
-            let Ok((topic, digest)) = gossip_topic(topic, domains) else {
+            let Ok((topic, digest)) = gossip_topic(topic, domains.parse(topic)) else {
                 continue;
             };
             silver_log::debug!(?stream_id, ?topic, "GRAFT received");
@@ -121,7 +121,7 @@ pub(super) fn handle_prunes<'a>(
 ) {
     for prune in prunes {
         if let Some(topic) = prune.topic_id {
-            let Ok((topic, digest)) = gossip_topic(topic, domains) else {
+            let Ok((topic, digest)) = gossip_topic(topic, domains.parse(topic)) else {
                 continue;
             };
             silver_log::debug!(?stream_id, ?topic, "PRUNE received");
@@ -215,7 +215,7 @@ pub(super) fn handle_ihaves<'a>(
     let mut received = 0;
     for ihave in haves {
         if let Some(topic) = ihave.topic_id {
-            if gossip_topic(topic, domains).is_err() {
+            if gossip_topic(topic, domains.parse(topic)).is_err() {
                 continue;
             }
             for have in &ihave.message_ids {
@@ -574,8 +574,11 @@ fn encode_control_topics(
     Ok(reservation.read())
 }
 
-fn gossip_topic(topic: &str, domains: &ActiveDomains) -> Result<(GossipTopic, [u8; 4]), Error> {
-    domains.parse(topic).map(|(topic, domain)| (topic, domain.digest())).inspect_err(|_| {
+fn gossip_topic(
+    topic: &str,
+    parsed: Result<(GossipTopic, GossipDomain), Error>,
+) -> Result<(GossipTopic, [u8; 4]), Error> {
+    parsed.map(|(topic, domain)| (topic, domain.digest())).inspect_err(|_| {
         silver_log::warn!(topic, "invalid gossipsub topic");
     })
 }

@@ -72,6 +72,15 @@ pub struct ForkChoice {
     head_moved: bool,
 }
 
+/// A Gloas anchor's own payload is not in the store at boot: the EL has run
+/// the chain up to `latest_block_hash`, while children of the revealed payload
+/// name `bid_block_hash`. A Gloas genesis has a zero bid hash.
+#[derive(Clone, Copy)]
+pub enum AnchorPayload {
+    PreGloas(B256),
+    Gloas { latest_block_hash: B256, bid_block_hash: B256 },
+}
+
 pub struct BlockImport {
     pub slot: Slot,
     pub block_root: B256,
@@ -97,11 +106,16 @@ impl ForkChoice {
         finalized_slot: Slot,
         finalized_block_root: B256,
         finalized_state_root: B256,
-        finalized_execution_block_hash: B256,
-        anchor_is_gloas: bool,
+        anchor_payload: AnchorPayload,
         state_id: StateId,
         capacity: usize,
     ) -> Self {
+        let (execution_block_hash, bid_block_hash, anchor_is_gloas) = match anchor_payload {
+            AnchorPayload::PreGloas(block_hash) => (block_hash, block_hash, false),
+            AnchorPayload::Gloas { latest_block_hash, bid_block_hash } => {
+                (latest_block_hash, bid_block_hash, true)
+            }
+        };
         let mut nodes = Vec::with_capacity(FORK_CHOICE_NODES_HINT);
         let mut lookup = NodeLookup::default();
 
@@ -109,7 +123,7 @@ impl ForkChoice {
             slot: finalized_slot,
             block_root: finalized_block_root,
             state_root: finalized_state_root,
-            execution_block_hash: finalized_execution_block_hash,
+            execution_block_hash,
             parent_ix: NULL,
             execution_status: ExecutionStatus::Valid,
             descends_from_finalized: finalized_slot <=
@@ -126,7 +140,7 @@ impl ForkChoice {
             // A pre-Gloas anchor is fully-resolved (full, verified); a Gloas
             // anchor presents EMPTY (its envelope is not in the store at boot).
             payload: PayloadAxis {
-                bid_block_hash: finalized_execution_block_hash,
+                bid_block_hash,
                 parent_status: PayloadStatus::Full,
                 verified: !anchor_is_gloas,
                 is_gloas: anchor_is_gloas,

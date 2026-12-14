@@ -163,8 +163,13 @@ impl PeerManager {
         let is_active = |&(digest, topic): &TopicKey| {
             Self::topic_active_on_domains(active_domains, topic, digest)
         };
+        let scheduled_domains = &self.scheduled_gossip_domains;
+        let is_known = |key: &TopicKey| {
+            is_active(key) ||
+                Self::topic_on_domains(scheduled_domains.iter().copied(), key.1, key.0)
+        };
         if work.drop_inactive_subscriptions {
-            self.subscribers.retain_topics(is_active);
+            self.subscribers.retain_topics(is_known);
         }
 
         let Self { peers, params, database, .. } = self;
@@ -179,7 +184,7 @@ impl PeerManager {
                 }));
             }
             if work.drop_inactive_subscriptions {
-                peer.subscriptions.retain(|key, _| is_active(key));
+                peer.subscriptions.retain(|key, _| is_known(key));
                 peer.backoffs.retain(|key, _| is_active(key));
                 peer.advertised_backoffs.retain(|key, _| is_active(key));
             }

@@ -439,8 +439,10 @@ impl Controller {
         self.subnet_duties
             .set_rejoin_wait(self.peer_manager.topic_rejoin_wait(), ticker.slot_duration());
         self.slashing_protection.set_clock(ticker.clone());
-        self.gossip_schedule =
-            Some(GossipSchedule::new(&self.spec, genesis_validators_root, ticker));
+        let schedule = GossipSchedule::new(&self.spec, genesis_validators_root, ticker);
+        self.gossip_handler.set_scheduled_domains(schedule.domains());
+        self.peer_manager.set_scheduled_gossip_domains(schedule.domains());
+        self.gossip_schedule = Some(schedule);
     }
 
     /// A change after this point reaches connections made before the next
@@ -470,10 +472,19 @@ impl Controller {
         if self.gossip_handler.current_domain() != Some(update.current) {
             silver_log::info!(domain = ?update.current, "fork digest changed; gossip subscriptions updated");
         }
-        self.gossip_handler.set_domains(update.current, update.other);
-        self.peer_manager.set_active_gossip_domains(update.current, update.other, &mut |event| {
-            handle_peer_control(&mut self.gossip_handler, &mut self.rpc_producer, event, producers)
-        });
+        self.gossip_handler.set_domains(update.current, update.neighbours());
+        self.peer_manager.set_active_gossip_domains(
+            update.current,
+            update.neighbours(),
+            &mut |event| {
+                handle_peer_control(
+                    &mut self.gossip_handler,
+                    &mut self.rpc_producer,
+                    event,
+                    producers,
+                )
+            },
+        );
         if let Some((node, count, configured)) = self.attestation_assignment {
             let attnets =
                 u64::from_le_bytes(node.attestation_subnets(update.epoch, count)) | configured;
