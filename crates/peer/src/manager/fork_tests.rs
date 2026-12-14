@@ -49,6 +49,59 @@ fn overlap_preserves_meshes_and_retires_without_score_or_backoff_penalties() {
 }
 
 #[test]
+fn subscription_ahead_of_a_scheduled_domain_is_meshed_once_it_is_routable() {
+    let now = Instant::now();
+    let mut params = ScoreParams::default();
+    params.d_low = 0;
+    params.d = 1;
+    let (mut manager, mut captured) = fixture(vec![TOPIC], params);
+    manager.set_scheduled_gossip_domains(
+        [OLD, NEW].into_iter().map(|digest| GossipDomain::new(digest, ForkName::Fulu)),
+    );
+    manager.set_active_domains(OLD, None, &mut |_| {});
+    connect(&mut manager, &mut captured, connection_id(1), 1, now);
+
+    manager.on_subscribe(connection_id(1), TOPIC, NEW, now, &mut |_| {});
+    manager.on_subscribe(connection_id(1), TOPIC, [2; 4], now, &mut |_| {});
+    manager.run_sweep(now, &mut |_| {});
+    let peer = &manager.peers[&connection_id(1)];
+    assert!(peer.subscriptions.contains_key(&(NEW, TOPIC)));
+    assert!(!peer.subscriptions.contains_key(&([2; 4], TOPIC)));
+    assert!(manager.mesh[&TOPIC].get(NEW).is_none());
+
+    manager.set_active_domains(OLD, Some(NEW), &mut |_| {});
+    manager.run_sweep(now, &mut |_| {});
+    manager.manage_mesh(now, &mut |_| {});
+    assert_eq!(manager.mesh[&TOPIC].get(NEW).unwrap().peers, [connection_id(1)]);
+
+    manager.on_subscribe(connection_id(1), TOPIC, OLD, now, &mut |_| {});
+    manager.set_active_domains(NEW, None, &mut |_| {});
+    manager.run_sweep(now, &mut |_| {});
+    assert!(!manager.peers[&connection_id(1)].subscriptions.contains_key(&(OLD, TOPIC)));
+}
+
+#[test]
+fn three_routable_domains_each_keep_a_mesh() {
+    let now = Instant::now();
+    let (mut manager, mut captured) = fixture(vec![TOPIC], ScoreParams::default());
+    let [draining, current, upcoming] =
+        [OLD, NEW, [2; 4]].map(|digest| GossipDomain::new(digest, ForkName::Fulu));
+    manager.set_active_gossip_domains(current, [draining, upcoming], &mut |_| {});
+    connect(&mut manager, &mut captured, connection_id(1), 1, now);
+    for domain in [draining, current, upcoming] {
+        manager.on_subscribe(connection_id(1), TOPIC, domain.digest(), now, &mut |_| {});
+        assert_eq!(manager.mesh[&TOPIC].get(domain.digest()).unwrap().peers, [connection_id(1)]);
+    }
+    assert_eq!(manager.mesh_size(TOPIC), 1);
+
+    captured.0.clear();
+    manager.set_active_gossip_domains(current, [upcoming], &mut |event| captured.0.push(event));
+    assert!(matches!(captured.0.as_slice(), [PeerControl::P2pGossipPrune { digest: OLD, .. }]));
+    assert!(manager.mesh[&TOPIC].get(OLD).is_none());
+    assert_eq!(manager.mesh[&TOPIC].get([2; 4]).unwrap().peers, [connection_id(1)]);
+}
+
+#[test]
 fn skipped_overlap_creates_current_mesh_and_clears_old_score_residency() {
     let now = Instant::now();
     let (mut manager, mut captured) = fixture(vec![TOPIC], ScoreParams::default());

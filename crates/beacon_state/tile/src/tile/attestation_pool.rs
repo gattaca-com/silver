@@ -5,8 +5,8 @@ use silver_beacon_state_data::{
 use silver_common::{
     metrics::timed,
     ssz_view::{
-        ATTESTATION_FIXED, AttestationDataView, MAX_ATTESTATIONS_ELECTRA, MAX_COMMITTEES_PER_SLOT,
-        SINGLE_ATT_SIZE, SingleAttestationView,
+        ATTESTATION_FIXED, AttestationDataView, COMMITTEE_BITS_SIZE, MAX_ATTESTATIONS_ELECTRA,
+        MAX_COMMITTEES_PER_SLOT, SINGLE_ATT_SIZE, SingleAttestationView,
     },
 };
 
@@ -333,7 +333,7 @@ impl<P: AsRef<[CommitteeAttestation]>> PooledAggregate<'_, P> {
         fixed[0..4].copy_from_slice(&(ATTESTATION_FIXED as u32).to_le_bytes());
         fixed[4..132].copy_from_slice(self.candidate.data().as_bytes());
         fixed[132..228].copy_from_slice(&signature.finish().to_signature().to_bytes());
-        fixed[228..].copy_from_slice(&committee_bits.to_le_bytes());
+        fixed[228..].copy_from_slice(&committee_bits.to_le_bytes()[..COMMITTEE_BITS_SIZE]);
     }
 }
 
@@ -417,7 +417,7 @@ mod tests {
 
         let out = pool.aggregate_ssz(SLOT, 0, va.data_root).unwrap();
 
-        assert_eq!(&out[0..4], &236u32.to_le_bytes());
+        assert_eq!(&out[0..4], &(ATTESTATION_FIXED as u32).to_le_bytes());
         assert_eq!(
             AttestationView::data(&out).as_bytes(),
             SingleAttestationView::data(&a).as_bytes()
