@@ -2,11 +2,14 @@ use blst::min_pk::PublicKey;
 use flux_profiler::timed;
 use silver_beacon_state_data::{B256, Epoch, SLOTS_PER_EPOCH, ShufflingId, StateReadView, bls};
 use silver_common::{BeaconStateEvent, TCacheProducer, TProducer};
+use silver_preset::SHUFFLE_ROUND_COUNT;
 
-use crate::stf;
+use crate::{shuffling::Seed, stf};
 
 // Steady state holds {E-1, E, E+1} plus reorg/precompute transients.
 const MAX_SHUFFLING_CACHE: usize = 8;
+// ~4 ms on a mainnet active set.
+const SHUFFLE_ROUNDS_PER_STEP: usize = 10;
 
 pub struct ShufflingCache {
     entries: [ShufflingEntry; MAX_SHUFFLING_CACHE],
@@ -31,6 +34,11 @@ impl<'a, 'v> ShufflingRequest<'a, 'v> {
     pub fn id(&self) -> ShufflingId {
         self.id
     }
+
+    /// `[epoch, epoch - 1]`.
+    pub fn pair(view: &'a StateReadView<'v>, epoch: Epoch) -> Option<[Self; 2]> {
+        Some([Self::new(view, epoch)?, Self::new(view, epoch.saturating_sub(1))?])
+    }
 }
 
 struct HeadShufflings {
@@ -44,6 +52,14 @@ struct ShufflingEntry {
     shuffled_indices: Vec<u32>,
     required_validator_count: usize,
     committee_aggs: Vec<PublicKey>,
+    partial: Option<PartialShuffle>,
+}
+
+#[derive(Clone, Copy)]
+struct PartialShuffle {
+    id: ShufflingId,
+    seed: Seed,
+    next_round: usize,
 }
 
 impl ShufflingEntry {
@@ -71,57 +87,69 @@ impl ShufflingEntry {
     }
 
     fn shuffling(&self) -> stf::EpochShuffling<'_> {
-        let aggs = (!self.committee_aggs.is_empty()).then_some(self.committee_aggs.as_slice());
-        stf::EpochShuffling::new(&self.shuffled_indices, self.required_validator_count)
-            .with_committee_aggs(aggs)
-    }
-
-    /// Invalid until the complete shuffled active set is ready.
-    #[timed]
-    fn fill(&mut self, request: ShufflingRequest) {
-        self.id = None;
-        self.committee_aggs.clear();
-        self.required_validator_count = stf::EpochShuffling::from_state(
-            request.view,
-            request.id.epoch,
-            &mut self.shuffled_indices,
-        )
-        .required_validator_count;
-        self.id = Some(request.id);
-    }
-
-    /// No-op once filled, or while the entry holds no shuffling.
-    fn fill_committee_aggs(
-        &mut self,
-        view: &StateReadView,
-        aggregator: &mut bls::PubkeyAggregator,
-    ) {
-        if self.committee_aggs.is_empty() && !self.shuffled_indices.is_empty() {
-            self.compute_committee_aggs(view, aggregator);
-        }
-    }
-
-    /// One aggregate pubkey per beacon committee of the epoch.
-    #[timed]
-    fn compute_committee_aggs(
-        &mut self,
-        view: &StateReadView,
-        aggregator: &mut bls::PubkeyAggregator,
-    ) {
         let shuffling =
             stf::EpochShuffling::new(&self.shuffled_indices, self.required_validator_count);
-        for slot_in_epoch in 0..SLOTS_PER_EPOCH {
-            for ci in 0..shuffling.committees_per_slot {
-                self.committee_aggs.push(
-                    aggregator.aggregate_or_identity(
-                        shuffling
-                            .committee(slot_in_epoch, ci)
-                            .iter()
-                            .map(|&vi| view.validators.pubkey_decompressed(vi as usize)),
-                    ),
-                );
-            }
+        let complete = !self.committee_aggs.is_empty() &&
+            self.committee_aggs.len() ==
+                shuffling.committees_per_slot * SLOTS_PER_EPOCH as usize;
+        shuffling.with_committee_aggs(complete.then_some(self.committee_aggs.as_slice()))
+    }
+
+    /// Invalid until `continue_fill` has run every round.
+    fn start_fill(&mut self, request: ShufflingRequest) {
+        self.id = None;
+        self.committee_aggs.clear();
+        let view = request.view;
+        let seed = stf::EpochShuffling::unshuffled_into(
+            &view.validators,
+            &view.randao_mixes,
+            request.id.epoch,
+            &mut self.shuffled_indices,
+        );
+        self.required_validator_count = self.shuffled_indices.last().map_or(0, |&i| i as usize + 1);
+        self.partial = Some(PartialShuffle { id: request.id, seed, next_round: 0 });
+    }
+
+    /// `true` once every round has run.
+    fn continue_fill(&mut self) -> bool {
+        let partial = self.partial.as_mut().expect("fill started");
+        let rounds = partial.next_round..
+            (partial.next_round + SHUFFLE_ROUNDS_PER_STEP).min(SHUFFLE_ROUND_COUNT as usize);
+        partial.next_round = rounds.end;
+        partial.seed.shuffle_rounds(&mut self.shuffled_indices, rounds);
+        if partial.next_round < SHUFFLE_ROUND_COUNT as usize {
+            return false;
         }
+        self.id = Some(partial.id);
+        self.partial = None;
+        true
+    }
+
+    /// One aggregate pubkey per beacon committee of the next slot lacking
+    /// them. `true` once every slot has them, or the entry holds no shuffling.
+    #[timed]
+    fn fill_slot_committee_aggs(
+        &mut self,
+        view: &StateReadView,
+        aggregator: &mut bls::PubkeyAggregator,
+    ) -> bool {
+        let shuffling =
+            stf::EpochShuffling::new(&self.shuffled_indices, self.required_validator_count);
+        let slot_in_epoch = (self.committee_aggs.len() / shuffling.committees_per_slot) as u64;
+        if shuffling.is_empty() || slot_in_epoch == SLOTS_PER_EPOCH {
+            return true;
+        }
+        for ci in 0..shuffling.committees_per_slot {
+            self.committee_aggs.push(
+                aggregator.aggregate_or_identity(
+                    shuffling
+                        .committee(slot_in_epoch, ci)
+                        .iter()
+                        .map(|&vi| view.validators.pubkey_decompressed(vi as usize)),
+                ),
+            );
+        }
+        slot_in_epoch + 1 == SLOTS_PER_EPOCH
     }
 }
 
@@ -136,6 +164,7 @@ impl ShufflingCache {
                 shuffled_indices: Vec::with_capacity(capacity),
                 required_validator_count: 0,
                 committee_aggs: Vec::new(),
+                partial: None,
             }),
         })
     }
@@ -183,34 +212,66 @@ impl ShufflingCache {
             return;
         };
         for index in indices {
-            self.entries[index].fill_committee_aggs(view, &mut self.aggregator);
+            let id = self.entries[index].id.expect("ensure fills the entry");
+            while !self.precompute_committee_aggs(view, id) {}
         }
+    }
+
+    /// Up to `SHUFFLE_ROUNDS_PER_STEP` rounds per call, while `protected`
+    /// stay cached. `true` once `request` is cached.
+    pub fn precompute_shuffling(
+        &mut self,
+        request: ShufflingRequest,
+        protected: &[ShufflingId],
+    ) -> bool {
+        if self.entries.iter().any(|entry| entry.id == Some(request.id)) {
+            return true;
+        }
+        let partial = self
+            .entries
+            .iter()
+            .position(|entry| entry.partial.is_some_and(|partial| partial.id == request.id));
+        match partial {
+            Some(index) => self.entries[index].continue_fill(),
+            None => {
+                let index = self.victim(request.id, protected);
+                self.entries[index].start_fill(request);
+                false
+            }
+        }
+    }
+
+    /// One slot's committees per call. `true` once all are done, or the entry
+    /// was evicted.
+    pub fn precompute_committee_aggs(&mut self, view: &StateReadView, id: ShufflingId) -> bool {
+        self.entries
+            .iter_mut()
+            .find(|entry| entry.id == Some(id))
+            .is_none_or(|entry| entry.fill_slot_committee_aggs(view, &mut self.aggregator))
     }
 
     /// Protects both identities while filling, so the second fill cannot evict
     /// the first. Different in a side branch to 3 identities in HeadShufflings.
     fn ensure_pair(&mut self, view: &StateReadView, epoch: Epoch) -> Option<[usize; 2]> {
-        let requests = [
-            ShufflingRequest::new(view, epoch)?,
-            ShufflingRequest::new(view, epoch.saturating_sub(1))?,
-        ];
+        let requests = ShufflingRequest::pair(view, epoch)?;
         let protected = requests.map(|request| request.id);
         Some(requests.map(|request| self.ensure(request, &protected)))
     }
 
     fn ensure(&mut self, request: ShufflingRequest, protected: &[ShufflingId]) -> usize {
-        let id = request.id;
-        if let Some(index) = self.entries.iter().position(|entry| entry.id == Some(id)) {
-            return index;
-        }
+        while !self.precompute_shuffling(request, protected) {}
+        self.entries.iter().position(|entry| entry.id == Some(request.id)).expect("shuffled")
+    }
+
+    /// A partial shuffle goes last: it is the next one needed.
+    fn victim(&self, id: ShufflingId, protected: &[ShufflingId]) -> usize {
         // Linear search in cache this small is fast and simple. Also, we `expect`
         // below at most 5 entries are protected in an 8-entry cache.
         const _: () = assert!(
             MAX_SHUFFLING_CACHE > (3 + 2) && MAX_SHUFFLING_CACHE <= 8,
             "cache must be small and have space for at least 1 unprotected entry"
         );
-        let index = self
-            .entries
+        self.entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| entry.id.is_none_or(|held| !protected.contains(&held)))
@@ -220,12 +281,11 @@ impl ShufflingCache {
                 })
             })
             .min_by_key(|(_, entry)| {
-                entry.id.map(|held| (held.epoch.abs_diff(id.epoch) <= 1, held.epoch))
+                let held = entry.id.map(|held| (held.epoch.abs_diff(id.epoch) <= 1, held.epoch));
+                (entry.partial.is_some(), held)
             })
             .map(|(index, _)| index)
-            .expect("at most five identities protected in an eight-entry cache");
-        self.entries[index].fill(request);
-        index
+            .expect("at most five identities protected in an eight-entry cache")
     }
 
     /// Publish only the head's current and next epochs. Publication history

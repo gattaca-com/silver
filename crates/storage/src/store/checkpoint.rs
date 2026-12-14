@@ -18,7 +18,7 @@ const FINALIZED_CHECKPOINTS_DIR: &str = "finalized_checkpoints";
 const MAX_FINALIZED_CHECKPOINTS: usize = 3;
 
 /// Two, so encoding the next chunk overlaps writing the previous one. Each
-/// grows to one validators chunk (~16 MiB on mainnet).
+/// grows to one validators chunk (~4 MiB on mainnet).
 const CHUNK_BUFFERS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

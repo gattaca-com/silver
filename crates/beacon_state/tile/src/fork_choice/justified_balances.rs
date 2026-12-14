@@ -148,3 +148,58 @@ impl Snapshot {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use silver_beacon_state_data::{
+        BeaconState, BeaconStateOwner, Checkpoint, EpochStateFinalized, StateId, ValSeed,
+    };
+
+    use super::*;
+
+    /// Validator `i` carries `(i + 1) * scale` increments and activates at
+    /// epoch `i % 4`, so each checkpoint epoch weighs a different set.
+    fn state(scale: u64) -> (BeaconStateOwner, StateId) {
+        let seeds = (0..64u64)
+            .map(|i| ValSeed {
+                effective_balance: (i + 1) * scale * EFFECTIVE_BALANCE_INCREMENT,
+                activation_epoch: i % 4,
+                exit_epoch: u64::MAX,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let mut owner =
+            BeaconStateOwner::new(BeaconState::for_test(EpochStateFinalized::default(), &seeds, 0));
+        let id = owner.roll_fresh();
+        (owner, id)
+    }
+
+    /// Precomputing must leave the same weights to apply as building inline. An
+    /// `install` handed another state's validators still serves the candidate,
+    /// so the candidate is what produced the result.
+    #[test]
+    fn install_from_candidate_matches_install_without() {
+        let (owner, id) = state(1);
+        let (other, other_id) = state(2);
+        let validators = owner.read_view(id).validators;
+        let [first, second] = [1, 3].map(|epoch| Checkpoint { epoch, root: [epoch as u8; 32] });
+
+        let mut inline = JustifiedBalances::default();
+        inline.install(first, validators);
+        inline.mark_applied();
+        inline.install(second, validators);
+
+        let mut precomputed = JustifiedBalances::default();
+        precomputed.install(first, validators);
+        precomputed.mark_applied();
+        assert!(precomputed.wants_candidate(second));
+        precomputed.precompute(second, validators);
+        assert!(!precomputed.wants_candidate(second), "candidate built once");
+        precomputed.install(second, other.read_view(other_id).validators);
+
+        assert_eq!(precomputed.pending_weight_update(), inline.pending_weight_update());
+        assert_eq!(precomputed.total_weight(), inline.total_weight());
+        assert!(!precomputed.stale(second));
+        assert!(!inline.pending_weight_update().2.is_empty(), "the move changes some weights");
+    }
+}

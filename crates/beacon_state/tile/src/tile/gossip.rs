@@ -1,13 +1,14 @@
 use std::{
     cell::Cell,
     fmt::{self, Display},
+    mem,
 };
 
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::{
     B256, BidBuilderError, Builder, BuilderRegistry, Epoch, ExecutionPayloadBid,
     MIN_SEED_LOOKAHEAD, ParsedAggregateAndProof, SLOTS_PER_EPOCH, SYNC_SUBCOMMITTEE_MASK_WORDS,
-    SYNC_SUBCOMMITTEE_SIZE, ShufflingId, Slot, StateId, StateReadView, SyncSubcommittee,
+    SYNC_SUBCOMMITTEE_SIZE, ShufflingId, Slot, StateId, SyncSubcommittee,
     bls::{self, CheckedSignature, PublicKey, Signature, VerifiedSingleAttestation},
 };
 use silver_common::{
@@ -36,7 +37,6 @@ use super::{
     BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers,
     attestation_pool::{InsertOutcome, Participants},
     block::lookahead_proposer,
-    fork_data_roots::ForkDataRoots,
     pending_blocks::{BlockArrival, BlockBlocker},
     pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     seen_aggregates::Coverage,
@@ -59,6 +59,9 @@ use crate::{
 };
 
 pub(super) const VOTE_BATCH_CAP: usize = 1024;
+/// Three signatures each, so a full batch stays within `SigBatch`'s
+/// preallocation.
+pub(super) const AGGREGATE_BATCH_CAP: usize = 256;
 
 /// Spec config: a lower bound on any transaction's gas, so a gas limit
 /// bounds a payload's transaction count.
@@ -201,6 +204,18 @@ impl AttestedBlock {
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct CheckedAggregate {
+    committee_index: usize,
+    data_root: B256,
+    coverage: Coverage,
+    state_id: StateId,
+    shuffling_id: ShufflingId,
+    attested: AttestedBlock,
+    validator_count: usize,
+    committee_len: usize,
 }
 
 pub(super) enum EnvelopeCheck {
@@ -1262,25 +1277,209 @@ impl BeaconStateTile {
         let Some(parsed) = ParsedAggregateAndProof::try_from(data) else {
             return Feedback::reject("aggregate malformed");
         };
+        let checked = match self.check_aggregate(&parsed) {
+            Ok(checked) => checked,
+            Err(feedback) => return feedback,
+        };
+        let Some(signature) = self.verify_aggregate_sigs(&parsed, &checked) else {
+            return checked.attested.committee_reject("aggregate bad signature");
+        };
+        self.commit_aggregate(&parsed, &checked, &signature, local)
+    }
 
+    fn verify_aggregate_sigs(
+        &mut self,
+        parsed: &ParsedAggregateAndProof<'_>,
+        checked: &CheckedAggregate,
+    ) -> Option<Signature> {
+        self.sig_batch.clear();
+        self.push_aggregate_sigs(parsed, checked).filter(|_| self.sig_batch.verify_all())
+    }
+
+    /// Pushes the selection proof, the outer signature and the aggregate
+    /// signature, and returns the aggregate signature for the pool.
+    fn push_aggregate_sigs(
+        &mut self,
+        parsed: &ParsedAggregateAndProof<'_>,
+        checked: &CheckedAggregate,
+    ) -> Option<Signature> {
+        let Self { state, shuffling_cache, spec, fork_data_roots, sig_batch, .. } = self;
+        let view = state.read_view(checked.state_id);
+        let shuffling =
+            shuffling_cache.find(checked.shuffling_id).expect("resolved by check_aggregate");
+        let committees = stf::AttestedCommittees::new(parsed.aggregate_bytes, &shuffling)
+            .expect("checked by check_aggregate");
+        let data_root = checked.data_root;
+        let fork_version = spec.fork_version_at(parsed.agg_data.target_epoch());
+        let fork_data_root = fork_data_roots.root(fork_version, &view.imm.genesis_validators_root);
+        let domain = |ty| bls::domain_from_fork_data(ty, &fork_data_root);
+
+        // (1) selection_proof — signer = aggregator, msg = htr(uint64(slot)).
+        let slot_root = merkle::uint64_chunk(parsed.agg_slot);
+        let sr_sp = bls::compute_signing_root(&slot_root, &domain(bls::DOMAIN_SELECTION_PROOF));
+
+        // (2) outer AggregateAndProof signature.
+        let agg_proof_root = ssz_hash::hash_tree_root_aggregate_and_proof(
+            parsed.aggregator_index as u64,
+            parsed.aggregate_bytes,
+            data_root,
+            parsed.selection_proof,
+            view.imm.fork_name(fork_version).since_gloas(),
+        );
+        let sr_aap =
+            bls::compute_signing_root(&agg_proof_root, &domain(bls::DOMAIN_AGGREGATE_AND_PROOF));
+
+        // (3) inner aggregate signature over AttestationData.
+        let sr_att = bls::compute_signing_root(&data_root, &domain(bls::DOMAIN_BEACON_ATTESTER));
+
+        let aggregator_pk = view.validators.pubkey_decompressed(parsed.aggregator_index);
+        sig_batch.push_one(aggregator_pk, parsed.selection_proof, sr_sp);
+        sig_batch.push_one(aggregator_pk, parsed.outer_sig, sr_aap);
+        committees.push_aggregate_sig(&view.validators, parsed.agg_sig, sr_att, sig_batch);
+        sig_batch.last_signature()
+    }
+
+    pub(super) fn defer_aggregate(&mut self, aggregate: NewGossipMsg, producers: &mut Producers) {
+        let pin = self.reader.acquire(aggregate.ssz);
+        self.aggregates.batch.push(BatchedVote { vote: aggregate, pin });
+        if self.aggregates.batch.len() >= AGGREGATE_BATCH_CAP {
+            self.flush_aggregates(producers);
+        }
+    }
+
+    pub(super) fn flush_aggregates(&mut self, producers: &mut Producers) {
+        if !self.aggregates.batch.is_empty() {
+            self.verify_and_commit_aggregates(producers);
+        }
+    }
+
+    /// One multi-pairing for every deferred aggregate's three signatures: the
+    /// selection proofs of a slot share a signing root, and so do aggregates of
+    /// the same data. A failed batch falls back to per-aggregate verification.
+    /// Each aggregate is checked again right before its commit, so an earlier
+    /// one in the batch can still make it a duplicate, as without the batch.
+    #[timed]
+    fn verify_and_commit_aggregates(&mut self, producers: &mut Producers) {
+        let mut batch = mem::take(&mut self.aggregates.batch);
+        let mut pending = mem::take(&mut self.aggregates.pending);
+        self.push_batched_aggregates(&batch, &mut pending, producers);
+
+        let batch_ok = self.sig_batch.verify_all();
+        if !batch_ok && !pending.is_empty() {
+            BeaconStateCounters::AggregateBatchFallback.inc();
+        }
+        let mut accepted = false;
+        for (index, signature) in pending.drain(..) {
+            let BatchedVote { vote, pin } = &batch[index];
+            let data = pin.buffer().map(|(d, _)| d).expect("read in the first pass");
+            let local = vote.stream_id == LOCAL_GOSSIP_STREAM_ID;
+            let feedback = if batch_ok {
+                self.commit_verified_aggregate(data, &signature, local)
+            } else {
+                self.handle_aggregate_and_proof(data, local)
+            };
+            accepted |= feedback == Feedback::Accept;
+            self.gossip_verdict(vote, data, feedback, producers);
+        }
+        if accepted {
+            self.publish_status(producers);
+        }
+
+        batch.clear();
+        self.aggregates.batch = batch;
+        self.aggregates.pending = pending;
+    }
+
+    /// Settles every aggregate that fails a gossip rule, and pushes the
+    /// signatures of the rest into `sig_batch`.
+    fn push_batched_aggregates(
+        &mut self,
+        batch: &[BatchedVote],
+        pending: &mut Vec<(usize, Signature)>,
+        producers: &mut Producers,
+    ) {
+        self.sig_batch.clear();
+        for (index, BatchedVote { vote, pin }) in batch.iter().enumerate() {
+            let Some(data) = pin.buffer().ok().map(|(d, _)| d) else {
+                Self::local_verdict(vote, Feedback::Ignore, producers);
+                continue;
+            };
+            let Some(parsed) = ParsedAggregateAndProof::try_from(data) else {
+                self.reject_gossip(vote, data, "aggregate malformed", producers);
+                continue;
+            };
+            let checked = match self.check_aggregate(&parsed) {
+                Ok(checked) => checked,
+                Err(feedback) => {
+                    self.gossip_verdict(vote, data, feedback, producers);
+                    continue;
+                }
+            };
+            match self.push_aggregate_sigs(&parsed, &checked) {
+                Some(signature) => pending.push((index, signature)),
+                None => {
+                    let feedback = checked.attested.committee_reject("aggregate bad signature");
+                    self.gossip_verdict(vote, data, feedback, producers);
+                }
+            }
+        }
+    }
+
+    fn commit_verified_aggregate(
+        &mut self,
+        data: &[u8],
+        signature: &Signature,
+        local: bool,
+    ) -> Feedback {
+        let parsed = ParsedAggregateAndProof::try_from(data).expect("parsed in the first pass");
+        match self.check_aggregate(&parsed) {
+            Ok(checked) => self.commit_aggregate(&parsed, &checked, signature, local),
+            Err(feedback) => feedback,
+        }
+    }
+
+    fn gossip_verdict(
+        &self,
+        m: &NewGossipMsg,
+        data: &[u8],
+        feedback: Feedback,
+        producers: &mut Producers,
+    ) {
+        match feedback {
+            Feedback::Reject { reason, .. } => self.reject_gossip(m, data, reason, producers),
+            Feedback::Accept => Self::relay_gossip(m, None, producers),
+            Feedback::Request(need) => {
+                producers.produce(need);
+                Self::local_verdict(m, feedback, producers);
+            }
+            feedback => Self::local_verdict(m, feedback, producers),
+        }
+    }
+
+    /// Every gossip rule but the signatures. Leaves the aggregate's attesters
+    /// in `stf_scratch.active`.
+    fn check_aggregate(
+        &mut self,
+        parsed: &ParsedAggregateAndProof<'_>,
+    ) -> Result<CheckedAggregate, Feedback> {
         // Gossip-rule checks (no state access). Pre-Gloas requires index 0;
         // Gloas widens it to the payload-status bit (`index < 2`).
         let is_gloas = self.spec.gloas_active_at(parsed.att_epoch);
         let index_ok = validate::attestation_index_ok(is_gloas, parsed.agg_data_index);
         if !index_ok || parsed.agg_data.target_epoch() != parsed.att_epoch {
-            return Feedback::reject("aggregate data index");
+            return Err(Feedback::reject("aggregate data index"));
         }
         if !self.attestation_slot_is_open(parsed.agg_slot) {
-            return self.slot_window_miss(parsed.agg_slot);
+            return Err(self.slot_window_miss(parsed.agg_slot));
         }
 
         self.seen_aggregators.rotate_to(self.seen_window_epoch());
         if self.seen_aggregators.contains(parsed.att_epoch, parsed.aggregator_index) {
-            return Feedback::AlreadySeen;
+            return Err(Feedback::AlreadySeen);
         }
 
         if parsed.committee_bits.count_ones() != 1 {
-            return Feedback::reject("aggregate committee bits");
+            return Err(Feedback::reject("aggregate committee bits"));
         }
         let committee_index = parsed.committee_bits.trailing_zeros() as usize;
 
@@ -1292,63 +1491,73 @@ impl BeaconStateTile {
             parsed.aggregation_bits,
         );
         if coverage == Coverage::BySuperset {
-            return Feedback::AlreadySeen;
+            return Err(Feedback::AlreadySeen);
         }
 
-        let canon_id = self.epoch_start_state(self.canonical_state_id(), parsed.agg_slot);
-        let view = self.state.read_view(canon_id);
-        let count = view.validators.count();
-        if parsed.aggregator_index >= count {
-            return Feedback::reject("aggregator index out of range");
+        let state_id = self.epoch_start_state(self.canonical_state_id(), parsed.agg_slot);
+        let view = self.state.read_view(state_id);
+        let validator_count = view.validators.count();
+        if parsed.aggregator_index >= validator_count {
+            return Err(Feedback::reject("aggregator index out of range"));
         }
 
         let Some(request) = ShufflingRequest::new(&view, parsed.att_epoch) else {
-            return Feedback::Ignore;
+            return Err(Feedback::Ignore);
         };
         let shuffling_id = request.id();
-        let attested = match self.check_attested_block(parsed.agg_data, shuffling_id) {
-            Ok(attested) => attested,
-            Err(f) => return f,
-        };
+        let attested = self.check_attested_block(parsed.agg_data, shuffling_id)?;
         let shuffling = self.shuffling_cache.get(request);
         if committee_index >= shuffling.committees_per_slot {
-            return attested.committee_reject("aggregate committee index out of range");
+            return Err(attested.committee_reject("aggregate committee index out of range"));
         }
         let committee = shuffling.committee(parsed.agg_slot, committee_index);
         if !committee.contains(&(parsed.aggregator_index as u32)) {
-            return attested.committee_reject("aggregator not in committee");
+            return Err(attested.committee_reject("aggregator not in committee"));
         }
         let committee_len = committee.len();
         if merkle::bitlist_len(parsed.aggregation_bits) != committee_len {
-            return attested.committee_reject("aggregation bits length is not committee size");
+            return Err(attested.committee_reject("aggregation bits length is not committee size"));
         }
 
         let Ok(committees) = stf::AttestedCommittees::new(parsed.aggregate_bytes, &shuffling)
         else {
-            return attested.committee_reject("aggregate committees invalid");
+            return Err(attested.committee_reject("aggregate committees invalid"));
         };
-        if committees.attesters_into(count, &mut self.stf_scratch.active).is_err() ||
+        if committees.attesters_into(validator_count, &mut self.stf_scratch.active).is_err() ||
             self.stf_scratch.active.is_empty()
         {
-            return attested.committee_reject("aggregate has no attesters");
+            return Err(attested.committee_reject("aggregate has no attesters"));
         }
 
         if !is_aggregator(committee_len, parsed.selection_proof) {
-            return attested.committee_reject("aggregator not selected");
+            return Err(attested.committee_reject("aggregator not selected"));
         }
-
-        let Some(signature) = Self::verify_aggregate_and_proof_sigs(
-            &view,
-            self.spec.fork_version_at(parsed.agg_data.target_epoch()),
-            &parsed,
-            &committees,
+        Ok(CheckedAggregate {
+            committee_index,
             data_root,
-            &mut self.fork_data_roots,
-            &mut self.sig_batch,
-        ) else {
-            return attested.committee_reject("aggregate bad signature");
-        };
+            coverage,
+            state_id,
+            shuffling_id,
+            attested,
+            validator_count,
+            committee_len,
+        })
+    }
+
+    fn commit_aggregate(
+        &mut self,
+        parsed: &ParsedAggregateAndProof<'_>,
+        checked: &CheckedAggregate,
+        signature: &Signature,
+        local: bool,
+    ) -> Feedback {
+        let CheckedAggregate { committee_index, data_root, coverage, committee_len, .. } = *checked;
         if !local {
+            let shuffling = self
+                .shuffling_cache
+                .find(checked.shuffling_id)
+                .expect("resolved by check_aggregate");
+            let committee = shuffling.committee(parsed.agg_slot, committee_index);
             self.detection.record_aggregate(parsed.aggregate_bytes, committee);
         }
         self.seen_aggregates.record(
@@ -1358,19 +1567,19 @@ impl BeaconStateTile {
             parsed.aggregation_bits,
         );
         self.seen_aggregators.mark(parsed.att_epoch, parsed.aggregator_index);
-        if !attested.is_ready() {
+        if !checked.attested.is_ready() {
             let new_data = self.unknown_root_votes.insert(
                 parsed.agg_data,
                 committee_index as u64,
                 data_root,
                 committee_len,
                 Participants::Aggregate(parsed.aggregation_bits),
-                shuffling_id,
-                &signature,
+                checked.shuffling_id,
+                signature,
             );
             return self.buffered_vote_feedback(
                 new_data,
-                attested,
+                checked.attested,
                 parsed.agg_data.beacon_block_root(),
                 parsed.agg_slot,
             );
@@ -1381,7 +1590,7 @@ impl BeaconStateTile {
             data_root,
             committee_len,
             parsed.aggregation_bits,
-            &signature,
+            signature,
         );
         if outcome == InsertOutcome::Full {
             BeaconStateCounters::AttestationPoolFull.inc();
@@ -1394,8 +1603,8 @@ impl BeaconStateTile {
 
         // A union-covered aggregate's votes are all already folded; it still
         // relays — union coverage must never gate forwarding.
-        if coverage != Coverage::ByUnion && attested != AttestedBlock::NewerThanVote {
-            self.record_attester_votes(parsed.agg_data, count);
+        if coverage != Coverage::ByUnion && checked.attested != AttestedBlock::NewerThanVote {
+            self.record_attester_votes(parsed.agg_data, checked.validator_count);
         }
         Feedback::Accept
     }
@@ -1899,47 +2108,6 @@ impl BeaconStateTile {
             None => return Err(Feedback::Ignore),
         }
         Ok(Some(idx))
-    }
-
-    fn verify_aggregate_and_proof_sigs(
-        view: &StateReadView,
-        fork_version: [u8; 4],
-        parsed: &ParsedAggregateAndProof<'_>,
-        committees: &stf::AttestedCommittees<'_>,
-        data_root: B256,
-        fork_data_roots: &mut ForkDataRoots,
-        sig_batch: &mut bls::SigBatch,
-    ) -> Option<Signature> {
-        let fork_data_root = fork_data_roots.root(fork_version, &view.imm.genesis_validators_root);
-        let domain = |ty| bls::domain_from_fork_data(ty, &fork_data_root);
-
-        // (1) selection_proof — signer = aggregator, msg = htr(uint64(slot)).
-        let slot_root = merkle::uint64_chunk(parsed.agg_slot);
-        let sr_sp = bls::compute_signing_root(&slot_root, &domain(bls::DOMAIN_SELECTION_PROOF));
-
-        // (2) outer AggregateAndProof signature.
-        let agg_proof_root = ssz_hash::hash_tree_root_aggregate_and_proof(
-            parsed.aggregator_index as u64,
-            parsed.aggregate_bytes,
-            data_root,
-            parsed.selection_proof,
-            view.imm.fork_name(fork_version).since_gloas(),
-        );
-        let sr_aap =
-            bls::compute_signing_root(&agg_proof_root, &domain(bls::DOMAIN_AGGREGATE_AND_PROOF));
-
-        // (3) inner aggregate signature over AttestationData.
-        let sr_att = bls::compute_signing_root(&data_root, &domain(bls::DOMAIN_BEACON_ATTESTER));
-
-        sig_batch.clear();
-        let aggregator_pk = view.validators.pubkey_decompressed(parsed.aggregator_index);
-        sig_batch.push_one(aggregator_pk, parsed.selection_proof, sr_sp);
-        sig_batch.push_one(aggregator_pk, parsed.outer_sig, sr_aap);
-        committees.push_aggregate_sig(&view.validators, parsed.agg_sig, sr_att, sig_batch);
-        if !sig_batch.verify_all() {
-            return None;
-        }
-        sig_batch.last_signature()
     }
 
     #[timed]

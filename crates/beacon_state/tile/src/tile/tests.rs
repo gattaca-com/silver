@@ -48,6 +48,7 @@ use super::{
     *,
 };
 use crate::{
+    counters::BeaconStateCounters,
     error::{PrecheckError, RejectReason},
     fork_choice::{
         BlockImport, PROPOSER_SCORE_BOOST_PERCENT, PTC_MASK_WORDS, PayloadAxis, PayloadStatus,
@@ -430,15 +431,39 @@ fn keyed_tile_at(start_slot: Slot) -> BeaconStateTile {
 /// An empty last slot leaves the boundary to the state-advance tick: it warms
 /// the next epoch's start state and, on it, the epoch after's shuffling, so
 /// the slot start publishes next-epoch duties without computing either.
+/// Transition, shuffle and aggregates run as separate pieces.
 #[test]
 fn state_advance_on_an_epoch_s_last_slot_precomputes_the_boundary() {
     let mut tile = keyed_tile_at(31);
     tile.on_state_advance(31);
-    assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 1);
+    assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 0);
 
+    let mut transition_pieces = 0;
+    while tile.precomputed_epochs.state_ids_mut().count() == 0 {
+        assert!(tile.boundary_precompute_step(), "epoch 1 start state not warmed");
+        transition_pieces += 1;
+    }
+    assert!(transition_pieces > 1, "transitioned in one step");
     let start = tile.epoch_start_state(tile.last_applied, 32);
     let next = ShufflingId::from_state(&tile.state.read_view(start), 2).unwrap();
-    assert!(tile.shuffling_cache.find(next).is_some(), "epoch 2 shuffling not warmed");
+    assert!(tile.shuffling_cache.find(next).is_none(), "shuffled with the transition");
+
+    let mut shuffle_steps = 0;
+    while tile.shuffling_cache.find(next).is_none() {
+        assert!(tile.boundary_precompute_step(), "epoch 2 shuffling not warmed");
+        shuffle_steps += 1;
+    }
+    assert!(shuffle_steps > 1, "shuffled in one step");
+    let shuffling = tile.shuffling_cache.find(next).unwrap();
+    assert!(shuffling.committee_aggs.is_none(), "aggregated with the shuffle");
+
+    assert!(tile.boundary_precompute_step());
+    let shuffling = tile.shuffling_cache.find(next).unwrap();
+    assert!(shuffling.committee_aggs.is_none(), "exposed before every slot's aggregates");
+
+    tile.run_boundary_precompute();
+    let shuffling = tile.shuffling_cache.find(next).unwrap();
+    assert!(shuffling.committee_aggs.is_some(), "epoch 2 aggregates not warmed");
 
     tile.on_slot_start(32, |_| {});
     let mut inline = keyed_tile_at(31);
@@ -460,11 +485,43 @@ fn last_block_of_an_epoch_leaves_the_boundary_to_the_state_advance_tick() {
         tile.last_applied = fork.commit();
 
         tile.precompute_for_next_block();
+        tile.run_boundary_precompute();
         assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), precomputed, "{into_slot_ms}");
 
         tile.on_state_advance(31);
+        tile.run_boundary_precompute();
         assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 1);
     }
+}
+
+/// A sync batch imports in one turn, so the boundary cannot wait for later
+/// ones.
+#[test]
+fn syncing_precomputes_the_boundary_at_once() {
+    let mut tile = keyed_tile_at(31);
+    tile.sync_target = SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] };
+    tile.on_state_advance(31);
+
+    let start = tile.epoch_start_state(tile.last_applied, 32);
+    let next = ShufflingId::from_state(&tile.state.read_view(start), 2).unwrap();
+    assert!(tile.shuffling_cache.find(next).is_some_and(|s| s.committee_aggs.is_some()));
+    assert!(!tile.boundary_precompute_step());
+}
+
+/// Following, a block import only marks the justified balances: the next step
+/// builds them, in a turn of its own. Syncing builds them inline.
+#[test]
+fn justified_balances_wait_for_their_own_step_when_following() {
+    let mut tile = keyed_tile_at(10);
+    tile.precompute_for_next_block();
+    assert!(tile.justified_balances_pending);
+    assert!(tile.justified_balances_step());
+    assert!(!tile.justified_balances_pending);
+    assert!(!tile.justified_balances_step());
+
+    tile.sync_target = SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] };
+    tile.precompute_for_next_block();
+    assert!(!tile.justified_balances_pending);
 }
 
 #[test]
@@ -501,6 +558,7 @@ fn deposit_signature_verdicts_outlive_an_unfinalized_gloas_head() {
 fn state_advance_within_an_epoch_precomputes_nothing() {
     let mut tile = keyed_tile_at(10);
     tile.on_state_advance(10);
+    tile.run_boundary_precompute();
     assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 0);
 }
 
@@ -515,6 +573,122 @@ fn precomputed_epoch_survives_finalization() {
     let after = forks.tile.epoch_start_state(forks.tile.last_applied, SLOTS_PER_EPOCH);
     assert_ne!(after, before, "stale bundle replaced");
     assert_eq!(ssz_hash::hash_tree_root_state(&forks.tile.state.read_view(after)), before_root);
+}
+
+/// Epoch 2's start state off a head at slot 63, in one turn.
+fn one_shot_epoch_2_root() -> B256 {
+    let mut tile = make_tile();
+    seed_tile(&mut tile, 4, 63);
+    let start = BeaconStateTile::process_slots_advance(
+        &mut tile.state,
+        &tile.spec,
+        &mut tile.stf_scratch,
+        tile.last_applied,
+        64,
+    );
+    ssz_hash::hash_tree_root_state(&tile.state.read_view(start))
+}
+
+fn following_tile_at_slot_63() -> BeaconStateTile {
+    let mut tile = make_tile();
+    seed_tile(&mut tile, 4, 63);
+    tile.sync_target = SyncUpdate::Following;
+    tile
+}
+
+#[test]
+fn piecewise_epoch_transition_matches_one_shot() {
+    let mut tile = following_tile_at_slot_63();
+
+    let mut pieces = 0;
+    while tile.epoch_start_piece(2) {
+        pieces += 1;
+        assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 0, "cached mid-transition");
+    }
+    assert!(pieces >= 3, "{pieces} pieces");
+    assert!(tile.epoch_transition_job.is_none());
+
+    let start = tile.epoch_start_state(tile.last_applied, 64);
+    assert_eq!(tile.slot_state_at(start).slot, 64);
+    let root = ssz_hash::hash_tree_root_state(&tile.state.read_view(start));
+    assert_eq!(root, one_shot_epoch_2_root());
+}
+
+/// A block import between two pieces reloads the tree writers from its own
+/// parent and reuses the STF scratch.
+#[test]
+fn piecewise_epoch_transition_survives_other_forks_between_pieces() {
+    let mut tile = following_tile_at_slot_63();
+
+    while tile.epoch_start_piece(2) {
+        BeaconStateTile::process_slots_advance(
+            &mut tile.state,
+            &tile.spec,
+            &mut tile.stf_scratch,
+            tile.last_applied,
+            130,
+        );
+    }
+
+    let start = tile.epoch_start_state(tile.last_applied, 64);
+    let root = ssz_hash::hash_tree_root_state(&tile.state.read_view(start));
+    assert_eq!(root, one_shot_epoch_2_root());
+}
+
+#[test]
+fn epoch_start_state_finishes_a_transition_under_way() {
+    let mut tile = following_tile_at_slot_63();
+    assert!(tile.epoch_start_piece(2));
+    assert!(tile.epoch_start_piece(2));
+
+    let start = tile.epoch_start_state(tile.last_applied, 64);
+
+    assert!(tile.epoch_transition_job.is_none());
+    assert!(!tile.epoch_start_piece(2));
+    let root = ssz_hash::hash_tree_root_state(&tile.state.read_view(start));
+    assert_eq!(root, one_shot_epoch_2_root());
+}
+
+#[test]
+fn syncing_transitions_in_one_step() {
+    let mut tile = following_tile_at_slot_63();
+    tile.sync_target = SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] };
+
+    assert!(!tile.epoch_start_piece(2));
+    assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 1);
+}
+
+#[test]
+fn epoch_transition_under_way_survives_finalization() {
+    let mut one_shot = ThreeForks::new();
+    let start = one_shot.tile.epoch_start_state(one_shot.d_id, SLOTS_PER_EPOCH);
+    let one_shot_root = ssz_hash::hash_tree_root_state(&one_shot.tile.state.read_view(start));
+
+    let mut forks = ThreeForks::new();
+    forks.tile.sync_target = SyncUpdate::Following;
+    assert!(forks.tile.epoch_start_piece(1));
+    assert!(forks.tile.epoch_start_piece(1));
+
+    forks.tile.maybe_finalize();
+
+    assert!(forks.tile.epoch_transition_job.is_some());
+    while forks.tile.epoch_start_piece(1) {}
+    let start = forks.tile.epoch_start_state(forks.tile.last_applied, SLOTS_PER_EPOCH);
+    let root = ssz_hash::hash_tree_root_state(&forks.tile.state.read_view(start));
+    assert_eq!(root, one_shot_root);
+}
+
+#[test]
+fn finalization_drops_a_transition_off_a_pruned_block() {
+    let mut forks = ThreeForks::new();
+    forks.tile.sync_target = SyncUpdate::Following;
+    forks.tile.last_applied = forks.f2_id;
+    assert!(forks.tile.epoch_start_piece(1));
+    forks.tile.last_applied = forks.d_id;
+
+    forks.tile.maybe_finalize();
+
+    assert!(forks.tile.epoch_transition_job.is_none());
 }
 
 /// A multi-epoch advance in one fork matches stepping one epoch at a time.
@@ -6436,6 +6610,7 @@ fn assert_non_block_relay(
     let msg_seq = msg.ssz.seq();
     tile.on_gossip(msg, &mut adapter.producers);
     tile.flush_votes(&mut adapter.producers);
+    tile.flush_aggregates(&mut adapter.producers);
     let mut relays = Vec::new();
     adapter.consume(|event: PeerEvent, _| {
         if let PeerEvent::SendGossip { topic, ssz, .. } = event {
@@ -6443,6 +6618,127 @@ fn assert_non_block_relay(
         }
     });
     assert_eq!(relays, [(topic, msg_seq)], "the relay names the message's own decompressed bytes");
+}
+
+fn relayed(adapter: &mut SpineAdapter<SilverSpine>) -> Vec<(GossipTopic, u64)> {
+    let mut relays = Vec::new();
+    adapter.consume(|event: PeerEvent, _| {
+        if let PeerEvent::SendGossip { topic, ssz, .. } = event {
+            relays.push((topic, ssz.seq()));
+        }
+    });
+    relays
+}
+
+/// Two aggregators, `vi_a` and `vi_b`, and `vi_a`'s aggregate alone and grown
+/// by `vi_b`'s single.
+struct AggBatchRig {
+    tile: BeaconStateTile,
+    gossip: TProducer,
+    imm: Immutable,
+    epoch: Epoch,
+    vi_a: u32,
+    vi_b: u32,
+    agg_one: Vec<u8>,
+    agg_two: Vec<u8>,
+}
+
+impl AggBatchRig {
+    fn new() -> Self {
+        let (mut tile, gossip, _rpc) = make_tile_with_gossip(31, BeaconState::empty_test(0));
+        seed_tile_with_keys(&mut tile, 128, 0);
+        let imm = seed_immutable(&tile);
+        let (slot, ci, vi_a, vi_b) = find_committee_with_two_signers(&tile);
+        let agg_one = pool_single_then_aggregate(&mut tile, vi_a, slot, ci);
+        let agg_two = pool_single_then_aggregate(&mut tile, vi_b, slot, ci);
+        let epoch = slot / SLOTS_PER_EPOCH;
+        Self { tile, gossip, imm, epoch, vi_a, vi_b, agg_one, agg_two }
+    }
+
+    /// Defers `aggregates` into one batch, flushes it, and returns the
+    /// sequence numbers of the relayed ones.
+    fn flush(&mut self, aggregates: &[Vec<u8>]) -> Vec<u64> {
+        let (_spine, mut adapter) = spine_adapter(&self.tile);
+        relayed(&mut adapter);
+        let mut seqs = Vec::new();
+        for bytes in aggregates {
+            let msg = gossip_msg(&mut self.gossip, bytes, GossipTopic::BeaconAggregateAndProof);
+            seqs.push(msg.ssz.seq());
+            self.tile.on_gossip(msg, &mut adapter.producers);
+        }
+        assert_eq!(self.tile.aggregates.batch.len(), aggregates.len(), "deferred until the flush");
+        assert!(relayed(&mut adapter).is_empty());
+        self.tile.flush_aggregates(&mut adapter.producers);
+        let relays = relayed(&mut adapter);
+        assert!(relays.iter().all(|(topic, _)| *topic == GossipTopic::BeaconAggregateAndProof));
+        relays.into_iter().map(|(_, seq)| seq).filter(|seq| seqs.contains(seq)).collect()
+    }
+
+    fn seen(&self, vi: u32) -> bool {
+        self.tile.seen_aggregators.contains(self.epoch, vi as usize)
+    }
+}
+
+/// One batch verify serves every aggregate in it.
+#[test]
+fn agg_batch_accepts_and_relays_each_valid_aggregate() {
+    let mut rig = AggBatchRig::new();
+    let one = wrap_by(&rig.imm, rig.vi_a, &rig.agg_one);
+    let two = wrap_by(&rig.imm, rig.vi_b, &rig.agg_two);
+    assert_eq!(rig.flush(&[one, two]).len(), 2);
+    assert!(rig.seen(rig.vi_a) && rig.seen(rig.vi_b));
+}
+
+/// Checked again at commit, a batch's second aggregate from one aggregator is
+/// a duplicate, as it is without the batch.
+#[test]
+fn agg_batch_second_from_the_same_aggregator_is_seen() {
+    let mut rig = AggBatchRig::new();
+    let one = wrap_by(&rig.imm, rig.vi_a, &rig.agg_one);
+    let two = wrap_by(&rig.imm, rig.vi_a, &rig.agg_two);
+    let relays = rig.flush(&[one, two]);
+    assert_eq!(relays.len(), 1, "only the first");
+    assert!(rig.seen(rig.vi_a));
+}
+
+/// A forged signature fails the batch; the fallback rejects only its owner,
+/// whose aggregator stays unseen.
+#[test]
+fn agg_batch_with_a_forged_signature_rejects_only_it() {
+    let mut rig = AggBatchRig::new();
+    let valid = wrap_by(&rig.imm, rig.vi_a, &rig.agg_one);
+    let mut forged = wrap_by(&rig.imm, rig.vi_b, &rig.agg_two);
+    forged[50] ^= 0xFF; // outer signature = buf[4..100)
+    let fallbacks = BeaconStateCounters::AggregateBatchFallback.get();
+    assert_eq!(rig.flush(&[valid, forged]).len(), 1);
+    assert!(rig.seen(rig.vi_a));
+    assert!(!rig.seen(rig.vi_b));
+    assert!(BeaconStateCounters::AggregateBatchFallback.get() > fallbacks);
+}
+
+/// Votes and sync contributions pass pending aggregates; any other topic
+/// flushes both batches first.
+#[test]
+fn agg_batch_passes_votes_and_contributions_but_not_other_topics() {
+    let mut rig = AggBatchRig::new();
+    let (_spine, mut adapter) = spine_adapter(&rig.tile);
+    let aggregate = wrap_by(&rig.imm, rig.vi_a, &rig.agg_one);
+    let msg = gossip_msg(&mut rig.gossip, &aggregate, GossipTopic::BeaconAggregateAndProof);
+    rig.tile.on_gossip(msg, &mut adapter.producers);
+
+    let vote = gossip_att_msg(&mut rig.gossip, &[0; SINGLE_ATT_SIZE], 0);
+    rig.tile.on_gossip(vote, &mut adapter.producers);
+    let contribution =
+        gossip_msg(&mut rig.gossip, &[0; 8], GossipTopic::SyncCommitteeContributionAndProof);
+    rig.tile.on_gossip(contribution, &mut adapter.producers);
+    assert_eq!(rig.tile.aggregates.batch.len(), 1);
+    assert!(!rig.seen(rig.vi_a));
+
+    let exit = gossip_msg(&mut rig.gossip, &[0; 8], GossipTopic::VoluntaryExit);
+    rig.tile.on_gossip(exit, &mut adapter.producers);
+    assert!(rig.tile.aggregates.batch.is_empty());
+    assert!(rig.tile.votes.batch.is_empty());
+    assert!(rig.seen(rig.vi_a));
 }
 
 /// Publication follows the selected head, even when a reorg restores a

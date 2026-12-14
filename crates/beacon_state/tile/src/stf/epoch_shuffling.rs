@@ -30,11 +30,21 @@ impl<'a> EpochShuffling<'a> {
         epoch: Epoch,
         buf: &'a mut Vec<u32>,
     ) -> Self {
-        let seed = Seed::from_randao(randao, epoch, DOMAIN_BEACON_ATTESTER);
-        validators.active_indices_into(epoch, buf);
+        let seed = Self::unshuffled_into(validators, randao, epoch, buf);
         let required_validator_count = buf.last().map_or(0, |&i| i as usize + 1);
         seed.shuffle(buf);
         Self::new(buf, required_validator_count)
+    }
+
+    /// `epoch`'s active set, sorted, and the seed that shuffles it.
+    pub(crate) fn unshuffled_into(
+        validators: &ValidatorsView,
+        randao: &RandaoMixesView,
+        epoch: Epoch,
+        buf: &mut Vec<u32>,
+    ) -> Seed {
+        validators.active_indices_into(epoch, buf);
+        Seed::from_randao(randao, epoch, DOMAIN_BEACON_ATTESTER)
     }
 
     pub(crate) fn new(shuffled: &'a [u32], required_validator_count: usize) -> Self {

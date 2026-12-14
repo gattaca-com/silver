@@ -14,7 +14,7 @@ use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BeaconStateOwner, BeaconStateReader, Checkpoint, CheckpointState,
     Epoch, ExecutionAddress, SLOTS_PER_EPOCH, Slot, SlotState, SpecConfig, StateId,
-    bls::{self, CheckedSignature, SignatureChecker},
+    bls::{self, CheckedSignature, Signature, SignatureChecker},
     hash_tree_root_block_header,
 };
 use silver_common::{
@@ -41,6 +41,7 @@ use crate::{
         block_production::{BlockProduction, Proposal},
         bls_change_pool::BlsChangePool,
         envelope_arrivals::EnvelopeArrivals,
+        epoch_boundary_precompute::{EpochBoundaryPrecompute, EpochTransitionJob},
         exit_pool::ExitPool,
         fork_data_roots::ForkDataRoots,
         gossip::BatchedVote,
@@ -69,6 +70,7 @@ mod block;
 mod block_production;
 mod bls_change_pool;
 mod envelope_arrivals;
+mod epoch_boundary_precompute;
 mod exit_pool;
 mod finalize;
 mod fork_choice;
@@ -206,6 +208,23 @@ impl Votes {
     }
 }
 
+struct AggregateBatch {
+    // Pinned until the flush, like `Votes::batch`.
+    batch: Vec<BatchedVote>,
+    /// Index into `batch` and aggregate signature of each aggregate whose
+    /// signatures joined the tile's `sig_batch`.
+    pending: Vec<(usize, Signature)>,
+}
+
+impl AggregateBatch {
+    fn new() -> Self {
+        Self {
+            batch: Vec::with_capacity(gossip::AGGREGATE_BATCH_CAP),
+            pending: Vec::with_capacity(gossip::AGGREGATE_BATCH_CAP),
+        }
+    }
+}
+
 pub struct BeaconStateTile {
     sync_target: SyncUpdate,
     ticker: SlotTicker,
@@ -222,6 +241,7 @@ pub struct BeaconStateTile {
     unknown_root_votes: UnknownRootVotes,
     attestation_root_memo: AttestationRootMemo,
     votes: Votes,
+    aggregates: AggregateBatch,
     seen_sync_msgs: [SeenValidators; silver_common::SYNC_COMMITTEE_SUBNETS],
     sync_contribution_pool: SyncContributionPool,
     proposer_preparations: ProposerPreparations,
@@ -251,6 +271,9 @@ pub struct BeaconStateTile {
     last_applied: StateId,
 
     precomputed_epochs: PrecomputedEpochs,
+    boundary_precompute: EpochBoundaryPrecompute,
+    epoch_transition_job: Option<EpochTransitionJob>,
+    justified_balances_pending: bool,
 
     bootstrap_root: B256,
     last_seen_head_root: B256,
@@ -344,6 +367,7 @@ impl BeaconStateTile {
             attestation_pool: AttestationPool::new(),
             unknown_root_votes: UnknownRootVotes::new(),
             votes: Votes::new(),
+            aggregates: AggregateBatch::new(),
             seen_sync_msgs: std::array::from_fn(|_| SeenValidators::new(val_cap)),
             sync_contribution_pool: SyncContributionPool::new(),
             proposer_preparations: ProposerPreparations::default(),
@@ -367,6 +391,9 @@ impl BeaconStateTile {
             fork_data_roots: ForkDataRoots::default(),
             last_applied: anchor,
             precomputed_epochs: PrecomputedEpochs::default(),
+            boundary_precompute: EpochBoundaryPrecompute::Idle,
+            epoch_transition_job: None,
+            justified_balances_pending: false,
             bootstrap_root: [0; 32],
             last_seen_head_root: [0u8; 32],
             emitted_head: None,
@@ -839,10 +866,19 @@ impl BeaconStateTile {
             return from;
         }
         let root = from_state.latest_block_root;
+        if let Some(start) = self.precomputed_epochs.find(root, epoch) {
+            return start;
+        }
+
         let (state, spec, scratch) = (&mut self.state, &self.spec, &mut self.stf_scratch);
-        self.precomputed_epochs.get_or_insert(root, epoch, || {
-            Self::process_slots_advance(state, spec, scratch, from, epoch * SLOTS_PER_EPOCH)
-        })
+        let start = match self.epoch_transition_job.take_if(|job| job.is_for(root, epoch)) {
+            Some(job) => job.finish(state, spec, scratch),
+            None => {
+                Self::process_slots_advance(state, spec, scratch, from, epoch * SLOTS_PER_EPOCH)
+            }
+        };
+        self.precomputed_epochs.insert(root, epoch, start);
+        start
     }
 
     /// Always a child fork: `process_epoch` shifts `proposer_lookahead` in the
@@ -872,12 +908,9 @@ impl BeaconStateTile {
     /// and next-epoch duties asked for at the boundary meet the old state.
     fn precompute_epoch_start(&mut self, slot: Slot) {
         let epoch = slot / SLOTS_PER_EPOCH;
-        if epoch <= self.slot_state_at(self.last_applied).slot / SLOTS_PER_EPOCH {
-            return;
+        if epoch > self.slot_state_at(self.last_applied).slot / SLOTS_PER_EPOCH {
+            self.precompute_next_epoch_shuffling(epoch);
         }
-        let start = self.epoch_start_state(self.last_applied, slot);
-        let view = self.state.read_view(start);
-        self.shuffling_cache.precompute(&view, epoch + 1);
     }
 
     fn raise_validator_custody(&mut self, from_slot: Slot, producers: &mut Producers) {
@@ -1109,6 +1142,7 @@ impl BeaconStateTile {
 
         adapter.consume(|m: NewGossipMsg, producers| self.on_gossip(m, producers));
         self.flush_votes(&mut adapter.producers);
+        self.flush_aggregates(&mut adapter.producers);
         self.publish_slashings(&mut adapter.producers);
         self.reader.free();
 
@@ -1122,18 +1156,19 @@ impl BeaconStateTile {
     }
 
     /// Per-validator votes (attestations, sync committee messages, PTC
-    /// attestations) are deferred into the shared batch; anything else
-    /// flushes it first, so the queue order the batch reorders is restored
-    /// here.
+    /// attestations) and gossip aggregates are deferred into a batch each.
+    /// The two batches may pass each other: their effects do not depend on
+    /// order. Anything else flushes them first, so the queue order is
+    /// restored here. Sync contributions pass pending aggregates: they share
+    /// no state.
     fn on_gossip(&mut self, m: NewGossipMsg, producers: &mut Producers) {
-        if matches!(
-            m.topic,
+        match m.topic {
             GossipTopic::BeaconAttestation(_) |
-                GossipTopic::SyncCommittee(_) |
-                GossipTopic::PayloadAttestationMessage
-        ) {
-            self.defer_vote(m, producers);
-            return;
+            GossipTopic::SyncCommittee(_) |
+            GossipTopic::PayloadAttestationMessage => return self.defer_vote(m, producers),
+            GossipTopic::BeaconAggregateAndProof => return self.defer_aggregate(m, producers),
+            GossipTopic::SyncCommitteeContributionAndProof => {}
+            _ => self.flush_aggregates(producers),
         }
         self.flush_votes(producers);
         self.handle_gossip(m.ssz, m, false, producers);
@@ -1485,6 +1520,10 @@ impl Tile<SilverSpine> for BeaconStateTile {
 
         if self.fork_choice.take_head_moved() {
             self.announce_head_change(&mut adapter.producers);
+        }
+
+        if self.boundary_precompute_step() || self.justified_balances_step() {
+            adapter.mark_work();
         }
     }
 }

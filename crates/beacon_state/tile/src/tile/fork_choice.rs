@@ -1,3 +1,5 @@
+use std::mem;
+
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
@@ -37,6 +39,15 @@ impl BeaconStateTile {
         };
         let validators = self.state.read_view(sid).validators;
         self.fork_choice.justified.install(jc, validators);
+    }
+
+    /// `false` when none is pending.
+    pub(super) fn justified_balances_step(&mut self) -> bool {
+        if !mem::take(&mut self.justified_balances_pending) {
+            return false;
+        }
+        self.precompute_justified_balances();
+        true
     }
 
     /// The checkpoint the head's epoch would justify is fixed by the head's

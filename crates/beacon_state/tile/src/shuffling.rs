@@ -1,3 +1,5 @@
+use core::ops::Range;
+
 use flux_profiler::timed;
 use silver_beacon_state_data::{B256, Epoch, RandaoMixesView};
 use silver_common::merkle::sha256;
@@ -78,8 +80,13 @@ impl Seed {
     /// Shuffle a list of indices in place using the swap-or-not algorithm.
     /// Backwards iteration (rounds 89→0) to match the spec's committee
     /// derivation: `result[i] = original[compute_shuffled_index(i)]`.
-    #[timed]
     pub fn shuffle(&self, indices: &mut [u32]) {
+        self.shuffle_rounds(indices, 0..SHUFFLE_ROUND_COUNT as usize);
+    }
+
+    /// Runs `shuffle` in pieces when called with consecutive ranges.
+    #[timed]
+    pub fn shuffle_rounds(&self, indices: &mut [u32], rounds: Range<usize>) {
         let seed = &self.0;
         let n = indices.len();
         if n <= 1 {
@@ -89,7 +96,7 @@ impl Seed {
         let mut buf = [0u8; 37]; // seed(32) + round(1) + position/256(4)
         buf[..32].copy_from_slice(seed);
 
-        for r in 0..SHUFFLE_ROUND_COUNT as usize {
+        for r in rounds {
             let round = SHUFFLE_ROUND_COUNT - 1 - r as u8;
             buf[32] = round;
 
@@ -255,6 +262,20 @@ mod tests {
         let mut sorted = indices.clone();
         sorted.sort();
         assert_eq!(sorted, (0..100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn shuffle_in_round_pieces_matches_one_pass() {
+        let seed = Seed([0x5A; 32]);
+        let mut whole: Vec<u32> = (0..1000).collect();
+        seed.shuffle(&mut whole);
+
+        let mut pieces: Vec<u32> = (0..1000).collect();
+        let rounds = SHUFFLE_ROUND_COUNT as usize;
+        for start in (0..rounds).step_by(7) {
+            seed.shuffle_rounds(&mut pieces, start..(start + 7).min(rounds));
+        }
+        assert_eq!(pieces, whole);
     }
 
     /// Hardcoded test vector: compute_shuffled_index(i, 10, [0;32]) for

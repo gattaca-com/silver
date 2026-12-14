@@ -3,7 +3,7 @@ use std::iter;
 use flux_profiler::timed;
 use silver_beacon_state_data::{SLOTS_PER_EPOCH, StateId};
 
-use super::BeaconStateTile;
+use super::{BeaconStateTile, epoch_boundary_precompute::EpochTransitionJob};
 
 impl BeaconStateTile {
     /// Promote the fork-choice-finalized node's `StateId` tiers into the
@@ -45,6 +45,7 @@ impl BeaconStateTile {
         self.pending_blocks
             .drop_outdated(finalized_slot, |parent| fork_choice.find_node_idx(parent).is_some());
         self.precomputed_epochs.drop_outdated(fork_choice);
+        self.epoch_transition_job.take_if(|job| job.is_outdated(fork_choice));
         self.block_production.drop_outdated(|parent| fork_choice.find_node_idx(parent).is_some());
         self.payload_execution_requests
             .drop_outdated(|root| fork_choice.find_node_idx(root).is_some());
@@ -66,6 +67,7 @@ impl BeaconStateTile {
                     .live_state_ids_mut()
                     .chain(iter::once(&mut self.last_applied))
                     .chain(self.precomputed_epochs.state_ids_mut())
+                    .chain(self.epoch_transition_job.as_mut().map(EpochTransitionJob::state_id_mut))
                     .chain(self.pending_blocks.state_ids_mut())
                     .chain(self.block_production.state_ids_mut()),
             );

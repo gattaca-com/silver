@@ -335,7 +335,7 @@ pub fn process_slots(
     }
 }
 
-fn maybe_upgrade_fork(
+pub(super) fn maybe_upgrade_fork(
     cfg: &SpecConfig,
     view: &mut StateWriterView,
     epoch: &mut EpochWriteView,

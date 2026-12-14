@@ -1,11 +1,10 @@
-use core::cmp::min;
+use core::{cmp::min, ops::Range};
 
 use flux_profiler::timed;
 pub(crate) use silver_beacon_state_data::EFFECTIVE_BALANCE_INCREMENT;
 use silver_beacon_state_data::{
-    self as common, BLSPubkey, Checkpoint, EPOCHS_PER_SLASHINGS_VECTOR,
-    EPOCHS_PER_SYNC_COMMITTEE_PERIOD, Epoch, EpochBalances, EpochView, EpochWriteView,
-    Eth1WriteView, HistoricalSummary, LongtailGroup, LongtailId, LongtailWriteView,
+    self as common, BLSPubkey, Checkpoint, EPOCHS_PER_SLASHINGS_VECTOR, Epoch, EpochBalances,
+    EpochView, EpochWriteView, Eth1WriteView, HistoricalSummary, LongtailWriteView,
     MIN_SEED_LOOKAHEAD, PARTICIPATION_FLAGS, PARTICIPATION_WEIGHTS, PROPOSER_LOOKAHEAD_SIZE,
     SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE, SlotStateWriteView,
     SpecConfig, StateWriterView, SyncCommittees, TIMELY_TARGET_FLAG, ValidatorsView, bls,
@@ -15,13 +14,9 @@ use silver_preset::EPOCHS_PER_ETH1_VOTING_PERIOD;
 use crate::{
     merkle,
     shuffling::{self, DOMAIN_BEACON_PROPOSER},
-    stf::{
-        common::StfScratch,
-        process_builder_pending_payments, process_ptc_window,
-        validator::{
-            ActiveStatus, get_balance_churn_limit, initiate_validator_exit, is_active,
-            sweep_epoch_balances,
-        },
+    stf::validator::{
+        ActiveStatus, get_balance_churn_limit, initiate_validator_exit, is_active,
+        sweep_epoch_balances,
     },
 };
 
@@ -42,81 +37,6 @@ pub const MAX_PENDING_DEPOSITS_PER_EPOCH: usize = 16;
 
 // Historical summaries emitted every this many epochs.
 pub const HISTORICAL_SUMMARY_PERIOD: u64 = SLOTS_PER_HISTORICAL_ROOT as u64 / SLOTS_PER_EPOCH;
-
-/// Run all epoch processing sub-functions in Fulu spec order. `epoch` is the
-/// fork's private boundary writer, rolled and HELD by `process_slots` at the
-/// advance's first boundary (one ring entry per advance, however many
-/// boundaries it crosses). The longtail writer rolls here iff a rotation gate
-/// fires and commits at the end, storing its id in `longtail_idx` — so a
-/// second boundary in the same advance derives from the first's committed
-/// entry (publish-last like the slot tiers).
-#[timed]
-pub fn process_epoch(
-    cfg: &SpecConfig,
-    view: &mut StateWriterView,
-    epoch: &mut EpochWriteView,
-    longtail: &mut LongtailGroup,
-    longtail_idx: &mut Option<LongtailId>,
-    scratch: &mut StfScratch,
-) {
-    let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
-    let is_gloas = epoch.reader().since_gloas(view.imm);
-
-    // Longtail boundary roll: once iff either rotation gate fires, derived
-    // from the inherited entry (fresh off the base when no ancestor rotated).
-    let next_epoch = current_epoch + 1;
-    let rotates_summary = next_epoch.is_multiple_of(HISTORICAL_SUMMARY_PERIOD);
-    let rotates_sync_committee = next_epoch.is_multiple_of(EPOCHS_PER_SYNC_COMMITTEE_PERIOD);
-    let needs_longtail = rotates_sync_committee || rotates_summary;
-    let mut longtail_w = needs_longtail.then(|| longtail.roll_inheriting(*longtail_idx));
-
-    process_justification_and_finalization(view, epoch, current_epoch);
-    process_inactivity_updates(cfg, view, &epoch.reader(), current_epoch);
-    process_rewards_and_penalties(cfg, view, &epoch.reader(), current_epoch);
-    process_registry_updates(cfg, view, &epoch.reader(), current_epoch);
-    process_slashings(cfg, view, current_epoch);
-    if !epoch.reader().since_heze(view.imm) {
-        process_eth1_data_reset(&mut view.eth1, current_epoch);
-    }
-    process_pending_deposits(cfg, view, epoch, &mut scratch.postponed);
-    process_pending_consolidations(view);
-    if is_gloas {
-        process_builder_pending_payments(view, current_epoch);
-    }
-    process_effective_balance_updates(view, &mut scratch.replace_u64);
-    epoch.set_increments(view.validators.iter_effective_balances());
-    process_slashings_reset(view);
-    process_randao_mixes_reset(view, current_epoch);
-    if rotates_summary {
-        let lt = longtail_w.as_mut().expect("longtail rolled at boundary");
-        process_historical_summaries_update(view, lt);
-    }
-    process_participation_flag_updates(view);
-    if rotates_sync_committee {
-        let lt = longtail_w.as_mut().expect("longtail rolled at boundary");
-        process_sync_committee_updates(
-            view,
-            lt,
-            current_epoch,
-            &mut scratch.active,
-            &mut scratch.eff,
-        );
-    }
-    process_proposer_lookahead(view, epoch, current_epoch, &mut scratch.active, &mut scratch.eff);
-    if is_gloas {
-        process_ptc_window(view, epoch, current_epoch);
-    }
-
-    // Last: until this runs, `total_active_balance` still answers for
-    // `current_epoch`, which is what every pass above asks for.
-    reseed_epoch_balances(view, next_epoch);
-
-    // Commit the boundary-rolled longtail entry: its id surfaces only here,
-    // after the rotation leaves are done mutating it.
-    if let Some(w) = longtail_w {
-        *longtail_idx = Some(w.commit());
-    }
-}
 
 #[timed]
 pub fn process_justification_and_finalization(
@@ -239,10 +159,7 @@ pub fn process_inactivity_updates(
     if current_epoch == 0 {
         return;
     }
-    let is_leak = is_inactivity_leak(cfg, epoch, current_epoch);
-    let bias = cfg.inactivity_score_bias as i64;
-    let recovery = cfg.inactivity_score_recovery_rate as i64;
-
+    let inactivity = InactivityRule::new(cfg, epoch, current_epoch);
     let validators = view.validators.reader();
     let n = validators.count();
     let mut act = validators.iter_activation_epochs();
@@ -256,20 +173,7 @@ pub fn process_inactivity_updates(
             exit_epoch: exit.next().unwrap(),
             slashed: slashed_col.next().unwrap(),
         };
-        let withdrawable_epoch = withdr.next().unwrap();
-        let previous_participation = prev_p.next().unwrap();
-        if !status.eligible(withdrawable_epoch, current_epoch) {
-            continue;
-        }
-        // The spec's `saturating_sub(1)` / `s - min(recovery, s)` are saturating
-        // subtractions flooring at 0 — which `add_at`'s `saturating_add_signed`
-        // reproduces — so the delta depends only on participation/leak, not the
-        // current score. No inactivity read needed.
-        let target_ok = previous_participation & TIMELY_TARGET_FLAG != 0 && !status.slashed;
-        let mut delta = if target_ok { -1 } else { bias };
-        if !is_leak {
-            delta -= recovery;
-        }
+        let delta = inactivity.delta(status, withdr.next().unwrap(), prev_p.next().unwrap());
         if delta != 0 {
             view.inactivity.add_at(i as u32, delta);
         }
@@ -286,27 +190,188 @@ pub fn process_rewards_and_penalties(
     if current_epoch == 0 {
         return;
     }
+    let flag_increments = flag_attesting_increments(view, current_epoch - 1);
+    let validators = 0..view.validators.count();
+    apply_rewards_and_penalties(cfg, view, epoch, current_epoch, &flag_increments, validators);
+}
+
+#[timed]
+pub fn process_registry_updates(
+    cfg: &SpecConfig,
+    view: &mut StateWriterView,
+    epoch: &EpochView,
+    current_epoch: Epoch,
+) {
+    let rule = RegistryRule::new(cfg, epoch, current_epoch);
+    let mut updates = RegistryUpdates::default();
+    {
+        let validators = view.validators.reader();
+        let n = validators.count();
+        let mut eff = validators.iter_effective_balances();
+        let mut elig_col = validators.iter_activation_eligibility_epochs();
+        let mut act_col = validators.iter_activation_epochs();
+        let mut exit_col = validators.iter_exit_epochs();
+        for vi in 0..n as u32 {
+            let effective_balance = eff.next().unwrap();
+            let elig = elig_col.next().unwrap();
+            let act = act_col.next().unwrap();
+            let exit = exit_col.next().unwrap();
+            updates.classify(&rule, vi, effective_balance, elig, act, exit);
+        }
+    }
+    updates.apply(cfg, view, current_epoch);
+}
+
+/// One sweep over what the inactivity, reward-flag and registry passes read,
+/// in place of one each: the validator columns dominate their cost. Applies
+/// the inactivity updates of `range`; the flag totals feed the rewards and the
+/// registry updates apply in their spec position. Neither inactivity nor
+/// rewards write a column the registry reads, so classifying early decides the
+/// same.
+#[timed]
+pub(super) fn sweep_validators(
+    cfg: &SpecConfig,
+    view: &mut StateWriterView,
+    epoch: &EpochView,
+    current_epoch: Epoch,
+    range: Range<usize>,
+    flags: &mut FlagIncrements,
+    updates: &mut RegistryUpdates,
+) {
+    let inactivity = (current_epoch > 0).then(|| InactivityRule::new(cfg, epoch, current_epoch));
+    let previous_epoch = current_epoch.saturating_sub(1);
+    let registry = RegistryRule::new(cfg, epoch, current_epoch);
+
+    let validators = view.validators.reader();
+    debug_assert!(range.end <= validators.count());
+    let mut act = validators.iter_activation_epochs_from(range.start);
+    let mut exit = validators.iter_exit_epochs_from(range.start);
+    let mut withdr = validators.iter_withdrawable_epochs_from(range.start);
+    let mut slashed_col = validators.iter_slashed_from(range.start);
+    let mut eff = validators.iter_effective_balances_from(range.start);
+    let mut elig_col = validators.iter_activation_eligibility_epochs_from(range.start);
+    let mut prev_p = view.previous_participation.iter_from(range.start);
+    for i in range {
+        let status = ActiveStatus {
+            activation_epoch: act.next().unwrap(),
+            exit_epoch: exit.next().unwrap(),
+            slashed: slashed_col.next().unwrap(),
+        };
+        let withdrawable_epoch = withdr.next().unwrap();
+        let effective_balance = eff.next().unwrap();
+        let elig = elig_col.next().unwrap();
+        let previous_participation = prev_p.next().unwrap();
+
+        if let Some(inactivity) = &inactivity {
+            let delta = inactivity.delta(status, withdrawable_epoch, previous_participation);
+            if delta != 0 {
+                view.inactivity.add_at(i as u32, delta);
+            }
+        }
+        flags.add(status, previous_epoch, effective_balance, previous_participation);
+        updates.classify(
+            &registry,
+            i as u32,
+            effective_balance,
+            elig,
+            status.activation_epoch,
+            status.exit_epoch,
+        );
+    }
+}
+
+struct InactivityRule {
+    current_epoch: Epoch,
+    is_leak: bool,
+    bias: i64,
+    recovery: i64,
+}
+
+impl InactivityRule {
+    fn new(cfg: &SpecConfig, epoch: &EpochView, current_epoch: Epoch) -> Self {
+        Self {
+            current_epoch,
+            is_leak: is_inactivity_leak(cfg, epoch, current_epoch),
+            bias: cfg.inactivity_score_bias as i64,
+            recovery: cfg.inactivity_score_recovery_rate as i64,
+        }
+    }
+
+    /// The spec's `saturating_sub(1)` / `s - min(recovery, s)` are saturating
+    /// subtractions flooring at 0 — which `add_at`'s `saturating_add_signed`
+    /// reproduces — so the delta depends only on participation/leak, not the
+    /// current score. Zero for an ineligible validator.
+    #[inline]
+    fn delta(
+        &self,
+        status: ActiveStatus,
+        withdrawable_epoch: Epoch,
+        previous_participation: u8,
+    ) -> i64 {
+        if !status.eligible(withdrawable_epoch, self.current_epoch) {
+            return 0;
+        }
+        let target_ok = previous_participation & TIMELY_TARGET_FLAG != 0 && !status.slashed;
+        let mut delta = if target_ok { -1 } else { self.bias };
+        if !self.is_leak {
+            delta -= self.recovery;
+        }
+        delta
+    }
+}
+
+/// Per-flag sum of effective-balance increments over previous-epoch active,
+/// unslashed validators that set each timely flag.
+#[derive(Default)]
+pub(super) struct FlagIncrements([u64; 3]);
+
+impl FlagIncrements {
+    #[inline]
+    fn add(
+        &mut self,
+        status: ActiveStatus,
+        previous_epoch: Epoch,
+        effective_balance: u64,
+        previous_participation: u8,
+    ) {
+        if !status.active_at(previous_epoch) || status.slashed {
+            return;
+        }
+        let incs = effective_balance / EFFECTIVE_BALANCE_INCREMENT;
+        for (fi, &flag) in PARTICIPATION_FLAGS.iter().enumerate() {
+            if previous_participation & flag != 0 {
+                self.0[fi] += incs;
+            }
+        }
+    }
+}
+
+#[timed]
+pub(super) fn apply_rewards_and_penalties(
+    cfg: &SpecConfig,
+    view: &mut StateWriterView,
+    epoch: &EpochView,
+    current_epoch: Epoch,
+    flag_increments: &FlagIncrements,
+    range: Range<usize>,
+) {
+    let FlagIncrements(flag_increments) = flag_increments;
     let total_active = view.slot.total_active_balance(current_epoch);
     let sqrt_total = integer_sqrt(total_active);
     let base_reward_per_increment = EFFECTIVE_BALANCE_INCREMENT * BASE_REWARD_FACTOR / sqrt_total;
     let is_leak = is_inactivity_leak(cfg, epoch, current_epoch);
-
-    let previous_epoch = current_epoch.saturating_sub(1);
-
-    let flag_increments = flag_attesting_increments(view, previous_epoch);
     let active_increments = total_active / EFFECTIVE_BALANCE_INCREMENT;
 
-    // Pass 2: per-validator reward/penalty, added onto balances in place.
     let validators = view.validators.reader();
-    let n = validators.count();
-    let mut act = validators.iter_activation_epochs();
-    let mut exit = validators.iter_exit_epochs();
-    let mut slashed_col = validators.iter_slashed();
-    let mut withdr = validators.iter_withdrawable_epochs();
-    let mut eff = validators.iter_effective_balances();
-    let mut prev_p = view.previous_participation.iter();
-    let mut inact = view.inactivity.iter();
-    for i in 0..n {
+    debug_assert!(range.end <= validators.count());
+    let mut act = validators.iter_activation_epochs_from(range.start);
+    let mut exit = validators.iter_exit_epochs_from(range.start);
+    let mut slashed_col = validators.iter_slashed_from(range.start);
+    let mut withdr = validators.iter_withdrawable_epochs_from(range.start);
+    let mut eff = validators.iter_effective_balances_from(range.start);
+    let mut prev_p = view.previous_participation.iter_from(range.start);
+    let mut inact = view.inactivity.iter_from(range.start);
+    for i in range {
         let status = ActiveStatus {
             activation_epoch: act.next().unwrap(),
             exit_epoch: exit.next().unwrap(),
@@ -345,10 +410,8 @@ pub fn process_rewards_and_penalties(
     }
 }
 
-/// Pass 1 (pure read sweep): per-flag sum of effective-balance increments over
-/// previous-epoch active, unslashed validators that set each timely flag.
-fn flag_attesting_increments(view: &StateWriterView, previous_epoch: Epoch) -> [u64; 3] {
-    let mut flag_increments = [0u64; 3];
+fn flag_attesting_increments(view: &StateWriterView, previous_epoch: Epoch) -> FlagIncrements {
+    let mut flags = FlagIncrements::default();
     let validators = view.validators.reader();
     let n = validators.count();
     let mut act = validators.iter_activation_epochs();
@@ -362,66 +425,68 @@ fn flag_attesting_increments(view: &StateWriterView, previous_epoch: Epoch) -> [
             exit_epoch: exit.next().unwrap(),
             slashed: slashed_col.next().unwrap(),
         };
-        let effective_balance = eff.next().unwrap();
-        let previous_participation = prev_p.next().unwrap();
-        if !status.active_at(previous_epoch) || status.slashed {
-            continue;
-        }
-        let incs = effective_balance / EFFECTIVE_BALANCE_INCREMENT;
-        for (fi, &flag) in PARTICIPATION_FLAGS.iter().enumerate() {
-            if previous_participation & flag != 0 {
-                flag_increments[fi] += incs;
-            }
-        }
+        flags.add(status, previous_epoch, eff.next().unwrap(), prev_p.next().unwrap());
     }
-    flag_increments
+    flags
 }
 
-#[timed]
-pub fn process_registry_updates(
-    cfg: &SpecConfig,
-    view: &mut StateWriterView,
-    epoch: &EpochView,
+struct RegistryRule {
     current_epoch: Epoch,
-) {
-    let activation_epoch_new = current_epoch + 1 + cfg.max_seed_lookahead;
-    let finalized_epoch = epoch.state().finalized_checkpoint.epoch;
-    let n = view.validators.count();
-    let mut elig_updates: Vec<(u32, Epoch)> = Vec::new();
-    let mut act_updates: Vec<(u32, Epoch)> = Vec::new();
-    let mut to_eject: Vec<u32> = Vec::new();
-    {
-        let validators = view.validators.reader();
-        let mut eff = validators.iter_effective_balances();
-        let mut elig_col = validators.iter_activation_eligibility_epochs();
-        let mut act_col = validators.iter_activation_epochs();
-        let mut exit_col = validators.iter_exit_epochs();
-        for vi in 0..n as u32 {
-            let effective_balance = eff.next().unwrap();
-            let elig = elig_col.next().unwrap();
-            let act = act_col.next().unwrap();
-            let exit = exit_col.next().unwrap();
+    finalized_epoch: Epoch,
+    activation_epoch_new: Epoch,
+    ejection_balance: u64,
+}
 
-            let in_queue = elig == u64::MAX && effective_balance >= MIN_ACTIVATION_BALANCE;
-            let active_now = act <= current_epoch && current_epoch < exit;
-
-            if in_queue {
-                elig_updates.push((vi, current_epoch + 1));
-            } else if active_now && effective_balance <= cfg.ejection_balance {
-                to_eject.push(vi);
-            } else if elig <= finalized_epoch && act == u64::MAX {
-                act_updates.push((vi, activation_epoch_new));
-            }
+impl RegistryRule {
+    fn new(cfg: &SpecConfig, epoch: &EpochView, current_epoch: Epoch) -> Self {
+        Self {
+            current_epoch,
+            finalized_epoch: epoch.state().finalized_checkpoint.epoch,
+            activation_epoch_new: current_epoch + 1 + cfg.max_seed_lookahead,
+            ejection_balance: cfg.ejection_balance,
         }
     }
-    for &(vi, v) in &elig_updates {
-        view.validators.set_activation_eligibility_epoch(vi, v);
+}
+
+#[derive(Default)]
+pub(super) struct RegistryUpdates {
+    eligible: Vec<(u32, Epoch)>,
+    ejections: Vec<u32>,
+    activations: Vec<(u32, Epoch)>,
+}
+
+impl RegistryUpdates {
+    #[inline]
+    fn classify(
+        &mut self,
+        rule: &RegistryRule,
+        vi: u32,
+        effective_balance: u64,
+        elig: Epoch,
+        act: Epoch,
+        exit: Epoch,
+    ) {
+        let in_queue = elig == u64::MAX && effective_balance >= MIN_ACTIVATION_BALANCE;
+        let active_now = act <= rule.current_epoch && rule.current_epoch < exit;
+        if in_queue {
+            self.eligible.push((vi, rule.current_epoch + 1));
+        } else if active_now && effective_balance <= rule.ejection_balance {
+            self.ejections.push(vi);
+        } else if elig <= rule.finalized_epoch && act == u64::MAX {
+            self.activations.push((vi, rule.activation_epoch_new));
+        }
     }
-    for &vi in &to_eject {
-        initiate_validator_exit(cfg, view, vi, current_epoch);
-    }
-    for &(vi, v) in &act_updates {
-        view.validators.set_activation_epoch(vi, v);
+
+    pub(super) fn apply(self, cfg: &SpecConfig, view: &mut StateWriterView, current_epoch: Epoch) {
+        for (vi, v) in self.eligible {
+            view.validators.set_activation_eligibility_epoch(vi, v);
+        }
+        for vi in self.ejections {
+            initiate_validator_exit(cfg, view, vi, current_epoch);
+        }
+        for (vi, v) in self.activations {
+            view.validators.set_activation_epoch(vi, v);
+        }
     }
 }
 
@@ -517,7 +582,7 @@ pub fn process_participation_flag_updates(view: &mut StateWriterView) {
 /// The cache's epoch advances with the boundary: the target sums rotate with
 /// their columns, and only the active-balance total refolds — its changes ride
 /// activation/exit epochs set in past epochs, which no boundary pass revisits.
-fn reseed_epoch_balances(view: &mut StateWriterView, next_epoch: Epoch) {
+pub(super) fn reseed_epoch_balances(view: &mut StateWriterView, next_epoch: Epoch) {
     let (active_validators, balance) =
         view.validators.reader().active_count_and_balance_at(next_epoch);
     let reseeded = EpochBalances {

@@ -131,10 +131,10 @@ impl Section {
     ];
 }
 
-/// Validators emitted per checkpoint chunk: `131_072 * 121 B ≈ 15 MiB`, on par
-/// with the largest single-turn sections (balances/inactivity), so the
-/// validators section no longer dominates a `file_io` turn.
-const VALIDATORS_PER_CHUNK: usize = 1 << 17;
+/// Validators emitted per checkpoint chunk, one chunk per `file_io` turn:
+/// `32_768 * 121 B ≈ 3.8 MiB` of SSZ, or `32_768 * 96 B = 3 MiB` of pubkeys.
+/// Sized for a stack, where a long Storage turn delays every other member.
+const VALIDATORS_PER_CHUNK: usize = 1 << 15;
 
 /// The persist's chunk budget; other readers pass a smaller one.
 pub const PERSIST_CHUNK_BYTES: usize = VALIDATORS_PER_CHUNK * VALIDATOR_SSZ;
@@ -655,7 +655,7 @@ const PUBKEY_SER: usize = 96;
 /// Header: magic[4] + version: u32 + validator_count: u64.
 const PUBKEYS_HEADER: usize = 4 + 4 + 8;
 /// Records per sidecar chunk — aligned with the validators-section chunking so
-/// chunk `k` covers the same validator indices (~12.6 MiB at 96 B).
+/// chunk `k` covers the same validator indices (3 MiB at 96 B).
 const PUBKEYS_PER_CHUNK: usize = VALIDATORS_PER_CHUNK;
 
 #[derive(Debug, thiserror::Error)]

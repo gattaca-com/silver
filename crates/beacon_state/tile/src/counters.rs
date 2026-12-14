@@ -42,5 +42,8 @@ silver_common::declare_counters! {
         HeadCurrentJustifiedEpoch: gauge,
         HeadActiveValidators: gauge,
         Reorgs,
+        // Aggregate batch-verify failures that fell back to per-aggregate
+        // verifies (non-zero = someone is feeding us invalid signatures).
+        AggregateBatchFallback,
     }
 }

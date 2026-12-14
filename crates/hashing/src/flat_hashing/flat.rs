@@ -155,10 +155,14 @@ impl<C: TreeSpec> FlatTree<C> {
     }
 
     pub fn iter_vals(&self) -> impl Iterator<Item = C::Val> + '_ {
+        self.iter_vals_from(0)
+    }
+
+    pub fn iter_vals_from(&self, start: usize) -> impl Iterator<Item = C::Val> + '_ {
         let sz = size_of::<C::Val>();
         let count = self.count();
         let bytes = self.ssz_bytes();
-        (0..count).map(move |i| {
+        (start..count).map(move |i| {
             let mut out = [C::Val::default()];
             <C::Val>::read_ssz_slice(&mut out, &bytes[i * sz..i * sz + sz]);
             out[0]
