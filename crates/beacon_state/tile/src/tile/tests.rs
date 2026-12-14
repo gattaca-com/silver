@@ -5253,19 +5253,7 @@ fn agg_multi_committee_bits_rejected() {
     }));
 }
 
-#[test]
-fn agg_unknown_block_root_requests_the_block() {
-    let (mut tile, _gossip, _rpc) = make_tile_with_gossip(31, BeaconState::empty_test(0));
-    seed_tile_with_keys(&mut tile, 128, 0);
-    let (slot, _, _, _) = find_committee_for_vi0(&tile);
-    tile.unknown_root_votes.on_slot(slot);
-    let unknown = [0xAA; 32];
-    let aggregate = build_agg_for_vi0_voting(&tile, unknown);
-    assert_eq!(
-        tile.handle_aggregate_and_proof(&aggregate, false),
-        Feedback::Request(SyncNeed::missing_block(unknown, slot))
-    );
-}
+mod unknown_aggregates;
 
 /// Spec `beacon_attestation_{subnet_id}` and `beacon_aggregate_and_proof`:
 /// a vote for a block that failed validation is a REJECT, not an unknown root.

@@ -25,10 +25,10 @@ use silver_common::{
         PayloadAttestationMessageView, ProposerPreferencesView as Prefs, ProposerSlashingView,
         SIGNED_BLS_CHANGE_SIZE, SIGNED_CONTRIBUTION_AND_PROOF_SIZE,
         SIGNED_PROPOSER_PREFERENCES_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE, SINGLE_ATT_SIZE,
-        SYNC_COMMITTEE_MSG_SIZE, SignedBeaconBlockView, SignedBlsToExecutionChangeView,
-        SignedExecutionPayloadEnvelopeView as SignedPayload, SignedProposerPreferencesView,
-        SignedSyncCommitteeProofView, SignedVoluntaryExitView, SingleAttestationView,
-        SyncCommitteeView,
+        SYNC_COMMITTEE_MSG_SIZE, SignedAggregateAndProofView, SignedBeaconBlockView,
+        SignedBlsToExecutionChangeView, SignedExecutionPayloadEnvelopeView as SignedPayload,
+        SignedProposerPreferencesView, SignedSyncCommitteeProofView, SignedVoluntaryExitView,
+        SingleAttestationView, SyncCommitteeView,
     },
     typed::{Pin, Read},
 };
@@ -1279,7 +1279,7 @@ impl BeaconStateTile {
         let Some(parsed) = ParsedAggregateAndProof::try_from(data) else {
             return Feedback::reject("aggregate malformed");
         };
-        let checked = match self.check_aggregate(&parsed) {
+        let checked = match self.check_aggregate(&parsed, None) {
             Ok(checked) => checked,
             Err(feedback) => return feedback,
         };
@@ -1343,7 +1343,26 @@ impl BeaconStateTile {
 
     pub(super) fn defer_aggregate(&mut self, aggregate: NewGossipMsg, producers: &mut Producers) {
         let pin = self.reader.acquire_in::<PersistCaches>(aggregate.ssz);
-        self.aggregates.batch.push(BatchedVote { vote: aggregate, pin });
+        self.batch_aggregate(BatchedVote { vote: aggregate, pin }, producers);
+    }
+
+    pub(super) fn retry_pending_aggregates(&mut self, root: &B256, producers: &mut Producers) {
+        let Some(messages) = self.pending_aggregates.take(root) else { return };
+        for vote in messages {
+            let Some(pin) = self.reader.reacquire_in::<PersistCaches>(vote.ssz) else { continue };
+            let Ok((data, _)) = pin.buffer() else { continue };
+            // The bytes passed the SSZ and time checks on receipt. A slot
+            // that expired while we waited must not cost the peer.
+            if !self.attestation_slot_is_open(SignedAggregateAndProofView::agg_slot(data)) {
+                continue;
+            }
+            self.batch_aggregate(BatchedVote { vote, pin }, producers);
+        }
+        self.flush_aggregates(producers);
+    }
+
+    fn batch_aggregate(&mut self, aggregate: BatchedVote, producers: &mut Producers) {
+        self.aggregates.batch.push(aggregate);
         if self.aggregates.batch.len() >= AGGREGATE_BATCH_CAP {
             self.flush_aggregates(producers);
         }
@@ -1410,7 +1429,7 @@ impl BeaconStateTile {
                 self.reject_gossip(vote, data, "aggregate malformed", producers);
                 continue;
             };
-            let checked = match self.check_aggregate(&parsed) {
+            let checked = match self.check_aggregate(&parsed, Some(vote)) {
                 Ok(checked) => checked,
                 Err(feedback) => {
                     self.gossip_verdict(vote, data, feedback, producers);
@@ -1434,7 +1453,7 @@ impl BeaconStateTile {
         local: bool,
     ) -> Feedback {
         let parsed = ParsedAggregateAndProof::try_from(data).expect("parsed in the first pass");
-        match self.check_aggregate(&parsed) {
+        match self.check_aggregate(&parsed, None) {
             Ok(checked) => self.commit_aggregate(&parsed, &checked, signature, local),
             Err(feedback) => feedback,
         }
@@ -1463,6 +1482,7 @@ impl BeaconStateTile {
     fn check_aggregate(
         &mut self,
         parsed: &ParsedAggregateAndProof<'_>,
+        incoming: Option<&NewGossipMsg>,
     ) -> Result<CheckedAggregate, Feedback> {
         // Gossip-rule checks (no state access). Pre-Gloas requires index 0;
         // Gloas widens it to the payload-status bit (`index < 2`).
@@ -1503,11 +1523,22 @@ impl BeaconStateTile {
             return Err(Feedback::reject("aggregator index out of range"));
         }
 
+        let Some(idx) = self.validate_attestation_target(parsed.agg_data)? else {
+            let root = *parsed.agg_data.beacon_block_root();
+            if let Some(message) = incoming &&
+                message.stream_id != LOCAL_GOSSIP_STREAM_ID &&
+                self.pending_aggregates.insert(root, self.ticker.current_slot(), *message) &&
+                !self.pending_blocks.holds(&root)
+            {
+                return Err(Feedback::Request(SyncNeed::missing_block(root, parsed.agg_slot)));
+            }
+            return Err(Feedback::Ignore);
+        };
         let Some(request) = ShufflingRequest::new(&view, parsed.att_epoch) else {
             return Err(Feedback::Ignore);
         };
         let shuffling_id = request.id();
-        let attested = self.check_attested_block(parsed.agg_data, shuffling_id)?;
+        let attested = self.check_known_attested_block(parsed.agg_data, shuffling_id, idx)?;
         let shuffling = self.shuffling_cache.get(request);
         if committee_index >= shuffling.committees_per_slot {
             return Err(attested.committee_reject("aggregate committee index out of range"));
@@ -2026,6 +2057,15 @@ impl BeaconStateTile {
         let Some(idx) = self.validate_attestation_target(data)? else {
             return Ok(AttestedBlock::Unknown);
         };
+        self.check_known_attested_block(data, shuffling, idx)
+    }
+
+    fn check_known_attested_block(
+        &self,
+        data: AttestationDataView<'_>,
+        shuffling: ShufflingId,
+        idx: usize,
+    ) -> Result<AttestedBlock, Feedback> {
         let block_root = data.beacon_block_root();
         if !self.fork_choice.shares_shuffling(block_root, shuffling) {
             return Err(Feedback::Ignore);
