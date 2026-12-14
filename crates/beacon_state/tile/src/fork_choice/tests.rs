@@ -146,8 +146,7 @@ fn anchored(validators: usize) -> ForkChoice {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         validators,
     )
@@ -203,8 +202,7 @@ fn decisions_before_the_anchor_are_shared_by_every_branch() {
         100,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -227,8 +225,7 @@ fn single_chain_head() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -249,8 +246,7 @@ fn fork_heavier_wins() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -277,8 +273,7 @@ fn finality_excludes_branches_that_do_not_descend_from_it() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -313,8 +308,7 @@ fn two_pass_weight_correctness() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -349,8 +343,7 @@ fn prune_below_finalized() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -381,8 +374,7 @@ fn prune_drops_later_imported_siblings() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -512,8 +504,7 @@ fn split_tie_breaker_no_attestations() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -537,8 +528,7 @@ fn shorter_chain_but_heavier_weight() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -572,8 +562,7 @@ fn on_block_duplicate() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -596,8 +585,7 @@ fn on_block_unknown_parent() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -620,8 +608,7 @@ fn node_lookup_equivalence_and_prune() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -655,8 +642,7 @@ fn proposer_boost_flips_then_expires() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -738,8 +724,7 @@ fn viability_genesis_exception() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -767,8 +752,7 @@ fn viability_unrealized_justified_and_plus_two() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -811,8 +795,7 @@ fn anchored_at_epoch_one() -> ForkChoice {
         SLOTS_PER_EPOCH,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -884,8 +867,7 @@ fn gloas_vote_branch_classification() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
     );
@@ -912,8 +894,7 @@ fn gloas_resolves_heavier_payload_branch() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
     );
@@ -956,8 +937,7 @@ fn gloas_full_variant_with_no_viable_descendant_resolves_empty() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -987,8 +967,7 @@ fn gloas_tie_broken_by_should_extend_payload() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
     );
@@ -1053,8 +1032,7 @@ fn shuffling_dependent_root_is_ancestor_at_dependent_slot() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -1095,8 +1073,7 @@ fn gloas_unverified_payload_forces_empty() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
     );
@@ -1131,8 +1108,7 @@ fn gloas_empty_survives_full_invalid() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
     );
@@ -1255,8 +1231,7 @@ fn gloas_boost_is_pending_not_empty() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
     );
@@ -1291,8 +1266,7 @@ fn payload_resolution_follows_the_selected_node() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
     );
@@ -1320,8 +1294,7 @@ fn a_gloas_anchor_resolves_empty_until_its_envelope_is_verified() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        true,
+        AnchorPayload::Gloas { latest_block_hash: [0u8; 32], bid_block_hash: [0u8; 32] },
         test_state_id(),
         8,
     );
@@ -1329,6 +1302,28 @@ fn a_gloas_anchor_resolves_empty_until_its_envelope_is_verified() {
 
     fc.mark_payload_verified(&root(1));
     assert_eq!(fc.payload_resolution(head_idx(&fc)), PayloadResolution::Full);
+}
+
+/// A Gloas genesis state carries a zero bid hash; the EL head is the
+/// genesis payload in `latest_block_hash`.
+#[test]
+fn gloas_genesis_anchor_heads_the_el_at_latest_block_hash() {
+    let g = cp(0, 1);
+    let genesis_hash = [0xde; 32];
+    let fc = ForkChoice::init(
+        g,
+        g,
+        0,
+        root(1),
+        state_root_of(root(1)),
+        AnchorPayload::Gloas { latest_block_hash: genesis_hash, bid_block_hash: [0u8; 32] },
+        test_state_id(),
+        8,
+    );
+    let hashes = fc.fcu_execution_hashes();
+    assert_eq!(hashes.head_block_hash, genesis_hash);
+    assert_eq!(hashes.safe_block_hash, genesis_hash);
+    assert_eq!(hashes.finalized_block_hash, genesis_hash);
 }
 
 /// Two branches meeting at 2@slot 2, with heads level at slot 10 but at
@@ -1346,8 +1341,7 @@ fn skipped_slot_forks() -> ForkChoice {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
     );
@@ -1397,8 +1391,7 @@ fn a_valid_payload_validates_its_ancestors_and_no_sibling() {
         0,
         root(1),
         state_root_of(root(1)),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
     );

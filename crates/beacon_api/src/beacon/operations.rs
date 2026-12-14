@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use silver_beacon_state_data::{SLOTS_PER_EPOCH, bls};
 use silver_common::{
-    GossipTopic, compute_subnet_for_attestation,
+    ForkName, GossipTopic, compute_subnet_for_attestation,
     json_fields::{bytes, uint64},
     ssz_view::{
         ATTESTATION_DATA_SIZE, MAX_ATTESTING_INDICES, PROPOSER_SLASHING_SIZE,
@@ -157,9 +157,10 @@ pub(crate) fn post_proposer_slashing(req: &Request<'_>, ctx: &ApiCtx, resp: &mut
 }
 
 pub(crate) fn post_attester_slashing(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
-    // Electra onward shares one SSZ layout; Silver runs Fulu and Gloas.
-    if !matches!(req.eth_consensus_version, Some("fulu" | "gloas")) {
-        resp.error(400, "Eth-Consensus-Version must name fulu or gloas");
+    // Electra onward shares one SSZ layout; Silver runs Fulu onward.
+    let active = ForkName::Fulu..=ctx.wall_fork().max(ForkName::Fulu);
+    if req.eth_consensus_version.is_none_or(|fork| !active.contains(&fork)) {
+        resp.error(400, "Eth-Consensus-Version must name an active fork from fulu on");
         return;
     }
     post_single_submission::<SubmittedAttesterSlashing>(req, ctx, resp);
@@ -651,17 +652,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn attester_slashings_name_fulu_or_gloas() {
+    fn attester_slashings_name_an_active_fork() {
         let ctx = ctx();
         let body = attester_slashing();
-        for version in [Some("fulu"), Some("gloas")] {
-            let posted = versioned(ATTESTER_SLASHINGS, &body, version);
-            assert!(
-                matches!(dispatch(&ctx, &posted).0, Outcome::AwaitingVerdicts(_)),
-                "{version:?}"
-            );
-        }
-        for version in [None, Some("electra"), Some("phase0")] {
+        let posted = versioned(ATTESTER_SLASHINGS, &body, Some("fulu"));
+        assert!(matches!(dispatch(&ctx, &posted).0, Outcome::AwaitingVerdicts(_)));
+        for version in [None, Some("gloas"), Some("electra"), Some("phase0")] {
             let posted = versioned(ATTESTER_SLASHINGS, &body, version);
             assert_eq!(status_code(&dispatch(&ctx, &posted).1), "400", "{version:?}");
         }

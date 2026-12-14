@@ -10,9 +10,9 @@ use std::{
 use flux_profiler::timed;
 use rand::seq::SliceRandom;
 use silver_common::{
-    ATTESTATION_SUBNETS, GossipDomain, GossipTopic, IpBytes, P2pSend, PeerConnectionId,
-    PeerControl, PeerId, RpcRequestOutbound, StreamProtocol, column_util::columns_of,
-    rpc_rate_limit::RpcRateLimit, ssz_view::MetadataView,
+    ATTESTATION_SUBNETS, GossipDomain, GossipTopic, IpBytes, MAX_ROUTABLE_GOSSIP_DOMAINS, P2pSend,
+    PeerConnectionId, PeerControl, PeerId, RpcRequestOutbound, StreamProtocol,
+    column_util::columns_of, rpc_rate_limit::RpcRateLimit, ssz_view::MetadataView,
 };
 
 use super::{
@@ -41,15 +41,17 @@ const OPPORTUNISTIC_GRAFT_INTERVAL: Duration = Duration::from_secs(60);
 const OPPORTUNISTIC_GRAFT_PEERS: usize = 2;
 
 impl PeerManager {
-    fn digests(domains: [Option<GossipDomain>; 2]) -> [Option<[u8; 4]>; 2] {
+    fn digests(
+        domains: [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS],
+    ) -> [Option<[u8; 4]>; MAX_ROUTABLE_GOSSIP_DOMAINS] {
         domains.map(|domain| domain.map(|domain| domain.digest()))
     }
 
     fn topic_domains(
-        domains: [Option<GossipDomain>; 2],
+        domains: [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS],
         topic: GossipTopic,
-    ) -> [Option<GossipDomain>; 2] {
-        let mut out = [None, None];
+    ) -> [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS] {
+        let mut out = [None; MAX_ROUTABLE_GOSSIP_DOMAINS];
         let mut len = 0;
         for domain in domains.into_iter().flatten() {
             if topic.supports_format(domain.format()) {
@@ -60,11 +62,17 @@ impl PeerManager {
         out
     }
 
-    fn active_topic_domains(&self, topic: GossipTopic) -> [Option<GossipDomain>; 2] {
+    fn active_topic_domains(
+        &self,
+        topic: GossipTopic,
+    ) -> [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS] {
         Self::topic_domains(self.active_gossip_domains, topic)
     }
 
-    fn active_topic_digests(&self, topic: GossipTopic) -> [Option<[u8; 4]>; 2] {
+    fn active_topic_digests(
+        &self,
+        topic: GossipTopic,
+    ) -> [Option<[u8; 4]>; MAX_ROUTABLE_GOSSIP_DOMAINS] {
         Self::digests(self.active_topic_domains(topic))
     }
 
@@ -73,14 +81,26 @@ impl PeerManager {
     }
 
     pub(super) fn topic_active_on_domains(
-        domains: [Option<GossipDomain>; 2],
+        domains: [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS],
         topic: GossipTopic,
         digest: [u8; 4],
     ) -> bool {
-        domains
-            .into_iter()
-            .flatten()
-            .any(|domain| domain.digest() == digest && topic.supports_format(domain.format()))
+        Self::topic_on_domains(domains.into_iter().flatten(), topic, digest)
+    }
+
+    pub(super) fn topic_on_domains(
+        mut domains: impl Iterator<Item = GossipDomain>,
+        topic: GossipTopic,
+        digest: [u8; 4],
+    ) -> bool {
+        domains.any(|domain| domain.digest() == digest && topic.supports_format(domain.format()))
+    }
+
+    /// A peer may subscribe on these ahead of their fork. Its subscription is
+    /// kept until the domain becomes routable.
+    pub fn set_scheduled_gossip_domains(&mut self, domains: impl Iterator<Item = GossipDomain>) {
+        self.scheduled_gossip_domains.clear();
+        self.scheduled_gossip_domains.extend(domains);
     }
 
     /// Current cached score. Recomputed on `tick`.
@@ -357,12 +377,12 @@ impl PeerManager {
         self.archived.retain(|_, a| now.saturating_duration_since(a.archived_at) < ttl);
     }
 
-    /// Declare the routable fork domains for gossip: `current` plus at most
-    /// one neighbour (the next domain during advance subscription, or the
-    /// previous while it drains). Diffs against each topic's `TopicMeshes`
-    /// and drives the Single<->Multi transitions, emitting SUBSCRIBE for a
-    /// newly-active digest and UNSUBSCRIBE + backoff-free PRUNE for a
-    /// removed one. Idempotent: unchanged domains emit nothing.
+    /// Declare the routable fork domains for gossip: `current` plus its
+    /// neighbours (the next domain during advance subscription, the
+    /// previous while it drains). Diffs against each topic's `TopicMeshes`,
+    /// emitting SUBSCRIBE for a newly-active digest and UNSUBSCRIBE +
+    /// backoff-free PRUNE for a removed one. Idempotent: unchanged domains
+    /// emit nothing.
     pub fn set_active_domains(
         &mut self,
         current: [u8; 4],
@@ -381,12 +401,19 @@ impl PeerManager {
     pub fn set_active_gossip_domains(
         &mut self,
         current: GossipDomain,
-        other: Option<GossipDomain>,
+        neighbours: impl IntoIterator<Item = GossipDomain>,
         emit: &mut impl FnMut(PeerControl),
     ) {
-        let other = other.filter(|domain| domain.digest() != current.digest());
-        let wanted_domains = [Some(current), other];
+        let mut wanted_domains = [None; MAX_ROUTABLE_GOSSIP_DOMAINS];
+        for (slot, domain) in
+            wanted_domains.iter_mut().zip(std::iter::once(current).chain(neighbours))
+        {
+            *slot = Some(domain);
+        }
         let wanted = Self::digests(wanted_domains);
+        if let Some(index) = self.scheduled_gossip_domains.iter().position(|d| *d == current) {
+            self.scheduled_gossip_domains.drain(..=index);
+        }
         self.adopt_fork_digest(current.digest());
         if let Some(status) = &mut self.status {
             status[..4].copy_from_slice(&current.digest());
@@ -409,12 +436,11 @@ impl PeerManager {
                     .mesh
                     .entry(topic)
                     .or_insert_with(|| mesh::TopicMeshes::single(primary, capacity));
-                meshes.set_domains(primary, wanted_digests[1], capacity)
+                meshes.set_domains(wanted_digests, capacity)
             } else {
-                self.mesh.remove(&topic).map_or([None, None], |meshes| match meshes {
-                    mesh::TopicMeshes::Single(a) => [Some(a), None],
-                    mesh::TopicMeshes::Multi([a, b]) => [Some(a), Some(b)],
-                })
+                self.mesh
+                    .remove(&topic)
+                    .map_or_else(Default::default, mesh::TopicMeshes::into_meshes)
             };
 
             for digest in wanted_digests
@@ -510,7 +536,7 @@ impl PeerManager {
             let digests = self.active_topic_digests(topic);
             if let Some(primary) = digests[0] {
                 let mut meshes = mesh::TopicMeshes::single(primary, capacity);
-                meshes.set_domains(primary, digests[1], capacity);
+                meshes.set_domains(digests, capacity);
                 self.mesh.insert(topic, meshes);
             }
             for digest in digests.into_iter().flatten() {
@@ -680,7 +706,10 @@ impl PeerManager {
         now: Instant,
         emit: &mut impl FnMut(PeerControl),
     ) {
-        if !self.topic_active_on_digest(topic, digest) {
+        let routable = self.topic_active_on_digest(topic, digest);
+        if !routable &&
+            !Self::topic_on_domains(self.scheduled_gossip_domains.iter().copied(), topic, digest)
+        {
             return;
         }
         let (peer_id, score, is_trusted) = {
@@ -692,6 +721,9 @@ impl PeerManager {
             }
             (peer.peer_id, peer.cached_score, peer.is_trusted)
         };
+        if !routable {
+            return;
+        }
 
         let we_want = self.our_topics.contains(&topic);
         let mesh_size =

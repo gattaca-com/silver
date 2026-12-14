@@ -398,7 +398,7 @@ pub fn build_attestation(
     buf[92..100].copy_from_slice(&target_epoch.to_le_bytes());
     buf[100..132].copy_from_slice(&target_root);
 
-    // committee_bits[228..236]: single bit at `committee_index`.
+    // committee_bits[228..ATTESTATION_FIXED]: single bit at `committee_index`.
     buf[228 + committee_index / 8] |= 1 << (committee_index % 8);
 
     // aggregation_bits: participant bit, then terminator.

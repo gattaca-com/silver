@@ -3,7 +3,8 @@ use silver_common::{
     FAR_FUTURE_EPOCH, GossipDomain, GossipTopic, SLOTS_PER_EPOCH, ticker::SlotTicker,
 };
 
-const ADVANCE_EPOCHS: u64 = 1;
+// Teku and Lodestar join the next fork's topics two epochs ahead.
+const ADVANCE_EPOCHS: u64 = 2;
 const RETAIN_EPOCHS: u64 = 2;
 
 struct Transition {
@@ -21,17 +22,22 @@ pub(super) struct GossipSchedule {
 
 pub(super) struct DomainUpdate {
     pub current: GossipDomain,
-    pub other: Option<GossipDomain>,
+    pub draining: Option<GossipDomain>,
+    pub upcoming: Option<GossipDomain>,
     pub topics: Vec<GossipTopic>,
     pub epoch: u64,
     pub enr_fork_id: [u8; 16],
 }
 
+impl DomainUpdate {
+    pub(super) fn neighbours(&self) -> impl Iterator<Item = GossipDomain> + use<> {
+        [self.draining, self.upcoming].into_iter().flatten()
+    }
+}
+
 impl GossipSchedule {
-    fn gloas_topics(current: GossipDomain, other: Option<GossipDomain>) -> Vec<GossipTopic> {
-        if !current.format().since_gloas() &&
-            other.is_none_or(|domain| !domain.format().since_gloas())
-        {
+    fn gloas_topics(mut routable: impl Iterator<Item = GossipDomain>) -> Vec<GossipTopic> {
+        if !routable.any(|domain| domain.format().since_gloas()) {
             return Vec::new();
         }
         vec![
@@ -77,6 +83,10 @@ impl GossipSchedule {
         self.current
     }
 
+    pub(super) fn domains(&self) -> impl Iterator<Item = GossipDomain> + '_ {
+        self.transitions.iter().map(|transition| transition.domain)
+    }
+
     pub(super) fn advance(&mut self) -> Option<DomainUpdate> {
         let epoch = self.ticker.current_slot() / SLOTS_PER_EPOCH;
         if self.last_epoch == Some(epoch) {
@@ -89,20 +99,20 @@ impl GossipSchedule {
             .saturating_sub(1);
         let transition = &self.transitions[index];
         self.current = transition.domain;
-        // With tightly spaced forks, preserving the draining domain takes precedence
-        // over advance subscription.
-        let other = if index > 0 && epoch - transition.epoch < RETAIN_EPOCHS {
-            Some(self.transitions[index - 1].domain)
-        } else {
-            self.transitions
-                .get(index + 1)
-                .filter(|next| next.epoch - epoch <= ADVANCE_EPOCHS)
-                .map(|next| next.domain)
-        };
+        let draining = (index > 0 && epoch - transition.epoch < RETAIN_EPOCHS)
+            .then(|| self.transitions[index - 1].domain);
+        let upcoming = self
+            .transitions
+            .get(index + 1)
+            .filter(|next| next.epoch - epoch <= ADVANCE_EPOCHS)
+            .map(|next| next.domain);
         Some(DomainUpdate {
             current: self.current,
-            other,
-            topics: Self::gloas_topics(self.current, other),
+            draining,
+            upcoming,
+            topics: Self::gloas_topics(
+                [Some(self.current), draining, upcoming].into_iter().flatten(),
+            ),
             epoch,
             enr_fork_id: transition.enr_fork_id,
         })
@@ -137,11 +147,11 @@ mod tests {
         let mut schedule = schedule();
         let initial = at(&mut schedule, 0);
         assert_eq!(initial.current.format(), ForkName::Fulu);
-        assert!(initial.other.is_none());
+        assert!(initial.neighbours().next().is_none());
         assert!(schedule.advance().is_none());
-        assert!(at(&mut schedule, 8).other.is_none());
-        let advance = at(&mut schedule, 9);
-        let gloas = advance.other.unwrap();
+        assert!(at(&mut schedule, 7).upcoming.is_none());
+        let advance = at(&mut schedule, 8);
+        let gloas = advance.upcoming.unwrap();
         assert_eq!(gloas.format(), ForkName::Gloas);
         assert_eq!(advance.topics, [
             GossipTopic::ExecutionPayloadBid,
@@ -151,12 +161,12 @@ mod tests {
         ]);
         let cutover = at(&mut schedule, 10);
         assert_eq!(cutover.current, gloas);
-        assert_eq!(cutover.other, Some(initial.current));
+        assert_eq!(cutover.draining, Some(initial.current));
         assert_eq!(cutover.topics, advance.topics);
         assert_eq!(&cutover.enr_fork_id[..4], &gloas.digest());
-        assert_eq!(at(&mut schedule, 11).other, Some(initial.current));
+        assert_eq!(at(&mut schedule, 11).draining, Some(initial.current));
         let steady = at(&mut schedule, 12);
-        assert!(steady.other.is_none());
+        assert!(steady.neighbours().next().is_none());
         assert_eq!(steady.topics, advance.topics);
     }
 
@@ -164,12 +174,12 @@ mod tests {
     fn blob_schedule_changes_digest_without_changing_format() {
         let mut schedule = schedule();
         let advance = at(&mut schedule, 19);
-        let next = advance.other.unwrap();
+        let next = advance.upcoming.unwrap();
         assert_eq!(next.format(), advance.current.format());
         assert_ne!(next.digest(), advance.current.digest());
         let cutover = at(&mut schedule, 20);
         assert_eq!(cutover.current, next);
-        assert_eq!(cutover.other, Some(advance.current));
+        assert_eq!(cutover.draining, Some(advance.current));
     }
 
     #[test]
@@ -178,11 +188,28 @@ mod tests {
         at(&mut schedule, 0);
         let after = at(&mut schedule, 21);
         assert_eq!(after.current, schedule.transitions[2].domain);
-        assert_eq!(after.other, Some(schedule.transitions[1].domain));
-        assert!(at(&mut schedule, 25).other.is_none());
+        assert_eq!(after.draining, Some(schedule.transitions[1].domain));
+        assert!(at(&mut schedule, 25).neighbours().next().is_none());
         schedule.last_epoch = None;
         let startup = at(&mut schedule, 11);
         assert_eq!(startup.current.format(), ForkName::Gloas);
-        assert_eq!(startup.other.unwrap().format(), ForkName::Fulu);
+        assert_eq!(startup.draining.unwrap().format(), ForkName::Fulu);
+    }
+
+    #[test]
+    fn tightly_spaced_forks_route_the_draining_and_the_upcoming_domain() {
+        let mut spec = SpecConfig::mainnet();
+        spec.fulu_fork_epoch = 0;
+        spec.gloas_fork_epoch = 5;
+        spec.heze_fork_epoch = 7;
+        spec.blob_schedule = Vec::new();
+        let mut ticker = SlotTicker::new(0, &spec, Duration::from_secs(3));
+        ticker.set_current_slot(0);
+        let mut schedule = GossipSchedule::new(&spec, &[0; 32], ticker);
+
+        let update = at(&mut schedule, 5);
+        assert_eq!(update.current.format(), ForkName::Gloas);
+        assert_eq!(update.draining.unwrap().format(), ForkName::Fulu);
+        assert_eq!(update.upcoming.unwrap().format(), ForkName::Heze);
     }
 }

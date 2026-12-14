@@ -106,6 +106,10 @@ impl ForkName {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|fork| fork.name() == name)
+    }
+
     /// Later forks keep Gloas' message formats unless they change them.
     pub const fn since_gloas(self) -> bool {
         self as u8 >= Self::Gloas as u8

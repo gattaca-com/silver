@@ -10,10 +10,10 @@ use flux::spine::SpineAdapter;
 use silver_common::{
     BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn,
     GossipMsgOut, GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
-    MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId, PeerControl, PeerEvent,
-    RpcOffence, RpcSeverity, SelfBuiltGossip, SilverSpine, StreamProtocol, TCacheError,
-    TCacheProducer, TCacheRead, TCacheTable, TProducer, cell_store::PartialColumnsMode,
-    msg_id_valid_snappy, routes, typed,
+    MAX_ROUTABLE_GOSSIP_DOMAINS, MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId,
+    PeerControl, PeerEvent, RpcOffence, RpcSeverity, SelfBuiltGossip, SilverSpine, StreamProtocol,
+    TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer,
+    cell_store::PartialColumnsMode, msg_id_valid_snappy, routes, typed,
 };
 
 use crate::{
@@ -114,7 +114,7 @@ impl GossipHandler {
 
     fn generate_ihave_messages(&mut self, now: Instant, emit: &mut impl FnMut(GossipHandlerEvent)) {
         if self.mcache.generate_ihaves(now) {
-            let mut seen = [[false; GOSSIP_TOPIC_COUNTER_SLOTS]; 2];
+            let mut seen = [[false; GOSSIP_TOPIC_COUNTER_SLOTS]; MAX_ROUTABLE_GOSSIP_DOMAINS];
             for &(topic, domain) in self.mcache.topics() {
                 // A drained domain's leftover entries advertise nothing.
                 let Some((lane, hex)) = self.domains.index_hex(domain) else {
@@ -214,7 +214,7 @@ impl GossipHandler {
         validation: BroadcastValidation,
         recv_ts: Nanos,
     ) -> Result<Option<MessageId>, Error> {
-        let Some(state) = &self.domains.current else {
+        let Some(state) = &self.domains.routable[0] else {
             return Ok(None);
         };
         let domain = state.domain;
@@ -287,11 +287,19 @@ impl GossipHandler {
         self.snap_encoder.compress(ssz, &mut self.snap_scratch)
     }
 
-    /// Replace the routable domains: `current` plus at most one
-    /// neighbour (next during advance subscription, previous while it
-    /// drains).
-    pub fn set_domains(&mut self, current: GossipDomain, other: Option<GossipDomain>) {
-        self.domains.set(current, other);
+    /// Replace the routable domains: `current` plus its neighbours (next
+    /// during advance subscription, previous while it drains).
+    pub fn set_domains(
+        &mut self,
+        current: GossipDomain,
+        neighbours: impl IntoIterator<Item = GossipDomain>,
+    ) {
+        self.domains.set(current, neighbours);
+    }
+
+    /// A peer may subscribe on these ahead of their fork.
+    pub fn set_scheduled_domains(&mut self, domains: impl Iterator<Item = GossipDomain>) {
+        self.domains.scheduled = domains.map(DomainState::new).collect();
     }
 
     pub fn loop_start(&mut self) {
@@ -660,13 +668,13 @@ impl GossipHandler {
     }
 }
 
-/// The routable fork domains: `current` plus at most one neighbour —
-/// the next domain during advance subscription, or the previous one
-/// while it drains. `current` is `None` until the first status.
+/// The routable fork domains: the current one first, then its neighbours —
+/// the next domain during advance subscription, the previous one while it
+/// drains. Empty until the first status.
 #[derive(Default)]
 pub struct ActiveDomains {
-    current: Option<DomainState>,
-    other: Option<DomainState>,
+    routable: [Option<DomainState>; MAX_ROUTABLE_GOSSIP_DOMAINS],
+    scheduled: Vec<DomainState>,
 }
 
 struct DomainState {
@@ -682,26 +690,41 @@ impl DomainState {
 
 impl ActiveDomains {
     pub(crate) fn new(current: Option<GossipDomain>) -> Self {
-        Self { current: current.map(DomainState::new), other: None }
+        Self { routable: [current.map(DomainState::new), None, None], scheduled: Vec::new() }
     }
 
-    fn set(&mut self, current: GossipDomain, other: Option<GossipDomain>) {
-        if self.current.as_ref().map(|s| s.domain) != Some(current) {
-            self.current = Some(DomainState::new(current));
+    fn set(&mut self, current: GossipDomain, neighbours: impl IntoIterator<Item = GossipDomain>) {
+        if let Some(index) = self.scheduled.iter().position(|s| s.domain == current) {
+            self.scheduled.drain(..=index);
         }
-        if self.other.as_ref().map(|s| s.domain) != other {
-            self.other = other.map(DomainState::new);
+        let mut wanted = std::iter::once(current).chain(neighbours);
+        for state in &mut self.routable {
+            let wanted = wanted.next();
+            if state.as_ref().map(|s| s.domain) != wanted {
+                *state = wanted.map(DomainState::new);
+            }
         }
-    }
-
-    fn states(&self) -> impl Iterator<Item = &DomainState> {
-        self.current.iter().chain(self.other.iter())
     }
 
     /// Resolve a wire topic against the routable domains; unknown
     /// digests are ignored, never penalized.
     pub(crate) fn parse(&self, wire: &str) -> Result<(GossipTopic, GossipDomain), Error> {
-        for state in self.states() {
+        Self::parse_in(self.routable.iter().flatten(), wire)
+    }
+
+    /// A subscription may arrive before its domain is routable.
+    pub(crate) fn parse_subscription(
+        &self,
+        wire: &str,
+    ) -> Result<(GossipTopic, GossipDomain), Error> {
+        Self::parse_in(self.routable.iter().flatten().chain(&self.scheduled), wire)
+    }
+
+    fn parse_in<'a>(
+        states: impl Iterator<Item = &'a DomainState>,
+        wire: &str,
+    ) -> Result<(GossipTopic, GossipDomain), Error> {
+        for state in states {
             if let Ok(topic) = GossipTopic::from_wire(wire, &state.hex) {
                 if !topic.supports_format(state.domain.format()) {
                     return Err(Error::TopicNotInFork);
@@ -713,21 +736,13 @@ impl ActiveDomains {
     }
 
     fn current_domain(&self) -> Option<GossipDomain> {
-        self.current.as_ref().map(|s| s.domain)
+        self.routable[0].as_ref().map(|s| s.domain)
     }
 
     fn index_hex(&self, domain: GossipDomain) -> Option<(usize, &str)> {
-        if let Some(s) = &self.current &&
-            s.domain == domain
-        {
-            return Some((0, &s.hex));
-        }
-        if let Some(s) = &self.other &&
-            s.domain == domain
-        {
-            return Some((1, &s.hex));
-        }
-        None
+        self.routable.iter().flatten().enumerate().find_map(|(index, state)| {
+            (state.domain == domain).then_some((index, state.hex.as_str()))
+        })
     }
 }
 
@@ -787,6 +802,23 @@ mod tests {
             ));
             assert_eq!(domains.parse(&topic.to_wire("02020202")).unwrap(), (topic, gloas));
         }
+    }
+
+    #[test]
+    fn only_subscriptions_resolve_against_scheduled_domains() {
+        let current = GossipDomain::new([1; 4], ForkName::Fulu);
+        let scheduled = GossipDomain::new([2; 4], ForkName::Gloas);
+        let topic = GossipTopic::BeaconBlock;
+        let mut domains = ActiveDomains::new(Some(current));
+        domains.scheduled.push(DomainState::new(scheduled));
+        let wire = topic.to_wire("02020202");
+        assert!(matches!(domains.parse(&wire), Err(Error::ParseTopicError)));
+        assert_eq!(domains.parse_subscription(&wire).unwrap(), (topic, scheduled));
+        assert!(domains.parse_subscription(&topic.to_wire("03030303")).is_err());
+
+        domains.set(scheduled, None);
+        domains.set(GossipDomain::new([3; 4], ForkName::Gloas), None);
+        assert!(domains.parse_subscription(&wire).is_err());
     }
 
     #[test]

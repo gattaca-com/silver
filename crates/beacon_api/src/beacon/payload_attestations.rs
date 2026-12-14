@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use silver_common::{
-    GossipTopic,
+    ForkName, GossipTopic,
     json_fields::{bytes, uint64},
     ssz_view::PAYLOAD_ATTESTATION_MESSAGE_SIZE,
 };
@@ -16,8 +16,9 @@ pub(crate) fn post_payload_attestation_messages(
     ctx: &ApiCtx,
     resp: &mut Response<'_>,
 ) {
-    if req.eth_consensus_version != Some("gloas") {
-        resp.error(400, "Eth-Consensus-Version must name gloas");
+    let active = ForkName::Gloas..=ctx.wall_fork().max(ForkName::Gloas);
+    if req.eth_consensus_version.is_none_or(|fork| !active.contains(&fork)) {
+        resp.error(400, "Eth-Consensus-Version must name an active fork from gloas on");
         return;
     }
     post_submission::<SubmittedPayloadAttestationMessage>(req, ctx, resp);
@@ -130,6 +131,22 @@ mod tests {
         for body in ["", "[]", "{}", &message(7)] {
             let response = dispatch(&ctx, &versioned(body, Some("gloas"))).1;
             assert_eq!(status_code(&response), "400", "{body:?}");
+        }
+    }
+
+    /// Prysm's validator client names gloas for these after Heze.
+    #[test]
+    fn messages_may_name_any_active_fork_from_gloas() {
+        let mut ctx = ctx();
+        let body = format!("[{}]", message(7));
+        let response = dispatch(&ctx, &versioned(&body, Some("heze"))).1;
+        assert_eq!(status_code(&response), "400", "heze is not active yet");
+
+        ctx.spec.gloas_fork_epoch = 0;
+        ctx.spec.heze_fork_epoch = 0;
+        for version in ["gloas", "heze"] {
+            let posted = versioned(&body, Some(version));
+            assert!(matches!(dispatch(&ctx, &posted).0, Outcome::AwaitingVerdicts(_)), "{version}");
         }
     }
 

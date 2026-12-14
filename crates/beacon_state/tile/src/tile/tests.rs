@@ -53,7 +53,8 @@ use crate::{
     counters::BeaconStateCounters,
     error::{PrecheckError, RejectReason},
     fork_choice::{
-        BlockImport, PROPOSER_SCORE_BOOST_PERCENT, PTC_MASK_WORDS, PayloadAxis, PayloadStatus,
+        AnchorPayload, BlockImport, PROPOSER_SCORE_BOOST_PERCENT, PTC_MASK_WORDS, PayloadAxis,
+        PayloadStatus,
     },
     merkle, ssz_hash,
     stf::{self, VoteTarget},
@@ -360,8 +361,7 @@ fn arm_tile_state(
         start_slot,
         ANCHOR_ROOT,
         ANCHOR_STATE_ROOT,
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         anchor,
         seeds.len(),
     );
@@ -975,8 +975,7 @@ impl HeadRig {
             ANCHOR_SLOT,
             ANCHOR_ROOT,
             ANCHOR_STATE_ROOT,
-            [0u8; 32],
-            false,
+            AnchorPayload::PreGloas([0u8; 32]),
             anchor,
             8,
         );
@@ -2111,8 +2110,7 @@ fn an_anchor_whose_state_outran_the_ring_reports_no_head_metadata() {
             70,
             ANCHOR_ROOT,
             ANCHOR_STATE_ROOT,
-            [0u8; 32],
-            false,
+            AnchorPayload::PreGloas([0u8; 32]),
             tile.last_applied,
             4,
         );
@@ -3714,8 +3712,7 @@ fn block_known_parent_bad_sig_rejected() {
         10,
         parent_root,
         state_root_of(parent_root),
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         tile.last_applied,
         0,
     );
@@ -3835,8 +3832,7 @@ fn anchor_at_header_root(tile: &mut BeaconStateTile) -> B256 {
         slot,
         root,
         ANCHOR_STATE_ROOT,
-        [0u8; 32],
-        false,
+        AnchorPayload::PreGloas([0u8; 32]),
         anchor,
         validators,
     );

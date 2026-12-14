@@ -319,7 +319,11 @@ impl FixedContainer for BuilderPqRegistrationRequestView {
         let d: &[u8; BUILDER_PQ_REGISTRATION_REQUEST_SIZE] = bytes.try_into().unwrap();
         let mut addr = ZERO_HASH;
         addr[..20].copy_from_slice(Self::source_address(d));
-        merkleize(&[addr, hash_fixed_bytes(Self::builder_pubkey(d)), *Self::pq_data(d)])
+        merkleize(&[
+            addr,
+            hash_fixed_bytes(Self::builder_pubkey(d)),
+            hash_fixed_bytes(Self::pq_data(d)),
+        ])
     }
 }
 
@@ -349,14 +353,14 @@ mod tests {
     fn validator_pq_registrations() -> Vec<u8> {
         (0..3u8)
             .flat_map(|i| {
-                [[0x30 + i; 20].as_slice(), &[0x40 + i; 48], &[0x50 + i; 32], &[0x60 + i; 32]]
+                [[0x30 + i; 20].as_slice(), &[0x40 + i; 48], &[0x50 + i; 36], &[0x60 + i; 36]]
                     .concat()
             })
             .collect()
     }
 
     fn builder_pq_registration() -> Vec<u8> {
-        [[0x70; 20].as_slice(), &[0x71; 48], &[0x72; 32]].concat()
+        [[0x70; 20].as_slice(), &[0x71; 48], &[0x72; 36]].concat()
     }
 
     /// Roots pinned from the consensus-specs reference implementation
@@ -376,11 +380,11 @@ mod tests {
             ValidatorPqRegistrationRequestView::hash_tree_root(
                 &validator_pq_registrations()[..VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE]
             ),
-            hex_b32("7ef7080d5a311884191e0ec090ffc2abb269c0ccdd3bc829b2503e31fd3d8918"),
+            hex_b32("dc9d8f8332dc816168794c78e5816b0eae433960ff891d34bb9d2996f2bb044b"),
         );
         assert_eq!(
             BuilderPqRegistrationRequestView::hash_tree_root(&builder_pq_registration()),
-            hex_b32("e2810b9f73a9482bddd7e9e040ba284c833fe2a26fe4c38c4b745369578c6923"),
+            hex_b32("4ba87cdbf9a37fa361af50653068aafd4a11ad3ac756a6bfd1023b18987a2d92"),
         );
 
         let requests = serialize(&[
@@ -395,7 +399,7 @@ mod tests {
         assert!(ExecutionRequestsView::check_canonical(&requests));
         assert_eq!(
             ExecutionRequestsView::hash_tree_root(&requests),
-            hex_b32("8877ca07c2d4e607b1a873a82d81e25bfa0f968c45217f221b294275a77002d2"),
+            hex_b32("0cd9fb92904b56dfcd09f4c68102428e24b4a328a3ec862397d2693c440d81a1"),
         );
     }
 

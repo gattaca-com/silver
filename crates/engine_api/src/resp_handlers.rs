@@ -182,7 +182,7 @@ impl<'a> Responses<'a> {
                         latest_valid_hash = %r.payload_status.latest_valid_hash
                             .map(|h| hex::encode(&h[..4]))
                             .unwrap_or_else(|| "null".into()),
-                        "FCU → Reth"
+                        "FCU → EL"
                     );
                     EngineFcuResp {
                         block_root,
