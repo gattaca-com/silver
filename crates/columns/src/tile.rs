@@ -17,15 +17,17 @@ use silver_common::{
     BeaconStateEvent, BlockStage, ColumnOrigin, DataColumnsEvent, DataKind, EngineResp, ForkName,
     GossipTopic, LockedProposal, Nanos, NewGossipMsg, Origin, P2pStreamId, PeerEvent, Pending,
     RequestId, RpcInbound, RpcOffence, RpcSeverity, SilverSpine, SilverSpineProducers, SszCache,
-    SyncNeed, SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheReader, TCacheTable,
-    TILE_IDLE_WAIT, TProducer, TRead, TReadMode, TileId, Unblocked, block_root,
+    SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheTable, TILE_IDLE_WAIT, TProducer,
+    Unblocked, block_root,
     cell_store::{
         CellStoreConfig, CellStoreEvent, CellValidationOutcome, CommitmentContext, ContextData,
         RetentionEvent, StoreError,
     },
     column_util::{self as util, KzgScratch},
+    routes,
     ssz_view::{BYTES_PER_KZG_COMMITMENT, SignedBeaconBlockView, StatusView},
     ticker::SlotTicker,
+    typed,
 };
 
 use crate::{
@@ -34,7 +36,7 @@ use crate::{
     batch::{self, GossipSidecarFrame, KzgBatch, PendingKzg},
     el_blobs::ElBlobFetcher,
     sync::SyncStatus,
-    validate::{ColumnOutcome, ColumnSource, ColumnValidator, PendingColumn},
+    validate::{ColumnOutcome, ColumnSource, ColumnValidator, PendingColumn, Sidecar},
 };
 
 pub(crate) mod cell_handler;
@@ -56,6 +58,8 @@ enum ColumnDisposition {
     Ignored,
     Rejected { block_root: BlockRoot, slot: u64, column: Option<u64> },
 }
+
+type BlockPin = typed::Pin<routes::PersistCaches, routes::Columns>;
 
 pub struct DataColumnsTile {
     spec: Arc<SpecConfig>,
@@ -80,8 +84,8 @@ pub struct DataColumnsTile {
 
     // Last: acquired reads held by pending columns point into them. Persisted
     // reads are long-lived, so they track their own tails.
-    reader: TCacheReader,
-    persist_reader: TCacheReader,
+    reader: typed::Reader<routes::Columns>,
+    persist_reader: typed::Reader<routes::ColumnBlocks>,
 }
 
 impl DataColumnsTile {
@@ -107,8 +111,8 @@ impl DataColumnsTile {
             kzg_scratch: KzgScratch::default(),
             cells: None,
             proposed: ProposedBlocks::new(proposed_columns),
-            reader: TCacheReader::new(tcaches),
-            persist_reader: TCacheReader::new(tcaches),
+            reader: typed::Reader::new(tcaches),
+            persist_reader: typed::Reader::new(tcaches),
         }
     }
 
@@ -132,38 +136,8 @@ impl DataColumnsTile {
     }
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
-        let dc = TileId::Columns;
-        self.reader.open_forwarder(dc, TCacheId::ControlProcessing, TReadMode::Sliding)?;
-        self.reader.open_forwarder(dc, TCacheId::NetworkProcessing, TReadMode::Sliding)?;
-        self.reader.open_forwarder(dc, TCacheId::ControlGossip, TReadMode::Sliding)?;
-        self.reader.open_forwarder(dc, TCacheId::BeaconStateHandoff, TReadMode::Sliding)?;
-        self.reader.open_forwarder(dc, TCacheId::RpcColumns, TReadMode::Sliding)?;
-        self.reader.open(
-            TCacheId::BoundaryProcessing,
-            "dc_boundary_processing",
-            TReadMode::Sliding,
-        )?;
-        self.persist_reader.open(
-            TCacheId::ControlProcessing,
-            "dc_persist_control_processing",
-            TReadMode::Sliding,
-        )?;
-        self.persist_reader.open(
-            TCacheId::NetworkProcessing,
-            "dc_persist_network_processing",
-            TReadMode::Sliding,
-        )?;
-        self.persist_reader.open(
-            TCacheId::BoundaryProcessing,
-            "dc_persist_boundary_processing",
-            TReadMode::Sliding,
-        )?;
-        self.reader.declare(TCacheId::ControlProcessing, &[TileId::BeaconState]);
-        self.reader.declare(TCacheId::NetworkProcessing, &[TileId::BeaconState]);
-        self.reader.declare(TCacheId::BoundaryProcessing, &[TileId::Control, TileId::BeaconState]);
-        self.persist_reader.declare(TCacheId::ControlProcessing, &[TileId::BeaconState, dc]);
-        self.persist_reader.declare(TCacheId::NetworkProcessing, &[TileId::BeaconState, dc]);
-        self.persist_reader.declare(TCacheId::BoundaryProcessing, &[TileId::BeaconState]);
+        self.reader.open()?;
+        self.persist_reader.open()?;
         if let Some(cells) = &mut self.cells {
             cells.open_tcaches()?;
         }
@@ -174,7 +148,7 @@ impl DataColumnsTile {
     fn beacon_block(
         &mut self,
         stream_id: P2pStreamId,
-        block: TRead,
+        block: BlockPin,
         producers: &mut SilverSpineProducers,
     ) -> Option<(B256, bool)> {
         let buffer = match block.buffer() {
@@ -264,11 +238,11 @@ impl DataColumnsTile {
         frame: Option<GossipSidecarFrame>,
         producers: &mut SilverSpineProducers,
     ) -> ColumnDisposition {
-        let validated = match column.sidecar.buffer() {
+        let validated = match column.sidecar.as_ref().buffer() {
             Ok((buf, _)) => {
                 // RPC and legacy EL output can satisfy custody without providing
                 // sendable backing in the data-columns cache.
-                let verify_held = column.source.ssz_cache == SszCache::DataColumns &&
+                let verify_held = matches!(column.sidecar, Sidecar::Retained(_)) &&
                     self.cells.as_ref().is_some_and(|cells| cells.needs_full_validation(buf));
                 self.validator.validate(
                     &column,
@@ -347,7 +321,6 @@ impl DataColumnsTile {
                 }
                 let queued = self.kzg_batch.push(PendingKzg {
                     sidecar: column.sidecar,
-                    ssz_cache: column.source.ssz_cache,
                     domain: column.source.domain.or_else(|| self.validator.domain_at(slot)),
                     context_eligible: relay_eligible,
                     stream_id: column.source.stream_id,
@@ -377,7 +350,7 @@ impl DataColumnsTile {
         let Some(domain) = column.source.domain.or_else(|| self.validator.domain_at(slot)) else {
             return
         };
-        let Ok((bytes, _)) = column.sidecar.buffer() else { return };
+        let Ok((bytes, _)) = column.sidecar.as_ref().buffer() else { return };
         let Some(data) = ContextData::from_fulu_sidecar(bytes) else { return };
         let context = CommitmentContext {
             block_root,
@@ -394,7 +367,7 @@ impl DataColumnsTile {
                 producers,
             );
         }
-        if column.source.ssz_cache == SszCache::DataColumns &&
+        if matches!(column.sidecar, Sidecar::Retained(_)) &&
             let Some(cells) = &mut self.cells
         {
             cells.admit_current_context(context, domain, data, producers);
@@ -483,39 +456,23 @@ impl DataColumnsTile {
     }
 
     fn record_validated_column(&mut self, p: PendingKzg, producers: &mut SilverSpineProducers) {
-        let PendingKzg {
-            sidecar,
-            ssz_cache,
-            stream_id,
-            recv_ts,
-            block_root,
-            column_index,
-            slot,
-            ..
-        } = p;
+        let PendingKzg { sidecar, stream_id, recv_ts, block_root, column_index, slot, .. } = p;
         if self.tracker.holds(&block_root, column_index) {
             return;
         }
         self.tracker.record_and_notify(block_root, slot, 1u128 << column_index, recv_ts, producers);
 
         let origin = ColumnOrigin::from_protocol(stream_id.protocol());
+        let ssz = sidecar.to_read();
         producers.produce_with_ingestion(
-            DataColumnsEvent::Validated {
-                block_root,
-                column_index,
-                slot,
-                origin,
-                ssz: sidecar.to_read(),
-                ssz_cache,
-            },
+            DataColumnsEvent::Validated { block_root, column_index, slot, origin, ssz },
             recv_ts,
         );
         if self.tracker.is_custody(slot, column_index) {
             producers.produce_with_ingestion(
                 DataColumnsEvent::Persist {
-                    ssz: sidecar.to_read(),
+                    ssz: silver_common::PersistColumn::Validated(ssz),
                     origin,
-                    ssz_cache,
                     domain: p.domain,
                     block_root,
                     column_index,
@@ -530,7 +487,7 @@ impl DataColumnsTile {
     #[timed]
     fn handle_beacon_block(
         &mut self,
-        t_read: TRead,
+        t_read: BlockPin,
         stream_id: P2pStreamId,
         producers: &mut SilverSpineProducers,
     ) {
@@ -560,15 +517,17 @@ impl DataColumnsTile {
         let frame = gossip.protobuf.map(|protobuf| GossipSidecarFrame {
             domain: gossip.domain,
             msg_hash: gossip.msg_hash,
-            protobuf: self.reader.acquire(protobuf),
+            protobuf: self.reader.acquire_in::<routes::ControlGossip>(protobuf),
         });
         let sidecar = match gossip.ssz_cache {
             SszCache::DataColumns => {
                 let Some(cells) = self.cells.as_mut() else { return };
                 let Some(read) = cells.acquire(gossip.ssz) else { return };
-                read
+                Sidecar::Retained(read)
             }
-            SszCache::Gossip => self.reader.acquire(gossip.ssz),
+            SszCache::Gossip => {
+                Sidecar::Gossip(self.reader.acquire(typed::Read::produced(gossip.ssz)))
+            }
             _ => return,
         };
         self.handle_data_column_sidecar(
@@ -576,7 +535,6 @@ impl DataColumnsTile {
                 sidecar,
                 source: ColumnSource {
                     stream_id: gossip.stream_id,
-                    ssz_cache: gossip.ssz_cache,
                     domain: Some(gossip.domain),
                     gossip_subnet: Some(custody_group),
                     recv_ts: gossip.recv_ts.into(),
@@ -694,11 +652,15 @@ impl DataColumnsTile {
                 originator_stream_id: p.stream_id,
                 topic: GossipTopic::DataColumnSidecar(p.column_index),
                 domain,
-                ssz_cache: p.ssz_cache,
+                ssz_cache: if matches!(p.sidecar, Sidecar::Retained(_)) {
+                    SszCache::DataColumns
+                } else {
+                    SszCache::Gossip
+                },
                 msg_hash,
                 recv_ts: p.recv_ts.into(),
-                protobuf: protobuf.to_read(),
-                ssz: p.sidecar.to_read(),
+                protobuf: protobuf.to_read().into_untyped(),
+                ssz: p.sidecar.descriptor(),
             });
         }
         if let Some(cells) = &mut self.cells {
@@ -747,7 +709,7 @@ impl DataColumnsTile {
     /// A block the store holds, as both the gossip block and its persistence
     /// would have delivered it.
     pub fn ef_block(&mut self, ssz: TCacheRead, producers: &mut SilverSpineProducers) {
-        let block = self.reader.acquire(ssz);
+        let block: BlockPin = self.reader.acquire_in::<routes::PayloadCaches>(ssz).into();
         if let Ok((buf, _)) = block.buffer() {
             let slot = SignedBeaconBlockView::slot(buf);
             let fork = self.spec.body_fork_at_slot(slot);
@@ -772,7 +734,7 @@ impl DataColumnsTile {
         producers: &mut SilverSpineProducers,
     ) -> EfVerdict {
         let column = PendingColumn {
-            sidecar: self.reader.acquire(ssz),
+            sidecar: Sidecar::Gossip(self.reader.acquire(typed::Read::produced(ssz))),
             source: ColumnSource {
                 stream_id: P2pStreamId::new(
                     PeerConnectionId::new(1, 0),
@@ -780,7 +742,6 @@ impl DataColumnsTile {
                     StreamProtocol::GossipSub,
                     true,
                 ),
-                ssz_cache: SszCache::Gossip,
                 domain: None,
                 gossip_subnet: Some(subnet),
                 recv_ts: IngestionTime::now(),
@@ -945,13 +906,13 @@ impl Tile<SilverSpine> for DataColumnsTile {
 
         // Before gossip: the lock emits a proposal ahead of its block's injection.
         adapter.consume(|proposal: LockedProposal, producers| {
-            let contents = self.reader.acquire(proposal.contents);
+            let contents = self.reader.acquire_in::<routes::BoundaryProcessing>(proposal.contents);
             self.hold_proposal_columns(contents, producers);
         });
 
         adapter.consume(|gossip: NewGossipMsg, producers| match gossip.topic {
             silver_common::GossipTopic::BeaconBlock if self.sync_state.is_synced() => {
-                let t_read: TRead = self.reader.acquire(gossip.ssz);
+                let t_read = self.reader.acquire_in::<routes::PersistCaches>(gossip.ssz);
                 self.handle_beacon_block(t_read, gossip.stream_id, producers);
             }
             silver_common::GossipTopic::DataColumnSidecar(custody_group)
@@ -970,13 +931,13 @@ impl Tile<SilverSpine> for DataColumnsTile {
                 silver_common::RpcResponse::BeaconBlock { fork_digest: _, ssz }
                     if id.is(DataKind::Block, Origin::Live) =>
                 {
-                    let t_read = self.reader.acquire(ssz);
-                    self.handle_beacon_block(t_read, rsp.stream_id, producers);
+                    let t_read: typed::Pin<routes::PayloadCaches, _> = self.reader.acquire(ssz).into();
+                    self.handle_beacon_block(t_read.into(), rsp.stream_id, producers);
                 }
                 silver_common::RpcResponse::DataColumnSidecar { fork_digest: _, ssz } if id.is(DataKind::Columns, Origin::Live) => {
                     // TODO validate that originating peer has data column index in custody groups
                     silver_log::debug!("data column sidecar over rpc");
-                    let sidecar = self.reader.acquire(ssz);
+                    let sidecar = Sidecar::Rpc(self.reader.acquire(ssz));
                     self.handle_data_column_sidecar(
                         PendingColumn { sidecar, source: ColumnSource::rpc(rsp.stream_id) },
                         None,
@@ -1064,8 +1025,8 @@ mod tests {
     use silver_common::{
         BlockSource, BlockStage, EngineGetBlobsResp, EngineReq, HeadChange, IngestionTime,
         LOCAL_GOSSIP_STREAM_ID, MESSAGE_ID_LEN, MessageId, Nanos, P2pStreamId, PayloadResolution,
-        PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheRead,
-        TCacheReader, TProducer, block_root_fulu,
+        PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheRead, TProducer,
+        TReadMode, TileId, block_root_fulu,
         column_util::SidecarIdentity,
         ssz_view::{
             BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_PROOF, DATA_COLUMN_SIDECAR_MIN,
@@ -1092,6 +1053,7 @@ mod tests {
         tile: DataColumnsTile,
         gossip_p: TProducer,
         frame_p: TProducer,
+        state_reader: typed::Reader<routes::BeaconState>,
         rpc_p: TProducer,
         rpc_columns_p: TProducer,
         engine_p: TProducer,
@@ -1143,6 +1105,15 @@ mod tests {
                 TCache::producer(TCacheId::ProposedColumns, 1 << 20),
             );
             tile.open_tcaches().unwrap();
+            let mut state_reader = typed::Reader::new(*tile.reader.table());
+            state_reader
+                .dynamic()
+                .open_forwarder(
+                    TileId::BeaconState,
+                    TCacheId::ControlProcessing,
+                    TReadMode::Sliding,
+                )
+                .unwrap();
 
             let dir = ShmemDir::new().unwrap();
             let mut spine = Box::new(SilverSpine::new_with_base_dir(dir.path(), None));
@@ -1160,6 +1131,7 @@ mod tests {
                 tile,
                 gossip_p,
                 frame_p,
+                state_reader,
                 rpc_p,
                 rpc_columns_p,
                 engine_p,
@@ -1216,9 +1188,13 @@ mod tests {
             self.tile.gossip_sidecar(index, gossip, &mut self.conn.producers);
         }
 
-        fn rpc_sidecar(&mut self, bytes: &[u8]) {
+        fn rpc_pin(&mut self, bytes: &[u8]) -> Sidecar {
             let ssz = tcache_write(&mut self.rpc_columns_p, bytes);
-            let sidecar = self.tile.reader.acquire(ssz);
+            Sidecar::Rpc(self.tile.reader.acquire(typed::Read::produced(ssz)))
+        }
+
+        fn rpc_sidecar(&mut self, bytes: &[u8]) {
+            let sidecar = self.rpc_pin(bytes);
             let stream_id =
                 P2pStreamId::new(PEER_A, 0, StreamProtocol::DataColumnSidecarsByRange, true);
             self.tile.handle_data_column_sidecar(
@@ -1228,15 +1204,19 @@ mod tests {
             );
         }
 
+        fn block_pin(&mut self, protocol: StreamProtocol, bytes: &[u8]) -> BlockPin {
+            let producer = if protocol.is_gossip() { &mut self.gossip_p } else { &mut self.rpc_p };
+            let ssz = tcache_write(producer, bytes);
+            self.tile.reader.acquire_in::<routes::PersistCaches>(ssz)
+        }
+
         fn local_block(&mut self, bytes: &[u8]) {
-            let ssz = tcache_write(&mut self.gossip_p, bytes);
-            let read = self.tile.reader.acquire(ssz);
+            let read = self.block_pin(StreamProtocol::GossipSub, bytes);
             self.tile.handle_beacon_block(read, LOCAL_GOSSIP_STREAM_ID, &mut self.conn.producers);
         }
 
         fn block(&mut self, bytes: &[u8]) {
-            let ssz = tcache_write(&mut self.gossip_p, bytes);
-            let read = self.tile.reader.acquire(ssz);
+            let read = self.block_pin(StreamProtocol::GossipSub, bytes);
             self.tile.handle_beacon_block(
                 read,
                 P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSub, true),
@@ -1244,10 +1224,15 @@ mod tests {
             );
         }
 
+        fn persisted(&mut self, bytes: &[u8]) -> routes::BlockRead {
+            let read = tcache_write(&mut self.gossip_p, bytes);
+            self.state_reader.acquire_in::<routes::PersistCaches>(read).to_read()
+        }
+
         fn persist(&mut self, bytes: &[u8]) {
             let slot = SignedBeaconBlockView::slot(bytes);
             let block_root = block_root(bytes, self.tile.spec.body_fork_at_slot(slot));
-            let ssz = tcache_write(&mut self.gossip_p, bytes);
+            let ssz = self.persisted(bytes);
             self.tile.handle_beacon_state_event(
                 BeaconStateEvent::PersistBlock {
                     ssz,
@@ -1283,15 +1268,19 @@ mod tests {
                 SyncNeed::BackfillPrefill(_) => {}
             });
             self.inj.consume(|_: EngineReq, _| out.engine += 1);
-            let reader = &mut self.tile.reader;
+            let reader = self.tile.reader.dynamic();
             let data_columns = &mut self.tile.cells;
             self.inj.consume(|event: PeerEvent, _| {
                 let (origin, topic, domain, sidecar) = match event {
                     PeerEvent::SendGossip { topic, domain, ssz, ssz_cache, .. } => {
                         let read = match ssz_cache {
-                            SszCache::DataColumns => {
-                                data_columns.as_mut().unwrap().acquire(ssz).unwrap()
-                            }
+                            SszCache::DataColumns => data_columns
+                                .as_mut()
+                                .unwrap()
+                                .reader
+                                .dynamic()
+                                .acquire_strict(ssz)
+                                .unwrap(),
                             SszCache::Gossip => reader.acquire(ssz),
                             _ => panic!("unexpected gossip cache"),
                         };
@@ -1349,20 +1338,6 @@ mod tests {
     /// commitment.
     fn blob_block_bytes(slot: u64) -> Vec<u8> {
         SynthBlock::fulu(slot, &[0; BYTES_PER_KZG_COMMITMENT]).into_bytes()
-    }
-
-    /// Callers `acquire` the returned handle themselves: a `TRead` points back
-    /// at the consumer's address, so it must not be acquired before the
-    /// consumer reaches its final binding.
-    fn produce_block(block_bytes: &[u8], cache: &'static str) -> (TCacheReader, TCacheRead) {
-        let mut producer = TCache::producer(TCacheId::ControlProcessing, 1024 * 1024);
-        let mut res = producer.reserve(block_bytes.len(), true).unwrap();
-        res.write_all(block_bytes).unwrap();
-        res.flush().unwrap();
-        let ssz = res.read();
-        let consumer =
-            TCacheReader::single(producer.cache_ref(), cache, TReadMode::Sliding).unwrap();
-        (consumer, ssz)
     }
 
     /// `Status` fixing only what [`SyncStatus::update`] reads.
@@ -1660,14 +1635,10 @@ mod tests {
         let block_bytes = blob_block_bytes(42);
         let block_root = block_root_fulu(&block_bytes);
 
-        for (protocol, cache) in [
-            (StreamProtocol::BeaconBlocksByRange, "need_block_rpc"),
-            (StreamProtocol::GossipSub, "need_block_gossip"),
-        ] {
+        for protocol in [StreamProtocol::BeaconBlocksByRange, StreamProtocol::GossipSub] {
             let mut rig = Rig::new(CUSTODY_COLUMNS);
             rig.tile.sync_state.set_sync_target(SyncUpdate::Following);
-            let (mut consumer, ssz) = produce_block(&block_bytes, cache);
-            let read = consumer.acquire(ssz);
+            let read = rig.block_pin(protocol, &block_bytes);
 
             rig.tile.beacon_block(
                 P2pStreamId::new(PEER_B, 2, protocol, true),
@@ -1694,15 +1665,11 @@ mod tests {
     /// is dropped at batch time, so the flush has nothing to send.
     #[test]
     fn relay_ineligible_column_is_batched_without_a_relay() {
-        for (relay_eligible, want_relay, cache) in
-            [(true, true, "relay_ok"), (false, false, "relay_gated")]
-        {
-            // `consumer` is declared before `rig` so it outlives the batched
-            // `TRead` that points back at it.
-            let (mut consumer, ssz) = produce_block(&blob_block_bytes(7), cache);
+        for relay_eligible in [true, false] {
             let mut rig = Rig::new(CUSTODY_COLUMNS);
-            let read = consumer.acquire(ssz);
-            let frame = read.clone();
+            let read = rig.rpc_pin(&blob_block_bytes(7));
+            let frame = tcache_write(&mut rig.frame_p, b"frame");
+            let frame = rig.tile.reader.acquire(typed::Read::produced(frame));
             let stream_id =
                 P2pStreamId::new(PEER_B, 2, StreamProtocol::DataColumnSidecarsByRange, true);
 
@@ -1728,7 +1695,7 @@ mod tests {
                 "relay_eligible={relay_eligible}: imported either way"
             );
             let queued = rig.tile.kzg_batch.pending.first().expect("batched");
-            assert_eq!(queued.frame.is_some(), want_relay, "relay_eligible={relay_eligible}");
+            assert_eq!(queued.frame.is_some(), relay_eligible, "relay_eligible={relay_eligible}");
             rig.tile.kzg_batch.pending.clear();
         }
     }
@@ -1745,9 +1712,8 @@ mod tests {
         buf
     }
 
-    fn feed_sidecar(rig: &mut Rig, bytes: &[u8], cache: &'static str) -> ColumnDisposition {
-        let (mut consumer, ssz) = produce_block(bytes, cache);
-        let read = consumer.acquire(ssz);
+    fn feed_sidecar(rig: &mut Rig, bytes: &[u8]) -> ColumnDisposition {
+        let read = rig.rpc_pin(bytes);
         let stream_id =
             P2pStreamId::new(PEER_B, 2, StreamProtocol::DataColumnSidecarsByRange, true);
         rig.tile.data_columns(
@@ -1764,7 +1730,7 @@ mod tests {
     fn out_of_range_column_index_names_no_column_to_refetch() {
         for index in [NUMBER_OF_COLUMNS as u64, NUMBER_OF_COLUMNS as u64 + 3, u64::MAX] {
             let mut rig = Rig::new(CUSTODY_COLUMNS);
-            let disposition = feed_sidecar(&mut rig, &synth_fulu_sidecar(index, 7), "oor_index");
+            let disposition = feed_sidecar(&mut rig, &synth_fulu_sidecar(index, 7));
             let out = rig.drain();
 
             assert!(
@@ -1777,7 +1743,7 @@ mod tests {
         // Control: an in-range index does name its column, so the assertions
         // above are about the bound and not about a blanket missing column.
         let mut rig = Rig::new(CUSTODY_COLUMNS);
-        let disposition = feed_sidecar(&mut rig, &synth_fulu_sidecar(3, 7), "in_range_index");
+        let disposition = feed_sidecar(&mut rig, &synth_fulu_sidecar(3, 7));
         assert!(
             matches!(disposition, ColumnDisposition::Rejected { column: Some(3), .. }),
             "an in-range index is re-owed"
@@ -1792,8 +1758,7 @@ mod tests {
         for len in [0, 1, 100, 107, SIGNED_BEACON_BLOCK_MIN - 1] {
             let mut rig = Rig::new(CUSTODY_COLUMNS);
             rig.tile.sync_state.set_sync_target(SyncUpdate::Following);
-            let (mut consumer, ssz) = produce_block(&vec![0u8; len], "short_block_cons");
-            let read = consumer.acquire(ssz);
+            let read = rig.block_pin(StreamProtocol::GossipSub, &vec![0u8; len]);
 
             rig.tile.handle_beacon_block(
                 read,
@@ -1821,8 +1786,7 @@ mod tests {
         rig.tile.sync_state.update(status_ssz(2));
 
         let block_bytes = blob_block_bytes(42);
-        let (mut consumer, ssz) = produce_block(&block_bytes, "floor_block_prod");
-        let read = consumer.acquire(ssz);
+        let read = rig.block_pin(StreamProtocol::BeaconBlocksByRange, &block_bytes);
 
         let ret = rig.tile.beacon_block(
             P2pStreamId::new(PEER_B, 2, StreamProtocol::BeaconBlocksByRange, true),
@@ -1845,8 +1809,7 @@ mod tests {
 
         let block_bytes = SynthBlock::fulu(42, &[]).into_bytes();
         let root = block_root_fulu(&block_bytes);
-        let (mut consumer, ssz) = produce_block(&block_bytes, "blobless_block_prod");
-        let read = consumer.acquire(ssz);
+        let read = rig.block_pin(StreamProtocol::BeaconBlocksByRoot, &block_bytes);
 
         let ret = rig.tile.beacon_block(
             P2pStreamId::new(PEER_B, 2, StreamProtocol::BeaconBlocksByRoot, true),
@@ -1856,7 +1819,7 @@ mod tests {
         assert!(ret.is_none());
         assert_eq!(rig.drain().available, 0, "an unvalidated block records nothing");
 
-        let persisted = tcache_write(&mut rig.gossip_p, &block_bytes);
+        let persisted = rig.persisted(&block_bytes);
         for event in
             [block_received(BlockStage::Applied, root, 42), BeaconStateEvent::PersistBlock {
                 ssz: persisted,
@@ -1874,7 +1837,7 @@ mod tests {
         assert!(out.missing.is_empty(), "no chase for columns that do not exist");
 
         // Sync re-fetches it after a reorg dropped the slot's coverage.
-        let persisted = tcache_write(&mut rig.gossip_p, &block_bytes);
+        let persisted = rig.persisted(&block_bytes);
         let again = BeaconStateEvent::PersistBlock {
             ssz: persisted,
             source: BlockSource::Rpc,
@@ -1894,7 +1857,7 @@ mod tests {
         let commitments_offset = 184 + BEACON_BLOCK_BODY_FIXED - 8;
         bytes[commitments_offset..commitments_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         let root = [9; 32];
-        let ssz = tcache_write(&mut rig.gossip_p, &bytes);
+        let ssz = rig.persisted(&bytes);
         let event = BeaconStateEvent::PersistBlock {
             ssz,
             slot: 42,
@@ -1913,15 +1876,18 @@ mod tests {
     #[test]
     fn held_sidecar_is_not_persisted_but_answers_only_when_asked_for() {
         let block_root = [9u8; 32];
-        for (protocol, cache, answers) in [
-            (StreamProtocol::GossipSub, "held_gossip", 0),
-            (StreamProtocol::DataColumnSidecarsByRange, "held_rpc", 1),
-        ] {
+        for (protocol, answers) in
+            [(StreamProtocol::GossipSub, 0), (StreamProtocol::DataColumnSidecarsByRange, 1)]
+        {
             let mut rig = Rig::new(CUSTODY_COLUMNS);
             rig.tile.tracker.record(block_root, 7, CUSTODY_COLUMNS);
 
-            let (mut consumer, ssz) = produce_block(&blob_block_bytes(7), cache);
-            let read = consumer.acquire(ssz);
+            let read = if protocol.is_gossip() {
+                let ssz = tcache_write(&mut rig.gossip_p, &blob_block_bytes(7));
+                Sidecar::Gossip(rig.tile.reader.acquire(typed::Read::produced(ssz)))
+            } else {
+                rig.rpc_pin(&blob_block_bytes(7))
+            };
 
             let disposition = rig.tile.handle_column(
                 ColumnOutcome::AlreadyHeld { block_root, slot: 7 },
@@ -1929,11 +1895,6 @@ mod tests {
                     sidecar: read,
                     source: ColumnSource {
                         stream_id: P2pStreamId::new(PEER_B, 2, protocol, true),
-                        ssz_cache: if protocol.is_gossip() {
-                            SszCache::Gossip
-                        } else {
-                            SszCache::Rpc
-                        },
                         domain: None,
                         gossip_subnet: None,
                         recv_ts: IngestionTime::now(),

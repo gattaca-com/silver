@@ -6,10 +6,12 @@ use std::{
 use flux::spine::SpineProducers;
 use silver_common::{
     EngineGetBlobsReq, EngineGetBlobsResp, EngineReq, ForkName, GossipDomain, MAX_BLOBS_PER_BLOCK,
-    SilverSpineProducers, TCacheReader, TRead, Wheel,
+    SilverSpineProducers, Wheel,
     cell_store::{CommitmentContext, ContextData},
     column_util::{self as util, CellScratch},
+    routes,
     ssz_view::{BYTES_PER_KZG_COMMITMENT, BeaconBlockBodyFuluView, SignedBeaconBlockView},
+    typed,
 };
 
 use crate::{
@@ -113,7 +115,7 @@ impl PendingBlobFetch {
 
 struct PendingResponse {
     fetch: PendingBlobFetch,
-    read: TRead,
+    read: typed::Pin<routes::BoundaryProcessing, routes::Columns>,
 }
 
 pub(crate) struct ElBlobFetcher {
@@ -251,7 +253,7 @@ impl ElBlobFetcher {
     pub(crate) fn handle_response(
         &mut self,
         response: EngineGetBlobsResp,
-        reader: &mut TCacheReader,
+        reader: &mut typed::Reader<routes::Columns>,
     ) {
         if self
             .pending
@@ -268,7 +270,7 @@ impl ElBlobFetcher {
         {
             return;
         }
-        let read = reader.acquire(data);
+        let read = reader.acquire_in::<routes::BoundaryProcessing>(data);
         self.responses.push(PendingResponse { fetch, read });
     }
 
@@ -295,7 +297,7 @@ impl ElBlobFetcher {
             }
             // Newer responses can force this non-strict consumer past a queued
             // read. Re-acquire before borrowing bytes, even if its slot still matches.
-            let Some(read) = pending.read.with_offset(0) else {
+            let Some(read) = pending.read.as_ref().with_offset(0) else {
                 silver_log::error!(
                     block = hex::encode(context.block_root),
                     "get_blobs response buffer acquire failed"

@@ -1,7 +1,8 @@
 use blst::min_pk::{AggregateSignature, Signature};
 use silver_common::{
-    TCacheReader, TReadMode, compute_subnet_for_attestation,
+    TReadMode, compute_subnet_for_attestation,
     ssz_view::{ATTESTATION_FIXED, AttesterSlashingView},
+    test_util::TestReader,
 };
 
 use super::*;
@@ -16,7 +17,7 @@ struct Duty {
 struct Votes {
     tile: BeaconStateTile,
     gossip: TProducer,
-    handoff: TCacheReader,
+    handoff: TestReader,
     adapter: SpineAdapter<SilverSpine>,
     sink: SpineAdapter<SilverSpine>,
     imm: Immutable,
@@ -33,7 +34,7 @@ impl Votes {
         seed_tile_with_keys(&mut tile, 128, 0);
         anchor_at_header_root(&mut tile);
         tile.sync_target = SyncUpdate::Following;
-        let handoff = TCacheReader::single(
+        let handoff = TestReader::single(
             tile.events_producer.cache_ref(),
             "double_votes_handoff",
             TReadMode::Sliding,
@@ -150,7 +151,7 @@ impl Votes {
     }
 
     fn drain(&mut self) -> GossipPublications {
-        GossipPublications::drain(&mut self.sink, &mut self.tile.reader, &mut self.handoff)
+        GossipPublications::drain(&mut self.sink, self.tile.reader.dynamic(), &mut self.handoff)
     }
 }
 

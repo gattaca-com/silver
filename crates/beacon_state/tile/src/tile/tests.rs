@@ -16,7 +16,8 @@ use silver_common::{
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult, MessageId, NodeId, P2pStreamId,
     PayloadResolution, PayloadValidationStatus, PeerConnectionId, PeerEvent, Pending, PoolChange,
     ProduceBlockFailure, ProposerPreparation, StreamProtocol, SyncNeed, TCache, TCacheId,
-    TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, block_root_fulu,
+    TCacheProducer, TCacheRead, TCacheTable, TProducer, block_root_fulu, routes,
+    routes::BlockPin,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
         ATTESTATION_DATA_SIZE, AttestationView, BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_COMMITMENT,
@@ -26,7 +27,8 @@ use silver_common::{
         SINGLE_ATT_SIZE, SYNC_AGGREGATE_SIZE, SignedAggregateAndProofView, SignedBeaconBlockView,
         SignedSyncCommitteeProofView, SignedVoluntaryExitView, SingleAttestationView, StatusView,
     },
-    test_util::{ShmemDir, empty_signed_envelope},
+    test_util::{ShmemDir, TestReader, empty_signed_envelope},
+    typed,
 };
 #[cfg(feature = "ef_tests")]
 use silver_common::{ProducedBlock, SidecarBidRequest, SidecarBidResponse};
@@ -176,6 +178,25 @@ fn make_tile_with_producers(
     state: BeaconState,
     spec: SpecConfig,
 ) -> (BeaconStateTile, TProducer, TProducer, TProducer) {
+    let (tile, gossip, rpc, replay, _) = make_tile_and_caches(wall_slot, state, spec);
+    (tile, gossip, rpc, replay)
+}
+
+fn tile_for_production(
+    wall_slot: u64,
+    state: BeaconState,
+    spec: SpecConfig,
+) -> (BeaconStateTile, TProducer, TProducer, TestSpine, SpineAdapter<SilverSpine>) {
+    let (tile, gossip, _, _, boundary) = make_tile_and_caches(wall_slot, state, spec);
+    let (spine, adapter) = spine_adapter(&tile);
+    (tile, boundary, gossip, spine, adapter)
+}
+
+fn make_tile_and_caches(
+    wall_slot: u64,
+    state: BeaconState,
+    spec: SpecConfig,
+) -> (BeaconStateTile, TProducer, TProducer, TProducer, TProducer) {
     let secs_per_slot = 12u64;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let genesis = now.saturating_sub(wall_slot * secs_per_slot + 1);
@@ -201,7 +222,7 @@ fn make_tile_with_producers(
         0,
     );
     tile.open_tcaches().unwrap();
-    (tile, gossip_p, event_p, delivery_p)
+    (tile, gossip_p, event_p, delivery_p, engine_p)
 }
 
 /// Publish a minimal block (slot at offset 100) into `producer` and wrap it
@@ -210,7 +231,7 @@ fn gossip_pending(
     tile: &mut BeaconStateTile,
     producer: &mut TProducer,
     slot: u64,
-) -> Pending<BlockArrival> {
+) -> Pending<BlockArrival, BlockPin> {
     let mut bytes = empty_block();
     bytes[100..108].copy_from_slice(&slot.to_le_bytes());
     let mut r = producer.reserve(bytes.len(), true).expect("reserve");
@@ -220,7 +241,7 @@ fn gossip_pending(
     r.increment_offset(bytes.len());
     let read = r.read();
     producer.loop_start();
-    let pin = tile.reader.acquire(read);
+    let pin = tile.reader.acquire_in::<routes::PersistCaches>(read);
     let arrival = BlockArrival::Gossip(NewGossipMsg {
         stream_id: TEST_STREAM_ID,
         topic: GossipTopic::BeaconBlock,
@@ -1094,7 +1115,7 @@ impl HeadRig {
         let len = SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN;
         let mut reservation = self.gossip.reserve(len, true).expect("reserve");
         reservation.increment_offset(len);
-        let read = self.tile.reader.acquire(reservation.read());
+        let read = self.tile.reader.acquire_in::<routes::EnvelopeCaches>(reservation.read());
         self.gossip.loop_start();
         let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
         let verdict = EnvelopeBlocker::Verdict(block_root);
@@ -1641,7 +1662,7 @@ fn short_gossip_block_rejected_before_any_field_read() {
 
     for len in [0, 1, 100, 107, SIGNED_BEACON_BLOCK_MIN - 1] {
         let (data, read) = publish_block_bytes(&mut gp, &vec![0u8; len]);
-        let pinned = tile.reader.acquire(read);
+        let pinned = tile.reader.acquire_in::<routes::PersistCaches>(read);
         let feedback = tile.apply_block(
             &data,
             &pinned,
@@ -1663,7 +1684,7 @@ fn short_gossip_block_rejected_before_any_field_read() {
     bytes[116] = 0xFF; // unknown parent_root
     sign_block(&mut bytes);
     let (data, read) = publish_block_bytes(&mut gp, &bytes);
-    let pinned = tile.reader.acquire(read);
+    let pinned = tile.reader.acquire_in::<routes::PersistCaches>(read);
     let feedback = tile.apply_block(
         &data,
         &pinned,
@@ -1707,11 +1728,12 @@ fn api_block_reaches_storage_through_control_and_beacon_state() {
     table.set(boundary.cache_ref());
     table.set(proposed.cache_ref());
     table.set(rpc_columns.cache_ref());
-    tile.reader = TCacheReader::new(table);
+    tile.reader = typed::Reader::new(table);
     tile.open_tcaches().unwrap();
 
-    let mut control = TCacheReader::new(table);
+    let mut control = typed::Reader::<routes::Control>::new(table);
     control
+        .dynamic()
         .open_forwarder(TileId::Control, TCacheId::BoundaryProcessing, TReadMode::Sliding)
         .unwrap();
     let directory = ShmemDir::new().unwrap();
@@ -1733,13 +1755,17 @@ fn api_block_reaches_storage_through_control_and_beacon_state() {
     storage.loop_body(&mut storage_adapter);
 
     let (_, read) = publish_block_bytes(&mut boundary, &block_ssz);
-    let control_read = control.acquire(read);
+    let control_read = control.acquire(typed::Read::<routes::BoundaryProcessing>::produced(read));
     let state_read = tile.reader.acquire(control_read.to_read());
     assert_eq!(state_read.buffer().unwrap().0, block_ssz);
     let forwarded = state_read.to_read();
-    assert_eq!(forwarded, read, "forwarding keeps the original cache and sequence");
+    assert_eq!(
+        (forwarded.id(), forwarded.seq()),
+        (read.id(), read.seq()),
+        "forwarding keeps the original cache and sequence"
+    );
     adapter.produce(BeaconStateEvent::PersistBlock {
-        ssz: forwarded,
+        ssz: forwarded.into(),
         source: BlockSource::Gossip,
         slot,
         block_root: [0; 32],
@@ -1851,7 +1877,7 @@ fn a_block_already_in_fork_choice_is_reported_already_known() {
     tile.fork_choice.on_block(anchor_child(block_root, tile.last_applied));
 
     let (data, read) = publish_block_bytes(&mut gp, &bytes);
-    let pinned = tile.reader.acquire(read);
+    let pinned = tile.reader.acquire_in::<routes::PersistCaches>(read);
     let feedback = tile.apply_block(
         &data,
         &pinned,
@@ -1928,7 +1954,7 @@ fn a_block_is_applied_once_and_already_known_on_repeat() {
     // The checkpoint was loaded without decompressed pubkeys, so this import
     // bypasses proposer-signature verification.
     let (data, read) = publish_block_bytes(&mut gp, &block_ssz);
-    let pinned = tile.reader.acquire(read);
+    let pinned = tile.reader.acquire_in::<routes::PersistCaches>(read);
     let feedback = tile.apply_block(
         &data,
         &pinned,
@@ -1941,7 +1967,7 @@ fn a_block_is_applied_once_and_already_known_on_repeat() {
     assert_eq!(block_stages(&mut sink), [(block_root, BlockStage::Applied)]);
 
     let (data, read) = publish_block_bytes(&mut gp, &block_ssz);
-    let pinned = tile.reader.acquire(read);
+    let pinned = tile.reader.acquire_in::<routes::PersistCaches>(read);
     let feedback = tile.apply_block(
         &data,
         &pinned,
@@ -1968,7 +1994,7 @@ fn block_before_slot_tick_takes_proposer_boost() {
 
     tile.ticker.set_current_slot(slot);
     let (data, read) = publish_block_bytes(&mut gp, &block_ssz);
-    let pinned = tile.reader.acquire(read);
+    let pinned = tile.reader.acquire_in::<routes::PersistCaches>(read);
     let feedback = tile.apply_block(
         &data,
         &pinned,
@@ -2134,7 +2160,7 @@ fn payload_timestamp_and_blob_count_are_checked_before_relay() {
         let (data, read) = publish_block_bytes(&mut gp, &bytes);
 
         let mut relayed = false;
-        let pinned = tile.reader.acquire(read);
+        let pinned = tile.reader.acquire_in::<routes::PersistCaches>(read);
         let feedback = tile.apply_block(
             &data,
             &pinned,
@@ -2215,7 +2241,7 @@ fn non_canonical_body_is_rejected_before_relay() {
         let (data, read) = publish_block_bytes(&mut gp, &bytes);
 
         let mut relayed = false;
-        let pinned = tile.reader.acquire(read);
+        let pinned = tile.reader.acquire_in::<routes::PersistCaches>(read);
         let feedback = tile.apply_block(
             &data,
             &pinned,
@@ -2251,7 +2277,7 @@ fn block_at_the_finalized_start_slot_is_ignored() {
         let stamp = slot * SpecConfig::mainnet().seconds_per_slot();
         let bytes = fulu_block_with_payload(slot, stamp, 0);
         let (data, read) = publish_block_bytes(&mut gp, &bytes);
-        let pinned = tile.reader.acquire(read);
+        let pinned = tile.reader.acquire_in::<routes::PersistCaches>(read);
         let feedback = tile.apply_block(
             &data,
             &pinned,
@@ -2444,7 +2470,7 @@ fn orphan_parks_only_with_its_proposers_signature() {
     tile.sync_target = SyncUpdate::Following;
     let mut apply = |tile: &mut BeaconStateTile, bytes: &[u8]| {
         let (data, read) = publish_block_bytes(&mut gp, bytes);
-        let pinned = tile.reader.acquire(read);
+        let pinned = tile.reader.acquire_in::<routes::PersistCaches>(read);
         tile.apply_block(
             &data,
             &pinned,
@@ -2479,7 +2505,10 @@ fn live_block_response(ssz: TCacheRead) -> RpcInbound {
     RpcInbound::Response(RpcResponseInbound {
         application_id: RequestId { kind: DataKind::Block, origin: Origin::Live, seq: 0 }.into(),
         stream_id: TEST_STREAM_ID,
-        response: RpcResponse::BeaconBlock { fork_digest: [0u8; 4], ssz },
+        response: RpcResponse::BeaconBlock {
+            fork_digest: [0u8; 4],
+            ssz: typed::Read::produced(ssz),
+        },
     })
 }
 
@@ -2802,7 +2831,10 @@ fn backfill_block_response_is_not_parked() {
         RpcInbound::Response(RpcResponseInbound {
             application_id: RequestId { kind, origin, seq: 0 }.into(),
             stream_id: TEST_STREAM_ID,
-            response: RpcResponse::BeaconBlock { fork_digest: [0u8; 4], ssz },
+            response: RpcResponse::BeaconBlock {
+                fork_digest: [0u8; 4],
+                ssz: typed::Read::produced(ssz),
+            },
         })
     };
 
@@ -2828,7 +2860,10 @@ fn backfill_envelope_response_is_not_parked() {
     seed_tile(&mut tile, 4, 10);
 
     let unknown_root = [0xE5u8; 32];
-    let envelope = |ssz| RpcResponse::ExecutionPayloadEnvelope { fork_digest: [0u8; 4], ssz };
+    let envelope = |ssz| RpcResponse::ExecutionPayloadEnvelope {
+        fork_digest: [0u8; 4],
+        ssz: typed::Read::produced(ssz),
+    };
     let response = |kind, origin, ssz| {
         RpcInbound::Response(RpcResponseInbound {
             application_id: RequestId { kind, origin, seq: 0 }.into(),
@@ -2851,11 +2886,12 @@ fn backfill_envelope_response_is_not_parked() {
 /// replays right after it: the envelope parks until the block imports.
 #[test]
 fn replayed_envelope_before_its_block_imports_parks() {
-    let (mut tile, _gp, mut rp, _spine, _adapter) = tile_with_producers(200);
+    let (mut tile, _gp, _rp, mut replay) =
+        make_tile_with_producers(200, BeaconState::empty_test(0), SpecConfig::mainnet());
     seed_tile(&mut tile, 4, 10);
 
     let waiting_root = [0xE6u8; 32];
-    tile.replay_envelope(write_ssz(&mut rp, &empty_signed_envelope(11, waiting_root)), |_| {});
+    tile.replay_envelope(write_ssz(&mut replay, &empty_signed_envelope(11, waiting_root)), |_| {});
     assert!(tile.pending_envelopes.holds(&waiting_root));
 }
 
@@ -4231,7 +4267,7 @@ fn column_release_promotes_votes_on_the_payload() {
         tile.unknown_root_votes.next_with_known_block(0, |root| *root == unseen).is_some()
     };
 
-    let read = tile.reader.acquire(rpc_envelope(&mut rp, unseen));
+    let read = tile.reader.acquire_in::<routes::EnvelopeCaches>(rpc_envelope(&mut rp, unseen));
     let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
     let columns = EnvelopeBlocker::ColumnsAvailable(unseen);
     assert!(tile.pending_envelopes.park(columns, silver_common::Pending { read, meta }));
@@ -6519,8 +6555,8 @@ struct GossipPublications {
 impl GossipPublications {
     fn drain(
         sink: &mut SpineAdapter<SilverSpine>,
-        gossip: &mut TCacheReader,
-        handoff: &mut TCacheReader,
+        gossip: &mut TestReader,
+        handoff: &mut TestReader,
     ) -> Self {
         let mut events = Vec::new();
         let mut originated = Vec::new();
@@ -7280,13 +7316,13 @@ fn import_produced_fixture_block(reuse_produced_state: bool) {
     let (pre_ssz, block_ssz, _) = sanity_fixture("one_blob");
     let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut gp, _rp, mut spine, mut adapter) =
-        tile_with_producers_on(slot, state, SpecConfig::mainnet());
+    let (mut tile, mut boundary, mut gossip, mut spine, mut adapter) =
+        tile_for_production(slot, state, SpecConfig::mainnet());
 
     let message = &block_ssz[100..];
     let frame = fixture_payload_frame(&block_ssz);
     let (block, read) =
-        produce_fixture_block(&mut tile, &mut gp, &mut spine, &mut adapter, &block_ssz);
+        produce_fixture_block(&mut tile, &mut boundary, &mut spine, &mut adapter, &block_ssz);
     assert_eq!(block.execution_payload_value, wei_le(FIXTURE_BLOCK_VALUE));
     assert_eq!(block.payload, Some(read), "the engine's bytes stay in the payload frame");
     let header = tile.events_producer.read_buffer(block.header).unwrap();
@@ -7313,7 +7349,7 @@ fn import_produced_fixture_block(reuse_produced_state: bool) {
     let mut signed = 100u32.to_le_bytes().to_vec();
     signed.extend_from_slice(&[0; 96]);
     signed.extend_from_slice(produced_message);
-    let (data, read) = publish_block_bytes(&mut gp, &signed);
+    let (data, read) = publish_block_bytes(&mut gossip, &signed);
     if !reuse_produced_state {
         tile.block_production.drop_outdated(|_| false);
     }
@@ -7325,7 +7361,7 @@ fn import_produced_fixture_block(reuse_produced_state: bool) {
     assert!(tile.built_body_hash(slot, &altered).is_none(), "another body is hashed");
     let produced_states = tile.block_production.state_ids_mut().count();
     assert_eq!(produced_states, usize::from(reuse_produced_state));
-    let pinned = tile.reader.acquire(read);
+    let pinned = tile.reader.acquire_in::<routes::PersistCaches>(read);
     let feedback = tile.apply_block(
         &data,
         &pinned,
@@ -7344,7 +7380,7 @@ fn import_produced_fixture_block(reuse_produced_state: bool) {
 #[cfg(feature = "ef_tests")]
 fn produce_fixture_block(
     tile: &mut BeaconStateTile,
-    gp: &mut TProducer,
+    boundary: &mut TProducer,
     spine: &mut TestSpine,
     adapter: &mut SpineAdapter<SilverSpine>,
     block_ssz: &[u8],
@@ -7352,7 +7388,8 @@ fn produce_fixture_block(
     let proposal = fixture_proposal(tile, block_ssz);
     let frame = fixture_payload_frame(block_ssz);
     let answers = Answers { frame: Some(&frame), signed_bid: None, bid_first: false };
-    let (block, read) = produce_on_frame(tile, gp, spine, adapter, block_ssz, proposal, answers);
+    let (block, read) =
+        produce_on_frame(tile, boundary, spine, adapter, block_ssz, proposal, answers);
     (block, read.expect("the EL answered a payload"))
 }
 
@@ -7369,7 +7406,7 @@ struct Answers<'a> {
 #[cfg(feature = "ef_tests")]
 fn produce_on_frame(
     tile: &mut BeaconStateTile,
-    gp: &mut TProducer,
+    boundary: &mut TProducer,
     spine: &mut TestSpine,
     adapter: &mut SpineAdapter<SilverSpine>,
     block_ssz: &[u8],
@@ -7390,7 +7427,7 @@ fn produce_on_frame(
     };
     assert_eq!(bid_request.is_some(), proposal.bid_policy.builder_boost_factor != 0);
     if answers.bid_first {
-        answer_bid(tile, gp, adapter, bid_request, answers.signed_bid);
+        answer_bid(tile, boundary, adapter, bid_request, answers.signed_bid);
     }
     let [EngineReq::PreparePayload(prepare)] = engine_requests(&mut sink)[..] else {
         panic!("expected a payload preparation");
@@ -7403,12 +7440,12 @@ fn produce_on_frame(
         if let Some(request) = bid_request {
             assert_bid_request_matches(&request, frame);
         }
-        publish_block_bytes(gp, frame).1
+        publish_block_bytes(boundary, frame).1
     });
     let response = EngineGetPayloadResp { id: fetch.id, data: read };
     tile.handle_engine_response(EngineResp::GetPayload(response), &mut adapter.producers);
     if !answers.bid_first {
-        answer_bid(tile, gp, adapter, bid_request, answers.signed_bid);
+        answer_bid(tile, boundary, adapter, bid_request, answers.signed_bid);
     }
 
     let mut produced = Vec::new();
@@ -7446,13 +7483,13 @@ fn sidecar_bid_requests(sink: &mut SpineAdapter<SilverSpine>) -> Vec<SidecarBidR
 #[cfg(feature = "ef_tests")]
 fn answer_bid(
     tile: &mut BeaconStateTile,
-    gp: &mut TProducer,
+    boundary: &mut TProducer,
     adapter: &mut SpineAdapter<SilverSpine>,
     request: Option<SidecarBidRequest>,
     signed_bid: Option<&[u8]>,
 ) {
     let Some(SidecarBidRequest { slot, parent_hash, .. }) = request else { return };
-    let signed_bid = signed_bid.map(|signed_bid| publish_block_bytes(gp, signed_bid).1);
+    let signed_bid = signed_bid.map(|signed_bid| publish_block_bytes(boundary, signed_bid).1);
     let answer = SidecarBidResponse { slot, parent_hash, signed_bid };
     tile.on_sidecar_bid(answer, &mut adapter.producers);
 }
@@ -7470,7 +7507,7 @@ fn a_gloas_block_commits_to_the_pooled_bid() {
     let spec = SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
     let state = BeaconState::from_checkpoint(&pre_ssz, &spec, &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, _gp, _rp, mut spine, mut adapter) = tile_with_producers_on(slot, state, spec);
+    let (mut tile, _gp, _gossip, mut spine, mut adapter) = tile_for_production(slot, state, spec);
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     produced_blocks(&mut sink);
 
@@ -7541,7 +7578,8 @@ fn a_proposal_waits_on_its_builders_and_falls_back_to_the_pool() {
     let spec = SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
     let state = BeaconState::from_checkpoint(&pre_ssz, &spec, &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers_on(slot, state, spec);
+    let (mut tile, mut boundary, _gossip, mut spine, mut adapter) =
+        tile_for_production(slot, state, spec);
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     produced_blocks(&mut sink);
     sink.consume(|_: BuilderBidsRequest, _| {});
@@ -7582,7 +7620,7 @@ fn a_proposal_waits_on_its_builders_and_falls_back_to_the_pool() {
         );
         assert!(produced_blocks(&mut sink).is_empty(), "answered before the bids");
 
-        let bids = builder_bid.map(|frame| publish_block_bytes(&mut gp, frame).1);
+        let bids = builder_bid.map(|frame| publish_block_bytes(&mut boundary, frame).1);
         tile.on_builder_bids(BuilderBidsResponse { request_id: 1, bids }, &mut adapter.producers);
         for request in engine_requests(&mut sink) {
             if let EngineReq::PreparePayload(request) = request {
@@ -7654,7 +7692,8 @@ fn concurrent_builder_configs_report_their_winning_bids_total_payment() {
     let parent_slot = parent_slot.commit();
     state.slot_states.finalize(parent_slot, &[parent_slot]);
 
-    let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers_on(slot, state, spec);
+    let (mut tile, mut boundary, _gossip, mut spine, mut adapter) =
+        tile_for_production(slot, state, spec);
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     produced_blocks(&mut sink);
     sink.consume(|_: BuilderBidsRequest, _| {});
@@ -7724,7 +7763,7 @@ fn concurrent_builder_configs_report_their_winning_bids_total_payment() {
             signed_bid: &signed_bid,
         }
         .write(&mut frame);
-        let bids = Some(publish_block_bytes(&mut gp, &frame).1);
+        let bids = Some(publish_block_bytes(&mut boundary, &frame).1);
         tile.on_builder_bids(BuilderBidsResponse { request_id: id, bids }, &mut adapter.producers);
         let mut answers = Vec::new();
         sink.consume(|response: BeaconApiResponse, _| {
@@ -7754,10 +7793,11 @@ fn blinded_block_on_a_bid_matches_the_full_block() {
     let (pre_ssz, block_ssz, _) = sanity_fixture("one_blob");
     let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut gp, _rp, mut spine, mut adapter) =
-        tile_with_producers_on(slot, state, SpecConfig::mainnet());
+    let (mut tile, mut boundary, _gossip, mut spine, mut adapter) =
+        tile_for_production(slot, state, SpecConfig::mainnet());
 
-    let (full, _) = produce_fixture_block(&mut tile, &mut gp, &mut spine, &mut adapter, &block_ssz);
+    let (full, _) =
+        produce_fixture_block(&mut tile, &mut boundary, &mut spine, &mut adapter, &block_ssz);
     let frame_bytes = fixture_payload_frame(&block_ssz);
     let frame = PayloadFrame::parse(&frame_bytes).unwrap();
     let contents = tile.events_producer.read_buffer(full.header).unwrap();
@@ -7803,8 +7843,8 @@ fn bid_against_local(
     let (pre_ssz, block_ssz, _) = sanity_fixture("one_blob");
     let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut gp, _rp, mut spine, mut adapter) =
-        tile_with_producers_on(slot, state, SpecConfig::mainnet());
+    let (mut tile, mut boundary, _gossip, mut spine, mut adapter) =
+        tile_for_production(slot, state, SpecConfig::mainnet());
 
     let mut frame_bytes = fixture_payload_frame(&block_ssz);
     let frame = PayloadFrame::parse(&frame_bytes).unwrap();
@@ -7818,7 +7858,16 @@ fn bid_against_local(
         ..fixture_proposal(&tile, &block_ssz)
     };
     let answers = Answers { frame: Some(&frame_bytes), signed_bid: Some(&signed_bid), bid_first };
-    produce_on_frame(&mut tile, &mut gp, &mut spine, &mut adapter, &block_ssz, proposal, answers).0
+    produce_on_frame(
+        &mut tile,
+        &mut boundary,
+        &mut spine,
+        &mut adapter,
+        &block_ssz,
+        proposal,
+        answers,
+    )
+    .0
 }
 
 #[cfg(feature = "ef_tests")]
@@ -7855,8 +7904,8 @@ fn sidecar_bid_is_built_when_the_el_has_no_payload() {
     let (pre_ssz, block_ssz, _) = sanity_fixture("one_blob");
     let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut gp, _rp, mut spine, mut adapter) =
-        tile_with_producers_on(slot, state, SpecConfig::mainnet());
+    let (mut tile, mut boundary, _gossip, mut spine, mut adapter) =
+        tile_for_production(slot, state, SpecConfig::mainnet());
 
     let frame_bytes = fixture_payload_frame(&block_ssz);
     let frame = PayloadFrame::parse(&frame_bytes).unwrap();
@@ -7867,7 +7916,7 @@ fn sidecar_bid_is_built_when_the_el_has_no_payload() {
     let answers = Answers { frame: None, signed_bid: Some(&signed_bid), bid_first: false };
     let (block, _) = produce_on_frame(
         &mut tile,
-        &mut gp,
+        &mut boundary,
         &mut spine,
         &mut adapter,
         &block_ssz,
@@ -7887,8 +7936,8 @@ fn late_el_payload_leaves_the_bid_at_the_payload_deadline() {
     let (pre_ssz, block_ssz, _) = sanity_fixture("one_blob");
     let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut gp, _rp, mut spine, mut adapter) =
-        tile_with_producers_on(slot, state, SpecConfig::mainnet());
+    let (mut tile, mut boundary, _gossip, mut spine, mut adapter) =
+        tile_for_production(slot, state, SpecConfig::mainnet());
     tile.block_production = BlockProduction::new(Duration::ZERO);
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     engine_requests(&mut sink);
@@ -7903,7 +7952,7 @@ fn late_el_payload_leaves_the_bid_at_the_payload_deadline() {
         signed_builder_bid(&header, frame.commitments, frame.execution_requests, wei_le(1));
     tile.produce_block(5, fixture_proposal(&tile, &block_ssz), &mut adapter.producers);
     let [request] = sidecar_bid_requests(&mut sink)[..] else { panic!("one bid request") };
-    answer_bid(&mut tile, &mut gp, &mut adapter, Some(request), Some(&signed_bid));
+    answer_bid(&mut tile, &mut boundary, &mut adapter, Some(request), Some(&signed_bid));
     assert!(produced_blocks(&mut sink).is_empty(), "waits for the EL");
 
     tile.expire_payload_waits(&mut adapter.producers);
@@ -8030,8 +8079,8 @@ fn pooled_slashings_land_in_the_produced_block() {
     let (pre_ssz, block_ssz, _) = sanity_fixture("one_blob");
     let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut gp, _rp, mut spine, mut adapter) =
-        tile_with_producers_on(slot, state, SpecConfig::mainnet());
+    let (mut tile, mut boundary, _gossip, mut spine, mut adapter) =
+        tile_for_production(slot, state, SpecConfig::mainnet());
 
     let head = tile.state.read_view(tile.canonical_state_id());
     let count = head.validators.count() as u64;
@@ -8066,7 +8115,7 @@ fn pooled_slashings_land_in_the_produced_block() {
     );
 
     let (block, _) =
-        produce_fixture_block(&mut tile, &mut gp, &mut spine, &mut adapter, &block_ssz);
+        produce_fixture_block(&mut tile, &mut boundary, &mut spine, &mut adapter, &block_ssz);
 
     let header = tile.events_producer.read_buffer(block.header).unwrap();
     let body = &header[12 + 84..];
@@ -8116,8 +8165,8 @@ fn pooled_sync_messages_land_in_the_produced_block() {
     let (pre_ssz, block_ssz, _) = sanity_fixture("one_blob");
     let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut gp, _rp, mut spine, mut adapter) =
-        tile_with_producers_on(slot, state, SpecConfig::mainnet());
+    let (mut tile, mut boundary, _gossip, mut spine, mut adapter) =
+        tile_for_production(slot, state, SpecConfig::mainnet());
 
     let head = tile.state.read_view(tile.canonical_state_id());
     let committee = SyncSubcommittee::of(&head, slot - 1, 1);
@@ -8130,7 +8179,7 @@ fn pooled_sync_messages_land_in_the_produced_block() {
     tile.sync_contribution_pool.insert_verified(slot - 1, 2, [0xBC; 32], &positions, &signature);
 
     let (block, _) =
-        produce_fixture_block(&mut tile, &mut gp, &mut spine, &mut adapter, &block_ssz);
+        produce_fixture_block(&mut tile, &mut boundary, &mut spine, &mut adapter, &block_ssz);
 
     let header = tile.events_producer.read_buffer(block.header).unwrap();
     let sync_aggregate = BeaconBlockBodyFuluView::sync_aggregate(&header[12 + 84..]);
@@ -8169,8 +8218,8 @@ fn pooled_attestations_land_in_the_produced_block() {
     let (pre_ssz, block_ssz, _) = sanity_fixture("one_blob");
     let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut gp, _rp, mut spine, mut adapter) =
-        tile_with_producers_on(slot, state, SpecConfig::mainnet());
+    let (mut tile, mut boundary, _gossip, mut spine, mut adapter) =
+        tile_for_production(slot, state, SpecConfig::mainnet());
 
     let parent = tile.canonical_state_id();
     let parent_root = tile.head_block_root();
@@ -8230,7 +8279,7 @@ fn pooled_attestations_land_in_the_produced_block() {
     }
 
     let (block, _) =
-        produce_fixture_block(&mut tile, &mut gp, &mut spine, &mut adapter, &block_ssz);
+        produce_fixture_block(&mut tile, &mut boundary, &mut spine, &mut adapter, &block_ssz);
 
     let header = tile.events_producer.read_buffer(block.header).unwrap();
     let body = &header[12 + 84..];
@@ -8273,9 +8322,9 @@ fn operations_the_block_rejects_are_dropped_not_the_block() {
     let (pre_ssz, block_ssz, _) = sanity_fixture("one_blob");
     let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut gp, _rp, _spine, _adapter) =
-        tile_with_producers_on(slot, state, SpecConfig::mainnet());
-    let (_, payload) = publish_block_bytes(&mut gp, &fixture_payload_frame(&block_ssz));
+    let (mut tile, mut boundary, _gossip, _spine, _adapter) =
+        tile_for_production(slot, state, SpecConfig::mainnet());
+    let (_, payload) = publish_block_bytes(&mut boundary, &fixture_payload_frame(&block_ssz));
     let exit = [0; SIGNED_VOLUNTARY_EXIT_SIZE];
     let operations = Operations { voluntary_exits: &exit, ..Operations::NONE };
 
@@ -8305,7 +8354,8 @@ fn pooled_exits_and_bls_changes_land_in_the_produced_block() {
     let spec = SpecConfig { shard_committee_period: 0, ..SpecConfig::mainnet() };
     let state = BeaconState::from_checkpoint(&pre_ssz, &spec, &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers_on(slot, state, spec);
+    let (mut tile, mut boundary, _gossip, mut spine, mut adapter) =
+        tile_for_production(slot, state, spec);
 
     let head = tile.state.read_view(tile.canonical_state_id());
     let count = head.validators.count() as u64;
@@ -8366,7 +8416,7 @@ fn pooled_exits_and_bls_changes_land_in_the_produced_block() {
     tile.slashing_pool.insert_proposer_slashing(&equivocation, &head, &mut tile.events_producer);
 
     let (block, _) =
-        produce_fixture_block(&mut tile, &mut gp, &mut spine, &mut adapter, &block_ssz);
+        produce_fixture_block(&mut tile, &mut boundary, &mut spine, &mut adapter, &block_ssz);
 
     let header = tile.events_producer.read_buffer(block.header).unwrap();
     let body = &header[12 + 84..];
@@ -8403,9 +8453,9 @@ fn fulu_block_rejecting_an_exit_drops_every_operation() {
     let (pre_ssz, block_ssz, _) = sanity_fixture("one_blob");
     let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut gp, _rp, _spine, _adapter) =
-        tile_with_producers_on(slot, state, SpecConfig::mainnet());
-    let (_, payload) = publish_block_bytes(&mut gp, &fixture_payload_frame(&block_ssz));
+    let (mut tile, mut boundary, _gossip, _spine, _adapter) =
+        tile_for_production(slot, state, SpecConfig::mainnet());
+    let (_, payload) = publish_block_bytes(&mut boundary, &fixture_payload_frame(&block_ssz));
 
     // Two signed headers of validator 1 for one slot, differing in body.
     let offender = 1;
@@ -8486,7 +8536,8 @@ fn gloas_block_with_bid_commitments_imports_without_its_columns() {
 fn gloas_columns_available_releases_the_parked_envelope() {
     let mut forks = ThreeForks::new();
     let (_, _gp, mut rp, _spine, mut adapter) = tile_with_producers(2);
-    let read = forks.tile.reader.acquire(rpc_envelope(&mut rp, D_ROOT));
+    let read =
+        forks.tile.reader.acquire_in::<routes::EnvelopeCaches>(rpc_envelope(&mut rp, D_ROOT));
     let meta = EnvelopeMeta { slot: 2, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
     let columns = EnvelopeBlocker::ColumnsAvailable(D_ROOT);
     forks.tile.pending_envelopes.park(columns, silver_common::Pending { read, meta });
@@ -8506,12 +8557,12 @@ fn verified_envelope_parks_beside_a_signed_one_from_its_signer() {
     // The signer is read from the parked bytes, so they must be in this ring.
     let mut table = *forks.tile.reader.table();
     table.set(rp.cache_ref());
-    forks.tile.reader = TCacheReader::new(table);
+    forks.tile.reader = typed::Reader::new(table);
     forks.tile.open_tcaches().unwrap();
     let mut park = |blocker, root| {
         let mut ssz = empty_signed_envelope(2, root);
         ssz[108..116].copy_from_slice(&7u64.to_le_bytes());
-        let read = forks.tile.reader.acquire(write_ssz(&mut rp, &ssz));
+        let read = forks.tile.reader.acquire_in::<routes::EnvelopeCaches>(write_ssz(&mut rp, &ssz));
         let meta = EnvelopeMeta { slot: 2, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
         forks.tile.pending_envelopes.park(blocker, silver_common::Pending { read, meta });
     };

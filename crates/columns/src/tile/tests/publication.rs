@@ -184,7 +184,7 @@ impl Rig {
     }
 
     fn cached_gossip(&mut self, read: TCacheRead, column: u64, domain: GossipDomain) {
-        let protobuf = tcache_write(&mut self.gossip_p, b"encoded frame");
+        let protobuf = tcache_write(&mut self.frame_p, b"encoded frame");
         self.tile.gossip_sidecar(
             column,
             NewGossipMsg {
@@ -583,8 +583,10 @@ fn verified_assemblies_complete_da_persist_and_publish_once_in_both_forks() {
         for event in out.receipts {
             let DataColumnsEvent::Persist {
                 origin: ColumnOrigin::Assembly,
-                ssz_cache: SszCache::DataColumns,
-                ssz,
+                ssz:
+                    silver_common::PersistColumn::Validated(silver_common::ValidatedColumn::Assembled(
+                        ssz,
+                    )),
                 domain: published_domain,
                 column_index,
                 ..
@@ -593,7 +595,7 @@ fn verified_assemblies_complete_da_persist_and_publish_once_in_both_forks() {
                 panic!("expected an assembled column")
             };
             assert_eq!(published_domain, Some(domain));
-            let read = rig.tile.cells.as_mut().unwrap().acquire(ssz).unwrap();
+            let read = rig.tile.cells.as_mut().unwrap().reader.acquire_strict(ssz).unwrap();
             let expected = if format == ForkName::Fulu {
                 blob.fulu_sidecar(column_index, &block)
             } else {

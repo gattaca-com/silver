@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot, StateId};
 use silver_common::{
     BlockSource, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, P2pStreamId, PayloadValidationStatus,
-    Pending, Released, Waiting, hex32,
+    Pending, Released, Waiting, hex32, routes::BlockPin,
 };
 use silver_config::PendingBounds;
 
@@ -99,7 +99,7 @@ pub(super) enum StagedVerdict {
 
 /// Blocks parked on a parent, keyed by its root.
 struct Orphans {
-    waiting: Waiting<B256, BlockMeta>,
+    waiting: Waiting<B256, BlockMeta, BlockPin>,
 }
 
 impl Orphans {
@@ -116,7 +116,7 @@ impl Orphans {
     /// then be as fresh as the blocks it would keep out. An orphan ranks at
     /// least as high as the orphans waiting on it, so the ancestors a by-root
     /// walk fetches keep the rank of the walk's tip.
-    fn park(&mut self, parent: B256, mut pending: Pending<BlockMeta>) -> bool {
+    fn park(&mut self, parent: B256, mut pending: Pending<BlockMeta, BlockPin>) -> bool {
         let root = pending.meta.root;
         let siblings = self.waiting.waiting_on_mut(&parent);
         if let Some(held) = siblings.iter_mut().find(|held| held.meta.root == root) {
@@ -170,7 +170,7 @@ impl Orphans {
         });
     }
 
-    fn held(&self) -> impl Iterator<Item = &Pending<BlockMeta>> {
+    fn held(&self) -> impl Iterator<Item = &Pending<BlockMeta, BlockPin>> {
         self.waiting.iter().flat_map(|(_, children)| children)
     }
 
@@ -178,7 +178,11 @@ impl Orphans {
         self.waiting.waiting_on(block_root).iter().map(|p| p.meta.rank).max()
     }
 
-    fn replace_sibling_below(&mut self, parent: &B256, pending: Pending<BlockMeta>) -> bool {
+    fn replace_sibling_below(
+        &mut self,
+        parent: &B256,
+        pending: Pending<BlockMeta, BlockPin>,
+    ) -> bool {
         let rank = pending.meta.rank;
         let Some(lowest) = self
             .waiting
@@ -269,15 +273,23 @@ impl PendingBlocks {
         }
     }
 
-    pub(super) fn park(&mut self, blocker: BlockBlocker, pending: Pending<BlockMeta>) -> bool {
+    pub(super) fn park(
+        &mut self,
+        blocker: BlockBlocker,
+        pending: Pending<BlockMeta, BlockPin>,
+    ) -> bool {
         self.orphans_of(blocker).park(blocker.parent(), pending)
     }
 
-    pub(super) fn unblock(&mut self, blocker: BlockBlocker) -> Released<BlockMeta> {
+    pub(super) fn unblock(&mut self, blocker: BlockBlocker) -> Released<BlockMeta, BlockPin> {
         self.orphans_of(blocker).waiting.unblock(&blocker.parent())
     }
 
-    pub(super) fn recycle(&mut self, blocker: BlockBlocker, released: Released<BlockMeta>) {
+    pub(super) fn recycle(
+        &mut self,
+        blocker: BlockBlocker,
+        released: Released<BlockMeta, BlockPin>,
+    ) {
         self.orphans_of(blocker).waiting.recycle(released);
     }
 

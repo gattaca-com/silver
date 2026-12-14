@@ -5,6 +5,7 @@ use std::{
 
 use silver_common::{
     P2pStreamId, RpcRequest, RpcResponse, StreamProtocol, TCacheProducer, TProducer, TReservation,
+    routes,
     ssz_view::{
         BLOCKS_BY_RANGE_REQ_SIZE, BLOCKS_BY_ROOT_REQ_MAX, DATA_COLUMN_SIDECAR_GLOAS_MIN,
         DATA_COLUMN_SIDECAR_MAX, DC_BY_RANGE_REQ_MAX, DC_BY_RANGE_REQ_MIN, DC_BY_ROOT_REQ_MAX,
@@ -13,6 +14,7 @@ use silver_common::{
         PING_SIZE, SIGNED_BEACON_BLOCK_MAX, SIGNED_BEACON_BLOCK_MIN,
         SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN, STATUS_V1_SIZE, STATUS_V2_SIZE,
     },
+    typed,
 };
 
 fn payload_bounds(id: &P2pStreamId) -> RangeInclusive<usize> {
@@ -106,7 +108,10 @@ pub fn alloc_incoming_rpc(
             StreamProtocol::BeaconBlocksByRoot => {
                 let mut reservation = rpc_in.reserve(len, true).ok_or(ErrorKind::FileTooLarge)?;
                 let tcache = reservation.descriptor();
-                (Rpc::Request(RpcRequest::BlockByRoot(tcache)), Some(reservation))
+                (
+                    Rpc::Request(RpcRequest::BlockByRoot(typed::Read::produced(tcache))),
+                    Some(reservation),
+                )
             }
             StreamProtocol::DataColumnSidecarsByRange => (
                 Rpc::Request(RpcRequest::DataColumnsByRange {
@@ -118,7 +123,10 @@ pub fn alloc_incoming_rpc(
             StreamProtocol::DataColumnSidecarsByRoot => {
                 let mut reservation = rpc_in.reserve(len, true).ok_or(ErrorKind::FileTooLarge)?;
                 let tcache = reservation.descriptor();
-                (Rpc::Request(RpcRequest::DataColumnsByRoot(tcache)), Some(reservation))
+                (
+                    Rpc::Request(RpcRequest::DataColumnsByRoot(typed::Read::produced(tcache))),
+                    Some(reservation),
+                )
             }
             StreamProtocol::ExecutionPayloadEnvelopesByRange => (
                 Rpc::Request(RpcRequest::ExecutionPayloadEnvelopesByRange(
@@ -130,7 +138,9 @@ pub fn alloc_incoming_rpc(
                 let mut reservation = rpc_in.reserve(len, true).ok_or(ErrorKind::FileTooLarge)?;
                 let tcache = reservation.descriptor();
                 (
-                    Rpc::Request(RpcRequest::ExecutionPayloadEnvelopesByRoot(tcache)),
+                    Rpc::Request(RpcRequest::ExecutionPayloadEnvelopesByRoot(
+                        typed::Read::produced(tcache),
+                    )),
                     Some(reservation),
                 )
             }
@@ -152,7 +162,10 @@ pub fn alloc_incoming_rpc(
                 let mut reservation = rpc_in.reserve(len, true).ok_or(ErrorKind::FileTooLarge)?;
                 let tcache = reservation.descriptor();
                 (
-                    Rpc::Response(RpcResponse::BeaconBlock { fork_digest: [0u8; 4], ssz: tcache }),
+                    Rpc::Response(RpcResponse::BeaconBlock {
+                        fork_digest: [0u8; 4],
+                        ssz: typed::Read::produced(tcache),
+                    }),
                     Some(reservation),
                 )
             }
@@ -160,7 +173,10 @@ pub fn alloc_incoming_rpc(
                 let mut reservation = rpc_in.reserve(len, true).ok_or(ErrorKind::FileTooLarge)?;
                 let tcache = reservation.descriptor();
                 (
-                    Rpc::Response(RpcResponse::BeaconBlock { fork_digest: [0u8; 4], ssz: tcache }),
+                    Rpc::Response(RpcResponse::BeaconBlock {
+                        fork_digest: [0u8; 4],
+                        ssz: typed::Read::produced(tcache),
+                    }),
                     Some(reservation),
                 )
             }
@@ -170,7 +186,7 @@ pub fn alloc_incoming_rpc(
                 (
                     Rpc::Response(RpcResponse::DataColumnSidecar {
                         fork_digest: [0u8; 4],
-                        ssz: tcache,
+                        ssz: typed::Read::produced(tcache),
                     }),
                     Some(reservation),
                 )
@@ -181,7 +197,7 @@ pub fn alloc_incoming_rpc(
                 (
                     Rpc::Response(RpcResponse::DataColumnSidecar {
                         fork_digest: [0u8; 4],
-                        ssz: tcache,
+                        ssz: typed::Read::produced(tcache),
                     }),
                     Some(reservation),
                 )
@@ -193,7 +209,7 @@ pub fn alloc_incoming_rpc(
                 (
                     Rpc::Response(RpcResponse::ExecutionPayloadEnvelope {
                         fork_digest: [0u8; 4],
-                        ssz: tcache,
+                        ssz: typed::Read::produced(tcache),
                     }),
                     Some(reservation),
                 )
@@ -244,7 +260,7 @@ pub struct RpcReservation {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum Rpc {
-    Request(RpcRequest),
+    Request(RpcRequest<routes::NetworkProcessing>),
     Response(RpcResponse),
 }
 

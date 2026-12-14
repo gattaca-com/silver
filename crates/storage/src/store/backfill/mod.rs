@@ -249,13 +249,13 @@ pub(in crate::store) mod fixtures {
     /// release) drop first.
     pub(in crate::store) struct Tc {
         producer: silver_common::TProducer,
-        consumer: silver_common::TCacheReader,
+        consumer: silver_common::test_util::TestReader,
     }
 
     impl Tc {
         pub(in crate::store) fn new(name: &'static str, size: usize) -> Self {
             let producer = TCache::producer(silver_common::TCacheId::NetworkProcessing, size);
-            let consumer = silver_common::TCacheReader::single(
+            let consumer = silver_common::test_util::TestReader::single(
                 producer.cache_ref(),
                 name,
                 silver_common::TReadMode::Sliding,

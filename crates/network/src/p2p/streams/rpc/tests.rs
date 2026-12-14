@@ -6,12 +6,12 @@ use std::{
 
 use quinn_proto::StreamId;
 use silver_common::{
-    RpcInbound, TCache, TCacheId, TCacheProducer, TCacheReader, TCacheTable, TReadMode,
-    encode_varint,
+    RpcInbound, TCache, TCacheId, TCacheProducer, TCacheTable, TRead, TReadMode, encode_varint,
     ssz_view::{
         DATA_COLUMN_SIDECAR_MIN, DC_BY_ROOT_REQ_MAX, DataColumnsByRootRequestView,
         MAX_PAYLOAD_SIZE, MAX_REQUEST_BLOCKS_DENEB, NUMBER_OF_COLUMNS, SIGNED_BEACON_BLOCK_MIN,
     },
+    typed,
 };
 
 use super::*;
@@ -27,8 +27,9 @@ use crate::{
 
 #[test]
 fn recovered_request_preserves_application_id_and_inline_payload() {
-    let producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-    let mut consumer = TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap();
+    let producer = TCache::producer(TCacheId::ControlRpc, 1 << 16);
+    let mut consumer = Reader::<Network>::new(TCacheTable::from_iter([producer.cache_ref()]));
+    consumer.dynamic().open(TCacheId::ControlRpc, "", TReadMode::Strict).unwrap();
     let request = RpcRequest::data_columns_by_range(10, 20, u128::MAX);
     let msg = RpcOutbound::Request(RpcRequestOutbound {
         application_id: 37,
@@ -54,11 +55,12 @@ fn recovered_request_preserves_application_id_and_inline_payload() {
 
 #[test]
 fn recovered_cached_requests_keep_the_original_descriptor() {
-    let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-    let mut consumer = TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap();
+    let mut producer = TCache::producer(TCacheId::ControlRpc, 1 << 16);
+    let mut consumer = Reader::<Network>::new(TCacheTable::from_iter([producer.cache_ref()]));
+    consumer.dynamic().open(TCacheId::ControlRpc, "", TReadMode::Strict).unwrap();
     let mut reservation = producer.reserve(32, true).unwrap();
     reservation.write_all(&[7; 32]).unwrap();
-    let read = reservation.read();
+    let read = typed::Read::produced(reservation.read());
     for request in [
         RpcRequest::BlockByRoot(read),
         RpcRequest::DataColumnsByRoot(read),
@@ -72,8 +74,18 @@ fn recovered_cached_requests_keep_the_original_descriptor() {
         let recovered = AcquiredRpcOutbound::from((original, &mut consumer))
             .into_message(PeerConnectionId::new(12, 0));
         assert_eq!(recovered.protocol(), original.protocol());
-        assert_eq!(recovered.tcache_read().unwrap().seq(), read.seq());
-        let acquired = consumer.acquire_strict(*recovered.tcache_read().unwrap()).unwrap();
+        let RpcOutbound::Request(RpcRequestOutbound {
+            request:
+                RpcRequest::BlockByRoot(recovered) |
+                RpcRequest::DataColumnsByRoot(recovered) |
+                RpcRequest::ExecutionPayloadEnvelopesByRoot(recovered),
+            ..
+        }) = recovered
+        else {
+            panic!("expected a cached request")
+        };
+        assert_eq!(recovered, read);
+        let acquired = consumer.acquire_strict(recovered).unwrap();
         assert_eq!(acquired.buffer().unwrap().0, &[7; 32]);
     }
 }
@@ -93,7 +105,7 @@ fn data_columns_by_root_request_bound_fits_the_largest_valid_request() {
     assert!(DataColumnsByRootRequestView::check_size(&request));
     assert_eq!(request.len(), DC_BY_ROOT_REQ_MAX);
 
-    let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 20);
+    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
     let id = P2pStreamId::new(
         PeerConnectionId::new(0, 0),
         0,
@@ -124,8 +136,9 @@ fn max_response_chunks_follow_the_request() {
         peer: PeerConnectionId::new(0, 0),
         request: blocks,
     });
-    let producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-    let mut consumer = TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap();
+    let producer = TCache::producer(TCacheId::ControlRpc, 1 << 16);
+    let mut consumer = Reader::<Network>::new(TCacheTable::from_iter([producer.cache_ref()]));
+    consumer.dynamic().open(TCacheId::ControlRpc, "", TReadMode::Strict).unwrap();
     let AcquiredRpcOutbound::Request(blocks) = AcquiredRpcOutbound::from((msg, &mut consumer))
     else {
         unreachable!();
@@ -206,7 +219,7 @@ fn multipart_response_past_the_requested_count_is_rejected() {
         cluster_inbound_producer: TCache::producer(TCacheId::ClusterInbound, 1 << 16),
         evict_ingress: None,
         partial_columns: false,
-        reader: TCacheReader::new(TCacheTable::from_iter([])),
+        reader: typed::Reader::new(TCacheTable::from_iter([])),
     };
     let now = Instant::now();
     let mut codec = RpcCodec::allocate();
@@ -260,7 +273,7 @@ fn column_response_chunks_land_in_their_own_ring() {
             cluster_inbound_producer: TCache::producer(TCacheId::ClusterInbound, 1 << 16),
             evict_ingress: None,
             partial_columns: false,
-            reader: TCacheReader::new(TCacheTable::from_iter([])),
+            reader: typed::Reader::new(TCacheTable::from_iter([])),
         };
         let now = Instant::now();
         let mut codec = RpcCodec::allocate();
@@ -282,7 +295,7 @@ fn column_response_chunks_land_in_their_own_ring() {
             &mut |e| {
                 if let NetEvent::RpcInbound(RpcInbound::Response(rsp)) = e {
                     match rsp.response {
-                        RpcResponse::BeaconBlock { ssz, .. } |
+                        RpcResponse::BeaconBlock { ssz, .. } => landed.push(ssz.id()),
                         RpcResponse::DataColumnSidecar { ssz, .. } => landed.push(ssz.id()),
                         _ => {}
                     }

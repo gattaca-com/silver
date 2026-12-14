@@ -317,8 +317,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use silver_common::{
-        CacheFrameError, CacheFrameRef, CacheSegment, TCache, TCacheProducer, TCacheReader,
-        TProducer,
+        CacheFrameError, CacheFrameRef, CacheSegment, TCache, TCacheProducer, TProducer,
+        routes::Network,
         ssz_view::{
             BYTES_PER_CELL, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF,
             partial_column::{
@@ -327,6 +327,7 @@ mod tests {
                 write_parts_metadata,
             },
         },
+        typed::Reader,
     };
 
     use super::{PartialFrame, PartsMetadata};
@@ -352,7 +353,7 @@ mod tests {
         out
     }
 
-    fn reassemble(frame: CacheFrameRef, consumer: &mut TCacheReader, now: Instant) -> Vec<u8> {
+    fn reassemble(frame: CacheFrameRef, consumer: &mut Reader<Network>, now: Instant) -> Vec<u8> {
         let view = frame.acquire(consumer, now).unwrap();
         let descriptor = view.descriptor_range();
         let mut wire = Vec::new();
@@ -427,8 +428,12 @@ mod tests {
     #[test]
     fn fulu_frame_matches_buffa_reference_encoding() {
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 18);
-        let mut consumer =
-            TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap();
+        let mut consumer = silver_common::test_util::reader::<Network>(
+            producer.cache_ref(),
+            "",
+            TReadMode::Strict,
+        )
+        .unwrap();
         let now = Instant::now();
         let header_bytes = PARTIAL_HEADER_FIXED + 3 * BYTES_PER_KZG_COMMITMENT;
         let (cells, proofs, header, source) = source_record(&mut producer, 2, header_bytes);
@@ -482,8 +487,12 @@ mod tests {
                 })
                 .collect();
             let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 18);
-            let mut consumer =
-                TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap();
+            let mut consumer = silver_common::test_util::reader::<Network>(
+                producer.cache_ref(),
+                "",
+                TReadMode::Strict,
+            )
+            .unwrap();
             let mut reservation = producer.reserve(reference.len(), true).unwrap();
             let read = reservation.descriptor();
             reservation.buffer().unwrap().copy_from_slice(&reference);
@@ -529,8 +538,12 @@ mod tests {
     #[test]
     fn gloas_frame_matches_buffa_reference_encoding() {
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 18);
-        let mut consumer =
-            TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap();
+        let mut consumer = silver_common::test_util::reader::<Network>(
+            producer.cache_ref(),
+            "",
+            TReadMode::Strict,
+        )
+        .unwrap();
         let now = Instant::now();
         let (cells, proofs, header, source) = source_record(&mut producer, 1, 0);
         assert!(header.is_none());
@@ -622,8 +635,12 @@ mod tests {
     #[test]
     fn metadata_only_frame_matches_buffa_reference_encoding() {
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let mut consumer =
-            TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap();
+        let mut consumer = silver_common::test_util::reader::<Network>(
+            producer.cache_ref(),
+            "",
+            TReadMode::Strict,
+        )
+        .unwrap();
         let now = Instant::now();
 
         let group = fulu_group_id(&[0xee; 32]);

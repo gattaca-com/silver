@@ -5,8 +5,9 @@ use std::{
 };
 
 use silver_common::{
-    GossipDomain, GossipTopic, GossipTraffic, MessageId, MessageIdHashState, TCacheRead,
-    TCacheReader, TRead, Wheel,
+    GossipDomain, GossipTopic, GossipTraffic, MessageId, MessageIdHashState, TCacheRead, Wheel,
+    routes::{ControlGossip, Gossip},
+    typed::{Pin, Reader},
 };
 
 /// Another rotating bucket cache. Each bucket optionally maps a message id to
@@ -20,7 +21,7 @@ const IHAVE_GENERATION_INTERVAL: Duration = Duration::from_millis(700);
 
 #[derive(Clone)]
 struct Bucket {
-    messages: HashMap<MessageId, (TRead, GossipTraffic), MessageIdHashState>,
+    messages: HashMap<MessageId, (Pin<ControlGossip, Gossip>, GossipTraffic), MessageIdHashState>,
     ihaves: HashMap<(GossipTopic, GossipDomain), Vec<MessageId>>,
     tcache_min_seq: u64,
 }
@@ -56,9 +57,9 @@ impl MessageCache {
         topic: GossipTopic,
         domain: GossipDomain,
         tcache: TCacheRead,
-        consumer: &mut TCacheReader,
+        consumer: &mut Reader<Gossip>,
     ) {
-        let acquired = consumer.acquire(tcache);
+        let acquired = consumer.acquire_in::<ControlGossip>(tcache);
         let bucket = &mut self.buckets[self.current_bucket];
 
         // TODO could have a preallocated ring of max ihaves per gossip topic.
@@ -76,7 +77,7 @@ impl MessageCache {
         self.buckets
             .iter()
             .find_map(|b| b.messages.get(id))
-            .map(|(read, traffic)| (read.to_read(), *traffic))
+            .map(|(read, traffic)| (read.to_read().into_untyped(), *traffic))
     }
 
     pub(crate) fn history(&self, id: &MessageId) -> Option<&Instant> {
@@ -191,11 +192,14 @@ mod tests {
 
     // Bound last, the cache drops first: its acquired reads point at the
     // consumer.
-    fn mk_mcache() -> (silver_common::TProducer, TCacheReader, MessageCache) {
+    fn mk_mcache() -> (silver_common::TProducer, Reader<Gossip>, MessageCache) {
         let producer = TCache::producer(TCacheId::ControlGossip, 1 << 14);
-        let consumer =
-            TCacheReader::single(producer.cache_ref(), "test", TReadMode::SlidingManualFree)
-                .unwrap();
+        let consumer = silver_common::test_util::reader(
+            producer.cache_ref(),
+            "test",
+            TReadMode::SlidingManualFree,
+        )
+        .unwrap();
         (producer, consumer, MessageCache::new())
     }
 

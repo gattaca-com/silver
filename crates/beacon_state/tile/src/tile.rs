@@ -22,10 +22,11 @@ use silver_common::{
     DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange, HeadRoots, NewGossipMsg,
     Origin, PayloadResolution, PayloadValidationStatus, PtcObservation, ReplayBlock, RequestId,
     RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine, SyncNeed,
-    SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheTable,
-    TILE_IDLE_WAIT, TProducer, TReadMode, TileId, hex32,
+    SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
+    hex32, routes,
     ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
+    typed,
 };
 use silver_config::{PendingBounds, SyncingConfig};
 use silver_slashing::{Offence, SlashingDetection, SlashingPool};
@@ -311,7 +312,7 @@ pub struct BeaconStateTile {
     verify_weak_subjectivity: bool,
 
     // Last: acquired reads above point into it.
-    reader: TCacheReader,
+    reader: typed::Reader<routes::BeaconState>,
 }
 
 type Producers = <SilverSpine as FluxSpine>::Producers;
@@ -412,7 +413,7 @@ impl BeaconStateTile {
             seen_proposer_preferences: SeenProposerPreferences::default(),
             pending_bounds: syncing.pending,
             verify_weak_subjectivity,
-            reader: TCacheReader::new(tcaches),
+            reader: typed::Reader::new(tcaches),
         };
         tile.seed_anchor(anchor, anchor_header, val_cap);
         silver_log::info!("created BeaconStateTile: head_state_slot is {}", tile.head_state_slot());
@@ -420,17 +421,7 @@ impl BeaconStateTile {
     }
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
-        let bs = TileId::BeaconState;
-        self.reader.open_forwarder(bs, TCacheId::ControlProcessing, TReadMode::Sliding)?;
-        self.reader.open_forwarder(bs, TCacheId::NetworkProcessing, TReadMode::Sliding)?;
-        self.reader.open(
-            TCacheId::BoundaryProcessing,
-            "bs_boundary_processing",
-            TReadMode::Sliding,
-        )?;
-        self.reader.declare(TCacheId::BoundaryProcessing, &[TileId::Control]);
-        self.reader.open(TCacheId::StorageDelivery, "bs_storage_delivery", TReadMode::Sliding)?;
-        self.reader.open(TCacheId::ControlSlot, "bs_control_slot", TReadMode::Strict)
+        self.reader.open()
     }
 
     /// A read handle on the owned state, for wiring other tiles (lock-free
@@ -787,7 +778,7 @@ impl BeaconStateTile {
         preparations: TCacheRead,
         producers: &mut Producers,
     ) {
-        let acquired = self.reader.acquire(preparations);
+        let acquired = self.reader.acquire_in::<routes::BoundaryProcessing>(preparations);
         let Ok((encoded, _)) = acquired.buffer() else {
             silver_log::error!(
                 seq = acquired.seq(),
@@ -1227,7 +1218,13 @@ impl BeaconStateTile {
                 if id.is(DataKind::Block, Origin::Live) =>
             {
                 silver_log::debug!(?stream_id, "received beacon block over rpc");
-                self.handle_rpc_block(stream_id, ssz, false, producers);
+                let acquired = self.reader.acquire(ssz);
+                self.handle_rpc_block(
+                    stream_id,
+                    typed::Pin::<routes::PayloadCaches, _>::from(acquired).into(),
+                    false,
+                    producers,
+                );
             }
             RpcResponse::ExecutionPayloadEnvelope { fork_digest: _, ssz }
                 if id.is(DataKind::Envelope, Origin::Live) =>
@@ -1236,7 +1233,7 @@ impl BeaconStateTile {
                 match acquired.buffer() {
                     Ok((data, _)) => {
                         self.handle_execution_payload_envelope(
-                            acquired.clone(),
+                            typed::Pin::<routes::PayloadCaches, _>::from(acquired.clone()).into(),
                             data,
                             BlockSource::Rpc,
                             producers,

@@ -7,10 +7,12 @@ use silver_common::{
     BroadcastValidation, CLUSTER_STATS_INTERVAL, ClusterAdminRequest, ClusterAdminResponse,
     ClusterAdminResult, ClusterDuty, ClusterIn, ClusterMsgIn, ClusterMsgOut, GossipTopic,
     LocalGossipFailure, LocalGossipResult, LockedProposal, MembershipError, PeerControl, PeerStats,
-    SilverSpine, SilverSpineProducers, TCacheProducer, TCacheReader, TProducer, TRead,
+    SilverSpine, SilverSpineProducers, TCacheProducer, TProducer,
     block_contents::SignedBlockContents,
+    routes,
     ssz_view::{SIGNED_BEACON_BLOCK_MIN, SINGLE_ATT_SIZE, SignedBeaconBlockView},
     ticker::SlotTicker,
+    typed,
 };
 use silver_gossip::GossipHandler;
 use silver_peer::PeerManager;
@@ -180,7 +182,7 @@ impl SubmittedBlock {
 pub(super) struct PendingBlock {
     request: PendingRequest,
     key: BlockKey,
-    contents: TRead,
+    contents: typed::Pin<routes::BoundaryProcessing, routes::Control>,
     block: SubmittedBlock,
 }
 
@@ -188,7 +190,7 @@ impl PendingBlock {
     fn new(
         request_id: u64,
         key: BlockKey,
-        contents: TRead,
+        contents: typed::Pin<routes::BoundaryProcessing, routes::Control>,
         block: SubmittedBlock,
         received: Instant,
     ) -> Self {
@@ -218,14 +220,15 @@ impl PendingBlock {
         duty_timers.released(ClusterDuty::Block, self.request.received, now);
         let message = match self.block {
             SubmittedBlock::Full(validation) => {
-                producers.produce(LockedProposal { contents: self.contents.to_read() });
+                producers
+                    .produce(LockedProposal { contents: self.contents.to_read().into_untyped() });
                 block_message(self.request.id, block, slot, validation)
             }
             SubmittedBlock::Gloas(validation) => LocalMessage {
                 request_id: self.request.id,
                 topic: GossipTopic::BeaconBlock,
                 ssz: block,
-                ssz_read: Some(self.contents.to_read()),
+                ssz_read: Some(self.contents.to_read().into_untyped()),
                 slot,
                 validation,
             },
@@ -374,7 +377,7 @@ impl SlashingProtectionHandler {
         adapter: &mut SpineAdapter<SilverSpine>,
         local_gossip: &mut LocalGossipHandler,
         gossip_handler: &mut GossipHandler,
-        inbound_consumer: &mut TCacheReader,
+        inbound_consumer: &mut typed::Reader<routes::Control>,
         peer_manager: &mut PeerManager,
     ) {
         self.loop_gap.observe(now);
@@ -520,7 +523,7 @@ impl SlashingProtectionHandler {
     pub(super) fn on_local_block(
         &mut self,
         request_id: u64,
-        contents: TRead,
+        contents: typed::Pin<routes::BoundaryProcessing, routes::Control>,
         block: SubmittedBlock,
         block_root: [u8; 32],
         now: Instant,
@@ -602,12 +605,14 @@ impl SlashingProtectionHandler {
     fn handle_message(
         &mut self,
         inbound: ClusterMsgIn,
-        inbound_consumer: &mut TCacheReader,
+        inbound_consumer: &mut typed::Reader<routes::Control>,
         now: Instant,
         wall_slot: u64,
     ) {
         ClusterCounters::MessagesIn.inc();
-        let Some(acquired) = inbound_consumer.acquire_strict(inbound.data) else {
+        let Some(acquired) =
+            inbound_consumer.acquire_strict_in::<routes::ClusterInbound>(inbound.data)
+        else {
             silver_log::warn!(
                 from = inbound.from,
                 seq = inbound.data.seq(),
@@ -825,14 +830,15 @@ mod tests {
     /// Submissions as the API leaves them, and a reader over them.
     struct Submissions {
         producer: TProducer,
-        reader: TCacheReader,
+        reader: typed::Reader<routes::Control>,
     }
 
     impl Submissions {
         fn new() -> Self {
             let producer = TCache::producer(TCacheId::BoundaryProcessing, 1 << 16);
-            let mut reader = TCacheReader::new(TCacheTable::from_iter([producer.cache_ref()]));
+            let mut reader = typed::Reader::new(TCacheTable::from_iter([producer.cache_ref()]));
             reader
+                .dynamic()
                 .open(TCacheId::BoundaryProcessing, "test_submissions", TReadMode::Sliding)
                 .unwrap();
             Self { producer, reader }
@@ -877,7 +883,7 @@ mod tests {
         now: Instant,
     ) {
         let published = submissions.publish(bytes);
-        let contents = submissions.reader.acquire(published);
+        let contents = submissions.reader.acquire_in::<routes::BoundaryProcessing>(published);
         let Harness { local_gossip, gossip, adapter, .. } = harness;
         handler.on_local_block(
             request_id,

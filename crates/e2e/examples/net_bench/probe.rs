@@ -135,7 +135,7 @@ fn probe_offset(rpc: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use silver_common::{TCache, TCacheId, TCacheReader, TReadMode};
+    use silver_common::{TCache, TCacheId, TReadMode, test_util::TestReader};
 
     use super::*;
 
@@ -144,7 +144,7 @@ mod tests {
         for payload_size in [PROBE_LEN, 59, 60, 300, 70_000] {
             let mut outbound = TCache::producer(TCacheId::ControlGossip, 1 << 20);
             let mut reader =
-                TCacheReader::single(outbound.cache_ref(), "test", TReadMode::Sliding).unwrap();
+                TestReader::single(outbound.cache_ref(), "test", TReadMode::Sliding).unwrap();
             let mut encoder = ProbeEncoder::new(payload_size, "/eth2/abcd1234/x/ssz_snappy".into());
             let read = encoder.publish(&mut outbound, 7, 1234).unwrap();
             let acquired = reader.acquire(read);

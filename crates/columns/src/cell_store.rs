@@ -4,17 +4,18 @@ use fxhash::FxHashMap;
 use silver_beacon_state_data::{ForkName, SLOTS_PER_EPOCH};
 use silver_common::{
     Custody, GossipDomain, SubReservationError, SubReservationRef, TCacheId, TCacheRead,
-    TCacheReader,
     cell_store::{
         AssemblyRequest, AssemblySet, CellKey, CellRef, CellStoreConfig, ColumnAvailability,
         ColumnRef, CommitmentContext, ContextData, MAX_CONTEXT_BYTES, StoreError,
     },
     column_util::{column_position, columns_of},
+    routes::{Cells, ControlSlot},
     ssz_view::{
         BYTES_PER_CELL, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF,
         DATA_COLUMN_SIDECAR_GLOAS_MIN, DATA_COLUMN_SIDECAR_MIN, DataColumnSidecarFuluView,
         DataColumnSidecarGloasView,
     },
+    typed::Reader,
 };
 use slab::Slab;
 
@@ -274,9 +275,9 @@ impl CellStore {
     pub fn install(
         &mut self,
         set: AssemblySet,
-        reader: &mut TCacheReader,
+        reader: &mut Reader<Cells>,
     ) -> Result<bool, StoreError> {
-        if !reader.is_strict(TCacheId::ControlSlot) {
+        if !reader.cells_open() {
             return Err(StoreError::WrongCache);
         }
         let request = set.request;
@@ -352,7 +353,7 @@ impl CellStore {
         &mut self,
         root: &BlockRoot,
         column: usize,
-        reader: &mut TCacheReader,
+        reader: &mut Reader<Cells>,
     ) -> Result<ColumnUpdate, StoreError> {
         let (block, index) = self.column_index(root, column)?;
         let entry = &self.columns[index];
@@ -388,13 +389,14 @@ impl CellStore {
         root: &BlockRoot,
         column: usize,
         read: TCacheRead,
-        reader: &mut TCacheReader,
+        reader: &mut Reader<Cells>,
     ) -> Result<ColumnUpdate, StoreError> {
-        if read.id() != TCacheId::ControlSlot || !reader.is_strict(read.id()) {
+        if read.id() != TCacheId::ControlSlot || !reader.cells_open() {
             return Err(StoreError::WrongCache);
         }
         let (block, index) = self.column_index(root, column)?;
-        let pinned = reader.acquire_strict(read).ok_or(StoreError::ContextExpired)?;
+        let pinned =
+            reader.acquire_strict_in::<ControlSlot>(read).ok_or(StoreError::ContextExpired)?;
         let bytes = pinned.buffer().map_err(|_| StoreError::ContextExpired)?.0;
         let context = &self.blocks[block];
         let (cell_offset, proof_offset) =

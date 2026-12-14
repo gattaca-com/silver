@@ -4,7 +4,9 @@ use silver_common::{
     EngineFcuReq, EngineFcuResp, EngineGetBlobsReq, EngineGetBlobsResp, EngineGetPayloadReq,
     EngineGetPayloadResp, EngineNewPayloadEnvelopeReq, EngineNewPayloadReq, EngineNewPayloadResp,
     EnginePreparePayloadReq, EnginePreparePayloadResp, EngineReq, EngineResp,
-    PayloadValidationStatus, SilverSpine, TCacheRead, TCacheReader, TProducer,
+    PayloadValidationStatus, SilverSpine, TProducer,
+    routes::{Engine, PayloadRead},
+    typed::Reader,
 };
 
 use crate::{
@@ -22,7 +24,7 @@ use crate::{
 #[inline]
 pub(crate) fn handle_request(
     client: &mut EngineClient,
-    reader: &mut TCacheReader,
+    reader: &mut Reader<Engine>,
     req: &EngineReq,
     custody_columns: Option<u128>,
     producers: &mut <SilverSpine as FluxSpine>::Producers,
@@ -100,7 +102,7 @@ fn handle_fcu(client: &mut EngineClient, r: &EngineFcuReq, custody_columns: Opti
 #[inline]
 fn handle_new_payload(
     client: &mut EngineClient,
-    reader: &mut TCacheReader,
+    reader: &mut Reader<Engine>,
     r: &EngineNewPayloadReq,
     producers: &mut <SilverSpine as FluxSpine>::Producers,
 ) {
@@ -118,7 +120,7 @@ fn handle_new_payload(
 #[inline]
 fn handle_new_payload_envelope(
     client: &mut EngineClient,
-    reader: &mut TCacheReader,
+    reader: &mut Reader<Engine>,
     r: &EngineNewPayloadEnvelopeReq,
     producers: &mut <SilverSpine as FluxSpine>::Producers,
 ) {
@@ -138,8 +140,8 @@ fn handle_new_payload_envelope(
 #[allow(clippy::too_many_arguments)]
 fn handle_new_payload_common(
     client: &mut EngineClient,
-    reader: &mut TCacheReader,
-    data: TCacheRead,
+    reader: &mut Reader<Engine>,
+    data: PayloadRead,
     block_root: [u8; 32],
     producers: &mut <SilverSpine as FluxSpine>::Producers,
     kind: &str,

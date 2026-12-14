@@ -44,7 +44,7 @@ use rand::{Rng, RngCore};
 use silver_common::metrics::CountingAllocator;
 use silver_common::{
     GossipMsgOut, GossipTopic, GossipTraffic, NewGossipMsg, P2pSend, PeerConnectionId, PeerEvent,
-    TCacheReader, test_util::ShmemDir,
+    test_util::{ShmemDir, TestReader},
 };
 use silver_e2e::{
     EchoCompressionHalf, EchoNetworkHalf, EchoStack, PublisherStack, Stats,
@@ -276,7 +276,7 @@ fn drain_compression_stats(c: &mut EchoCompressionHalf) {
     });
 }
 
-fn record_latency(consumer: &mut TCacheReader, msg: &NewGossipMsg, stats: &mut Stats) {
+fn record_latency(consumer: &mut TestReader, msg: &NewGossipMsg, stats: &mut Stats) {
     let acquired = consumer.acquire(msg.ssz);
     if let Ok((bytes, _)) = acquired.buffer() {
         stats.gossip_decompressed_bytes += bytes.len() as u64;

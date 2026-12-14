@@ -16,6 +16,11 @@ use crate::{
     StreamProtocol, TCacheProducer, TCacheRead, TProducer,
     block_contents::BLOCK_CONTENTS_FIXED,
     column_util::columns_of,
+    routes::{
+        BlockRead, Cells, Columns, ControlProcessing, ControlRpc, ControlSlot, NetworkProcessing,
+        PayloadRead, Persist, ProposedColumns, RpcColumns, StorageDelivery, StoredColumns,
+        ValidatedCaches,
+    },
     ssz_hash::HashedBody,
     ssz_view::{
         BEACON_BLOCK_FIXED, BLOCKS_BY_RANGE_REQ_SIZE, DC_BY_RANGE_REQ_MAX,
@@ -24,6 +29,7 @@ use crate::{
         STATUS_V1_SIZE, STATUS_V2_SIZE, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView,
         SszView, StatusView,
     },
+    typed::{Accepts, Cache, Pin, Producer, Read, Reader},
 };
 
 /// Consumed by network tile. Gossip message indicated by `tcache` will be sent
@@ -449,21 +455,21 @@ impl NewGossipMsg {
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[allow(clippy::large_enum_variant)]
 #[repr(C)]
-pub enum RpcRequest {
+pub enum RpcRequest<C: flux::type_hash::TypeHash = ControlRpc> {
     StatusV1([u8; STATUS_V1_SIZE]),
     StatusV2([u8; STATUS_V2_SIZE]),
     Ping([u8; PING_SIZE]),
     Goodbye([u8; GOODBYE_SIZE]),
     MetaData,
     BlocksByRange([u8; BLOCKS_BY_RANGE_REQ_SIZE]),
-    BlockByRoot(TCacheRead),
+    BlockByRoot(Read<C>),
     DataColumnsByRange { ssz: [u8; DC_BY_RANGE_REQ_MAX], len: usize },
-    DataColumnsByRoot(TCacheRead),
+    DataColumnsByRoot(Read<C>),
     ExecutionPayloadEnvelopesByRange([u8; EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE]),
-    ExecutionPayloadEnvelopesByRoot(TCacheRead),
+    ExecutionPayloadEnvelopesByRoot(Read<C>),
 }
 
-impl RpcRequest {
+impl<C: flux::type_hash::TypeHash + Cache> RpcRequest<C> {
     pub fn protocol(&self) -> StreamProtocol {
         match self {
             RpcRequest::StatusV1(_) => StreamProtocol::StatusV1,
@@ -516,16 +522,13 @@ impl RpcRequest {
     }
 
     /// A `List[Root, N]` of one root — the only shape we ask for.
-    pub fn by_root(
-        producer: &mut TProducer,
-        root: &[u8; 32],
-    ) -> Result<TCacheRead, std::io::Error> {
+    pub fn by_root(producer: &mut TProducer, root: &[u8; 32]) -> Result<Read<C>, std::io::Error> {
         let Some(mut reservation) = producer.reserve(32, true) else {
             return Err(std::io::ErrorKind::StorageFull.into());
         };
         reservation.write_all(root)?;
         reservation.flush()?;
-        Ok(reservation.read())
+        Ok(Read::produced(reservation.read()))
     }
 
     /// A `List[DataColumnsByRootIdentifier, N]` of one entry: `N x 4B` list
@@ -535,7 +538,7 @@ impl RpcRequest {
         producer: &mut TProducer,
         root: &[u8; 32],
         columns: u128,
-    ) -> Result<TCacheRead, std::io::Error> {
+    ) -> Result<Read<C>, std::io::Error> {
         let length = 4 + 32 + 4 + 8 * columns.count_ones() as usize;
         let Some(mut reservation) = producer.reserve(length, true) else {
             return Err(std::io::ErrorKind::StorageFull.into());
@@ -547,7 +550,7 @@ impl RpcRequest {
             reservation.write_all(&column.to_le_bytes())?;
         }
         reservation.flush()?;
-        Ok(reservation.read())
+        Ok(Read::produced(reservation.read()))
     }
 }
 
@@ -555,7 +558,7 @@ impl RpcRequest {
 #[repr(C)]
 pub struct RpcRequestInbound {
     pub stream_id: P2pStreamId,
-    pub request: RpcRequest,
+    pub request: RpcRequest<NetworkProcessing>,
 }
 
 #[derive(Clone, Copy, Debug, TypeHash)]
@@ -568,22 +571,25 @@ pub struct RpcRequestOutbound {
 
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
-pub enum RpcResponse {
+pub enum RpcResponse<
+    Body: flux::type_hash::TypeHash = Read<NetworkProcessing>,
+    Column: flux::type_hash::TypeHash = Read<RpcColumns>,
+> {
     StatusV1([u8; STATUS_V1_SIZE]),
     StatusV2([u8; STATUS_V2_SIZE]),
     Ping([u8; PING_SIZE]),
     MetaData([u8; METADATA_SIZE]),
     BeaconBlock {
         fork_digest: [u8; 4],
-        ssz: TCacheRead,
+        ssz: Body,
     },
     DataColumnSidecar {
         fork_digest: [u8; 4],
-        ssz: TCacheRead,
+        ssz: Column,
     },
     ExecutionPayloadEnvelope {
         fork_digest: [u8; 4],
-        ssz: TCacheRead,
+        ssz: Body,
     },
     Error {
         error: u8,
@@ -596,19 +602,24 @@ pub enum RpcResponse {
     Complete,
 }
 
+/// Inbound sidecars have their own ring. All served chunks share Storage's
+/// ring.
+pub type InboundResponse = RpcResponse<Read<NetworkProcessing>, Read<RpcColumns>>;
+pub type OutboundResponse = RpcResponse<Read<StorageDelivery>, Read<StorageDelivery>>;
+
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub struct RpcResponseInbound {
     pub application_id: u64,
     pub stream_id: P2pStreamId,
-    pub response: RpcResponse,
+    pub response: InboundResponse,
 }
 
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub struct RpcResponseOutbound {
     pub stream_id: P2pStreamId,
-    pub response: RpcResponse,
+    pub response: OutboundResponse,
 }
 
 #[derive(Clone, Copy, Debug, TypeHash)]
@@ -639,23 +650,6 @@ impl RpcOutbound {
         match self {
             RpcOutbound::Request(req) => req.request.protocol(),
             RpcOutbound::Response(rsp) => rsp.stream_id.protocol(),
-        }
-    }
-
-    pub fn tcache_read(&self) -> Option<&TCacheRead> {
-        match self {
-            RpcOutbound::Request(req) => match &req.request {
-                RpcRequest::BlockByRoot(tcache_read) => Some(tcache_read),
-                RpcRequest::DataColumnsByRoot(tcache_read) => Some(tcache_read),
-                RpcRequest::ExecutionPayloadEnvelopesByRoot(tcache_read) => Some(tcache_read),
-                _ => None,
-            },
-            RpcOutbound::Response(rsp) => match &rsp.response {
-                RpcResponse::BeaconBlock { fork_digest: _, ssz } => Some(ssz),
-                RpcResponse::DataColumnSidecar { fork_digest: _, ssz } => Some(ssz),
-                RpcResponse::ExecutionPayloadEnvelope { fork_digest: _, ssz } => Some(ssz),
-                _ => None,
-            },
         }
     }
 }
@@ -1454,7 +1448,7 @@ pub enum BeaconStateEvent {
         epoch_transition: bool,
     },
     EnvelopeAvailable {
-        ssz: TCacheRead,
+        ssz: PayloadRead,
         source: BlockSource,
         slot: u64,
         block_root: [u8; 32],
@@ -1482,7 +1476,7 @@ pub enum BeaconStateEvent {
         lca_slot: u64,
     },
     PersistBlock {
-        ssz: TCacheRead,
+        ssz: BlockRead,
         source: BlockSource,
         slot: u64,
         block_root: [u8; 32],
@@ -1675,7 +1669,7 @@ pub struct EngineFcuReq {
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub struct EngineNewPayloadReq {
-    pub data: TCacheRead,
+    pub data: PayloadRead,
     pub block_root: [u8; 32],
     pub slot: u64,
     pub block_source: BlockSource,
@@ -1689,7 +1683,7 @@ pub struct EngineNewPayloadReq {
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub struct EngineNewPayloadEnvelopeReq {
-    pub data: TCacheRead,
+    pub data: PayloadRead,
     pub block_root: [u8; 32],
     pub block_source: BlockSource,
     pub hash_count: u8,
@@ -1869,6 +1863,52 @@ impl BeaconStateEvent {
     }
 }
 
+/// The discriminator replaces a separate cache hint, so it cannot disagree
+/// with the descriptor. Assembly finishes the producer's reservation, while
+/// a retained full sidecar carries the strict cell reader's stamp.
+#[derive(Clone, Copy, Debug, TypeHash)]
+#[repr(C, u8)]
+pub enum ValidatedColumn {
+    Gossip(Read<ControlProcessing, Columns>),
+    Rpc(Read<RpcColumns, Columns>),
+    Retained(Read<ControlSlot, Cells>),
+    Assembled(Read<ControlSlot>),
+}
+
+impl ValidatedColumn {
+    pub fn acquire<R>(self, reader: &mut Reader<R>) -> Pin<ValidatedCaches, R>
+    where
+        R: Accepts<ControlProcessing, Columns>
+            + Accepts<RpcColumns, Columns>
+            + Accepts<ControlSlot, Cells>
+            + Accepts<ControlSlot, Producer>,
+    {
+        use crate::routes::ColumnCaches;
+        match self {
+            Self::Gossip(read) => Pin::<ColumnCaches, R>::from(reader.acquire(read)).into(),
+            Self::Rpc(read) => Pin::<ColumnCaches, R>::from(reader.acquire(read)).into(),
+            Self::Retained(read) => reader.acquire(read).into(),
+            Self::Assembled(read) => reader.acquire(read).into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, TypeHash)]
+#[repr(C, u8)]
+pub enum PersistColumn {
+    Validated(ValidatedColumn),
+    Proposed(Read<ProposedColumns>),
+}
+
+impl PersistColumn {
+    pub fn acquire(self, reader: &mut Reader<Persist>) -> Pin<StoredColumns, Persist> {
+        match self {
+            Self::Validated(column) => column.acquire(reader).into(),
+            Self::Proposed(read) => reader.acquire(read).into(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub enum DataColumnsEvent {
@@ -1880,14 +1920,12 @@ pub enum DataColumnsEvent {
         column_index: u64,
         slot: u64,
         origin: ColumnOrigin,
-        ssz: TCacheRead,
-        ssz_cache: SszCache,
+        ssz: ValidatedColumn,
     },
     /// Bytes for storage to write. A repeat offer is allowed; storage dedups.
     Persist {
-        ssz: TCacheRead,
+        ssz: PersistColumn,
         origin: ColumnOrigin,
-        ssz_cache: SszCache,
         /// Retain the validated fork domain when republishing after a fork
         /// boundary. EL reconstructions without a domain use the
         /// current gossip domain.
@@ -1898,7 +1936,7 @@ pub enum DataColumnsEvent {
     },
     /// A column of a block this node proposed, outside its custody: published,
     /// not stored. `ssz` points into the `proposed_columns` tcache.
-    Publish { ssz: TCacheRead, domain: GossipDomain, column_index: u64 },
+    Publish { ssz: Read<ProposedColumns>, domain: GossipDomain, column_index: u64 },
 }
 
 #[derive(Clone, Copy, Debug, TypeHash)]

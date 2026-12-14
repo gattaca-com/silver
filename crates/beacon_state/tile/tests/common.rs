@@ -29,6 +29,7 @@ use silver_common::{
     },
     test_util::ShmemDir,
     ticker::SlotTicker,
+    typed,
 };
 use silver_config::{EngineConfig, SyncingConfig};
 
@@ -416,7 +417,7 @@ impl Harness {
             stream_id: null_stream_id(),
             response: silver_common::RpcResponse::BeaconBlock {
                 fork_digest: [0, 0, 0, 0],
-                ssz: tcache,
+                ssz: typed::Read::produced(tcache),
             },
         }));
     }
@@ -432,7 +433,7 @@ impl Harness {
             stream_id: null_stream_id(),
             response: silver_common::RpcResponse::ExecutionPayloadEnvelope {
                 fork_digest: [0, 0, 0, 0],
-                ssz: tcache,
+                ssz: typed::Read::produced(tcache),
             },
         }));
     }

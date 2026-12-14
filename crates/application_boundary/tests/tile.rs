@@ -21,16 +21,18 @@ use silver_common::{
     ClientVersion, ColumnOrigin, DataColumnsEvent, ELSyncStatus, EngineFcuReq, EngineGetPayloadReq,
     EnginePreparePayloadReq, EngineReq, EngineResp, Enr, ForkName, GossipTopic, HeadChange,
     HeadRoots, Identify, IpBytes, Keypair, MessageId, P2pStreamId, PayloadResolution,
-    PayloadValidationStatus, PeerConnectionId, PeerEvent, ServedBlock, SilverSpine, SszCache,
-    StreamProtocol, SyncUpdate, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable,
-    TProducer, block_root_fulu,
+    PayloadValidationStatus, PeerConnectionId, PeerEvent, ServedBlock, SilverSpine, StreamProtocol,
+    SyncUpdate, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer,
+    block_root_fulu,
     column_util::block_root_from_sidecar,
+    routes,
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_COMMITMENT, DATA_COLUMN_SIDECAR_GLOAS_MIN,
         DATA_COLUMN_SIDECAR_MIN, DataColumnSidecarFuluView, SIGNED_BEACON_BLOCK_MIN,
         STATUS_V2_SIZE,
     },
     test_util::ShmemDir,
+    typed,
 };
 use silver_config::EngineConfig;
 use silver_engine_api::test_el::{FCU_VALID_RESULT, FakeEl, write_jwt};
@@ -49,33 +51,34 @@ fn boundary_tile(bind: &Bind, engine_config: EngineConfig) -> ApplicationBoundar
 fn boundary_tile_with_objects(
     bind: &Bind,
     engine_config: EngineConfig,
-) -> (ApplicationBoundaryTile, TProducer, TProducer) {
-    let (mut tile, gossip_p, rpc_p) =
+) -> (ApplicationBoundaryTile, TProducer, TProducer, TProducer) {
+    let (mut tile, gossip_p, rpc_p, delivery) =
         boundary_tile_with_spec(bind, engine_config, &SpecConfig::mainnet());
     tile.open_tcaches().unwrap();
-    (tile, gossip_p, rpc_p)
+    (tile, gossip_p, rpc_p, delivery)
 }
 
 fn boundary_tile_with_spec(
     bind: &Bind,
     engine_config: EngineConfig,
     spec: &SpecConfig,
-) -> (ApplicationBoundaryTile, TProducer, TProducer) {
+) -> (ApplicationBoundaryTile, TProducer, TProducer, TProducer) {
     let keypair = Keypair::from_secret(&[1u8; 32]).unwrap();
     let local_enr = Enr::builder().cgc(8).build(keypair.secret_key()).unwrap();
     let gossip_p = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
-    let rpc_p = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
+    let rpc_p = TCache::producer(TCacheId::RpcColumns, 1 << 16);
     let resp_p = TCache::producer(TCacheId::BoundaryProcessing, 1 << 16);
+    let delivery = TCache::producer(TCacheId::StorageDelivery, 1 << 16);
     let tcaches = TCacheTable::from_iter(
-        [
-            TCacheId::ControlSlot,
-            TCacheId::StorageDelivery,
-            TCacheId::BeaconStateHandoff,
-            TCacheId::RpcColumns,
-        ]
-        .map(|id| TCache::producer(id, 1 << 16).cache_ref())
-        .into_iter()
-        .chain([gossip_p.cache_ref(), rpc_p.cache_ref(), resp_p.cache_ref()]),
+        [TCacheId::ControlSlot, TCacheId::BeaconStateHandoff, TCacheId::NetworkProcessing]
+            .map(|id| TCache::producer(id, 1 << 16).cache_ref())
+            .into_iter()
+            .chain([
+                gossip_p.cache_ref(),
+                rpc_p.cache_ref(),
+                resp_p.cache_ref(),
+                delivery.cache_ref(),
+            ]),
     );
     let tile = ApplicationBoundaryTile::new(
         std::slice::from_ref(bind),
@@ -94,7 +97,7 @@ fn boundary_tile_with_spec(
         resp_p,
         ClientVersion::silver(""),
     );
-    (tile, gossip_p, rpc_p)
+    (tile, gossip_p, rpc_p, delivery)
 }
 
 fn identity_client(addr: SocketAddr) -> JoinHandle<String> {
@@ -324,6 +327,7 @@ fn block_relay(gossip: &mut TProducer, slot: u64, byte: u8) -> (PeerEvent, SseEv
 }
 
 fn gossip_column(
+    columns: &mut typed::Reader<routes::Columns>,
     gossip: &mut TProducer,
     slot: u64,
     byte: u8,
@@ -338,13 +342,18 @@ fn gossip_column(
         column_index: index,
         slot,
         origin: ColumnOrigin::Gossip,
-        ssz: write_object(gossip, &sidecar),
-        ssz_cache: SszCache::Gossip,
+        ssz: {
+            let read = write_object(gossip, &sidecar);
+            silver_common::ValidatedColumn::Gossip(
+                columns.acquire(typed::Read::produced(read)).to_read(),
+            )
+        },
     };
     (event, SseEvent::column(slot, &block_root, index, Some(commitments)))
 }
 
 fn rpc_column(
+    columns: &mut typed::Reader<routes::Columns>,
     rpc: &mut TProducer,
     slot: u64,
     byte: u8,
@@ -355,8 +364,12 @@ fn rpc_column(
         column_index: index,
         slot,
         origin: ColumnOrigin::Rpc,
-        ssz: write_object(rpc, &gloas_sidecar_bytes(slot, byte, index)),
-        ssz_cache: SszCache::Rpc,
+        ssz: {
+            let read = write_object(rpc, &gloas_sidecar_bytes(slot, byte, index));
+            silver_common::ValidatedColumn::Rpc(
+                columns.acquire(typed::Read::produced(read)).to_read(),
+            )
+        },
     };
     (event, SseEvent::column(slot, &[byte; 32], index, None))
 }
@@ -1344,8 +1357,9 @@ fn applied_block_on_the_spine_reaches_an_events_subscriber() {
 fn subscriptions_select_their_topics_and_preserve_repeated_requests() {
     let base = ShmemDir::new().unwrap();
     let mut spine = Box::new(SilverSpine::new_with_base_dir(base.path(), None));
-    let (mut tile, mut gossip, mut rpc) =
+    let (mut tile, mut gossip, mut rpc, _delivery) =
         boundary_tile_with_objects(&Bind::parse("127.0.0.1:0"), no_el());
+    let mut columns = silver_common::test_util::column_forwarder(&[&gossip, &rpc]);
     let mut adapter = SpineAdapter::connect_tile(&tile, &mut *spine);
     let mut inj = SpineAdapter::connect_tile(&Injector, &mut *spine);
     tile.loop_body(&mut adapter);
@@ -1369,8 +1383,8 @@ fn subscriptions_select_their_topics_and_preserve_repeated_requests() {
     inj.produce(send_gossip(GossipTopic::BeaconAttestation(0), 0xaf, unrelated));
     inj.produce(PeerEvent::EarliestSlot(99));
 
-    let (relay, relayed) = gossip_column(&mut gossip, 10, 0xac, 3);
-    let (published, publication) = rpc_column(&mut rpc, 11, 0xad, 5);
+    let (relay, relayed) = gossip_column(&mut columns, &mut gossip, 10, 0xac, 3);
+    let (published, publication) = rpc_column(&mut columns, &mut rpc, 11, 0xad, 5);
     let (block_relayed, relayed_block) = block_relay(&mut gossip, 12, 0xae);
     inj.produce(relay);
     inj.produce(relay);
@@ -1393,7 +1407,7 @@ fn subscriptions_select_their_topics_and_preserve_repeated_requests() {
         &mut crank,
     );
     inj.produce(relay);
-    let (sentinel, sentinel_publication) = rpc_column(&mut rpc, 14, 0xaf, 7);
+    let (sentinel, sentinel_publication) = rpc_column(&mut columns, &mut rpc, 14, 0xaf, 7);
     inj.produce(sentinel);
     let (last_block, last_relayed_block) = block_relay(&mut gossip, 15, 0xb0);
     inj.produce(last_block);
@@ -1430,8 +1444,9 @@ fn subscriptions_select_their_topics_and_preserve_repeated_requests() {
 fn late_subscriber_receives_only_relay_requests_published_after_it() {
     let base = ShmemDir::new().unwrap();
     let mut spine = Box::new(SilverSpine::new_with_base_dir(base.path(), None));
-    let (mut tile, mut gossip, mut rpc) =
+    let (mut tile, mut gossip, mut rpc, _delivery) =
         boundary_tile_with_objects(&Bind::parse("127.0.0.1:0"), no_el());
+    let mut columns = silver_common::test_util::column_forwarder(&[&gossip, &rpc]);
     let mut adapter = SpineAdapter::connect_tile(&tile, &mut *spine);
     let mut inj = SpineAdapter::connect_tile(&Injector, &mut *spine);
     tile.loop_body(&mut adapter);
@@ -1446,9 +1461,9 @@ fn late_subscriber_receives_only_relay_requests_published_after_it() {
     let topics = "block_gossip,data_column_sidecar";
     let early = EventsSubscriber::new(addr, topics, 4, &mut crank);
     let (block, relayed_block) = block_relay(&mut gossip, 20, 0x11);
-    let (relay, relayed) = gossip_column(&mut gossip, 20, 0x11, 3);
-    let (dc_relay, dc_relayed) = gossip_column(&mut gossip, 20, 0x11, 4);
-    let (published, publication) = rpc_column(&mut rpc, 21, 0x12, 5);
+    let (relay, relayed) = gossip_column(&mut columns, &mut gossip, 20, 0x11, 3);
+    let (dc_relay, dc_relayed) = gossip_column(&mut columns, &mut gossip, 20, 0x11, 4);
+    let (published, publication) = rpc_column(&mut columns, &mut rpc, 21, 0x12, 5);
     inj.produce(block);
     inj.produce(relay);
     inj.produce(dc_relay);
@@ -1458,8 +1473,8 @@ fn late_subscriber_receives_only_relay_requests_published_after_it() {
 
     let late = EventsSubscriber::new(addr, topics, 3, &mut crank);
     let (block, relayed_block) = block_relay(&mut gossip, 22, 0x22);
-    let (relay, relayed) = gossip_column(&mut gossip, 22, 0x22, 7);
-    let (published, publication) = rpc_column(&mut rpc, 23, 0x23, 9);
+    let (relay, relayed) = gossip_column(&mut columns, &mut gossip, 22, 0x22, 7);
+    let (published, publication) = rpc_column(&mut columns, &mut rpc, 23, 0x23, 9);
     inj.produce(block);
     inj.produce(relay);
     inj.produce(published);
@@ -1471,7 +1486,7 @@ fn late_subscriber_receives_only_relay_requests_published_after_it() {
 fn idle_boundary_follows_the_object_rings_producer_floors() {
     let base = ShmemDir::new().unwrap();
     let mut spine = Box::new(SilverSpine::new_with_base_dir(base.path(), None));
-    let (mut tile, mut gossip, mut rpc) =
+    let (mut tile, mut gossip, mut rpc, _delivery) =
         boundary_tile_with_objects(&Bind::parse("127.0.0.1:0"), no_el());
     let mut adapter = SpineAdapter::connect_tile(&tile, &mut *spine);
     tile.loop_body(&mut adapter);
@@ -1512,8 +1527,9 @@ fn gossip_events_are_served_while_the_engine_pool_is_saturated() {
         max_connections: capacity,
         ..EngineConfig::default()
     };
-    let (mut tile, mut gossip, mut rpc) =
+    let (mut tile, mut gossip, mut rpc, _delivery) =
         boundary_tile_with_objects(&Bind::parse("127.0.0.1:0"), config);
+    let mut columns = silver_common::test_util::column_forwarder(&[&gossip, &rpc]);
     let mut adapter = SpineAdapter::connect_tile(&tile, &mut *spine);
     let mut inj = SpineAdapter::connect_tile(&Injector, &mut *spine);
     tile.loop_body(&mut adapter);
@@ -1549,8 +1565,8 @@ fn gossip_events_are_served_while_the_engine_pool_is_saturated() {
     };
     let client = EventsSubscriber::new(addr, "block_gossip,data_column_sidecar", 3, &mut pump);
     let (block, relayed_block) = block_relay(&mut gossip, 30, 0x33);
-    let (relay, relayed) = gossip_column(&mut gossip, 31, 0x34, 7);
-    let (published, publication) = rpc_column(&mut rpc, 32, 0x35, 9);
+    let (relay, relayed) = gossip_column(&mut columns, &mut gossip, 31, 0x34, 7);
+    let (published, publication) = rpc_column(&mut columns, &mut rpc, 32, 0x35, 9);
     inj.produce(block);
     inj.produce(relay);
     inj.produce(published);
@@ -1565,7 +1581,7 @@ fn head_subscribers_receive_changes_for_their_topics() {
     let mut spine = Box::new(SilverSpine::new_with_base_dir(base.path(), None));
     let mut spec = SpecConfig::mainnet();
     spec.gloas_fork_epoch = spec.fulu_fork_epoch + 2;
-    let (mut tile, _gossip, _rpc) =
+    let (mut tile, _gossip, _rpc, _delivery) =
         boundary_tile_with_spec(&Bind::parse("127.0.0.1:0"), no_el(), &spec);
     tile.open_tcaches().unwrap();
     let mut adapter = SpineAdapter::connect_tile(&tile, &mut *spine);
@@ -1717,7 +1733,7 @@ fn head_events_describe_changes_observed_while_following() {
 fn block_by_root_round_trips_over_the_storage_queues() {
     let base = ShmemDir::new().unwrap();
     let mut spine = Box::new(SilverSpine::new_with_base_dir(base.path(), None));
-    let (mut tile, _gossip, mut served) =
+    let (mut tile, _gossip, _rpc, mut served) =
         boundary_tile_with_objects(&Bind::parse("127.0.0.1:0"), no_el());
     let mut adapter = SpineAdapter::connect_tile(&tile, &mut *spine);
     let mut inj = SpineAdapter::connect_tile(&Injector, &mut *spine);

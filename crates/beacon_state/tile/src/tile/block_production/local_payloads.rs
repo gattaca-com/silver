@@ -1,5 +1,5 @@
 use silver_beacon_state_data::{B256, Slot};
-use silver_common::{ProducedEnvelope, TRead, ssz_view::EXECUTION_PAYLOAD_ENVELOPE_MIN};
+use silver_common::{ProducedEnvelope, ssz_view::EXECUTION_PAYLOAD_ENVELOPE_MIN};
 
 use super::super::bid_pool::BidBranch;
 
@@ -12,7 +12,7 @@ struct CachedPayload {
     branch: BidBranch,
     block_root: B256,
     header: [u8; EXECUTION_PAYLOAD_ENVELOPE_MIN],
-    payload: TRead,
+    payload: super::BoundaryPin,
 }
 
 impl LocalPayloads {
@@ -21,7 +21,7 @@ impl LocalPayloads {
         branch: BidBranch,
         block_root: B256,
         header: [u8; EXECUTION_PAYLOAD_ENVELOPE_MIN],
-        payload: TRead,
+        payload: super::BoundaryPin,
     ) {
         if self.0.iter().any(|entry| entry.block_root == block_root) {
             return;
@@ -38,7 +38,10 @@ impl LocalPayloads {
             .iter()
             .find(|entry| entry.branch.slot == slot && entry.block_root == *block_root)?;
         entry.payload.buffer().ok()?;
-        Some(ProducedEnvelope { header: entry.header, payload: entry.payload.to_read() })
+        Some(ProducedEnvelope {
+            header: entry.header,
+            payload: entry.payload.to_read().into_untyped(),
+        })
     }
 
     pub(super) fn retain_branch(&mut self, slot: Slot, parent_root: B256, parent_hash: B256) {

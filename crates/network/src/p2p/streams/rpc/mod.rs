@@ -15,15 +15,17 @@ use reservation::{Rpc, RpcReservation, alloc_incoming_rpc};
 pub use response_in::RpcReadResponse;
 pub use response_out::RpcWriteResponse;
 use silver_common::{
-    P2pStreamId, PeerConnectionId, RpcOutbound, RpcRequest, RpcRequestOutbound, RpcResponse,
-    RpcResponseOutbound, StreamProtocol, TCacheReader, TRead, data_columns_by_range_tokens,
+    OutboundResponse, P2pStreamId, PeerConnectionId, RpcOutbound, RpcRequest, RpcRequestOutbound,
+    RpcResponse, RpcResponseOutbound, StreamProtocol, data_columns_by_range_tokens,
     data_columns_by_root_tokens,
+    routes::{ControlRpc, Network, StorageDelivery},
     rpc_rate_limit::{RPC_ERR_RATE_LIMITED, RPC_RATE_LIMITED_MSG},
     ssz_view::{
         BLOCKS_BY_RANGE_REQ_SIZE, BeaconBlocksByRangeRequestView, DC_BY_RANGE_REQ_MAX,
         EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE, ExecutionPayloadEnvelopesByRangeRequestView,
         GOODBYE_SIZE, METADATA_SIZE, PING_SIZE, STATUS_V1_SIZE, STATUS_V2_SIZE,
     },
+    typed::{Pin, Reader},
 };
 
 use crate::p2p::streams::{
@@ -100,8 +102,8 @@ pub(crate) struct AcquiredRpcResponseOutbound {
     pub(crate) response: AcquiredRpcResponse,
 }
 
-impl From<(RpcOutbound, &mut TCacheReader)> for AcquiredRpcOutbound {
-    fn from((rpc, consumer): (RpcOutbound, &mut TCacheReader)) -> Self {
+impl From<(RpcOutbound, &mut Reader<Network>)> for AcquiredRpcOutbound {
+    fn from((rpc, consumer): (RpcOutbound, &mut Reader<Network>)) -> Self {
         match rpc {
             RpcOutbound::Request(req) => Self::Request(AcquiredRpcRequestOutbound {
                 application_id: req.application_id,
@@ -115,7 +117,7 @@ impl From<(RpcOutbound, &mut TCacheReader)> for AcquiredRpcOutbound {
     }
 }
 
-// Same as `RpcResponse` but replaces `TCacheRead` with acquired `TRead`.
+// Holds the storage pins until Network finishes writing the response.
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum AcquiredRpcResponse {
@@ -123,9 +125,9 @@ pub(crate) enum AcquiredRpcResponse {
     StatusV2([u8; STATUS_V2_SIZE]),
     Ping([u8; PING_SIZE]),
     MetaData([u8; METADATA_SIZE]),
-    BeaconBlock { fork_digest: [u8; 4], ssz: TRead },
-    DataColumnSidecar { fork_digest: [u8; 4], ssz: TRead },
-    ExecutionPayloadEnvelope { fork_digest: [u8; 4], ssz: TRead },
+    BeaconBlock { fork_digest: [u8; 4], ssz: Pin<StorageDelivery, Network> },
+    DataColumnSidecar { fork_digest: [u8; 4], ssz: Pin<StorageDelivery, Network> },
+    ExecutionPayloadEnvelope { fork_digest: [u8; 4], ssz: Pin<StorageDelivery, Network> },
     Error { error: u8, msg: [u8; 256], len: usize },
     Complete,
 }
@@ -138,8 +140,8 @@ impl AcquiredRpcResponse {
     }
 }
 
-impl From<(RpcResponse, &mut TCacheReader)> for AcquiredRpcResponse {
-    fn from((rsp, consumer): (RpcResponse, &mut TCacheReader)) -> Self {
+impl From<(OutboundResponse, &mut Reader<Network>)> for AcquiredRpcResponse {
+    fn from((rsp, consumer): (OutboundResponse, &mut Reader<Network>)) -> Self {
         match rsp {
             RpcResponse::StatusV1(b) => Self::StatusV1(b),
             RpcResponse::StatusV2(b) => Self::StatusV2(b),
@@ -163,7 +165,7 @@ impl From<(RpcResponse, &mut TCacheReader)> for AcquiredRpcResponse {
     }
 }
 
-impl From<AcquiredRpcResponse> for RpcResponse {
+impl From<AcquiredRpcResponse> for OutboundResponse {
     fn from(rsp: AcquiredRpcResponse) -> Self {
         match rsp {
             AcquiredRpcResponse::StatusV1(b) => Self::StatusV1(b),
@@ -171,13 +173,13 @@ impl From<AcquiredRpcResponse> for RpcResponse {
             AcquiredRpcResponse::Ping(b) => Self::Ping(b),
             AcquiredRpcResponse::MetaData(b) => Self::MetaData(b),
             AcquiredRpcResponse::BeaconBlock { fork_digest, ssz } => {
-                Self::BeaconBlock { fork_digest, ssz: ssz.to_read() }
+                Self::BeaconBlock { fork_digest, ssz: ssz.original() }
             }
             AcquiredRpcResponse::DataColumnSidecar { fork_digest, ssz } => {
-                Self::DataColumnSidecar { fork_digest, ssz: ssz.to_read() }
+                Self::DataColumnSidecar { fork_digest, ssz: ssz.original() }
             }
             AcquiredRpcResponse::ExecutionPayloadEnvelope { fork_digest, ssz } => {
-                Self::ExecutionPayloadEnvelope { fork_digest, ssz: ssz.to_read() }
+                Self::ExecutionPayloadEnvelope { fork_digest, ssz: ssz.original() }
             }
             AcquiredRpcResponse::Error { error, msg, len } => Self::Error { error, msg, len },
             AcquiredRpcResponse::Complete => Self::Complete,
@@ -194,11 +196,11 @@ pub(crate) enum AcquiredRpcRequest {
     Goodbye([u8; GOODBYE_SIZE]),
     MetaData,
     BlocksByRange([u8; BLOCKS_BY_RANGE_REQ_SIZE]),
-    BlockByRoot(TRead),
+    BlockByRoot(Pin<ControlRpc, Network>),
     DataColumnsByRange { ssz: [u8; DC_BY_RANGE_REQ_MAX], len: usize },
-    DataColumnsByRoot(TRead),
+    DataColumnsByRoot(Pin<ControlRpc, Network>),
     ExecutionPayloadEnvelopesByRange([u8; EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE]),
-    ExecutionPayloadEnvelopesByRoot(TRead),
+    ExecutionPayloadEnvelopesByRoot(Pin<ControlRpc, Network>),
 }
 
 impl AcquiredRpcRequest {
@@ -253,8 +255,8 @@ impl AcquiredRpcRequest {
     }
 }
 
-impl From<(RpcRequest, &mut TCacheReader)> for AcquiredRpcRequest {
-    fn from((req, consumer): (RpcRequest, &mut TCacheReader)) -> Self {
+impl From<(RpcRequest, &mut Reader<Network>)> for AcquiredRpcRequest {
+    fn from((req, consumer): (RpcRequest, &mut Reader<Network>)) -> Self {
         match req {
             RpcRequest::StatusV1(b) => Self::StatusV1(b),
             RpcRequest::StatusV2(b) => Self::StatusV2(b),
@@ -291,16 +293,16 @@ impl From<AcquiredRpcRequest> for RpcRequest {
             AcquiredRpcRequest::Goodbye(b) => Self::Goodbye(b),
             AcquiredRpcRequest::MetaData => Self::MetaData,
             AcquiredRpcRequest::BlocksByRange(b) => Self::BlocksByRange(b),
-            AcquiredRpcRequest::BlockByRoot(read) => Self::BlockByRoot(read.to_read()),
+            AcquiredRpcRequest::BlockByRoot(read) => Self::BlockByRoot(read.original()),
             AcquiredRpcRequest::DataColumnsByRange { ssz, len } => {
                 Self::DataColumnsByRange { ssz, len }
             }
-            AcquiredRpcRequest::DataColumnsByRoot(read) => Self::DataColumnsByRoot(read.to_read()),
+            AcquiredRpcRequest::DataColumnsByRoot(read) => Self::DataColumnsByRoot(read.original()),
             AcquiredRpcRequest::ExecutionPayloadEnvelopesByRange(b) => {
                 Self::ExecutionPayloadEnvelopesByRange(b)
             }
             AcquiredRpcRequest::ExecutionPayloadEnvelopesByRoot(read) => {
-                Self::ExecutionPayloadEnvelopesByRoot(read.to_read())
+                Self::ExecutionPayloadEnvelopesByRoot(read.original())
             }
         }
     }

@@ -2,10 +2,12 @@ use std::time::Instant;
 
 use silver_beacon_state_data::{B256, BodyFork, BodyOffsets, SLOTS_PER_EPOCH, bls};
 use silver_common::{
-    ProducedBlock, TCacheReader, TRead,
+    ProducedBlock,
     block_contents::SignedBlockContents,
+    routes,
     ssz_hash::HashedBody,
     ssz_view::{ExecutionPayloadHeaderFuluView, SignedBeaconBlockView},
+    typed,
 };
 use silver_pbs::plain_http_url;
 
@@ -118,8 +120,8 @@ pub(crate) struct ProducedBody(Option<HeldBlock>);
 
 struct HeldBlock {
     block: ProducedBlock,
-    header: TRead,
-    payload: Option<TRead>,
+    header: typed::Pin<routes::BeaconStateHandoff, routes::BeaconApi>,
+    payload: Option<typed::Pin<routes::BoundaryProcessing, routes::BeaconApi>>,
     release_at: Instant,
 }
 
@@ -127,11 +129,12 @@ impl ProducedBody {
     pub(crate) fn hold(
         &mut self,
         block: ProducedBlock,
-        reader: &mut TCacheReader,
+        reader: &mut typed::Reader<routes::BeaconApi>,
         release_at: Instant,
     ) {
-        let header = reader.acquire(block.header);
-        let payload = block.payload.map(|payload| reader.acquire(payload));
+        let header = reader.acquire_in::<routes::BeaconStateHandoff>(block.header);
+        let payload =
+            block.payload.map(|payload| reader.acquire_in::<routes::BoundaryProcessing>(payload));
         self.0 = Some(HeldBlock { block, header, payload, release_at });
     }
 
@@ -144,7 +147,7 @@ impl ProducedBody {
     fn root_of(&self, body: &[u8]) -> Option<B256> {
         let HeldBlock { block, header, payload, .. } = self.0.as_ref()?;
         let header = header.buffer().ok()?.0;
-        let payload = payload.as_ref().map(TRead::buffer).transpose().ok()?;
+        let payload = payload.as_ref().map(typed::Pin::buffer).transpose().ok()?;
         block.has_body(header, payload.map(|(payload, _)| payload), body).then_some(block.body_root)
     }
 }
@@ -279,7 +282,7 @@ pub(crate) mod tests {
     /// A cache holding `message`, an unsigned block, as this node's produced
     /// block with `body_root`.
     struct Production {
-        reader: TCacheReader,
+        reader: typed::Reader<routes::BeaconApi>,
         block: ProducedBlock,
         _cache: TProducer,
     }
@@ -287,8 +290,11 @@ pub(crate) mod tests {
     impl Production {
         fn new(message: &[u8], body_root: B256) -> Self {
             let mut cache = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 20);
-            let mut reader = TCacheReader::new(TCacheTable::from_iter([cache.cache_ref()]));
-            reader.open(TCacheId::BeaconStateHandoff, "test", TReadMode::Sliding).unwrap();
+            let mut reader = typed::Reader::new(TCacheTable::from_iter([cache.cache_ref()]));
+            reader
+                .dynamic()
+                .open(TCacheId::BeaconStateHandoff, "test", TReadMode::Sliding)
+                .unwrap();
             let header = cache.write_with(message.len(), |out| out.copy_from_slice(message));
             cache.loop_start();
             let block = ProducedBlock {

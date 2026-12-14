@@ -17,5 +17,8 @@ silver_network.workspace = true
 silver_peer.workspace = true
 silver_storage.workspace = true
 
+[dev-dependencies]
+silver_common = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

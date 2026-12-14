@@ -10,7 +10,7 @@ use std::{
 
 use silver_common::{
     BeaconApiResponse, BlockLookup, CustodyChange, PayloadResolution, PeerConnectionId, Prefill,
-    ServedBlock, SyncNeed, SyncUpdate, TCacheId, TCacheReader, TReadMode,
+    ServedBlock, SyncNeed, SyncUpdate, TCacheId, TReadMode, routes, test_util::TestReader, typed,
 };
 use tempfile::TempDir;
 
@@ -124,7 +124,7 @@ fn fork_tree_persist_serve_promote() {
     res_b.flush().unwrap();
     let ssz_b = res_b.read();
     let mut blocks_consumer =
-        TCacheReader::single(blocks.cache_ref(), "fork_blocks_cons", TReadMode::Sliding).unwrap();
+        TestReader::single(blocks.cache_ref(), "fork_blocks_cons", TReadMode::Sliding).unwrap();
     let read_a = blocks_consumer.acquire(ssz_a);
     let read_b = blocks_consumer.acquire(ssz_b);
 
@@ -137,7 +137,7 @@ fn fork_tree_persist_serve_promote() {
     store.update_head(slot, root_a, PayloadResolution::Full, 0, [0u8; 32]);
 
     let fork_digest = [1, 2, 3, 4];
-    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1024 * 1024);
+    let mut producer = TCache::producer(TCacheId::StorageDelivery, 1024 * 1024);
     serve(&mut store, |_| fork_digest, &mut producer, &mut |_| {});
 
     let path_a = store.unfinalized_dir(super::Payload::Block).join(super::io::unfinalized_name(
@@ -154,8 +154,12 @@ fn fork_tree_persist_serve_promote() {
     assert!(path_b.exists());
 
     // Asserts a response is a BeaconBlock carrying `expected` bytes.
-    let mut read_consumer =
-        TCacheReader::single(producer.cache_ref(), "fork_read", TReadMode::Sliding).unwrap();
+    let mut read_consumer = silver_common::test_util::reader::<routes::Network>(
+        producer.cache_ref(),
+        "test",
+        TReadMode::Sliding,
+    )
+    .unwrap();
     let mut assert_block = |resp: &P2pSend, expected: &[u8]| {
         let P2pSend::Rpc(RpcOutbound::Response(RpcResponseOutbound {
             response: RpcResponse::BeaconBlock { ssz, .. },
@@ -182,14 +186,17 @@ fn fork_tree_persist_serve_promote() {
     );
 
     // BlockByRoot request buffer (one root) staged in a tcache.
-    let mut req_producer = TCache::producer(TCacheId::NetworkIngress, 1024 * 1024);
+    let mut req_producer = TCache::producer(TCacheId::NetworkProcessing, 1024 * 1024);
     let mut byroot_res = req_producer.reserve(32, true).unwrap();
     byroot_res.write_all(&root_b).unwrap();
     byroot_res.flush().unwrap();
     let byroot_ssz = byroot_res.read();
-    let mut req_consumer =
-        TCacheReader::single(req_producer.cache_ref(), "fork_req_cons", TReadMode::Sliding)
-            .unwrap();
+    let mut req_consumer = silver_common::test_util::reader::<routes::Backfill>(
+        req_producer.cache_ref(),
+        "fork_req_cons",
+        TReadMode::Sliding,
+    )
+    .unwrap();
 
     store.rpc_request(&mut req_consumer, RpcRequestInbound {
         stream_id: sid,
@@ -209,7 +216,7 @@ fn fork_tree_persist_serve_promote() {
     // BlockByRoot serves the non-canonical fork B regardless of canonicity.
     store.rpc_request(&mut req_consumer, RpcRequestInbound {
         stream_id: sid,
-        request: RpcRequest::BlockByRoot(byroot_ssz),
+        request: RpcRequest::BlockByRoot(typed::Read::produced(byroot_ssz)),
     });
     let byroot = serve_peers(&mut store, |_| fork_digest, &mut producer);
     assert_eq!(byroot.len(), 2);
@@ -244,7 +251,7 @@ fn fork_tree_persist_serve_promote() {
     assert!(!served.finalized && !served.canonical, "B is the fork off the head");
     assert!(!head.finalized && head.canonical, "A is the unfinalized head");
     let mut api_consumer =
-        TCacheReader::single(producer.cache_ref(), "fork_api_read", TReadMode::Sliding).unwrap();
+        TestReader::single(producer.cache_ref(), "fork_api_read", TReadMode::Sliding).unwrap();
     assert_eq!(api_consumer.acquire(served.ssz.unwrap()).buffer().unwrap().0, &bytes_b);
     assert!(at_slot.canonical && at_slot.root == root_a, "a slot resolves along the head chain");
     assert_eq!(
@@ -314,7 +321,7 @@ fn api_envelopes<const N: usize>(
         other => panic!("api requests answer the api alone, got {other:?}"),
     });
     let mut reader =
-        TCacheReader::single(producer.cache_ref(), "api_envelopes", TReadMode::Sliding).unwrap();
+        TestReader::single(producer.cache_ref(), "api_envelopes", TReadMode::Sliding).unwrap();
     std::array::from_fn(|i| {
         let (_, block) =
             api.iter().find(|(id, _)| *id == i as u64).expect("every request answered");
@@ -357,7 +364,7 @@ fn envelope_persist_promote_prune() {
     let ssz_bb = stage(&mut cache, &block_b);
     let ssz_ea = stage(&mut cache, &env_a);
     let ssz_eb = stage(&mut cache, &env_b);
-    let mut cons = TCacheReader::single(cache.cache_ref(), "env_cons", TReadMode::Sliding).unwrap();
+    let mut cons = TestReader::single(cache.cache_ref(), "env_cons", TReadMode::Sliding).unwrap();
 
     // Block before envelope: `add_envelope` derives the slot from the block.
     store.add_block(root_a, cons.acquire(ssz_ba), slot, parent_root);
@@ -371,7 +378,7 @@ fn envelope_persist_promote_prune() {
     store.update_head(slot, root_a, PayloadResolution::Full, 0, [0u8; 32]);
 
     let fork_digest = [1, 2, 3, 4];
-    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1024 * 1024);
+    let mut producer = TCache::producer(TCacheId::StorageDelivery, 1024 * 1024);
     serve(&mut store, |_| fork_digest, &mut producer, &mut |_| {});
 
     let unf_a = store
@@ -464,7 +471,7 @@ fn range_query_terminates_on_cycle() {
     res.flush().unwrap();
     let ssz = res.read();
     let mut consumer =
-        TCacheReader::single(blocks.cache_ref(), "cycle_cons", TReadMode::Sliding).unwrap();
+        TestReader::single(blocks.cache_ref(), "cycle_cons", TReadMode::Sliding).unwrap();
     let read = consumer.acquire(ssz);
     store.add_block(root_x, read, slot, root_x);
     store.update_head(slot, root_x, PayloadResolution::Full, 0, [0u8; 32]);
@@ -484,10 +491,13 @@ fn range_query_terminates_on_cycle() {
         StreamProtocol::BeaconBlocksByRange,
         false,
     );
-    let req_producer = TCache::producer(TCacheId::NetworkIngress, 1024 * 1024);
-    let mut req_consumer =
-        TCacheReader::single(req_producer.cache_ref(), "cycle_req_cons", TReadMode::Sliding)
-            .unwrap();
+    let req_producer = TCache::producer(TCacheId::NetworkProcessing, 1024 * 1024);
+    let mut req_consumer = silver_common::test_util::reader::<routes::Backfill>(
+        req_producer.cache_ref(),
+        "cycle_req_cons",
+        TReadMode::Sliding,
+    )
+    .unwrap();
     store.rpc_request(&mut req_consumer, RpcRequestInbound {
         stream_id: sid,
         request: RpcRequest::BlocksByRange(range),
@@ -510,9 +520,13 @@ fn envelope_range_request_served_empty() {
 
     // We don't persist envelopes, but an inbound range request must still get
     // a clean empty response (`Complete` only), never a hung stream.
-    let req_producer = TCache::producer(TCacheId::NetworkIngress, 1024 * 1024);
-    let mut req_consumer =
-        TCacheReader::single(req_producer.cache_ref(), "env_req_cons", TReadMode::Sliding).unwrap();
+    let req_producer = TCache::producer(TCacheId::NetworkProcessing, 1024 * 1024);
+    let mut req_consumer = silver_common::test_util::reader::<routes::Backfill>(
+        req_producer.cache_ref(),
+        "env_req_cons",
+        TReadMode::Sliding,
+    )
+    .unwrap();
     let sid = P2pStreamId::new(
         PeerConnectionId::new(9, 0),
         1,
@@ -528,7 +542,7 @@ fn envelope_range_request_served_empty() {
     });
 
     let fork_digest = [1, 2, 3, 4];
-    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1024 * 1024);
+    let mut producer = TCache::producer(TCacheId::StorageDelivery, 1024 * 1024);
     let responses = serve_peers(&mut store, |_| fork_digest, &mut producer);
 
     assert_eq!(responses.len(), 1, "empty envelope response is just Complete");
@@ -561,9 +575,13 @@ fn envelope_range_request_serves_past_a_hole() {
         std::fs::write(path, [slot as u8; 64]).unwrap();
     }
 
-    let req_producer = TCache::producer(TCacheId::NetworkIngress, 1024 * 1024);
-    let mut req_consumer =
-        TCacheReader::single(req_producer.cache_ref(), "env_req_cons", TReadMode::Sliding).unwrap();
+    let req_producer = TCache::producer(TCacheId::NetworkProcessing, 1024 * 1024);
+    let mut req_consumer = silver_common::test_util::reader::<routes::Backfill>(
+        req_producer.cache_ref(),
+        "env_req_cons",
+        TReadMode::Sliding,
+    )
+    .unwrap();
     let sid = P2pStreamId::new(
         PeerConnectionId::new(9, 0),
         1,
@@ -578,7 +596,7 @@ fn envelope_range_request_serves_past_a_hole() {
         request: RpcRequest::ExecutionPayloadEnvelopesByRange(req),
     });
 
-    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1024 * 1024);
+    let mut producer = TCache::producer(TCacheId::StorageDelivery, 1024 * 1024);
     let mut responses = vec![];
     serve(&mut store, |_| [1, 2, 3, 4], &mut producer, &mut |s| {
         if let IoEvent::P2pSend(P2pSend::Rpc(RpcOutbound::Response(RpcResponseOutbound {
@@ -632,7 +650,7 @@ fn column_fork_persist_serve_promote() {
     let ssz_b3 = stage(&b3);
 
     let mut consumer =
-        TCacheReader::single(tc.cache_ref(), "colfork_cons", TReadMode::Sliding).unwrap();
+        TestReader::single(tc.cache_ref(), "colfork_cons", TReadMode::Sliding).unwrap();
     store.add_block(root_a, consumer.acquire(ssz_ba), slot, parent_root);
     store.add_block(root_b, consumer.acquire(ssz_bb), slot, parent_root);
     store.add_data_column(root_a, 3, consumer.acquire(ssz_a3), slot, false);
@@ -644,14 +662,18 @@ fn column_fork_persist_serve_promote() {
     store.update_head(slot, root_a, PayloadResolution::Full, 0, [0u8; 32]);
 
     let fork_digest = [9, 9, 9, 9];
-    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
+    let mut producer = TCache::producer(TCacheId::StorageDelivery, 1 << 20);
     serve(&mut store, |_| fork_digest, &mut producer, &mut |_| {});
     assert!(ucol_dir.join(super::io::unfinalized_column_name(slot, &root_a, 3)).exists());
     assert!(ucol_dir.join(super::io::unfinalized_column_name(slot, &root_a, 7)).exists());
     assert!(ucol_dir.join(super::io::unfinalized_column_name(slot, &root_b, 3)).exists());
 
-    let mut read_consumer =
-        TCacheReader::single(producer.cache_ref(), "colfork_read", TReadMode::Sliding).unwrap();
+    let mut read_consumer = silver_common::test_util::reader::<routes::Network>(
+        producer.cache_ref(),
+        "test",
+        TReadMode::Sliding,
+    )
+    .unwrap();
     let mut assert_col = |resp: &P2pSend, expected: &[u8]| {
         let P2pSend::Rpc(RpcOutbound::Response(RpcResponseOutbound {
             response: RpcResponse::DataColumnSidecar { ssz, .. },
@@ -680,10 +702,13 @@ fn column_fork_persist_serve_promote() {
         false,
     );
 
-    let mut req_producer = TCache::producer(TCacheId::NetworkIngress, 1 << 20);
-    let mut req_consumer =
-        TCacheReader::single(req_producer.cache_ref(), "colfork_req_cons", TReadMode::Sliding)
-            .unwrap();
+    let mut req_producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
+    let mut req_consumer = silver_common::test_util::reader::<routes::Backfill>(
+        req_producer.cache_ref(),
+        "colfork_req_cons",
+        TReadMode::Sliding,
+    )
+    .unwrap();
     store.rpc_request(&mut req_consumer, RpcRequestInbound {
         stream_id: sid,
         request: RpcRequest::DataColumnsByRange { ssz: range, len: 36 },
@@ -711,7 +736,7 @@ fn column_fork_persist_serve_promote() {
     let byroot_ssz = br_res.read();
     store.rpc_request(&mut req_consumer, RpcRequestInbound {
         stream_id: sid,
-        request: RpcRequest::DataColumnsByRoot(byroot_ssz),
+        request: RpcRequest::DataColumnsByRoot(typed::Read::produced(byroot_ssz)),
     });
     let br = serve_peers(&mut store, |_| fork_digest, &mut producer);
     assert_eq!(br.len(), 3); // A column 7, B column 3, Complete
@@ -731,7 +756,7 @@ fn column_fork_persist_serve_promote() {
     let bare_ssz = bare_res.read();
     store.rpc_request(&mut req_consumer, RpcRequestInbound {
         stream_id: sid,
-        request: RpcRequest::DataColumnsByRoot(bare_ssz),
+        request: RpcRequest::DataColumnsByRoot(typed::Read::produced(bare_ssz)),
     });
     let rejected = serve_peers(&mut store, |_| fork_digest, &mut producer);
     assert_eq!(rejected.len(), 1, "malformed by-root request answers a bare Complete");
@@ -849,7 +874,7 @@ fn failed_write_is_neither_held_nor_reported() {
     let mut reported = Vec::new();
     let result = store.file_io(
         |_| [0u8; 4],
-        &mut TCache::producer(TCacheId::NetworkProcessing, 1 << 16),
+        &mut TCache::producer(TCacheId::StorageDelivery, 1 << 16),
         &mut |io| {
             if let IoEvent::Need(need) = io {
                 reported.push(need)
@@ -1038,7 +1063,7 @@ fn wanted_parent_below_the_window_is_written() {
 /// Bytes staged twice, for a block that is handed to the store twice.
 struct Staged {
     reads: Vec<silver_common::TCacheRead>,
-    consumer: silver_common::TCacheReader,
+    consumer: silver_common::test_util::TestReader,
 }
 
 fn stage(name: &'static str, block: &[u8], copies: usize) -> Staged {
@@ -1052,7 +1077,7 @@ fn stage(name: &'static str, block: &[u8], copies: usize) -> Staged {
             res.read()
         })
         .collect();
-    let consumer = TCacheReader::single(tc.cache_ref(), name, TReadMode::Sliding).unwrap();
+    let consumer = TestReader::single(tc.cache_ref(), name, TReadMode::Sliding).unwrap();
     Staged { reads, consumer }
 }
 
@@ -1394,7 +1419,7 @@ fn store_without_coverage_is_rebuilt_from_its_files() {
     store
         .file_io(
             |_| [0u8; 4],
-            &mut silver_common::TCache::producer(TCacheId::NetworkProcessing, 1 << 16),
+            &mut silver_common::TCache::producer(TCacheId::StorageDelivery, 1 << 16),
             &mut |io| {
                 if let IoEvent::Need(SyncNeed::BackfillPrefill(prefill)) = io {
                     published.push(prefill)
@@ -1464,13 +1489,13 @@ fn range_queries_interleave_fairly() {
     let ssz_10 = stage(&[0x10u8; 50]);
     let ssz_11 = stage(&[0x11u8; 50]);
     let mut consumer =
-        TCacheReader::single(blocks.cache_ref(), "fair_cons", TReadMode::Sliding).unwrap();
+        TestReader::single(blocks.cache_ref(), "fair_cons", TReadMode::Sliding).unwrap();
     store.add_block(root_10, consumer.acquire(ssz_10), 10, parent);
     store.add_block(root_11, consumer.acquire(ssz_11), 11, root_10);
     store.update_head(11, root_11, PayloadResolution::Full, 0, [0u8; 32]);
 
     let fork_digest = [0u8; 4];
-    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
+    let mut producer = TCache::producer(TCacheId::StorageDelivery, 1 << 20);
     serve(&mut store, |_| fork_digest, &mut producer, &mut |_| {}); // flush block writes
 
     // Two BlocksByRange [10,12) on distinct streams, queued before draining.
@@ -1490,10 +1515,13 @@ fn range_queries_interleave_fairly() {
         StreamProtocol::BeaconBlocksByRange,
         false,
     );
-    let req_producer = TCache::producer(TCacheId::NetworkIngress, 1 << 20);
-    let mut req_consumer =
-        TCacheReader::single(req_producer.cache_ref(), "fair_req_cons", TReadMode::Sliding)
-            .unwrap();
+    let req_producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
+    let mut req_consumer = silver_common::test_util::reader::<routes::Backfill>(
+        req_producer.cache_ref(),
+        "fair_req_cons",
+        TReadMode::Sliding,
+    )
+    .unwrap();
     store.rpc_request(&mut req_consumer, RpcRequestInbound {
         stream_id: stream_a,
         request: RpcRequest::BlocksByRange(range),
@@ -1851,7 +1879,7 @@ fn file_being_written_is_served_once_down() {
     store.add_block(root, staged.consumer.acquire(staged.reads[0]), 42, [0xCC; 32]);
     store.queue_block_request(7, BlockLookup::Root(root));
 
-    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
+    let mut producer = TCache::producer(TCacheId::StorageDelivery, 1 << 20);
     let mut api = vec![];
     let mut collect = |io| {
         if let IoEvent::ApiResponse(response) = io {
@@ -1867,7 +1895,7 @@ fn file_being_written_is_served_once_down() {
         panic!("expected the block, got {api:?}");
     };
     let mut consumer =
-        TCacheReader::single(producer.cache_ref(), "served_once_down_read", TReadMode::Sliding)
+        TestReader::single(producer.cache_ref(), "served_once_down_read", TReadMode::Sliding)
             .unwrap();
     assert_eq!(consumer.acquire(served.ssz.unwrap()).buffer().unwrap().0, &bytes);
 }
@@ -1915,7 +1943,7 @@ fn truncation_waits_for_earlier_writes() {
     assert!(column_path(&store_path, group, 2).exists());
 }
 
-fn blocks_by_range(start: u64, count: u64) -> silver_common::RpcRequest {
+fn blocks_by_range(start: u64, count: u64) -> silver_common::RpcRequest<routes::NetworkProcessing> {
     let mut range = [0u8; 24];
     range[0..8].copy_from_slice(&start.to_le_bytes());
     range[8..16].copy_from_slice(&count.to_le_bytes());
@@ -1923,7 +1951,11 @@ fn blocks_by_range(start: u64, count: u64) -> silver_common::RpcRequest {
     silver_common::RpcRequest::BlocksByRange(range)
 }
 
-fn columns_by_range(start: u64, count: u64, columns: &[u64]) -> silver_common::RpcRequest {
+fn columns_by_range(
+    start: u64,
+    count: u64,
+    columns: &[u64],
+) -> silver_common::RpcRequest<routes::NetworkProcessing> {
     let mut ssz = [0u8; silver_common::ssz_view::DC_BY_RANGE_REQ_MAX];
     ssz[0..8].copy_from_slice(&start.to_le_bytes());
     ssz[8..16].copy_from_slice(&count.to_le_bytes());
@@ -1936,10 +1968,10 @@ fn columns_by_range(start: u64, count: u64, columns: &[u64]) -> silver_common::R
 
 fn request(
     store: &mut super::Store,
-    consumer: &mut TCacheReader,
+    consumer: &mut typed::Reader<routes::Backfill>,
     peer: PeerConnectionId,
     protocol: silver_common::StreamProtocol,
-    request: silver_common::RpcRequest,
+    request: silver_common::RpcRequest<routes::NetworkProcessing>,
 ) {
     let stream_id = silver_common::P2pStreamId::new(peer, 1, protocol, false);
     store.rpc_request(consumer, silver_common::RpcRequestInbound { stream_id, request });
@@ -1976,10 +2008,13 @@ fn just_finalized_data_is_served_once_promoted() {
     // Declared first so they outlive the reads `store` holds, panics included.
     let mut staged = stage("just_finalized", &block, 1);
     let mut columns = stage("just_finalized_columns", &[0x5a; 64], 128);
-    let mut requests = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-    let mut consumer =
-        TCacheReader::single(requests.cache_ref(), "just_finalized_req", TReadMode::Sliding)
-            .unwrap();
+    let mut requests = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
+    let mut consumer = silver_common::test_util::reader::<routes::Backfill>(
+        requests.cache_ref(),
+        "just_finalized_req",
+        TReadMode::Sliding,
+    )
+    .unwrap();
     let dir = TempDir::new().unwrap();
     let mut store = load_fulu_custodying(dir.path().to_str().unwrap().to_owned(), u128::MAX);
 
@@ -1995,7 +2030,7 @@ fn just_finalized_data_is_served_once_promoted() {
     let mut by_root = requests.reserve(32, true).unwrap();
     by_root.write_all(&root).unwrap();
     by_root.flush().unwrap();
-    let by_root = silver_common::RpcRequest::BlockByRoot(by_root.read());
+    let by_root = silver_common::RpcRequest::BlockByRoot(typed::Read::produced(by_root.read()));
     let range = blocks_by_range(slot, 1);
     request(
         &mut store,
@@ -2021,7 +2056,7 @@ fn just_finalized_data_is_served_once_promoted() {
         range,
     );
 
-    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
+    let mut producer = TCache::producer(TCacheId::StorageDelivery, 1 << 20);
     store.file_io(|_| [0u8; 4], &mut producer, &mut |_| {}).unwrap();
     assert!(!store.write_queue.is_empty(), "promotions still queued");
     assert_eq!(store.reader.in_flight(), 0, "reads wait for the promotion");
@@ -2046,9 +2081,13 @@ fn columns_by_range_are_served_once_in_column_order() {
     let mut staged = stage("column_order", &block, 1);
     let mut column_3 = stage("column_order_3", &[0x03; 64], 1);
     let mut column_5 = stage("column_order_5", &[0x05; 64], 1);
-    let requests = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-    let mut consumer =
-        TCacheReader::single(requests.cache_ref(), "column_order_req", TReadMode::Sliding).unwrap();
+    let requests = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
+    let mut consumer = silver_common::test_util::reader::<routes::Backfill>(
+        requests.cache_ref(),
+        "column_order_req",
+        TReadMode::Sliding,
+    )
+    .unwrap();
     let dir = TempDir::new().unwrap();
     let mut store = load_fulu_custodying(dir.path().to_str().unwrap().to_owned(), u128::MAX);
 
@@ -2067,12 +2106,15 @@ fn columns_by_range_are_served_once_in_column_order() {
         StreamProtocol::DataColumnSidecarsByRange,
         range,
     );
-    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
+    let mut producer = TCache::producer(TCacheId::StorageDelivery, 1 << 20);
     let sent = serve_peers(&mut store, |_| [0u8; 4], &mut producer);
 
-    let mut read_consumer =
-        TCacheReader::single(producer.cache_ref(), "column_order_read", TReadMode::Sliding)
-            .unwrap();
+    let mut read_consumer = silver_common::test_util::reader::<routes::Network>(
+        producer.cache_ref(),
+        "test",
+        TReadMode::Sliding,
+    )
+    .unwrap();
     let served: Vec<u8> = sent
         .iter()
         .filter_map(|send| match send {
@@ -2101,10 +2143,14 @@ fn columns_by_range_skips_only_proven_blobless_blocks() {
     let mut first = stage("range_empty", &empty, 1);
     let mut second = stage("range_blob", &blob, 1);
     let mut column = stage("range_sidecar", &[0x03; 64], 1);
-    let mut requests = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-    let mut consumer =
-        TCacheReader::single(requests.cache_ref(), "range_req", TReadMode::Sliding).unwrap();
-    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
+    let mut requests = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
+    let mut consumer = silver_common::test_util::reader::<routes::Backfill>(
+        requests.cache_ref(),
+        "range_req",
+        TReadMode::Sliding,
+    )
+    .unwrap();
+    let mut producer = TCache::producer(TCacheId::StorageDelivery, 1 << 20);
     let dir = TempDir::new().unwrap();
     let mut store = load_fulu(dir.path().to_str().unwrap().to_owned());
     store.sync_update(SyncUpdate::Following);
@@ -2206,9 +2252,13 @@ fn range_over_skipped_slots_completes() {
         stage("skipped_42", &block_42, 1),
         stage("skipped_44", &block_44, 1),
     ];
-    let requests = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-    let mut consumer =
-        TCacheReader::single(requests.cache_ref(), "skipped_req", TReadMode::Sliding).unwrap();
+    let requests = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
+    let mut consumer = silver_common::test_util::reader::<routes::Backfill>(
+        requests.cache_ref(),
+        "skipped_req",
+        TReadMode::Sliding,
+    )
+    .unwrap();
     let dir = TempDir::new().unwrap();
     let mut store = load_fulu(dir.path().to_str().unwrap().to_owned());
 
@@ -2228,7 +2278,7 @@ fn range_over_skipped_slots_completes() {
         StreamProtocol::BeaconBlocksByRange,
         blocks_by_range(40, 6),
     );
-    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
+    let mut producer = TCache::producer(TCacheId::StorageDelivery, 1 << 20);
     let sent = serve_peers(&mut store, |_| [0u8; 4], &mut producer);
     assert_eq!(tally(&sent), [3, 0, 1, 0], "40, 42 and 44, then Complete: {sent:?}");
 }

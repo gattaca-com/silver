@@ -273,6 +273,7 @@ impl RandomAccessConsumer {
         self.active.release(seq, self.name);
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     pub(super) fn active_count(&self) -> usize {
         self.active.buckets.iter().map(|count| usize::from(*count)).sum()
     }
@@ -324,6 +325,12 @@ pub struct AcquiredRead {
     pub(super) consumer: *const RandomAccessConsumer,
     pub(super) read: TCacheRead,
     pub acquired: Nanos,
+}
+
+impl AsRef<AcquiredRead> for AcquiredRead {
+    fn as_ref(&self) -> &AcquiredRead {
+        self
+    }
 }
 
 impl AcquiredRead {

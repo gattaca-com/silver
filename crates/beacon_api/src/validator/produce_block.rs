@@ -1,9 +1,10 @@
 use flux_profiler::timed;
 use silver_beacon_state_data::{Slot, SpecConfig};
 use silver_common::{
-    BeaconApiRequest, BidPolicy, PayloadFrame, ProduceBlockFailure, ProducedBlock, TCacheReader,
+    BeaconApiRequest, BidPolicy, PayloadFrame, ProduceBlockFailure, ProducedBlock,
     json_fields::{parse_hex, parse_uint64},
     merkle::sha256,
+    routes, typed,
 };
 use silver_pbs::BuilderConfig;
 
@@ -159,7 +160,7 @@ impl ProduceBlockRequest {
         &self,
         resp: &mut Response<'_>,
         block: Result<ProducedBlock, ProduceBlockFailure>,
-        reader: &mut TCacheReader,
+        reader: &mut typed::Reader<routes::BeaconApi>,
         spec: &SpecConfig,
     ) {
         let block = match block {
@@ -186,8 +187,8 @@ impl ProduceBlockRequest {
         let Some(payload) = block.payload else {
             return self.respond_without_payload(resp, &block, reader, spec);
         };
-        let header = reader.acquire(block.header);
-        let payload = reader.acquire(payload);
+        let header = reader.acquire_in::<routes::BeaconStateHandoff>(block.header);
+        let payload = reader.acquire_in::<routes::BoundaryProcessing>(payload);
         let (Ok((head, _)), Ok((payload, _))) = (header.buffer(), payload.buffer()) else {
             silver_log::warn!(slot = self.slot, "produced block unavailable");
             return resp.error(500, "the block could not be read");
@@ -255,10 +256,10 @@ impl ProduceBlockRequest {
         &self,
         resp: &mut Response<'_>,
         block: &ProducedBlock,
-        reader: &mut TCacheReader,
+        reader: &mut typed::Reader<routes::BeaconApi>,
         spec: &SpecConfig,
     ) {
-        let acquired = reader.acquire(block.header);
+        let acquired = reader.acquire_in::<routes::BeaconStateHandoff>(block.header);
         let Ok((beacon_block, _)) = acquired.buffer() else {
             silver_log::warn!(slot = self.slot, "produced block unavailable");
             return resp.error(500, "the block could not be read");

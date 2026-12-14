@@ -2,11 +2,13 @@ use std::slice;
 
 use silver_beacon_state_data::{B256, BeaconBlockHeader, BeaconStateReader, EpochState};
 use silver_common::{
-    BeaconApiRequest, BlockLookup, ServedBlock, TCacheReader,
+    BeaconApiRequest, BlockLookup, ServedBlock,
     body_offsets::{BodyFork, BodyOffsets},
     json_fields::parse_uint64,
+    routes,
     ssz_hash::hash_tree_root_body,
     ssz_view::{SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView},
+    typed,
 };
 
 use crate::{
@@ -218,7 +220,7 @@ impl Kind {
         self,
         resp: &mut Response<'_>,
         block: Option<ServedBlock>,
-        reader: &mut TCacheReader,
+        reader: &mut typed::Reader<routes::BeaconApi>,
         ctx: &ApiCtx,
     ) {
         let Some(block) = block else {
@@ -270,7 +272,7 @@ impl Kind {
 fn with_header(
     resp: &mut Response<'_>,
     block: &ServedBlock,
-    reader: &mut TCacheReader,
+    reader: &mut typed::Reader<routes::BeaconApi>,
     ctx: &ApiCtx,
     render: impl FnOnce(&mut Json<'_>, &SignedHeader),
 ) {
@@ -309,7 +311,7 @@ fn variable_items(list: &[u8]) -> impl Iterator<Item = &[u8]> {
 fn with_bytes(
     resp: &mut Response<'_>,
     block: &ServedBlock,
-    reader: &mut TCacheReader,
+    reader: &mut typed::Reader<routes::BeaconApi>,
     kind: Kind,
     respond: impl FnOnce(&mut Response<'_>, &[u8]),
 ) {
@@ -317,7 +319,7 @@ fn with_bytes(
         silver_log::error!(block.slot, ?kind, "storage answered a request without the bytes");
         return resp.error(500, "stored bytes missing");
     };
-    let ssz = reader.acquire(ssz);
+    let ssz = reader.acquire_in::<routes::StorageDelivery>(ssz);
     match ssz.buffer() {
         Ok((bytes, _)) if kind.fits(bytes) => respond(resp, bytes),
         Ok(_) => {

@@ -600,15 +600,14 @@ fn message_id(
 #[cfg(test)]
 mod tests {
     use buffa::{MessageView, encoding::decode_varint};
-    use silver_common::{GossipDomain, TCache, TCacheId, TCacheReader, TReadMode};
+    use silver_common::{GossipDomain, TCache, TCacheId, TReadMode, test_util::TestReader};
 
     use super::*;
     use crate::generated::RPCView;
 
     fn read_bytes(tc: TCacheRead, producer: &silver_common::TProducer) -> Vec<u8> {
         let mut consumer =
-            TCacheReader::single(producer.cache_ref(), "test", TReadMode::SlidingManualFree)
-                .unwrap();
+            TestReader::single(producer.cache_ref(), "test", TReadMode::SlidingManualFree).unwrap();
         let read = consumer.acquire(tc);
         let (mut bytes, _) = read.buffer().unwrap();
         let len = decode_varint(&mut bytes).unwrap() as usize;

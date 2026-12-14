@@ -10,10 +10,11 @@ use std::{
 use silver_chain_spec::{ForkName, SpecConfig};
 use silver_columns::cell_store::CellStore;
 use silver_common::{
-    GossipDomain, PeerConnectionId, TCache, TCacheId, TCacheProducer, TCacheReader, TReadMode,
+    GossipDomain, PeerConnectionId, TCache, TCacheId, TCacheProducer, TReadMode,
     cell_store::{CellKey, CellStoreConfig, CommitmentContext, ContextData},
+    routes::Cells,
     ssz_view::{BYTES_PER_CELL, BYTES_PER_KZG_PROOF},
-    test_util::follow_producer_floor,
+    test_util::{follow_producer_floor, reader},
 };
 use silver_control::cell_allocator::CellAllocator;
 
@@ -59,9 +60,9 @@ fn cell_admission_expiry_and_block_churn_allocate_nothing() {
     let config = CellStoreConfig::new(spec, 3, Duration::ZERO).unwrap();
     let producer = TCache::producer(TCacheId::ControlSlot, config.cache_capacity());
     let mut writer =
-        Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+        Box::new(reader::<Cells>(producer.cache_ref(), "", TReadMode::Strict).unwrap());
     let mut network =
-        Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+        Box::new(reader::<Cells>(producer.cache_ref(), "", TReadMode::Strict).unwrap());
     let now = Instant::now();
     let mut allocator = CellAllocator::new(config.clone(), 3, producer, 0, now).unwrap();
     let mut store = CellStore::new(config, 3, 0, now).unwrap();
@@ -74,8 +75,8 @@ fn cell_admission_expiry_and_block_churn_allocate_nothing() {
         store.advance(now + Duration::from_secs(slot), slot.saturating_sub(63), |_| {});
         if allocator.advance(now + Duration::from_secs(slot), slot.saturating_sub(63)).is_some() {
             allocator.loop_start();
-            follow_producer_floor(&mut writer);
-            follow_producer_floor(&mut network);
+            follow_producer_floor(writer.dynamic());
+            follow_producer_floor(network.dynamic());
         }
         let mut block_root = [0; 32];
         block_root[..8].copy_from_slice(&slot.to_le_bytes());
@@ -137,7 +138,7 @@ fn cell_admission_expiry_and_block_churn_allocate_nothing() {
                 .unwrap()
                 .complete_read
                 .unwrap();
-            let assembly = writer.acquire_strict(completed).unwrap();
+            let assembly = writer.dynamic().acquire_strict(completed).unwrap();
             let bytes = assembly.buffer().unwrap().0;
             let mut full = allocator.producer_mut().reserve(bytes.len(), false).unwrap();
             full.write_all(bytes).unwrap();
@@ -159,8 +160,8 @@ fn cell_admission_expiry_and_block_churn_allocate_nothing() {
     }
     store.advance(now + Duration::from_secs(512), 512, |_| {});
     allocator.advance(now + Duration::from_secs(512), 512).unwrap();
-    follow_producer_floor(&mut writer);
-    follow_producer_floor(&mut network);
+    follow_producer_floor(writer.dynamic());
+    follow_producer_floor(network.dynamic());
     assert_eq!(store.counts().cells, 0);
     assert_eq!(store.counts().blocks, 0);
     assert_eq!(ALLOCATION_EVENTS.with(Cell::get) - before, 0);

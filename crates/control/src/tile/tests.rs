@@ -6,11 +6,12 @@ use silver_common::{
     GossipTraffic, GossipTrafficBytes, HeadChange, IpBytes, Keypair, LOCAL_GOSSIP_STREAM_ID,
     MessageId, Nanos, NewGossipMsg, P2pStreamId, PayloadResolution, PeerConnectionId, PeerId,
     RpcOffence, RpcSeverity, SlashingKind, SszCache, StreamProtocol, TCache, TCacheId,
-    TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode,
+    TCacheProducer, TCacheRead, TCacheTable, TProducer, TReadMode, TileId, routes,
     ssz_view::{
         PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_SLASHING_SIZE, SIGNED_PROPOSER_PREFERENCES_SIZE,
     },
-    test_util::{ShmemDir, empty_signed_envelope},
+    test_util::{ShmemDir, TestReader, empty_signed_envelope},
+    typed,
 };
 use silver_peer::SyncingConfig;
 
@@ -28,9 +29,12 @@ struct GossipPublications {
     observer: SpineAdapter<SilverSpine>,
     incoming: TProducer,
     rpc: TProducer,
+    state: TProducer,
+    rpc_columns: TProducer,
+    forwarder: typed::Reader<routes::Columns>,
     boundary: TProducer,
     payload: TCacheRead,
-    outbound: TCacheReader,
+    outbound: TestReader,
     _spine: Box<SilverSpine>,
     _dir: ShmemDir,
 }
@@ -78,7 +82,7 @@ impl GossipPublications {
         let mut protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 16);
         let payload = write_bytes(&mut protobuf, bytes);
         let mut outbound =
-            TCacheReader::single(protobuf.cache_ref(), "publication_observer", TReadMode::Sliding)
+            TestReader::single(protobuf.cache_ref(), "publication_observer", TReadMode::Sliding)
                 .unwrap();
         let boundary = TCache::producer(TCacheId::BoundaryProcessing, 1 << 12);
         let proposed = TCache::producer(TCacheId::ProposedColumns, 1 << 12);
@@ -131,6 +135,9 @@ impl GossipPublications {
             observer,
             incoming,
             rpc,
+            state,
+            forwarder: silver_common::test_util::column_forwarder(&[&rpc_columns]),
+            rpc_columns,
             boundary,
             payload,
             outbound,
@@ -144,31 +151,37 @@ impl GossipPublications {
     }
 
     fn persist_column(&mut self, origin: ColumnOrigin, bytes: &[u8]) {
-        let (ssz, ssz_cache, domain) = match origin {
-            ColumnOrigin::Rpc => {
-                (write_bytes(&mut self.rpc, bytes), SszCache::Rpc, Some(test_domain()))
-            }
-            ColumnOrigin::El | ColumnOrigin::Assembly => {
-                let config =
-                    CellStoreConfig::new(self.controller.spec.clone(), 1 << 5, Duration::ZERO)
-                        .unwrap();
-                let producer = TCache::producer(TCacheId::ControlSlot, config.cache_capacity());
-                let ingress = self
-                    .controller
-                    .cell_ingress
-                    .insert(CellIngress::new(config, 1 << 5, producer, 9, Instant::now()).unwrap());
-                (
-                    write_bytes(ingress.producer_mut(), bytes),
-                    SszCache::DataColumns,
-                    (origin != ColumnOrigin::El).then_some(test_domain()),
-                )
-            }
-            ColumnOrigin::Gossip => unreachable!(),
-        };
+        let (ssz, domain) =
+            match origin {
+                ColumnOrigin::Rpc => {
+                    let read = write_bytes(&mut self.rpc_columns, bytes);
+                    (
+                        silver_common::ValidatedColumn::Rpc(
+                            self.forwarder.acquire(typed::Read::produced(read)).to_read(),
+                        ),
+                        Some(test_domain()),
+                    )
+                }
+                ColumnOrigin::El | ColumnOrigin::Assembly => {
+                    let config =
+                        CellStoreConfig::new(self.controller.spec.clone(), 1 << 5, Duration::ZERO)
+                            .unwrap();
+                    let producer = TCache::producer(TCacheId::ControlSlot, config.cache_capacity());
+                    let ingress = self.controller.cell_ingress.insert(
+                        CellIngress::new(config, 1 << 5, producer, 9, Instant::now()).unwrap(),
+                    );
+                    (
+                        silver_common::ValidatedColumn::Assembled(typed::Read::produced(
+                            write_bytes(ingress.producer_mut(), bytes),
+                        )),
+                        (origin != ColumnOrigin::El).then_some(test_domain()),
+                    )
+                }
+                ColumnOrigin::Gossip => unreachable!(),
+            };
         self.observer.produce(DataColumnsEvent::Persist {
-            ssz,
+            ssz: silver_common::PersistColumn::Validated(ssz),
             origin,
-            ssz_cache,
             domain,
             block_root: [0x51; 32],
             column_index: 5,
@@ -609,8 +622,7 @@ fn assert_column_publication(origin: ColumnOrigin) {
     // Decode what peer 2 received as peer 2 would.
     let decoded = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
     let mut decoded_reader =
-        TCacheReader::single(decoded.cache_ref(), "publication_decoded", TReadMode::Sliding)
-            .unwrap();
+        TestReader::single(decoded.cache_ref(), "publication_decoded", TReadMode::Sliding).unwrap();
     let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 16);
     let mut receiver = GossipHandler::new(
         TCacheTable::from_iter([capture.incoming.cache_ref(), protobuf.cache_ref()]),
@@ -687,7 +699,7 @@ fn originated_message_is_copied_into_gossip_and_waits_for_validation() {
     let kind = SlashingKind::Proposer;
     let mut capture = GossipPublications::new(kind.topic(), b"unrelated frame");
     capture.observer.consume(|_: NewGossipMsg, _| {});
-    let ssz = write_bytes(&mut capture.rpc, &[0x5a; PROPOSER_SLASHING_SIZE]);
+    let ssz = write_bytes(&mut capture.state, &[0x5a; PROPOSER_SLASHING_SIZE]);
 
     capture.observer.produce(BeaconStateEvent::PublishSlashing { kind, ssz });
     capture.crank();
@@ -707,7 +719,7 @@ fn originated_message_is_retried_until_gossip_is_ready() {
     let mut capture = GossipPublications::attach_on(kind.topic(), &[], None);
     capture.crank();
     capture.observer.consume(|_: NewGossipMsg, _| {});
-    let ssz = write_bytes(&mut capture.rpc, &[0x5a; PROPOSER_SLASHING_SIZE]);
+    let ssz = write_bytes(&mut capture.state, &[0x5a; PROPOSER_SLASHING_SIZE]);
 
     capture.observer.produce(BeaconStateEvent::PublishSlashing { kind, ssz });
     let mut injected = 0;
@@ -731,7 +743,7 @@ fn local_execution_envelope_is_copied_into_gossip_and_waits_for_validation() {
     capture.observer.consume(|_: NewGossipMsg, _| {});
     capture.observer.consume(|_: BeaconApiResponse, _| {});
     let bytes = empty_signed_envelope(1, [3; 32]);
-    let ssz = write_bytes(&mut capture.rpc, &bytes);
+    let ssz = write_bytes(&mut capture.boundary, &bytes);
     capture.observer.produce(BeaconApiRequest::LocalGossip {
         request_id: 7,
         topic,

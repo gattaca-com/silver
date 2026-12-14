@@ -15,8 +15,9 @@ use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, EngineNewPayloadEnvelopeReq, EngineReq,
     ExecutionBlockHeader, GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure,
     MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus, PeerEvent, Pending, SyncNeed,
-    TCacheRead, TRead, compute_subnet_for_attestation, hex32,
+    TCacheRead, compute_subnet_for_attestation, hex32,
     metrics::timed,
+    routes::{BeaconState, BlockPin, ControlSlot, EnvelopePin, PayloadCaches, PersistCaches},
     ssz_view::{
         AttestationDataView, AttesterSlashingView, BuilderExitRequestView,
         ExecutionPayloadEnvelopeView as Envelope, ExecutionPayloadView,
@@ -29,6 +30,7 @@ use silver_common::{
         SignedSyncCommitteeProofView, SignedVoluntaryExitView, SingleAttestationView,
         SyncCommitteeView,
     },
+    typed::{Pin, Read},
 };
 use silver_slashing::Offence;
 use silver_ssz::ssz_view::SignedExecutionPayloadBidView;
@@ -227,7 +229,7 @@ pub(super) enum EnvelopeCheck {
 
 pub(super) struct BatchedVote {
     pub vote: NewGossipMsg,
-    pub pin: TRead,
+    pub pin: Pin<PersistCaches, BeaconState>,
 }
 
 impl BeaconStateTile {
@@ -518,7 +520,7 @@ impl BeaconStateTile {
     }
 
     pub(super) fn defer_vote(&mut self, vote: NewGossipMsg, producers: &mut Producers) {
-        let pin = self.reader.acquire(vote.ssz);
+        let pin = self.reader.acquire_in::<PersistCaches>(vote.ssz);
         self.votes.batch.push(BatchedVote { vote, pin });
         if self.votes.batch.len() >= VOTE_BATCH_CAP {
             self.flush_votes(producers);
@@ -1656,7 +1658,7 @@ impl BeaconStateTile {
     pub(super) fn refetch_forged_envelope(
         &mut self,
         block_root: B256,
-        envelope: &Pending<EnvelopeMeta>,
+        envelope: &Pending<EnvelopeMeta, EnvelopePin>,
         producers: &mut Producers,
     ) {
         if let Ok((ssz, _)) = envelope.read.buffer() {
@@ -1670,7 +1672,7 @@ impl BeaconStateTile {
     pub(super) fn on_envelope_verdict(
         &mut self,
         block_root: B256,
-        envelope: Pending<EnvelopeMeta>,
+        envelope: Pending<EnvelopeMeta, EnvelopePin>,
         status: PayloadValidationStatus,
         producers: &mut Producers,
     ) {
@@ -1730,7 +1732,7 @@ impl BeaconStateTile {
     fn release_el_verified_envelope(
         &mut self,
         block_root: B256,
-        envelope: Pending<EnvelopeMeta>,
+        envelope: Pending<EnvelopeMeta, EnvelopePin>,
         producers: &mut Producers,
     ) {
         let Pending { read, meta } = envelope;
@@ -1752,7 +1754,7 @@ impl BeaconStateTile {
     }
 
     fn emit_envelope_available(
-        acquired: &TRead,
+        acquired: &EnvelopePin,
         source: BlockSource,
         slot: u64,
         block_root: B256,
@@ -1760,7 +1762,9 @@ impl BeaconStateTile {
         producers: &mut Producers,
     ) {
         producers.produce(BeaconStateEvent::EnvelopeAvailable {
-            ssz: acquired.to_read(),
+            ssz: acquired
+                .try_to_read::<PayloadCaches>()
+                .expect("disk envelopes are never published"),
             source,
             slot,
             block_root,
@@ -1771,7 +1775,7 @@ impl BeaconStateTile {
     #[timed]
     pub(super) fn handle_execution_payload_envelope(
         &mut self,
-        acquired: TRead,
+        acquired: EnvelopePin,
         ssz: &[u8],
         source: BlockSource,
         producers: &mut Producers,
@@ -1816,7 +1820,7 @@ impl BeaconStateTile {
     /// state of `block_root`.
     fn submit_verified_envelope(
         &mut self,
-        acquired: TRead,
+        acquired: EnvelopePin,
         ssz: &[u8],
         block_root: B256,
         state_id: StateId,
@@ -1850,7 +1854,8 @@ impl BeaconStateTile {
         };
 
         // Parked first: a verdict nothing waits for would judge the block.
-        let data = acquired.to_read();
+        let data =
+            acquired.try_to_read::<PayloadCaches>().expect("disk envelopes bypass the engine");
         let verdict = EnvelopeBlocker::Verdict(block_root);
         debug_assert!(!self.envelope_met(verdict));
         let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(source) };
@@ -1883,7 +1888,7 @@ impl BeaconStateTile {
     fn park_signed_envelope(
         &mut self,
         block_root: B256,
-        acquired: TRead,
+        acquired: EnvelopePin,
         ssz: &[u8],
         source: BlockSource,
     ) -> Feedback {
@@ -1940,7 +1945,7 @@ impl BeaconStateTile {
     fn park_synced_envelope(
         &mut self,
         block_root: B256,
-        acquired: TRead,
+        acquired: EnvelopePin,
         ssz: &[u8],
         producers: &mut Producers,
     ) -> Feedback {
@@ -1964,7 +1969,7 @@ impl BeaconStateTile {
     pub(super) fn park_unchecked_envelope(
         &mut self,
         block_root: B256,
-        acquired: TRead,
+        acquired: EnvelopePin,
         ssz: &[u8],
         arrival: EnvelopeArrival,
     ) -> Option<Slot> {
@@ -2311,7 +2316,21 @@ impl BeaconStateTile {
         pre_verified: bool,
         producers: &mut Producers,
     ) -> bool {
-        let acquired = self.reader.acquire(read);
+        if read.id() == silver_common::TCacheId::ControlSlot {
+            // Retained sidecars only need to advance our strict consumer.
+            return self.reader.acquire(Read::<ControlSlot>::produced(read)).is_live();
+        }
+        let acquired = self.reader.acquire_in::<PersistCaches>(read);
+        self.handle_pinned_gossip(acquired, m, pre_verified, producers)
+    }
+
+    pub(super) fn handle_pinned_gossip(
+        &mut self,
+        acquired: BlockPin,
+        m: NewGossipMsg,
+        pre_verified: bool,
+        producers: &mut Producers,
+    ) -> bool {
         let Some(data) = acquired.buffer().ok().map(|(d, _)| d) else { return false };
         let pre_verified = pre_verified || m.is_api_verified();
 
@@ -2362,12 +2381,15 @@ impl BeaconStateTile {
             GossipTopic::ProposerSlashing => self.handle_proposer_slashing(data),
             GossipTopic::AttesterSlashing => self.handle_attester_slashing(data),
             GossipTopic::BlsToExecutionChange => self.handle_bls_to_execution_change(data),
-            GossipTopic::ExecutionPayload => self.handle_execution_payload_envelope(
-                acquired.clone(),
-                data,
-                BlockSource::Gossip,
-                producers,
-            ),
+            GossipTopic::ExecutionPayload => match acquired.clone().try_narrow::<PayloadCaches>() {
+                Ok(payload) => self.handle_execution_payload_envelope(
+                    payload.into(),
+                    data,
+                    BlockSource::Gossip,
+                    producers,
+                ),
+                Err(_) => Feedback::Ignore,
+            },
             GossipTopic::SyncCommitteeContributionAndProof => self.handle_sync_contribution(data),
             GossipTopic::ExecutionPayloadBid => self.handle_execution_payload_bid(data),
             GossipTopic::ProposerPreferences => {

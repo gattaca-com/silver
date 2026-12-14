@@ -2,6 +2,7 @@ use flux::spine::SpineProducers;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
     BlockSource, Pending, SyncNeed, Unblocked, Waiting, hex32,
+    routes::EnvelopePin,
     ssz_view::{
         ExecutionPayloadEnvelopeView as Envelope,
         SignedExecutionPayloadEnvelopeView as SignedPayload,
@@ -65,9 +66,9 @@ impl EnvelopeArrival {
 /// the body to its block hash, so a forged body would otherwise be persisted
 /// and served. Each stage holds one envelope per block root.
 pub(super) struct PendingEnvelopes {
-    awaiting_block: Waiting<B256, EnvelopeMeta>,
-    awaiting_verdict: Waiting<B256, EnvelopeMeta>,
-    awaiting_columns: Waiting<B256, EnvelopeMeta>,
+    awaiting_block: Waiting<B256, EnvelopeMeta, EnvelopePin>,
+    awaiting_verdict: Waiting<B256, EnvelopeMeta, EnvelopePin>,
+    awaiting_columns: Waiting<B256, EnvelopeMeta, EnvelopePin>,
 }
 
 impl PendingEnvelopes {
@@ -80,7 +81,7 @@ impl PendingEnvelopes {
         }
     }
 
-    fn waiting(&self, blocker: EnvelopeBlocker) -> &Waiting<B256, EnvelopeMeta> {
+    fn waiting(&self, blocker: EnvelopeBlocker) -> &Waiting<B256, EnvelopeMeta, EnvelopePin> {
         match blocker {
             EnvelopeBlocker::BlockImported(_) => &self.awaiting_block,
             EnvelopeBlocker::Verdict(_) => &self.awaiting_verdict,
@@ -88,7 +89,10 @@ impl PendingEnvelopes {
         }
     }
 
-    fn waiting_mut(&mut self, blocker: EnvelopeBlocker) -> &mut Waiting<B256, EnvelopeMeta> {
+    fn waiting_mut(
+        &mut self,
+        blocker: EnvelopeBlocker,
+    ) -> &mut Waiting<B256, EnvelopeMeta, EnvelopePin> {
         match blocker {
             EnvelopeBlocker::BlockImported(_) => &mut self.awaiting_block,
             EnvelopeBlocker::Verdict(_) => &mut self.awaiting_verdict,
@@ -97,7 +101,7 @@ impl PendingEnvelopes {
     }
 
     /// A copy lapped in the ring is not held.
-    fn live(&self, blocker: EnvelopeBlocker) -> Option<&Pending<EnvelopeMeta>> {
+    fn live(&self, blocker: EnvelopeBlocker) -> Option<&Pending<EnvelopeMeta, EnvelopePin>> {
         let waiting = self.waiting(blocker).waiting_on(&blocker.root());
         waiting.first().filter(|envelope| envelope.read.is_live())
     }
@@ -106,7 +110,7 @@ impl PendingEnvelopes {
     pub(super) fn park(
         &mut self,
         blocker: EnvelopeBlocker,
-        pending: Pending<EnvelopeMeta>,
+        pending: Pending<EnvelopeMeta, EnvelopePin>,
     ) -> bool {
         debug_assert!(self.live(blocker).is_none());
         let root = blocker.root();
@@ -128,7 +132,7 @@ impl PendingEnvelopes {
         &mut self,
         blocker: EnvelopeBlocker,
         producers: &mut Producers,
-    ) -> Option<Pending<EnvelopeMeta>> {
+    ) -> Option<Pending<EnvelopeMeta, EnvelopePin>> {
         let root = blocker.root();
         let waiting = self.waiting_mut(blocker);
         let mut released = waiting.unblock(&root);
@@ -178,7 +182,7 @@ impl PendingEnvelopes {
     /// same signer and slot is the signer spamming, not a payload to keep.
     pub(super) fn admits_signed(&self, block_root: &B256, slot: Slot, builder_index: u64) -> bool {
         let signer = |ssz: &[u8]| Envelope::builder_index(SignedPayload::message(ssz));
-        let same_signer = |pending: &Pending<EnvelopeMeta>| {
+        let same_signer = |pending: &Pending<EnvelopeMeta, EnvelopePin>| {
             pending.meta.arrival.signed() &&
                 pending.meta.slot == slot &&
                 pending.read.is_live() &&

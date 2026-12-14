@@ -3,7 +3,7 @@ use std::time::Instant;
 use buffa::Message;
 use silver_common::{
     P2pStreamId, RpcInbound, RpcRequest, RpcRequestInbound, RpcResponse, RpcResponseInbound,
-    StreamProtocol, TCacheId, TProducer, encode_observed_addr,
+    StreamProtocol, TCacheId, TProducer, encode_observed_addr, routes,
     rpc_rate_limit::{RpcRateLimit, RpcRateLimitSet},
 };
 
@@ -62,7 +62,7 @@ enum InboundRpcAdmission {
 fn admit_inbound_rpc(
     limits: &mut RpcRateLimitSet,
     stream_id: P2pStreamId,
-    request: &RpcRequest,
+    request: &RpcRequest<routes::NetworkProcessing>,
     now: Instant,
     rpc_in: &TProducer,
 ) -> InboundRpcAdmission {

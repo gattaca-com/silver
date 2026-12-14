@@ -15,9 +15,9 @@ use silver_common::{
     GossipTopic, IngestionTime, LocalGossipFailure, Nanos, P2pSend, PeerControl, PeerEvent,
     PeerStats, RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound, RpcResponse,
     RpcResponseInbound, SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers, SlotSubnets, SyncNeed,
-    SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheTable,
-    TILE_IDLE_WAIT, TProducer, TReadMode, TileId,
+    SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
     cell_store::{CellStoreConfig, CellStoreEvent, PartialColumnsMode, StoreError},
+    routes,
     ssz_view::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, METADATA_SIZE,
         PayloadAttestationDataView, PayloadAttestationMessageView, ProposerPreferencesView,
@@ -25,6 +25,7 @@ use silver_common::{
         SignedProposerPreferencesView, SignedSyncCommitteeProofView, StatusView, SyncCommitteeView,
     },
     ticker::SlotTicker,
+    typed,
 };
 use silver_gossip::{GossipHandler, GossipHandlerEvent};
 use silver_peer::{PeerManager, SweepOutput};
@@ -98,7 +99,7 @@ pub struct Controller {
     io_worker_cores: &'static [usize],
 
     // Last: acquired reads above point into it.
-    reader: TCacheReader,
+    reader: typed::Reader<routes::Control>,
 }
 
 impl Controller {
@@ -149,7 +150,7 @@ impl Controller {
             gossip_schedule: None,
             scheduled_gossip_topics: Vec::new(),
             io_worker_cores: &[],
-            reader: TCacheReader::new(tcaches),
+            reader: typed::Reader::new(tcaches),
         })
     }
 
@@ -162,7 +163,7 @@ impl Controller {
         now: Instant,
         producers: &mut SilverSpineProducers,
     ) {
-        let contents = self.reader.acquire(ssz_read);
+        let contents = self.reader.acquire_in::<routes::BoundaryProcessing>(ssz_read);
         let Ok((ssz, _)) = contents.buffer() else {
             silver_log::error!(request_id, "submitted block overwritten before it was read");
             return produce_response(producers, request_id, Err(LocalGossipFailure::Internal));
@@ -189,7 +190,7 @@ impl Controller {
         now: Instant,
         producers: &mut SilverSpineProducers,
     ) {
-        let acquired = self.reader.acquire(ssz_read);
+        let acquired = self.reader.acquire_in::<routes::LocalGossipCaches>(ssz_read);
         let Ok((ssz, _)) = acquired.buffer() else {
             silver_log::error!(
                 request_id,
@@ -318,7 +319,7 @@ impl Controller {
     fn publish_originated(&mut self) {
         let mut originated = std::mem::take(&mut self.originated);
         originated.retain(|&(topic, ssz_read)| {
-            let acquired = self.reader.acquire(ssz_read);
+            let acquired = self.reader.acquire_in::<routes::LocalGossipCaches>(ssz_read);
             let Ok((ssz, _)) = acquired.buffer() else {
                 silver_log::warn!(?topic, "originated message overwritten before it was injected");
                 return false;
@@ -337,7 +338,7 @@ impl Controller {
     }
 
     fn on_attestation_subscriptions(&mut self, subscriptions: TCacheRead, wall_slot: u64) {
-        let acquired = self.reader.acquire(subscriptions);
+        let acquired = self.reader.acquire_in::<routes::BoundaryProcessing>(subscriptions);
         let Ok((bytes, _)) = acquired.buffer() else {
             silver_log::error!("submitted subscriptions overwritten before they were read");
             return;
@@ -370,27 +371,7 @@ impl Controller {
     }
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
-        self.reader.open(
-            TCacheId::NetworkProcessing,
-            "ctl_network_processing",
-            TReadMode::Sliding,
-        )?;
-        self.reader.open(TCacheId::ClusterInbound, "control_cluster_inbound", TReadMode::Strict)?;
-        self.reader.open(
-            TCacheId::BoundaryProcessing,
-            "ctl_boundary_processing",
-            TReadMode::Sliding,
-        )?;
-        self.reader.declare(TCacheId::NetworkProcessing, &[TileId::BeaconState, TileId::Columns]);
-        self.reader.open(TCacheId::RpcColumns, "ctl_rpc_columns", TReadMode::Sliding)?;
-        self.reader.declare(TCacheId::RpcColumns, &[TileId::Columns]);
-        self.reader.open(TCacheId::ProposedColumns, "ctl_proposed_columns", TReadMode::Sliding)?;
-        self.reader.open(
-            TCacheId::BeaconStateHandoff,
-            "ctl_beacon_state_handoff",
-            TReadMode::Sliding,
-        )?;
-        self.reader.declare(TCacheId::BeaconStateHandoff, &[TileId::Columns]);
+        self.reader.open()?;
         self.gossip_handler.open_tcaches()
     }
 
@@ -739,7 +720,7 @@ impl Tile<SilverSpine> for Controller {
             BeaconApiRequest::LockBlindedBlock { request_id, ssz, block_root } => {
                 self.slashing_protection.on_local_block(
                     request_id,
-                    self.reader.acquire(ssz),
+                    self.reader.acquire_in::<routes::BoundaryProcessing>(ssz),
                     SubmittedBlock::Blinded,
                     block_root,
                     now,

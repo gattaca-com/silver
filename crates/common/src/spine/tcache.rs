@@ -20,7 +20,8 @@ pub use emitters::TileId;
 use flux::{Timer, timing::Nanos};
 pub use id::TCacheId;
 pub use producer::{Producer, Reservation, TCacheProducer};
-pub use reader::{ReadMode, TCacheReader, TCacheTable};
+pub(crate) use reader::TCacheReader;
+pub use reader::{ReadMode, TCacheTable};
 pub use sub_reservation::{
     AcquiredSubReservation, PendingSubReservation, SubLayout, SubReservation, SubReservationError,
     SubReservationRef, SubReservationView, SubValidation, SubWrite,
@@ -75,9 +76,11 @@ mod emitters;
 mod id;
 mod metrics;
 mod producer;
-mod reader;
+pub(crate) mod reader;
+pub mod routes;
 mod sub_reservation;
 mod sub_reservation_list;
+pub mod typed;
 
 use metrics::TCacheMetrics;
 
@@ -210,16 +213,14 @@ impl TCache {
         Producer::new(Self::attach_shmem(id, n))
     }
 
-    /// Attach to a named shmem segment as a reader, creating it if needed.
-    /// Either side (producer or reader) may start first. `n` must be
-    /// identical on both sides.
-    /// The trust and payload restrictions of [`Self::shm_producer`] also apply.
+    /// Attach a shared cache to a tile's `TCacheTable`. The tile opens
+    /// its consumers through its declared reader during initialization.
+    /// The size and trust requirements of [`Self::shm_producer`] apply.
     #[cfg(unix)]
-    pub fn shm_reader(id: TCacheId, n: usize) -> Result<TCacheReader, Error> {
+    pub fn shm_ref(id: TCacheId, n: usize) -> TCacheRef {
         // Leaked like the producer-side caches.
         let tcache = Box::leak(Self::attach_shmem(id, n));
-        let cache = TCacheRef { cache: addr_of!(*tcache) as *const c_void };
-        TCacheReader::single(cache, "", ReadMode::Sliding)
+        TCacheRef { cache: addr_of!(*tcache) as *const c_void }
     }
 
     pub fn consumer(&self, name: &'static str) -> Result<Consumer, Error> {

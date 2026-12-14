@@ -5,9 +5,10 @@ use silver_chain_spec::SpecConfig;
 use silver_columns::cell_store::CellStore;
 use silver_common::{
     CacheFrameRef, GossipDomain, GossipTraffic, Keypair, P2pStreamId, PeerConnectionId, PeerId,
-    StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheReader, TCacheTable, TReadMode,
+    StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheTable, TReadMode,
     cell_store::{AssemblyRequest, CommitmentContext, ContextData},
     column_util::{columns_of, data_column_sidecar_prefix_fulu},
+    routes::{Cells, Network},
     ssz_view::{
         BYTES_PER_CELL, BYTES_PER_KZG_PROOF, METADATA_SIZE,
         partial_column::{
@@ -16,6 +17,7 @@ use silver_common::{
         },
     },
     test_util::follow_producer_floor,
+    typed::Reader,
 };
 use silver_peer::SyncingConfig;
 
@@ -40,11 +42,12 @@ struct Rig {
     config: CellStoreConfig,
     custody: u128,
     request: AssemblyRequest,
-    columns: Box<TCacheReader>,
-    network: Box<TCacheReader>,
+    columns: Box<Reader<Cells>>,
+    network: Box<Reader<Network>>,
     store: CellStore,
     ingress: CellIngress,
     output: TProducer,
+    rpc_completion: silver_common::ValidatedColumn,
     exchange: PartialExchange,
     peers: PeerManager,
     domain: GossipDomain,
@@ -71,16 +74,17 @@ impl Rig {
         });
         let config = CellStoreConfig::new(spec, layout, Duration::from_secs(11)).unwrap();
         let producer = TCache::producer(TCacheId::ControlSlot, config.cache_capacity());
-        let columns =
-            Box::new(TCacheReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+        let columns = Box::new(
+            silver_common::test_util::reader(producer.cache_ref(), "", TReadMode::Strict).unwrap(),
+        );
         let output = TCache::producer(TCacheId::ControlGossip, 1 << 20);
         // The network side: retained on cells, strict on outgoing gossip.
-        let mut network = Box::new(TCacheReader::new(TCacheTable::from_iter([
+        let mut network = Box::new(Reader::<Network>::new(TCacheTable::from_iter([
             producer.cache_ref(),
             output.cache_ref(),
         ])));
-        network.open(TCacheId::ControlSlot, "", TReadMode::Strict).unwrap();
-        network.open(TCacheId::ControlGossip, "", TReadMode::Strict).unwrap();
+        network.dynamic().open(TCacheId::ControlSlot, "", TReadMode::Strict).unwrap();
+        network.dynamic().open(TCacheId::ControlGossip, "", TReadMode::Strict).unwrap();
         let exchange = PartialExchange::new(&config, custody, 0, now, PartialColumnsMode::SendOnly);
         let mut ingress = CellIngress::new(config.clone(), custody, producer, 0, now).unwrap();
         let mut store = CellStore::new(config.clone(), custody, 0, now).unwrap();
@@ -138,7 +142,14 @@ impl Rig {
             [0; METADATA_SIZE],
             custody,
         );
+        // Only the completion identity is observed. Build the descriptor
+        // outside the allocation-sensitive path.
+        let mut rpc = TCache::producer(TCacheId::RpcColumns, 1 << 12);
+        let mut forwarder = silver_common::test_util::column_forwarder(&[&rpc]);
+        let pin = forwarder
+            .acquire(silver_common::typed::Read::produced(rpc.write_with(1, |_| {}).unwrap()));
         Self {
+            rpc_completion: silver_common::ValidatedColumn::Rpc(pin.to_read()),
             config,
             custody,
             request,
@@ -491,8 +502,8 @@ fn expiry_withdraws_without_reading_expired_payloads() {
     assert_eq!(rig.spin().len(), 1);
     rig.now += Duration::from_secs(12);
     rig.ingress.allocator_mut().advance(rig.now, 0).unwrap();
-    follow_producer_floor(&mut rig.network);
-    follow_producer_floor(&mut rig.columns);
+    follow_producer_floor(rig.network.dynamic());
+    follow_producer_floor(rig.columns.dynamic());
     let frames = rig.spin();
     assert_eq!(frames.len(), 1);
     let wire = rig.wire(frames[0].1);

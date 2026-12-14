@@ -3,15 +3,16 @@ use std::time::{Duration, Instant};
 use flux::spine::SpineProducers;
 use silver_common::{
     ColumnOrigin, DataColumnsEvent, ForkName, GossipDomain, GossipTopic, IngestionTime, PeerEvent,
-    SilverSpineProducers, SszCache, SyncNeed, TCacheError, TCacheId, TCacheRead, TCacheReader,
-    TCacheTable, TRead, TReadMode, TileId,
+    SilverSpineProducers, SyncNeed, TCacheError, TCacheId, TCacheRead, TCacheTable,
     cell_store::{
         CellOrigin, CellStoreConfig, CellStoreEvent, CellValidationOutcome, CellValidationRequest,
         ColumnRef, CommitmentContext, ContextData, DataColumnCounters, HeaderValidationRequest,
         RetentionEvent, StoreError,
     },
     column_util::{SidecarIdentity, columns_of},
+    routes,
     ssz_view::{BYTES_PER_CELL, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF, NUMBER_OF_COLUMNS},
+    typed,
 };
 
 use crate::{
@@ -27,7 +28,7 @@ pub(crate) struct CellHandler {
     store: CellStore,
     pending: PendingCells,
     headers: PendingHeaders,
-    reader: TCacheReader,
+    pub(super) reader: typed::Reader<routes::Cells>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -240,12 +241,12 @@ impl CellHandler {
             pending: PendingCells::new(config.cell_capacity(custody)),
             headers: PendingHeaders::new(slot_start),
             store: CellStore::new(config, custody, slot, slot_start)?,
-            reader: TCacheReader::new(tcaches),
+            reader: typed::Reader::new(tcaches),
         })
     }
 
     pub(super) fn open_tcaches(&mut self) -> Result<(), TCacheError> {
-        self.reader.open_forwarder(TileId::Columns, TCacheId::ControlSlot, TReadMode::Strict)
+        self.reader.open()
     }
 
     pub(super) fn grow_custody(&mut self, from_slot: u64, columns: u128) {
@@ -255,11 +256,14 @@ impl CellHandler {
     }
 
     #[inline]
-    pub(super) fn acquire(&mut self, read: TCacheRead) -> Option<TRead> {
+    pub(super) fn acquire(
+        &mut self,
+        read: TCacheRead,
+    ) -> Option<typed::Pin<routes::ControlSlot, routes::Cells>> {
         if read.id() != TCacheId::ControlSlot {
             return None;
         }
-        self.reader.acquire_strict(read)
+        self.reader.acquire_strict(typed::Read::produced(read))
     }
 
     #[inline]
@@ -328,11 +332,11 @@ impl CellHandler {
         validator: &ColumnValidator,
         producers: &SilverSpineProducers,
     ) {
-        if !p.context_eligible || p.ssz_cache != SszCache::DataColumns {
+        if !p.context_eligible || !matches!(p.sidecar, crate::validate::Sidecar::Retained(_)) {
             return;
         }
         let Some(domain) = p.domain else { return };
-        let Ok((bytes, _)) = p.sidecar.buffer() else { return };
+        let Ok((bytes, _)) = p.sidecar.as_ref().buffer() else { return };
         let data = if p.is_gloas {
             let Some(commitments) = validator.gloas_commitments(&p.block_root) else { return };
             ContextData::Gloas { commitments }
@@ -352,7 +356,7 @@ impl CellHandler {
         match self.store.retain_full(
             &p.block_root,
             p.column_index as usize,
-            p.sidecar.to_read(),
+            p.sidecar.descriptor(),
             &mut self.reader,
         ) {
             Ok(_) => self.store.mark_changed(&p.block_root, p.column_index as usize),
@@ -606,6 +610,7 @@ impl CellHandler {
                 continue;
             }
             let Some(ssz) = update.complete_read else { continue };
+            let ssz = silver_common::ValidatedColumn::Assembled(typed::Read::produced(ssz));
             let recv_ts = IngestionTime::now();
             tracker.record_and_notify(root, available.slot, 1u128 << column, recv_ts, producers);
             producers.produce_with_ingestion(
@@ -615,15 +620,13 @@ impl CellHandler {
                     slot: available.slot,
                     origin: ColumnOrigin::Assembly,
                     ssz,
-                    ssz_cache: SszCache::DataColumns,
                 },
                 recv_ts,
             );
             if tracker.is_custody(available.slot, column as u64) {
                 producers.produce(DataColumnsEvent::Persist {
-                    ssz,
+                    ssz: silver_common::PersistColumn::Validated(ssz),
                     origin: ColumnOrigin::Assembly,
-                    ssz_cache: SszCache::DataColumns,
                     domain: Some(available.domain),
                     block_root: root,
                     column_index: column as u64,

@@ -11,7 +11,7 @@ use flux::{spine::SpineAdapter, tile::Tile};
 use silver_common::{
     Enr, GossipMsgIn, GossipMsgOut, GossipTopic, GossipTraffic, Identify, Keypair, P2pSend,
     PeerConnectionId, PeerEvent, PeerId, ProtoIdentify, SilverSpine, TCache, TCacheId,
-    TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode,
+    TCacheProducer, TCacheRead, TCacheTable, TProducer, TReadMode, test_util::TestReader, typed,
 };
 use silver_config::DiscoveryConfig;
 use silver_discovery::DiscV5;
@@ -38,7 +38,7 @@ pub struct Node {
     network_adapter: SpineAdapter<SilverSpine>,
     bench_adapter: SpineAdapter<SilverSpine>,
     outbound: TProducer,
-    ingress: TCacheReader,
+    ingress: TestReader,
     pub peer_id: PeerId,
     /// Live connections to `peer_id`, in connect order.
     pub connections: Vec<PeerConnectionId>,
@@ -56,16 +56,15 @@ impl Node {
         peer_id: PeerId,
     ) -> io::Result<Self> {
         let ingress_producer = TCache::producer(TCacheId::NetworkIngress, GOSSIP_CACHE_SIZE);
-        let ingress =
-            TCacheReader::single(ingress_producer.cache_ref(), "bench", TReadMode::Sliding)
-                .map_err(io::Error::other)?;
+        let ingress = TestReader::single(ingress_producer.cache_ref(), "bench", TReadMode::Sliding)
+            .map_err(io::Error::other)?;
         let outbound = TCache::producer(TCacheId::ControlGossip, GOSSIP_CACHE_SIZE);
         let unused_outbound = [
             TCache::producer(TCacheId::StorageDelivery, 1 << 12),
             TCache::producer(TCacheId::ControlRpc, 1 << 12),
             TCache::producer(TCacheId::ClusterOutbound, 1 << 12),
         ];
-        let reader = TCacheReader::new(TCacheTable::from_iter(
+        let reader = typed::Reader::new(TCacheTable::from_iter(
             std::iter::once(&outbound).chain(&unused_outbound).map(|p| p.cache_ref()),
         ));
         let context = Context {

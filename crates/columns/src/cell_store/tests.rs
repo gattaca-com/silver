@@ -2,11 +2,10 @@ use std::{io::Write, sync::Arc, time::Duration};
 
 use silver_beacon_state_data::{BlobParameters, FAR_FUTURE_EPOCH, SpecConfig};
 use silver_common::{
-    SubReservationError, TCache, TCacheId, TCacheProducer, TCacheReader, TCacheRef, TReadMode,
-    TReservation,
+    SubReservationError, TCache, TCacheId, TCacheProducer, TCacheRef, TReadMode, TReservation,
     cell_store::{AcquiredCell, CELL_RECORD_BYTES, PendingCell},
     column_util::{columns_of, data_column_sidecar_prefix_fulu},
-    test_util::follow_producer_floor,
+    test_util::{follow_producer_floor, reader},
 };
 use silver_control::cell_allocator::CellAllocator;
 
@@ -19,7 +18,7 @@ const PROOF: [u8; BYTES_PER_KZG_PROOF] = [0x22; BYTES_PER_KZG_PROOF];
 struct Harness {
     store: CellStore,
     allocator: CellAllocator,
-    consumer: Box<TCacheReader>,
+    consumer: Box<Reader<Cells>>,
     cache: TCacheRef,
     start: Instant,
 }
@@ -60,7 +59,7 @@ impl Harness {
     fn custodying(config: CellStoreConfig, custody: u128, slot: u64) -> Self {
         let producer = TCache::producer(TCacheId::ControlSlot, config.cache_capacity());
         let cache = producer.cache_ref();
-        let consumer = Box::new(TCacheReader::single(cache, "", TReadMode::Strict).unwrap());
+        let consumer = Box::new(reader::<Cells>(cache, "", TReadMode::Strict).unwrap());
         let start = Instant::now();
         Self {
             allocator: CellAllocator::new(config.clone(), custody, producer, slot, start).unwrap(),
@@ -157,7 +156,7 @@ impl Harness {
         self.store.advance(now, min_slot, on_expired);
         if boundary.is_some() {
             self.allocator.loop_start();
-            follow_producer_floor(&mut self.consumer);
+            follow_producer_floor(self.consumer.dynamic());
         }
     }
 
@@ -937,7 +936,7 @@ fn slab_reuses_holes_without_moving_live_blocks() {
 #[test]
 fn acquired_send_outlives_expiry_and_blocks_overwrite() {
     let mut h = Harness::new(1, 1);
-    let mut outbound = Box::new(TCacheReader::single(h.cache, "", TReadMode::Strict).unwrap());
+    let mut outbound = Box::new(reader::<Cells>(h.cache, "", TReadMode::Strict).unwrap());
     h.context(ROOT, 0, 1);
     let reference = h.insert(key(0, 0)).0;
     let sent = reference.acquire(&mut outbound).unwrap();
@@ -987,8 +986,10 @@ fn acquired_send_outlives_expiry_and_blocks_overwrite() {
 #[test]
 fn ingress_is_copied_before_validation_and_can_be_reused_immediately() {
     let mut ingress = TCache::producer(TCacheId::NetworkIngress, 1 << 17);
-    let mut incoming =
-        Box::new(TCacheReader::single(ingress.cache_ref(), "", TReadMode::Strict).unwrap());
+    let mut incoming = Box::new(
+        silver_common::test_util::TestReader::single(ingress.cache_ref(), "", TReadMode::Strict)
+            .unwrap(),
+    );
     let mut h = Harness::new(1, 1);
     h.context(ROOT, 0, 1);
     let mut reservation = ingress.reserve(CELL_RECORD_BYTES, true).unwrap();
@@ -1033,7 +1034,7 @@ fn ingress_is_copied_before_validation_and_can_be_reused_immediately() {
 #[test]
 fn independent_ingress_writers_ignore_duplicates_and_retry_failed_validation() {
     let mut h = Harness::new(2, 3);
-    let mut el = Box::new(TCacheReader::single(h.cache, "", TReadMode::Strict).unwrap());
+    let mut el = Box::new(reader::<Cells>(h.cache, "", TReadMode::Strict).unwrap());
     h.context(ROOT, 0, 2);
     let columns: Vec<_> = h.store.reservations(&ROOT).collect();
     assert_eq!(columns.len(), 2);
@@ -1059,7 +1060,7 @@ fn independent_ingress_writers_ignore_duplicates_and_retry_failed_validation() {
 #[test]
 fn pending_validation_and_writes_survive_slot_expiry_without_publishing() {
     let mut h = Harness::new(3, 1);
-    let mut writer = Box::new(TCacheReader::single(h.cache, "", TReadMode::Strict).unwrap());
+    let mut writer = Box::new(reader::<Cells>(h.cache, "", TReadMode::Strict).unwrap());
     h.context(ROOT, 0, 3);
     let column = h.store.reservations(&ROOT).next().unwrap();
     let pending = column.stage(&mut writer, 0, &CELL, &PROOF).unwrap().unwrap();
@@ -1083,7 +1084,7 @@ fn full_sidecars_are_retained_without_copying_and_match_completed_assemblies() {
         let config =
             CellStoreConfig::new(Arc::new(Harness::spec(2)), 1 << 3, Duration::ZERO).unwrap();
         let mut h = Harness::at_slot(config, slot);
-        let mut network = Box::new(TCacheReader::single(h.cache, "", TReadMode::Strict).unwrap());
+        let mut network = Box::new(reader::<Cells>(h.cache, "", TReadMode::Strict).unwrap());
         h.context(ROOT, slot, 2);
         let (old_cell, _) = h.insert(key(3, 0));
         let assembly_send = old_cell.acquire(&mut network).unwrap();
@@ -1123,7 +1124,7 @@ fn full_sidecars_are_retained_without_copying_and_match_completed_assemblies() {
             .unwrap()
             .finish()
             .unwrap();
-        let assembled = h.consumer.acquire_strict(complete).unwrap();
+        let assembled = h.consumer.dynamic().acquire_strict(complete).unwrap();
         assert_eq!(assembled.buffer().unwrap().0, full);
         drop(assembled);
         h.advance_ms(12_000);
@@ -1170,7 +1171,7 @@ fn expired_context_rejects_full_sidecars_without_changing_state() {
         write.flush().unwrap();
         let read = write.read();
         drop(write);
-        let pin = h.consumer.acquire_strict(read).unwrap();
+        let pin = h.consumer.dynamic().acquire_strict(read).unwrap();
 
         h.advance_ms(12_000);
         assert_eq!(pin.buffer().unwrap().0, full);

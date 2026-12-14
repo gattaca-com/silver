@@ -21,6 +21,7 @@ use silver_common::{
     },
     test_util::ShmemDir,
     ticker::SlotTicker,
+    typed,
 };
 use silver_config::{EngineConfig, ScoreParams, SyncingConfig};
 use silver_control::{Controller, sync_engine::SyncEngine};
@@ -321,7 +322,10 @@ impl PmBsHarness {
                 StreamProtocol::BeaconBlocksByRange,
                 true,
             ),
-            response: RpcResponse::BeaconBlock { fork_digest: self.fork_digest, ssz },
+            response: RpcResponse::BeaconBlock {
+                fork_digest: self.fork_digest,
+                ssz: typed::Read::produced(ssz),
+            },
         }));
     }
 

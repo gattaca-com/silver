@@ -26,7 +26,7 @@ use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
 use silver_common::{
     CacheFrameRef, ClusterLinkStats, ClusterMsgOut, GossipMsgOut, GossipTraffic, Identify, Keypair,
     P2pConnectionStats, P2pSend, P2pStreamId, PeerConnectionId, PeerId, ProtoIdentify,
-    ProtoIdentifyView, RpcOutbound, RpcRequestOutbound, StreamProtocol, TCacheRead,
+    ProtoIdentifyView, RpcOutbound, RpcRequestOutbound, StreamProtocol, TCacheRead, routes, typed,
 };
 
 use crate::{
@@ -576,7 +576,11 @@ impl P2p {
         let Some(peer) = peer_by_connection_mut(&mut self.peers, msg.peer_id) else {
             return SendResult::UnknownPeer;
         };
-        let result = match context.reader.acquire_strict(msg.into()) {
+        let result = match context
+            .reader
+            .acquire_strict_in::<routes::ControlGossip>(msg.into())
+            .map(typed::Pin::into_inner)
+        {
             Some(acquired) => {
                 peer.send_gossip(acquired, msg.traffic, &mut self.rpc_codec_pool, now)
             }
@@ -650,7 +654,11 @@ impl P2p {
             .cluster_peer(msg.to)
             .and_then(|conn| peer_by_connection_mut(&mut self.peers, conn))
         {
-            Some(peer) => match context.reader.acquire_strict(msg.data) {
+            Some(peer) => match context
+                .reader
+                .acquire_strict_in::<routes::ClusterOutbound>(msg.data)
+                .map(typed::Pin::into_inner)
+            {
                 Some(acquired) => peer.send_cluster(acquired, &mut self.rpc_codec_pool),
                 None => SendResult::Dropped(None),
             },
