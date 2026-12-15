@@ -15,8 +15,8 @@ use flux::{spine::SpineAdapter, tile::Tile};
 use quinn_proto::Endpoint;
 use silver_beacon_state_data::SpecConfig;
 use silver_common::{
-    Enr, Identify, Keypair, PeerId, ProtoIdentify, SilverSpine, TCache, TCacheId, TCacheProducer,
-    TCacheTable, TConsumer, TProducer, TReadMode, routes, ssz_view::METADATA_SIZE,
+    Enr, GossipTopic, Identify, Keypair, PeerId, ProtoIdentify, SilverSpine, TCache, TCacheId,
+    TCacheProducer, TCacheTable, TConsumer, TProducer, TReadMode, routes, ssz_view::METADATA_SIZE,
     test_util::TestReader, typed,
 };
 use silver_config::{DiscoveryConfig, ScoreParams, SyncingConfig};
@@ -496,10 +496,10 @@ impl EchoStack {
             PeerManager::new(
                 PeerId::default(),
                 Vec::new(),
-                Vec::new(),
+                vec![GossipTopic::BeaconBlock],
                 ScoreParams::default(),
                 SyncingConfig::default(),
-                [0u8; 4],
+                boot_domain.map(|domain| domain.digest()).unwrap_or_default(),
                 [0u8; METADATA_SIZE],
                 0,
             ),

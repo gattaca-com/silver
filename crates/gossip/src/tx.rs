@@ -1,6 +1,7 @@
+use fxhash::FxHashMap;
 use silver_common::{
-    GossipMsgOut, GossipTopic, GossipTraffic, MessageId, PeerConnectionId, PeerControl, TProducer,
-    cell_store::PartialColumnsMode,
+    GOSSIP_TOPIC_COUNTER_SLOTS, GossipMsgOut, GossipTopic, GossipTraffic, MessageId,
+    PeerConnectionId, PeerControl, TProducer, cell_store::PartialColumnsMode,
 };
 
 use crate::control;
@@ -12,11 +13,17 @@ pub struct GossipTx {
     pub(crate) partial_columns: PartialColumnsMode,
     /// The SUBSCRIBE frame announcing our topics, encoded once per change.
     subscriptions_frame: Vec<u8>,
+    subscriptions: FxHashMap<[u8; 4], [u64; GOSSIP_TOPIC_COUNTER_SLOTS.div_ceil(64)]>,
 }
 
 impl GossipTx {
     pub(crate) fn new(writer: TProducer) -> Self {
-        Self { writer, partial_columns: PartialColumnsMode::Off, subscriptions_frame: Vec::new() }
+        Self {
+            writer,
+            partial_columns: PartialColumnsMode::Off,
+            subscriptions_frame: Vec::new(),
+            subscriptions: FxHashMap::default(),
+        }
     }
 
     pub(crate) fn set_subscriptions(
@@ -24,13 +31,23 @@ impl GossipTx {
         subscriptions: impl IntoIterator<Item = (GossipTopic, [u8; 4])>,
     ) {
         self.subscriptions_frame.clear();
+        self.subscriptions.clear();
         for (topic, digest) in subscriptions {
+            let slot = topic.counter_slot();
+            self.subscriptions.entry(digest).or_default()[slot / 64] |= 1 << (slot % 64);
             let partial = (matches!(topic, GossipTopic::DataColumnSidecar(_)) &&
                 self.partial_columns.supports_sending())
             .then_some(self.partial_columns);
             let wire = topic.to_wire(&hex::encode(digest));
             control::append_subscription(&mut self.subscriptions_frame, &wire, partial);
         }
+    }
+
+    pub(crate) fn subscribed(&self, topic: GossipTopic, digest: [u8; 4]) -> bool {
+        let slot = topic.counter_slot();
+        self.subscriptions
+            .get(&digest)
+            .is_some_and(|bits| bits[slot / 64] & (1 << (slot % 64)) != 0)
     }
 
     /// Encode one IWANT covering every ID in the admitted request.

@@ -641,6 +641,7 @@ fn assert_column_publication(origin: ColumnOrigin) {
         Duration::from_secs(12),
     )
     .unwrap();
+    receiver.set_subscriptions([(topic, test_domain().digest())]);
     receiver.open_tcaches().unwrap();
     let mut receiver_adapter = SpineAdapter::connect_tile(&Observer, &mut capture._spine);
     receiver.spin(&mut receiver_adapter, None::<&mut TProducer>, &mut |_, _, _, _| {});
