@@ -218,12 +218,22 @@ impl RandomAccessConsumer {
     }
 
     pub fn acquire_strict(&mut self, read: TCacheRead) -> Option<AcquiredRead> {
+        self.acquire_checked(read, true)
+    }
+
+    pub(super) fn acquire_checked(
+        &mut self,
+        read: TCacheRead,
+        warn_on_expiry: bool,
+    ) -> Option<AcquiredRead> {
         let now = Nanos::now();
         self.last_read = now;
 
         self.note(read);
         if !self.active.acquire(read.seq) {
-            self.warn_acquire_below_tail(read);
+            if warn_on_expiry {
+                self.warn_acquire_below_tail(read);
+            }
             return None;
         }
         if let Some(timer) = &mut self.timer {

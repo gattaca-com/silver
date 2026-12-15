@@ -72,8 +72,7 @@ pub struct Controller {
     last_ping: Instant,
     last_status: Instant,
     last_peer_persist: Instant,
-    /// The peer manager's subscriptions generation the gossip handler's
-    /// frame was encoded from.
+    /// Generation used by both the inbound filter and the subscription frame.
     announced_subscriptions: Option<u64>,
 
     /// When false, the 17000ms heartbeat skips the per-peer Ping fan-out.
@@ -434,8 +433,6 @@ impl Controller {
         self.gossip_schedule = Some(schedule);
     }
 
-    /// A change after this point reaches connections made before the next
-    /// refresh through the sweep's per-peer subscription changes.
     fn refresh_announced_subscriptions(&mut self) {
         let generation = self.peer_manager.subscriptions_generation();
         if self.announced_subscriptions == Some(generation) {
@@ -704,7 +701,6 @@ impl Tile<SilverSpine> for Controller {
 
         let now = Instant::now();
         self.advance_gossip_domains(now, &mut adapter.producers);
-        self.refresh_announced_subscriptions();
         self.reader.free();
 
         if let Some(ingress) = &mut self.cell_ingress {
@@ -1032,6 +1028,7 @@ impl Tile<SilverSpine> for Controller {
             self.peer_manager.schedule_status();
         }
 
+        self.refresh_announced_subscriptions();
         let Self { peer_manager, gossip_handler, rpc_producer, .. } = self;
         peer_manager.sweep(now, &mut |output| match output {
             SweepOutput::Control(evt) => handle_peer_control(

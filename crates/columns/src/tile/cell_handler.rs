@@ -263,7 +263,7 @@ impl CellHandler {
         if read.id() != TCacheId::ControlSlot {
             return None;
         }
-        self.reader.acquire_strict(typed::Read::produced(read))
+        self.reader.acquire_if_live_in(read)
     }
 
     #[inline]

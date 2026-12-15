@@ -11,6 +11,7 @@ mod mcache;
 mod message;
 mod partial;
 mod publish_budget;
+mod queues;
 mod tx;
 
 pub use control::{

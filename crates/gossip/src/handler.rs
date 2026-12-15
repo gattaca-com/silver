@@ -28,6 +28,7 @@ use crate::{
     mcache::MessageCache,
     message::{copy_compressed_to_protobuf_output, handle_incoming},
     publish_budget::{Admission, PublishBudget},
+    queues::GossipQueues,
     topic_preview,
 };
 
@@ -44,6 +45,7 @@ pub struct GossipHandler {
     incoming_gossip_publish: TProducer,
     domains: ActiveDomains,
     dedup_cache: DedupCache,
+    queues: GossipQueues,
 
     pub tx: GossipTx,
     mcache: MessageCache,
@@ -97,6 +99,12 @@ where
     pub(crate) fn emit(&mut self, event: GossipHandlerEvent) {
         self.dispatch(SpinEvent::Event(&event));
     }
+
+    fn release(&mut self, queues: &mut GossipQueues) {
+        while let Some(message) = queues.release() {
+            self.emit(GossipHandlerEvent::NewGossip(message));
+        }
+    }
 }
 
 impl GossipHandler {
@@ -113,6 +121,7 @@ impl GossipHandler {
             incoming_gossip_publish: ssz_gossip_publish,
             domains: ActiveDomains::new(domain),
             dedup_cache: DedupCache::default(),
+            queues: GossipQueues::default(),
             tx: GossipTx::new(protobuf_gossip_publish),
             mcache,
             extensions: ExtensionTracker::default(),
@@ -329,8 +338,13 @@ impl GossipHandler {
     }
 
     pub fn loop_start(&mut self) {
+        self.queues.retain(&mut self.incoming_gossip_publish, &mut self.tx.writer);
         self.incoming_gossip_publish.loop_start();
         self.tx.writer.loop_start();
+    }
+
+    pub fn configure_queues(&mut self, validators: usize) {
+        self.queues.configure(validators);
     }
 
     pub fn current_domain(&self) -> Option<GossipDomain> {
@@ -537,6 +551,7 @@ impl GossipHandler {
                             stream_id,
                             recv_ts,
                             &mut self.dedup_cache,
+                            &mut self.queues,
                             &mut self.incoming_gossip_publish,
                             &mut out,
                         ) {
@@ -550,9 +565,15 @@ impl GossipHandler {
                         }
                     }
                 }
+                out.release(&mut self.queues);
             }
             GossipTrafficBytes::Recv.add(GossipTraffic::CONTROL, buffer.len() - counted);
         });
+
+        Dispatch::new(&mut self.tx, data_columns, |event, tx, columns| {
+            emit(event, tx, columns, &mut adapter.producers)
+        })
+        .release(&mut self.queues);
 
         for peer in self.disconnected.drain(..) {
             self.extensions.streams.remove(&peer);

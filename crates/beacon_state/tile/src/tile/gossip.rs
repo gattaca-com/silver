@@ -30,7 +30,7 @@ use silver_common::{
         SignedProposerPreferencesView, SignedSyncCommitteeProofView, SignedVoluntaryExitView,
         SingleAttestationView, SyncCommitteeView,
     },
-    typed::{Pin, Read},
+    typed::Pin,
 };
 use silver_slashing::Offence;
 use silver_ssz::ssz_view::SignedExecutionPayloadBidView;
@@ -2358,7 +2358,7 @@ impl BeaconStateTile {
     ) -> bool {
         if read.id() == silver_common::TCacheId::ControlSlot {
             // Retained sidecars only need to advance our strict consumer.
-            return self.reader.acquire(Read::<ControlSlot>::produced(read)).is_live();
+            return self.reader.acquire_if_live_in::<ControlSlot>(read).is_some();
         }
         let acquired = self.reader.acquire_in::<PersistCaches>(read);
         self.handle_pinned_gossip(acquired, m, pre_verified, producers)

@@ -241,6 +241,17 @@ impl<R> Reader<R> {
         self.inner.acquire_strict(read).map(|pin| Pin(pin, PhantomData))
     }
 
+    /// First delivery of a descriptor whose backing bytes can expire in
+    /// transit. Record the emitter's floor even on a miss.
+    #[inline]
+    pub fn acquire_if_live_in<C: CacheSet>(&mut self, read: TCacheRead) -> Option<Pin<C, R>>
+    where
+        R: Accepts<C, Producer>,
+    {
+        assert!(C::contains(read.id()), "unexpected cache {:?}", read.id());
+        self.inner.consumer(read.id()).acquire_checked(read, false).map(|pin| Pin(pin, PhantomData))
+    }
+
     /// Best-effort retry of a producer read previously acquired by this reader.
     #[inline]
     pub fn reacquire_in<C: CacheSet>(&mut self, read: TCacheRead) -> Option<Pin<C, R>>

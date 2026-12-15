@@ -15,7 +15,7 @@ use silver_common::{
 use crate::{
     ColumnIngress, GossipHandlerEvent, GossipTx, SpinEvent,
     control::copy_idontwants_to_protobuf_output, dedup::DedupCache, handler::Dispatch,
-    topic_preview,
+    queues::GossipQueues, topic_preview,
 };
 
 const IDONTWANT_MESSAGE_LEN_THRESHOLD: usize = 1000;
@@ -28,6 +28,7 @@ pub(super) fn handle_incoming<I: ColumnIngress, F>(
     stream_id: &P2pStreamId,
     recv_ts: Nanos,
     dedup_cache: &mut DedupCache,
+    queues: &mut GossipQueues,
     incoming_gossip_publish: &mut TProducer,
     out: &mut Dispatch<'_, I, F>,
 ) -> Result<(), Error>
@@ -65,6 +66,10 @@ where
         }
     };
 
+    let Some(kind) = topic.kind() else { return Ok(()) };
+    if !queues.admits(kind, stream_id.peer()) {
+        return Ok(());
+    }
     silver_log::trace!(?stream_id, ?topic, "Gossip message received");
 
     // Decompress: block snappy.
@@ -183,7 +188,7 @@ where
     reservation.flush()?;
     let ssz_read = reservation.read();
 
-    out.emit(GossipHandlerEvent::NewGossip(NewGossipMsg {
+    queues.push(kind, NewGossipMsg {
         stream_id: *stream_id,
         topic,
         domain,
@@ -193,7 +198,7 @@ where
         ssz: ssz_read,
         protobuf: mcache_read,
         validation: BroadcastValidation::Gossip,
-    }));
+    });
 
     // Pre-encode an IDONTWANT control frame carrying this single id; the
     // peer manager fans it out to mesh peers (except the sender) as a
@@ -367,6 +372,7 @@ mod tests {
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
         let wire = topic.to_wire("00000000");
         let mut dedup = DedupCache::default();
+        let mut queues = GossipQueues::default();
 
         let mut deliver = || {
             let mut events = Vec::new();
@@ -377,6 +383,7 @@ mod tests {
                 &stream,
                 Nanos::now(),
                 &mut dedup,
+                &mut queues,
                 &mut ssz,
                 &mut Dispatch::new(&mut protobuf, None, collect_events(&mut events)),
             );
@@ -393,47 +400,112 @@ mod tests {
         )]));
     }
 
-    #[test]
-    fn subscription_refresh_filters_by_digest_and_subnet_before_dedup() {
-        let topic = GossipTopic::BeaconAttestation(63);
-        let wire = topic.to_wire("00000000");
-        let domain = GossipDomain::new([0; 4], ForkName::Fulu);
-        let domains = ActiveDomains::new(Some(domain));
-        let stream = P2pStreamId::new(PEER_A, 3, StreamProtocol::GossipSubV13, true);
-        let compressed = snap::raw::Encoder::new()
-            .compress_vec(&vec![1; topic.min_uncompressed_size()])
-            .unwrap();
-        let mut ssz = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
-        let mut tx = GossipTx::new(TCache::producer(TCacheId::ControlGossip, 1 << 16));
-        let mut dedup = DedupCache::default();
+    struct Intake {
+        topic: GossipTopic,
+        ssz: TProducer,
+        tx: GossipTx,
+        queues: GossipQueues,
+        dedup: DedupCache,
+    }
 
-        let mut deliver = |tx: &mut GossipTx, ssz: &mut TProducer| {
+    impl Intake {
+        fn new(topic: GossipTopic) -> Self {
+            let mut tx = GossipTx::new(TCache::producer(TCacheId::ControlGossip, 1 << 16));
+            tx.set_subscriptions([(topic, [0; 4])]);
+            Self {
+                topic,
+                ssz: TCache::producer(TCacheId::ControlProcessing, 1 << 16),
+                tx,
+                queues: GossipQueues::default(),
+                dedup: DedupCache::default(),
+            }
+        }
+
+        fn deliver(&mut self, peer: PeerConnectionId, byte: u8) -> Option<PeerEvent> {
+            let compressed = snap::raw::Encoder::new()
+                .compress_vec(&vec![byte; self.topic.min_uncompressed_size()])
+                .unwrap();
+            self.receive(peer, &compressed).unwrap()
+        }
+
+        fn receive(
+            &mut self,
+            peer: PeerConnectionId,
+            data: &[u8],
+        ) -> Result<Option<PeerEvent>, Error> {
+            let before = (self.ssz.next_seq(), self.tx.writer.next_seq());
+            let wire = self.topic.to_wire("00000000");
+            let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
             let mut events = Vec::new();
             handle_incoming(
                 &wire,
                 domains.parse(&wire),
-                &compressed,
-                &stream,
+                data,
+                &P2pStreamId::new(peer, 3, StreamProtocol::GossipSubV13, true),
                 Nanos::now(),
-                &mut dedup,
-                ssz,
-                &mut Dispatch::new(tx, None, collect_events(&mut events)),
-            )
-            .unwrap();
-            events
-        };
-        let before = (ssz.next_seq(), tx.writer.next_seq());
-        tx.set_subscriptions([(topic, [1; 4]), (GossipTopic::BeaconAttestation(62), [0; 4])]);
-        assert!(deliver(&mut tx, &mut ssz).is_empty());
-        assert_eq!((ssz.next_seq(), tx.writer.next_seq()), before);
+                &mut self.dedup,
+                &mut self.queues,
+                &mut self.ssz,
+                &mut Dispatch::new(&mut self.tx, None, collect_events(&mut events)),
+            )?;
+            Ok(match events.as_slice() {
+                [] => {
+                    assert_eq!((self.ssz.next_seq(), self.tx.writer.next_seq()), before);
+                    None
+                }
+                [GossipHandlerEvent::PeerEvent(event)] => Some(*event),
+                _ => panic!("only the peer event may be emitted inline"),
+            })
+        }
+    }
 
-        tx.set_subscriptions([(topic, [0; 4])]);
-        assert!(matches!(deliver(&mut tx, &mut ssz).as_slice(), [
-            GossipHandlerEvent::NewGossip(_),
-            _
-        ]));
-        tx.set_subscriptions([]);
-        assert!(deliver(&mut tx, &mut ssz).is_empty());
+    #[test]
+    fn subscription_refresh_filters_by_digest_and_subnet_before_dedup() {
+        let topic = GossipTopic::BeaconAttestation(63);
+        let mut intake = Intake::new(topic);
+        intake
+            .tx
+            .set_subscriptions([(topic, [1; 4]), (GossipTopic::BeaconAttestation(62), [0; 4])]);
+        assert!(intake.deliver(PEER_A, 1).is_none());
+        intake.tx.set_subscriptions([(topic, [0; 4])]);
+        assert!(matches!(intake.deliver(PEER_A, 1), Some(PeerEvent::NewGossip { .. })));
+        intake.tx.set_subscriptions([]);
+        assert!(intake.deliver(PEER_A, 1).is_none());
+        assert_eq!(intake.queues.release().unwrap().topic, topic);
+        assert!(intake.queues.release().is_none());
+    }
+
+    #[test]
+    fn block_admission_checks_duplicates_before_peer_and_queue_caps() {
+        let mut intake = Intake::new(GossipTopic::BeaconBlock);
+        for byte in 1..=3 {
+            assert!(matches!(intake.deliver(PEER_A, byte), Some(PeerEvent::NewGossip { .. })));
+        }
+        assert!(matches!(intake.deliver(PEER_A, 1), Some(PeerEvent::GossipDuplicate { .. })));
+        assert!(intake.deliver(PEER_A, 4).is_none());
+        let reconnect = PeerConnectionId::new(1, 2);
+        for byte in 4..=8 {
+            let peer = if byte <= 6 { reconnect } else { PEER_B };
+            assert!(matches!(intake.deliver(peer, byte), Some(PeerEvent::NewGossip { .. })));
+        }
+        assert!(intake.deliver(PEER_B, 9).is_none());
+        let first = intake.queues.release().unwrap();
+        assert_eq!(intake.ssz.read_buffer(first.ssz).unwrap()[0], 1);
+        assert!(matches!(intake.deliver(PEER_A, 9), Some(PeerEvent::NewGossip { .. })));
+    }
+
+    #[test]
+    fn only_a_successful_replacement_evicts_and_the_old_vote_stays_deduplicated() {
+        let mut intake = Intake::new(GossipTopic::BeaconAttestation(0));
+        intake.queues.configure(32);
+        assert!(matches!(intake.deliver(PEER_A, 1), Some(PeerEvent::NewGossip { .. })));
+        assert!(intake.receive(PEER_B, &[0x80]).is_err());
+        assert!(intake.deliver(PEER_A, 2).is_none());
+        assert!(matches!(intake.deliver(PEER_B, 2), Some(PeerEvent::NewGossip { .. })));
+        assert!(matches!(intake.deliver(PEER_A, 1), Some(PeerEvent::GossipDuplicate { .. })));
+        let message = intake.queues.release().unwrap();
+        assert_eq!(message.stream_id.peer(), PEER_B);
+        assert!(intake.queues.release().is_none());
     }
 
     #[test]
@@ -453,7 +525,7 @@ mod tests {
         let compressed = snap::raw::Encoder::new().compress_vec(&bytes).unwrap();
         let stream = P2pStreamId::new(PEER_A, 3, StreamProtocol::GossipSubV13, true);
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
-        let mut message = None;
+        let mut queues = GossipQueues::default();
         let wire = topic.to_wire("00000000");
         handle_incoming(
             &wire,
@@ -462,15 +534,12 @@ mod tests {
             &stream,
             Nanos::now(),
             &mut DedupCache::default(),
+            &mut queues,
             &mut ssz,
-            &mut Dispatch::new(&mut protobuf, Some(&mut columns), |event, _, _| {
-                if let SpinEvent::Event(GossipHandlerEvent::NewGossip(msg)) = event {
-                    message = Some(*msg);
-                }
-            }),
+            &mut Dispatch::new(&mut protobuf, Some(&mut columns), |_, _, _| {}),
         )
         .unwrap();
-        let message = message.unwrap();
+        let message = queues.release().unwrap();
         assert_eq!(message.ssz_cache, SszCache::Gossip);
         assert_eq!(ssz.read_buffer(message.ssz).unwrap(), bytes);
     }
@@ -488,6 +557,7 @@ mod tests {
         let wire = topic.to_wire("00000000");
         let stream = P2pStreamId::new(PEER_A, 3, StreamProtocol::GossipSubV13, true);
         let mut dedup = DedupCache::default();
+        let mut queues = GossipQueues::default();
         let mut deliver = |ssz: &mut TProducer, data: &[u8]| {
             let mut events = Vec::new();
             let result = handle_incoming(
@@ -497,6 +567,7 @@ mod tests {
                 &stream,
                 Nanos::now(),
                 &mut dedup,
+                &mut queues,
                 ssz,
                 &mut Dispatch::new(&mut protobuf, None, collect_events(&mut events)),
             );
@@ -522,9 +593,10 @@ mod tests {
         let compressed = snap::raw::Encoder::new().compress_vec(&bytes).unwrap();
         let (result, events) = deliver(&mut ssz, &compressed);
         result.unwrap();
-        let [GossipHandlerEvent::NewGossip(message), _] = events.as_slice() else {
-            panic!("expected the message and its arrival, got {} events", events.len());
-        };
+        assert!(matches!(events.as_slice(), [GossipHandlerEvent::PeerEvent(
+            PeerEvent::NewGossip { .. }
+        )]));
+        let message = queues.release().unwrap();
         assert_eq!(ssz.read_buffer(message.ssz).unwrap(), bytes);
     }
 
@@ -559,6 +631,7 @@ mod tests {
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
         let wire = topic.to_wire("00000000");
         let mut dedup = DedupCache::default();
+        let mut queues = GossipQueues::default();
         let mut relay = GossipTx::new(relay);
         relay.set_subscriptions([(topic, [0; 4])]);
 
@@ -571,6 +644,7 @@ mod tests {
                 &P2pStreamId::new(peer, 3, StreamProtocol::GossipSubV13, true),
                 Nanos::now(),
                 &mut dedup,
+                &mut queues,
                 &mut ssz,
                 &mut Dispatch::new(&mut relay, None, collect_events(&mut events)),
             )
@@ -579,23 +653,16 @@ mod tests {
         };
 
         let first = deliver(PEER_A);
-        let [
-            GossipHandlerEvent::NewGossip(message),
-            GossipHandlerEvent::PeerEvent(PeerEvent::NewGossip {
-                p2p_peer: PEER_A,
-                idontwant: None,
-                ..
-            }),
-        ] = first.as_slice()
-        else {
-            panic!("expected the message and its arrival, got {} events", first.len());
-        };
-        assert_eq!(message.protobuf, None, "nothing to relay from");
+        assert!(matches!(first.as_slice(), [GossipHandlerEvent::PeerEvent(
+            PeerEvent::NewGossip { p2p_peer: PEER_A, idontwant: None, .. }
+        ),]));
 
         let second = deliver(PEER_B);
         assert!(matches!(second.as_slice(), [GossipHandlerEvent::PeerEvent(
             PeerEvent::GossipDuplicate { p2p_peer: PEER_B, .. }
         )]));
+        let message = queues.release().unwrap();
+        assert_eq!(message.protobuf, None, "nothing to relay from");
         assert_eq!(ssz.read_buffer(message.ssz).unwrap(), bytes);
     }
 }

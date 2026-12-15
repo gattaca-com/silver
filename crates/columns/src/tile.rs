@@ -513,12 +513,6 @@ impl DataColumnsTile {
         producers: &mut SilverSpineProducers,
     ) {
         silver_log::debug!(custody_group, "data column sidecar over gossip");
-        // No frame when the relay cache was full: verified, but not relayed.
-        let frame = gossip.protobuf.map(|protobuf| GossipSidecarFrame {
-            domain: gossip.domain,
-            msg_hash: gossip.msg_hash,
-            protobuf: self.reader.acquire_in::<routes::ControlGossip>(protobuf),
-        });
         let sidecar = match gossip.ssz_cache {
             SszCache::DataColumns => {
                 let Some(cells) = self.cells.as_mut() else { return };
@@ -526,10 +520,19 @@ impl DataColumnsTile {
                 Sidecar::Retained(read)
             }
             SszCache::Gossip => {
-                Sidecar::Gossip(self.reader.acquire(typed::Read::produced(gossip.ssz)))
+                let Some(read) = self.reader.acquire_if_live_in(gossip.ssz) else { return };
+                Sidecar::Gossip(read)
             }
             _ => return,
         };
+        // An absent or expired relay copy still permits validation.
+        let frame = gossip.protobuf.and_then(|read| {
+            Some(GossipSidecarFrame {
+                domain: gossip.domain,
+                msg_hash: gossip.msg_hash,
+                protobuf: self.reader.acquire_if_live_in(read)?,
+            })
+        });
         self.handle_data_column_sidecar(
             PendingColumn {
                 sidecar,
@@ -912,7 +915,7 @@ impl Tile<SilverSpine> for DataColumnsTile {
 
         adapter.consume(|gossip: NewGossipMsg, producers| match gossip.topic {
             silver_common::GossipTopic::BeaconBlock if self.sync_state.is_synced() => {
-                let t_read = self.reader.acquire_in::<routes::PersistCaches>(gossip.ssz);
+                let Some(t_read) = self.reader.acquire_if_live_in(gossip.ssz) else { return };
                 self.handle_beacon_block(t_read, gossip.stream_id, producers);
             }
             silver_common::GossipTopic::DataColumnSidecar(custody_group)

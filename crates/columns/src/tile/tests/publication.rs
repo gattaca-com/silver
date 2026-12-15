@@ -651,6 +651,44 @@ fn strict_ingress_rejects_below_tail_and_expiry_releases_parked_columns() {
 }
 
 #[test]
+fn expired_relay_copy_still_allows_gossip_validation() {
+    const SLOT: u64 = 40;
+    let blob = BlockBlob::counting();
+    let block = SynthBlock::gloas(SLOT, SynthBid::new(&blob.commitment)).into_bytes();
+    let root = block_root(&block, BodyFork::Gloas);
+    let mut rig = Rig::gloas(CUSTODY_COLUMNS);
+    rig.follow([0xAA; 32]);
+    rig.block(&block);
+    rig.persist(&block);
+    rig.drain();
+
+    let protobuf = tcache_write(&mut rig.frame_p, b"expired");
+    tcache_write(&mut rig.frame_p, &[0; 32 * 1024]);
+    rig.frame_p.retain_from(rig.frame_p.next_seq());
+    rig.frame_p.loop_start();
+    for _ in 0..3 {
+        rig.turn();
+    }
+    let ssz = tcache_write(&mut rig.gossip_p, &blob.gloas_sidecar(3, SLOT, &root));
+    rig.inj.produce(NewGossipMsg {
+        stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSub, true),
+        topic: GossipTopic::DataColumnSidecar(3),
+        domain: rig.tile.validator.domain_at(SLOT).unwrap(),
+        ssz_cache: SszCache::Gossip,
+        msg_hash: MessageId { id: [0; 20] },
+        recv_ts: Nanos::now(),
+        ssz,
+        protobuf: Some(protobuf),
+        validation: silver_common::BroadcastValidation::Gossip,
+    });
+    rig.turn();
+    let out = rig.drain();
+    assert!(out.persisted(root, 3));
+    assert!(out.publications.is_empty());
+    assert_eq!(out.misbehaviours, 0);
+}
+
+#[test]
 fn gossip_columns_are_relayed_and_rpc_columns_only_persisted() {
     const SLOT: u64 = 40;
     let blob = BlockBlob::counting();
