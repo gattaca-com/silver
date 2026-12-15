@@ -38,6 +38,13 @@ pub const G2_POINT_AT_INFINITY: [u8; 96] = {
     s
 };
 
+/// `None` when `sum` is the point at infinity: its signers' keys sum to
+/// zero, and `FastAggregateVerify` refuses their aggregate key.
+pub fn verifiable_signature_bytes(sum: &AggregateSignature) -> Option<[u8; 96]> {
+    let bytes = sum.to_signature().to_bytes();
+    (bytes != G2_POINT_AT_INFINITY).then_some(bytes)
+}
+
 pub const DOMAIN_BEACON_PROPOSER: u32 = 0x0000_0000;
 pub const DOMAIN_BEACON_ATTESTER: u32 = 0x0000_0001;
 pub const DOMAIN_RANDAO: u32 = 0x0000_0002;

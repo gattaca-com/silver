@@ -4,7 +4,9 @@
 #![allow(dead_code)]
 #![allow(clippy::too_many_arguments)]
 
-pub use silver_beacon_state_data::bls::test_keys::{PRIVKEY_HEX, privkey, pubkey_pk, sign};
+pub use silver_beacon_state_data::bls::test_keys::{
+    PRIVKEY_HEX, negated, privkey, pubkey_pk, sign,
+};
 use silver_beacon_state_data::{
     B256, BLSPubkey, BeaconBlockHeader, Fork, Immutable, SLOTS_PER_EPOCH, bls,
     hash_tree_root_block_header,

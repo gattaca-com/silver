@@ -1,6 +1,9 @@
 use silver_beacon_state_data::{
     B256, Slot,
-    bls::{AggregateSignature, Signature, SignatureSum, VerifiedSingleAttestation},
+    bls::{
+        AggregateSignature, Signature, SignatureSum, VerifiedSingleAttestation,
+        verifiable_signature_bytes,
+    },
 };
 use silver_common::{
     metrics::timed,
@@ -264,8 +267,7 @@ impl AttestationPool {
     ) -> Option<Vec<u8>> {
         let aggregate = self.aggregate(slot, committee_index, data_root)?;
         let mut out = vec![0u8; aggregate.ssz_len()];
-        aggregate.write_ssz(&mut out);
-        Some(out)
+        aggregate.write_ssz(&mut out).then_some(out)
     }
 
     #[timed]
@@ -313,8 +315,11 @@ impl<P: AsRef<[CommitteeAttestation]>> PooledAggregate<'_, P> {
     }
 
     /// `out` is exactly [`Self::ssz_len`] bytes and need not be zeroed.
+    /// Returns `false`, with `out` holding no attestation, when the
+    /// signature is not verifiable.
     #[timed]
-    pub(super) fn write_ssz(&self, out: &mut [u8]) {
+    #[must_use]
+    pub(super) fn write_ssz(&self, out: &mut [u8]) -> bool {
         debug_assert_eq!(out.len(), self.ssz_len());
         let (fixed, bits) = out.split_at_mut(ATTESTATION_FIXED);
         bits.fill(0);
@@ -329,28 +334,51 @@ impl<P: AsRef<[CommitteeAttestation]>> PooledAggregate<'_, P> {
             committee_members += self.store.committee_len(id);
         }
         bits[committee_members / 8] |= 1 << (committee_members % 8);
+        let Some(signature) = verifiable_signature_bytes(&signature.finish()) else {
+            return false;
+        };
 
         fixed[0..4].copy_from_slice(&(ATTESTATION_FIXED as u32).to_le_bytes());
         fixed[4..132].copy_from_slice(self.candidate.data().as_bytes());
-        fixed[132..228].copy_from_slice(&signature.finish().to_signature().to_bytes());
+        fixed[132..228].copy_from_slice(&signature);
         fixed[228..].copy_from_slice(&committee_bits.to_le_bytes()[..COMMITTEE_BITS_SIZE]);
+        true
     }
 }
 
 /// Writes `attestations` as an SSZ list: their offsets, then each in turn.
+/// One whose signature is not verifiable is left out.
 fn write_ssz_list<'a, P: AsRef<[CommitteeAttestation]>>(
     attestations: impl ExactSizeIterator<Item = PooledAggregate<'a, P>>,
     out: &mut Vec<u8>,
 ) {
     let offset_len = size_of::<u32>();
+    let offsets_len = attestations.len() * offset_len;
     out.clear();
     out.reserve(MAX_PACKED_LEN);
-    out.resize(attestations.len() * offset_len, 0);
-    for (i, attestation) in attestations.enumerate() {
+    out.resize(offsets_len, 0);
+    let mut written = 0;
+    for attestation in attestations {
         let start = out.len();
-        out[i * offset_len..(i + 1) * offset_len].copy_from_slice(&(start as u32).to_le_bytes());
         out.resize(start + attestation.ssz_len(), 0);
-        attestation.write_ssz(&mut out[start..]);
+        if !attestation.write_ssz(&mut out[start..]) {
+            silver_log::warn!(
+                slot = attestation.candidate.data().slot(),
+                "attestation signers' keys sum to zero; left out"
+            );
+            out.truncate(start);
+            continue;
+        }
+        out[written * offset_len..][..offset_len].copy_from_slice(&(start as u32).to_le_bytes());
+        written += 1;
+    }
+
+    let unused = offsets_len - written * offset_len;
+    if unused > 0 {
+        out.drain(written * offset_len..offsets_len);
+        for offset in out[..written * offset_len].as_chunks_mut().0 {
+            *offset = (u32::from_le_bytes(*offset) - unused as u32).to_le_bytes();
+        }
     }
 }
 
@@ -839,6 +867,60 @@ mod tests {
         // Committee 0's bit 4, committee 1's bit 0 at 5, terminator at 9.
         assert_eq!(AttestationView::aggregation_bits(attestation), &[0b0011_0000, 0b0000_0010]);
         assert_signed_by(attestation, &[0, 1]);
+    }
+
+    #[test]
+    fn singles_of_inverse_keys_never_pack_as_an_infinite_signature() {
+        let mut pool = AttestationPool::new();
+        let (a, va) = verified_single(0);
+        let inverse = VerifiedSingleAttestation {
+            data_root: va.data_root,
+            signature: test_signing::negated(&va.signature),
+        };
+        assert_eq!(pool.insert_verified(&a, 0, 4, &va), InsertOutcome::Inserted);
+        assert_eq!(pool.insert_verified(&a, 1, 4, &inverse), InsertOutcome::Inserted);
+
+        let attestations = packed(&mut pool, weigh_all_alike);
+
+        for attestation in &attestations {
+            assert_ne!(AttestationView::signature(attestation), &bls::G2_POINT_AT_INFINITY);
+        }
+    }
+
+    #[test]
+    fn pack_leaves_out_only_the_attestation_of_inverse_keys() {
+        let mut pool = AttestationPool::new();
+        let (a, va) = verified_single(0);
+        let inverse = VerifiedSingleAttestation {
+            data_root: va.data_root,
+            signature: test_signing::negated(&va.signature),
+        };
+        let (b, vb) = at_slot(SLOT - 1, 1);
+        assert_eq!(pool.insert_verified(&a, 0, 4, &va), InsertOutcome::Inserted);
+        assert_eq!(pool.insert_verified(&a, 1, 4, &inverse), InsertOutcome::Inserted);
+        assert_eq!(pool.insert_verified(&b, 2, 4, &vb), InsertOutcome::Inserted);
+
+        let [attestation] = &packed(&mut pool, weigh_all_alike)[..] else {
+            panic!("one attestation")
+        };
+
+        assert_eq!(
+            AttestationView::data(attestation).as_bytes(),
+            SingleAttestationView::data(&b).as_bytes()
+        );
+        let signature = Signature::from_bytes(AttestationView::signature(attestation)).unwrap();
+        assert_eq!(
+            signature.verify(
+                true,
+                &signing_root(&b),
+                bls::DST,
+                &[],
+                &test_signing::pubkey_pk(1),
+                false
+            ),
+            BLST_ERROR::BLST_SUCCESS
+        );
+        assert_eq!(pool.aggregate_ssz(SLOT, 0, va.data_root), None);
     }
 
     #[test]

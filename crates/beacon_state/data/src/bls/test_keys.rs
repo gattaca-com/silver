@@ -1,4 +1,4 @@
-use blst::min_pk::{PublicKey, SecretKey};
+use blst::min_pk::{PublicKey, SecretKey, Signature};
 
 use super::DST;
 
@@ -29,4 +29,12 @@ pub fn pubkey_pk(idx: usize) -> PublicKey {
 
 pub fn sign(sk_idx: usize, message: &[u8]) -> [u8; 96] {
     privkey(sk_idx).sign(message, DST, &[]).to_bytes()
+}
+
+/// What the key `-sk` signs over the same message: flipping the compressed
+/// sign bit negates the point.
+pub fn negated(signature: &Signature) -> Signature {
+    let mut bytes = signature.to_bytes();
+    bytes[0] ^= 0x20;
+    Signature::from_bytes(&bytes).unwrap()
 }

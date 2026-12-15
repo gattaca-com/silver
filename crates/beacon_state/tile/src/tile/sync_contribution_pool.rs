@@ -1,6 +1,8 @@
 use blst::min_pk::{AggregateSignature, Signature};
 use rustc_hash::FxHashMap;
-use silver_beacon_state_data::{B256, SYNC_COMMITTEE_SIZE, SYNC_SUBCOMMITTEE_MASK_WORDS, Slot};
+use silver_beacon_state_data::{
+    B256, SYNC_COMMITTEE_SIZE, SYNC_SUBCOMMITTEE_MASK_WORDS, Slot, bls::verifiable_signature_bytes,
+};
 use silver_common::{
     SYNC_COMMITTEE_SUBNETS,
     metrics::timed,
@@ -127,7 +129,9 @@ impl SyncContributionPool {
         beacon_block_root: B256,
     ) -> Option<PooledContribution<'_>> {
         let key = ContributionKey { slot, subcommittee_index, beacon_block_root };
-        self.entries.get(&key).map(|entry| PooledContribution { key, entry })
+        let entry = self.entries.get(&key)?;
+        let signature = verifiable_signature_bytes(&entry.signature)?;
+        Some(PooledContribution { key, entry, signature })
     }
 
     /// The `SyncAggregate` for `beacon_block_root` at `slot`. Per
@@ -163,8 +167,15 @@ impl SyncContributionPool {
                 None => signature = Some(subcommittee_signature),
             }
         }
-        if let Some(signature) = signature {
-            out[SYNC_COMMITTEE_SIZE / 8..].copy_from_slice(&signature.to_signature().to_bytes());
+        let Some(signature) = signature else {
+            return;
+        };
+        match verifiable_signature_bytes(&signature) {
+            Some(signature) => out[SYNC_COMMITTEE_SIZE / 8..].copy_from_slice(&signature),
+            None => {
+                silver_log::warn!(slot, "sync aggregate signers' keys sum to zero; left empty");
+                *out = EMPTY_SYNC_AGGREGATE;
+            }
         }
     }
 
@@ -229,6 +240,7 @@ fn popcount(words: &[u64; SYNC_SUBCOMMITTEE_MASK_WORDS]) -> u32 {
 pub(super) struct PooledContribution<'a> {
     key: ContributionKey,
     entry: &'a ContributionEntry,
+    signature: [u8; 96],
 }
 
 impl PooledContribution<'_> {
@@ -243,7 +255,7 @@ impl PooledContribution<'_> {
             out[start..start + 8].copy_from_slice(&word.to_le_bytes());
         }
         let signature_offset = 48 + SYNC_SUBCOMMITTEE_BITS_SIZE;
-        out[signature_offset..].copy_from_slice(&self.entry.signature.to_signature().to_bytes());
+        out[signature_offset..].copy_from_slice(&self.signature);
     }
 }
 
@@ -559,6 +571,27 @@ mod tests {
             insert_received(&mut pool, SUBCOMMITTEE, BLOCK_ROOT, &[(1, 0)]),
             InsertOutcome::Stale
         );
+    }
+
+    #[test]
+    fn messages_of_inverse_keys_yield_no_contribution_and_an_empty_aggregate() {
+        let mut pool = SyncContributionPool::new();
+        let inverse = test_signing::negated(&signature(0));
+        for (position, signature) in [(1, signature(0)), (2, inverse)] {
+            assert_eq!(
+                pool.insert_verified(
+                    SLOT,
+                    SUBCOMMITTEE,
+                    BLOCK_ROOT,
+                    &positions(&[position]),
+                    &signature
+                ),
+                InsertOutcome::Inserted
+            );
+        }
+
+        assert_eq!(pool.contribution_ssz(SLOT, SUBCOMMITTEE, BLOCK_ROOT), None);
+        assert_eq!(pool_aggregate(&pool), EMPTY_SYNC_AGGREGATE);
     }
 
     fn pool_aggregate(pool: &SyncContributionPool) -> [u8; SYNC_AGGREGATE_SIZE] {
