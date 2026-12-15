@@ -235,6 +235,18 @@ impl RandomAccessConsumer {
         self.cache.check_seq(read.seq).then_some(acquired)
     }
 
+    /// A descriptor this consumer has already received and released. Losing
+    /// it below the tail is expected. Do not replay its emitter stamp or
+    /// record a second delivery latency.
+    pub(super) fn reacquire(&mut self, read: TCacheRead) -> Option<AcquiredRead> {
+        if read.seq < self.active.tail_seq || !self.active.acquire(read.seq) {
+            return None;
+        }
+        self.last_read = Nanos::now();
+        let pin = AcquiredRead { consumer: self, read, acquired: self.last_read };
+        self.cache.check_seq(read.seq).then_some(pin)
+    }
+
     /// Should be called periodically to publish the tail offset so it is
     /// visible to the Producer.
     pub fn free(&mut self) {
@@ -824,6 +836,23 @@ mod tests {
         // All guards drop here; release() should run for each without panic.
         drop(acquired);
         consumer.free();
+    }
+
+    #[test]
+    fn reacquire_protects_live_bytes_and_skips_released_buckets() {
+        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 18);
+        let mut consumer = random_access(producer.cache_ref(), false, false);
+        producer.loop_start();
+        let read = write_marker(&mut producer, 256, 7);
+        drop(consumer.acquire(read));
+        let pin = consumer.reacquire(read).unwrap();
+        assert_eq!(consumer.active_count(), 1);
+        write_marker(&mut producer, 1 << 16, 8);
+        follow(&mut consumer);
+        assert_eq!(pin.buffer().unwrap().0, &[7; 256]);
+        drop(pin);
+        assert!(consumer.reacquire(read).is_none());
+        assert_eq!(consumer.active_count(), 0);
     }
 
     /// Three drained passes: the first clears the mark left by consumed

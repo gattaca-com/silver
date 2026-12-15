@@ -270,6 +270,7 @@ impl BeaconStateTile {
 
         self.promote_unknown_root_votes(producers);
         self.drain_pending_envelope(block_root, producers);
+        self.retry_pending_aggregates(&block_root, producers);
         self.publish_status(producers);
         self.maybe_finalize();
 

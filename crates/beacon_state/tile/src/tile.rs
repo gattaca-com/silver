@@ -49,6 +49,7 @@ use crate::{
         payload_attestation_pool::PayloadAttestationPool,
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
+        pending_aggregates::PendingAggregates,
         pending_blocks::{PendingBlocks, StagedVerdict},
         pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeBlocker, PendingEnvelopes},
         precomputed_epochs::PrecomputedEpochs,
@@ -82,6 +83,7 @@ mod payload_attestation_pool;
 mod payload_attributes;
 mod payload_execution_requests;
 mod payload_publication;
+mod pending_aggregates;
 mod pending_blocks;
 mod pending_envelopes;
 mod proposer_preparations;
@@ -239,6 +241,7 @@ pub struct BeaconStateTile {
     seen_aggregators: SeenValidators,
     seen_aggregates: SeenAggregates,
     attestation_pool: AttestationPool,
+    pending_aggregates: PendingAggregates,
     unknown_root_votes: UnknownRootVotes,
     attestation_root_memo: AttestationRootMemo,
     votes: Votes,
@@ -366,6 +369,7 @@ impl BeaconStateTile {
             seen_aggregators: SeenValidators::new(val_cap),
             seen_aggregates: SeenAggregates::new(),
             attestation_pool: AttestationPool::new(),
+            pending_aggregates: PendingAggregates::new(),
             unknown_root_votes: UnknownRootVotes::new(),
             votes: Votes::new(),
             aggregates: AggregateBatch::new(),
@@ -942,6 +946,7 @@ impl BeaconStateTile {
         // Block `slot` packs slot `slot - 1` member by member; older singles
         // only as their committee's sum.
         self.attestation_pool.collapse_before(floor);
+        self.pending_aggregates.on_slot(slot);
         self.unknown_root_votes.on_slot(slot);
         self.sync_contribution_pool.prune_before(floor);
         self.payload_attestation_pool.prune_before(floor);
