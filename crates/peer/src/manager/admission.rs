@@ -45,6 +45,7 @@ impl PeerManager {
     pub(super) fn on_disc_node_found(
         &mut self,
         enr: Enr,
+        dial_addr: Option<SocketAddr>,
         now: Instant,
         emit: &mut impl FnMut(PeerControl),
     ) {
@@ -83,7 +84,7 @@ impl PeerManager {
         }
 
         // 2. IP-ban gate.
-        let ip = enr.ip4().map(IpAddr::V4).or_else(|| enr.ip6().map(IpAddr::V6));
+        let ip = dial_addr.map(|addr| addr.ip());
         if let Some(ip) = ip &&
             self.banned_ips.contains_key(&ip)
         {
@@ -105,22 +106,9 @@ impl PeerManager {
             silver_log::debug!(?peer_id, "remote-banned peer id; dial backoff");
             return;
         }
-        if self.database.dial_backoff_active(&peer_id, now) {
-            silver_log::debug!(?peer_id, "dial-failure backoff active");
-            return;
-        }
-        if self.peers_by_id.contains_key(&peer_id) {
-            // Normal high-frequency case: discovery re-surfaces connected peers
-            // every poll cycle. trace, not warn — else it floods the log.
-            silver_log::trace!(?peer_id, "known peer id");
-            return;
-        }
-        if self.dialing.contains_key(&peer_id) {
-            silver_log::trace!(?peer_id, "already dialing peer id");
-            return;
-        }
-
-        if enr.quic4_socket().is_none() && enr.quic6_socket().is_none() {
+        if enr.quic4_socket().is_none_or(|addr| addr.port() == 0) &&
+            enr.quic6_socket().is_none_or(|addr| addr.port() == 0)
+        {
             silver_log::debug!(udp4=?enr.udp4(), udp6=enr.udp6(), tcp4=?enr.tcp4(), tcp6=enr.tcp6(), "Peer does not support quic");
             self.ban_disc_peer(peer_id, now, emit);
             return;
@@ -128,7 +116,7 @@ impl PeerManager {
 
         silver_log::debug!(id=?enr.node_id(), ?enr, "new node");
 
-        self.database.add_enr(enr);
+        self.database.add_verified_enr(enr, dial_addr);
     }
 
     /// Live peer state follows too, so an already connected member is
@@ -802,9 +790,11 @@ mod tests {
         let enr =
             test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), Some([0u8; 16]), None, None);
 
-        mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
 
         assert!(
@@ -812,6 +802,48 @@ mod tests {
             "expected P2pDial, got {:?}",
             cap.0
         );
+    }
+
+    #[test]
+    fn discovery_reload_reverifies_and_dials_only_the_verified_address() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let kp = Keypair::from_secret(&[1u8; 32]).unwrap();
+        let enr = Enr::builder()
+            .ip4("127.0.0.1".parse().unwrap())
+            .quic4(9000)
+            .ip6("::1".parse().unwrap())
+            .quic6(9001)
+            .eth2([0; 16])
+            .build(kp.secret_key())
+            .unwrap();
+        mgr.handle_event(PeerEvent::DiscNodeReload { enr }, now, &mut |c| cap.0.push(c));
+        assert!(matches!(cap.0.as_slice(), [PeerControl::VerifySavedEnr { .. }]));
+        mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
+        assert_eq!(dials(&cap), 0);
+
+        let dial_addr = enr.quic6_socket();
+        mgr.handle_event(PeerEvent::DiscNodeFound { enr, dial_addr }, now, &mut |c| cap.0.push(c));
+        mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
+        assert_eq!(dialled(&cap), vec![(kp.peer_id(), dial_addr.unwrap())]);
+    }
+
+    #[test]
+    fn disc_node_found_rejects_zero_quic_port() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let kp = Keypair::from_secret(&[1u8; 32]).unwrap();
+        let enr = Enr::builder()
+            .ip4(std::net::Ipv4Addr::LOCALHOST)
+            .quic4(0)
+            .eth2([0; 16])
+            .build(kp.secret_key())
+            .unwrap();
+        mgr.handle_event(PeerEvent::DiscNodeFound { enr, dial_addr: None }, now, &mut |c| {
+            cap.0.push(c)
+        });
+        assert!(matches!(cap.0.as_slice(), [PeerControl::Ban { p2p }] if *p2p == kp.peer_id()));
+        assert!(mgr.database.by_peer_id(&kp.peer_id()).is_none());
     }
 
     #[test]
@@ -826,9 +858,11 @@ mod tests {
         mgr.database.add_trusted_peer(TrustedPeer { enr: trusted.clone(), dial_address: None });
 
         for enr in [trusted, stranger] {
-            mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
-                cap.0.push(c)
-            });
+            mgr.handle_event(
+                PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() },
+                now,
+                &mut |c| cap.0.push(c),
+            );
         }
 
         let banned: Vec<_> = cap
@@ -1031,9 +1065,11 @@ mod tests {
 
         let enr =
             test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), Some([0u8; 16]), None, None);
-        mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, t_drop, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() },
+            t_drop,
+            &mut |c| cap.0.push(c),
+        );
         mgr.redial_known_peers(t_drop, &mut |c| cap.0.push(c));
 
         assert!(
@@ -1055,9 +1091,11 @@ mod tests {
         cap.0.clear();
 
         let enr = test_enr(99, std::net::Ipv4Addr::new(10, 0, 0, 99));
-        mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
 
         assert!(
@@ -1094,9 +1132,11 @@ mod tests {
 
         // Same /32 reappears via discovery — must be dropped.
         let enr = test_enr(42, std::net::Ipv4Addr::new(10, 0, 0, 42));
-        mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
 
         assert!(
@@ -1142,9 +1182,11 @@ mod tests {
         // fork digest (always-on filter since `our_fork_digest` is set).
         let enr =
             test_enr_with(42, std::net::Ipv4Addr::new(10, 0, 0, 42), Some([0u8; 16]), None, None);
-        mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         assert!(!cap.0.iter().any(|e| matches!(e, PeerControl::P2pDial { .. })));
 
         // Advance past banned_ip_ttl + tick to GC the ban entry.
@@ -1153,9 +1195,11 @@ mod tests {
 
         // Same IP via discovery now dials.
         cap.0.clear();
-        mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
         assert!(
             cap.0.iter().any(|e| matches!(e, PeerControl::P2pDial { .. })),
@@ -1397,9 +1441,11 @@ mod tests {
         // Even from a different IP, it must drop on banned-peer-id filter.
         now += Duration::from_secs(1);
         let enr = test_enr(7, std::net::Ipv4Addr::new(10, 0, 0, 200));
-        mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
         assert!(
             !cap.0.iter().any(|e| matches!(e, PeerControl::P2pDial { .. })),
@@ -1471,9 +1517,11 @@ mod tests {
         let enr =
             test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), Some(wrong_eth2), None, None);
 
-        mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
         assert!(
             !cap.0.iter().any(|e| matches!(e, PeerControl::P2pDial { .. })),
@@ -1501,9 +1549,11 @@ mod tests {
         let enr =
             test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), Some(stale_eth2), None, None);
 
-        mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
         assert!(
             cap.0.iter().any(|e| matches!(e, PeerControl::P2pDial { .. })),
@@ -1522,9 +1572,11 @@ mod tests {
 
         // ENR with no eth2 field — same drop policy as lighthouse.
         let enr = test_enr(7, std::net::Ipv4Addr::new(10, 0, 0, 7));
-        mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
         assert!(
             !cap.0.iter().any(|e| matches!(e, PeerControl::P2pDial { .. })),
@@ -1557,9 +1609,11 @@ mod tests {
             Some(attnets),
             None,
         );
-        mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
 
         assert!(
@@ -1589,9 +1643,11 @@ mod tests {
             Some(attnets),
             None,
         );
-        mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
 
         assert!(
@@ -1864,9 +1920,11 @@ mod tests {
             None,
         );
         for enr in [serves_starved, serves_covered] {
-            mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
-                cap.0.push(c)
-            });
+            mgr.handle_event(
+                PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() },
+                now,
+                &mut |c| cap.0.push(c),
+            );
         }
         mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
 
@@ -1894,9 +1952,11 @@ mod tests {
         }
         let enr =
             test_enr_with(77, std::net::Ipv4Addr::new(10, 0, 0, 77), Some([0u8; 16]), None, None);
-        mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
-            cap.0.push(c)
-        });
+        mgr.handle_event(
+            PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() },
+            now,
+            &mut |c| cap.0.push(c),
+        );
         cap.0.clear();
 
         mgr.redial_known_peers(now, &mut |c| cap.0.push(c));

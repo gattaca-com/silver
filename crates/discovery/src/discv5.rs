@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     io::{BufRead, BufWriter, Write},
     net::{IpAddr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant},
@@ -19,9 +20,9 @@ use crate::{
         encrypt_message, make_cipher, sign_id_nonce, verify_id_nonce_sig,
     },
     discovery::{Discovery, DiscoveryEvent, DiscoveryMetrics},
-    findnode_requests::FindNodeRequests,
+    findnode_requests::{FINDNODE_TIMEOUT, FindNodeRequests},
     ip_votes::IpVotes,
-    kbucket::{InsertResult, KBucketsTable, Key, MAX_NODES_PER_BUCKET},
+    kbucket::{FailureReason, InsertResult, KBucketsTable, Key, MAX_NODES_PER_BUCKET},
     message::{
         Distances, ENR_RECORD_MAX, MAX_MESSAGE_PLAINTEXT, Message, MessageKind,
         NODES_MESSAGE_OVERHEAD, NUM_DISTANCES_TO_REQUEST, Packet, RequestId,
@@ -33,12 +34,15 @@ const MAX_PROBES_PER_LOOKUP: usize = 32;
 // Ping and FindNode per session: burst 8, then 8/s.
 const SESSION_REQUEST_BURST: u32 = 8;
 const SESSION_REQUEST_INTERVAL: Duration = Duration::from_millis(125);
-const FINDNODE_TIMEOUT: Duration = Duration::from_secs(5);
 /// A WHOAREYOU comes back a full round trip after the request it answers,
 /// so this must exceed any realistic round trip, unlike `request_timeout`.
 const REQUEST_NONCE_TTL: Duration = Duration::from_secs(2);
 const PENDING_PROBES_CAPACITY: usize = 64;
 const BANNED_NODES_CAPACITY: usize = 32;
+const MAX_CANDIDATES: usize = 256;
+const CANDIDATES_PER_SOURCE: usize = 16;
+const CANDIDATE_TTL: Duration = Duration::from_secs(60);
+const CANDIDATE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
 const MAX_LOGGED_FORK_DIGESTS: usize = 20;
 /// Any signed ENR in a NODES reply adds a digest, so the tally is bounded.
@@ -59,8 +63,12 @@ pub struct DiscV5 {
     previous_fork_digest: Option<[u8; 4]>,
 
     kbuckets: KBucketsTable<NodeEntry>,
+    candidates: VecDeque<Candidate>,
+    last_candidate_probe: Option<Instant>,
 
     sessions: FxHashMap<NodeId, Session>,
+    /// Initiating a session derives keys before the remote has authenticated.
+    outbound_sessions: FxHashMap<(NodeId, SocketAddr), Session>,
 
     challenges: FxHashMap<(NodeId, SocketAddr), PendingChallenge>,
     /// FINDNODE to send once a session with the given peer is established.
@@ -104,7 +112,10 @@ impl DiscV5 {
         fork_digest: [u8; 4],
     ) -> Self {
         let local_id = NodeId::from(local_key.public_key(SECP256K1));
-        let kbuckets = KBucketsTable::new(Key::from(local_id), config.kbucket_pending_timeout());
+        let kbuckets = KBucketsTable::new(
+            Key::from(local_id),
+            config.kbucket_pending_timeout().max(FINDNODE_TIMEOUT),
+        );
         let local_enr_raw = {
             let mut buf: ArrayVec<u8, ENR_RECORD_MAX> = ArrayVec::new();
             local_enr.encode(&mut buf);
@@ -120,7 +131,10 @@ impl DiscV5 {
             fork_digest,
             previous_fork_digest: None,
             kbuckets,
+            candidates: VecDeque::new(),
+            last_candidate_probe: None,
             sessions: FxHashMap::with_capacity_and_hasher(target, Default::default()),
+            outbound_sessions: FxHashMap::default(),
             challenges: FxHashMap::with_capacity_and_hasher(target, Default::default()),
             pending_findnodes: FxHashMap::with_capacity_and_hasher(
                 PENDING_PROBES_CAPACITY,
@@ -175,8 +189,9 @@ impl DiscV5 {
     }
 
     fn flush_pending_findnode(&mut self, node_id: NodeId, dest_addr: SocketAddr) {
-        if let Some(PendingFindNode { rid, distances, .. }) =
-            self.pending_findnodes.remove(&node_id)
+        if self.pending_findnodes.get(&node_id).is_some_and(|p| p.addr == dest_addr) &&
+            let Some(PendingFindNode { rid, distances, .. }) =
+                self.pending_findnodes.remove(&node_id)
         {
             self.send_findnode(node_id, dest_addr, RequestId::from(rid), distances);
         }
@@ -189,12 +204,12 @@ impl DiscV5 {
         request_id: RequestId,
         distances: Distances,
     ) {
-        self.findnode_requests.record(request_id, node_id, distances, Instant::now());
+        self.findnode_requests.record(request_id, node_id, dest_addr, distances, Instant::now());
         self.send_request(node_id, dest_addr, Message::FindNode { request_id, distances });
     }
 
     fn send_request(&mut self, node_id: NodeId, dest_addr: SocketAddr, msg: Message) {
-        let Some(s) = self.sessions.get(&node_id) else { return };
+        let Some(s) = self.sessions.get(&node_id).filter(|s| s.addr == dest_addr) else { return };
         let nonce = rand::random();
         if let Some(data) =
             Packet::encode_message_with_nonce(self.local_id, node_id, &s.enc, nonce, msg)
@@ -202,6 +217,12 @@ impl DiscV5 {
             self.request_nonces.record(nonce, node_id, dest_addr, Instant::now());
             self.event_queue.push(DiscoveryEvent::SendMessage { to: dest_addr, data });
         }
+    }
+
+    fn probe_findnode(&mut self, id: NodeId, addr: SocketAddr, distances: Distances, now: Instant) {
+        let rid = self.next_id();
+        self.pending_findnodes.insert(id, PendingFindNode { rid, addr, distances, sent_at: now });
+        self.send_probe(id, addr);
     }
 
     /// Send a Message packet encrypted with a random key. The remote can't
@@ -250,9 +271,13 @@ impl DiscV5 {
         }
 
         let whoareyou_window = self.config.whoareyou_window();
-        let known = self.kbuckets.get(&Key::from(src_id)).map(|n| (n.value.addr, n.value.enr_seq));
-        let known_enr_seq = match known {
-            Some((addr, enr_seq)) if addr == src_addr => {
+        let known_seq = self
+            .kbuckets
+            .get(&Key::from(src_id))
+            .filter(|n| n.value.verifies(src_addr))
+            .map(|n| n.value.enr_seq);
+        let known_enr_seq = match known_seq {
+            Some(enr_seq) => {
                 if now.duration_since(self.whoareyou_known.1) >= whoareyou_window {
                     self.whoareyou_known = (0, now);
                 }
@@ -263,9 +288,7 @@ impl DiscV5 {
                 self.whoareyou_known.0 += 1;
                 enr_seq
             }
-            _ if self.spend_unknown_whoareyou(src_addr, whoareyou_window, now) => {
-                known.map_or(0, |(_, enr_seq)| enr_seq)
-            }
+            None if self.spend_unknown_whoareyou(src_addr, whoareyou_window, now) => 0,
             _ => {
                 self.metrics.whoareyou_limit_hits += 1;
                 return;
@@ -401,13 +424,14 @@ impl DiscV5 {
     fn on_nodes(
         &mut self,
         src_id: NodeId,
+        src_addr: SocketAddr,
         nodes: ArrayVec<ArrayVec<u8, ENR_RECORD_MAX>, 8>,
         distances: &Distances,
         now: Instant,
     ) {
         let src_key = Key::from(src_id);
         for raw in nodes.iter() {
-            let Ok(enr) = Enr::decode(&mut raw.as_slice()) else { continue };
+            let Ok(enr) = decode_exact::<Enr>(raw.as_slice()) else { continue };
             if self.banned_nodes.contains(&enr.node_id()) {
                 continue;
             }
@@ -418,40 +442,85 @@ impl DiscV5 {
             }
             self.record_fork_digest(&enr);
 
-            let addr = if let (Some(ip4), Some(udp4)) = (enr.ip4(), enr.udp4()) {
-                SocketAddr::new(IpAddr::V4(ip4), udp4)
-            } else if let (Some(ip6), Some(udp6)) = (enr.ip6(), enr.udp6()) {
-                SocketAddr::new(IpAddr::V6(ip6), udp6)
+            if enr.node_id() == src_id && enr_advertises(&enr, src_addr) {
+                self.admit_verified(enr, *raw, src_addr, now);
             } else {
-                continue;
-            };
-
-            let pk_bytes = enr.public_key().serialize();
-            let node_id = enr.node_id();
-            let prev = self.kbuckets.get(&Key::from(node_id)).map(|n| n.value);
-            if prev.is_some_and(|p| enr.seq() < p.enr_seq) {
-                continue;
-            }
-            let prev_raw = prev.and_then(|p| p.enr_raw);
-            let result = self.kbuckets.insert_or_update(
-                &Key::from(node_id),
-                NodeEntry { addr, enr_seq: enr.seq(), pubkey: pk_bytes, enr_raw: Some(*raw) },
-                now,
-            );
-            if matches!(result, InsertResult::Inserted) {
-                self.log_table_state(now);
-            }
-
-            let is_new = match result {
-                InsertResult::Inserted => true,
-                InsertResult::Updated => prev_raw != Some(*raw),
-                InsertResult::Pending { .. } | InsertResult::Failed(_) => false,
-            };
-            if is_new {
-                self.metrics.nodes_discovered += 1;
-                self.emit_node_found(enr);
+                self.queue_enr(&enr, Some(src_addr.ip()), false, now);
             }
         }
+    }
+
+    fn admit_verified(
+        &mut self,
+        enr: Enr,
+        raw: ArrayVec<u8, ENR_RECORD_MAX>,
+        addr: SocketAddr,
+        now: Instant,
+    ) {
+        let id = enr.node_id();
+        if id == self.local_id ||
+            self.banned_nodes.contains(&id) ||
+            !enr_advertises(&enr, addr) ||
+            !relay_addr_allowed(addr.ip(), addr)
+        {
+            return;
+        }
+        let key = Key::from(id);
+        let previous = self.kbuckets.get_with_pending(&key).map(|n| n.value);
+        if previous.is_some_and(|entry| {
+            enr.seq() < entry.enr_seq || (enr.seq() == entry.enr_seq && entry.enr_raw != Some(raw))
+        }) {
+            return;
+        }
+        self.candidates.retain(|c| c.id != id || (c.addr != addr && !c.bootstrap));
+        if let Some(entry) =
+            previous.filter(|entry| entry.enr_raw == Some(raw) && entry.verifies(addr))
+        {
+            self.kbuckets.insert_or_update(&key, entry, now);
+            return;
+        }
+        let other_addr = previous
+            .into_iter()
+            .flat_map(|entry| [Some(entry.addr), entry.other_addr])
+            .flatten()
+            .find(|&old| old != addr && enr_advertises(&enr, old));
+        let relayable = other_addr.is_some_and(|other| other.is_ipv4() != addr.is_ipv4()) ||
+            enr.ip4().is_none() ||
+            enr.ip6().is_none();
+        let entry = NodeEntry {
+            addr,
+            other_addr,
+            relayable,
+            enr_seq: enr.seq(),
+            pubkey: enr.public_key().serialize(),
+            enr_raw: Some(raw),
+        };
+        let result = self.kbuckets.insert_or_update(&key, entry, now);
+        match result {
+            InsertResult::Inserted | InsertResult::Updated => {
+                self.log_table_state(now);
+                self.metrics.nodes_discovered += 1;
+            }
+            InsertResult::Pending { oldest } => {
+                let incumbent = self.kbuckets.get(&oldest).unwrap().value;
+                let id = *oldest.preimage();
+                if let Some(session) = self.sessions.get(&id).filter(|s| incumbent.verifies(s.addr))
+                {
+                    let addr = session.addr;
+                    let rid = RequestId::from(self.next_id());
+                    self.send_findnode(id, addr, rid, self_distance());
+                } else {
+                    self.probe_findnode(id, incumbent.addr, self_distance(), now);
+                }
+            }
+            InsertResult::PendingUpdated | InsertResult::Failed(FailureReason::BucketFull) => {}
+            InsertResult::Failed(FailureReason::SelfUpdate) => return,
+        }
+        if !matches!(result, InsertResult::Failed(_)) {
+            self.queue_enr(&enr, Some(addr.ip()), false, now);
+        }
+        // A verified dial target does not need a routing-table slot.
+        self.emit_node_found(enr, entry);
     }
 
     fn send_nodes_response(
@@ -471,12 +540,17 @@ impl DiscV5 {
             if enrs.is_full() {
                 break;
             }
-            if let Some(raw) = self.kbuckets.get(&Key::from(id)).and_then(|n| n.value.enr_raw) {
+            if let Some(node) = self.kbuckets.get(&Key::from(id)) &&
+                node.value.relayable &&
+                relay_addr_allowed(dst_addr.ip(), node.value.addr) &&
+                node.value.other_addr.is_none_or(|addr| relay_addr_allowed(dst_addr.ip(), addr)) &&
+                let Some(raw) = node.value.enr_raw
+            {
                 enrs.push(raw);
             }
         }
 
-        let s = match self.sessions.get(&dst_id) {
+        let s = match self.sessions.get(&dst_id).filter(|s| s.addr == dst_addr) {
             Some(s) => s,
             None => return,
         };
@@ -525,19 +599,15 @@ impl DiscV5 {
         }
     }
 
-    /// Surface a discovered node, dropping our own ENR. Peers echo our record
-    /// back in NODES/handshake responses; without this filter the dial layer
-    /// would try to connect to ourselves (every advertised address variant
-    /// shares our node id) → guaranteed handshake timeout / zombie.
-    fn emit_node_found(&mut self, enr: Enr) {
-        if enr.node_id() == self.local_id {
-            return;
-        }
-
+    fn emit_node_found(&mut self, enr: Enr, entry: NodeEntry) {
         if !self.emit_to_pm(&enr) {
             return;
         }
-        self.event_queue.push(DiscoveryEvent::NodeFound(enr));
+        let dial_addr = [enr.quic4_socket(), enr.quic6_socket()]
+            .into_iter()
+            .flatten()
+            .find(|addr| addr.port() != 0 && entry.verifies_ip(addr.ip()));
+        self.event_queue.push(DiscoveryEvent::NodeFound { enr, dial_addr });
     }
 
     /// At the cap, the least recently active session goes. A linear scan,
@@ -560,6 +630,7 @@ impl DiscV5 {
             debug!(%id, "evicted live peer from routing table");
         }
         self.pending_findnodes.remove(&id);
+        self.outbound_sessions.retain(|(peer, _), _| *peer != id);
         self.request_nonces.forget(&id);
         self.findnode_requests.forget(&id);
         self.ip_votes.remove(&id);
@@ -586,24 +657,10 @@ impl DiscV5 {
         // A session peer may be outside the table: its ENR does not advertise
         // the address it talks from, or its bucket is full. It still gets
         // answers, which is how a node behind NAT learns its external address.
-        let existing = self.kbuckets.get(&Key::from(src_id)).map(|n| n.value);
+        let existing = self.kbuckets.get_with_pending(&Key::from(src_id)).map(|n| n.value);
 
-        if let Some(existing) = existing {
-            let msg_enr_seq = match &msg {
-                Message::Ping { enr_seq, .. } | Message::Pong { enr_seq, .. } => *enr_seq,
-                _ => existing.enr_seq,
-            };
-
-            let _ = self.kbuckets.insert_or_update(
-                &Key::from(src_id),
-                NodeEntry {
-                    addr: src_addr,
-                    enr_seq: msg_enr_seq,
-                    pubkey: existing.pubkey,
-                    enr_raw: existing.enr_raw,
-                },
-                now,
-            );
+        if let Some(existing) = existing.filter(|entry| entry.verifies(src_addr)) {
+            self.kbuckets.insert_or_update(&Key::from(src_id), existing, now);
         }
 
         match msg {
@@ -615,18 +672,20 @@ impl DiscV5 {
                 self.on_pong(src_id, request_id, ip, port, now);
             }
             Message::FindNode { request_id, distances } => {
-                if existing.is_none_or(|e| e.addr == src_addr) {
-                    self.send_nodes_response(src_id, src_addr, request_id, &distances);
-                }
+                self.send_nodes_response(src_id, src_addr, request_id, &distances);
             }
             Message::Nodes { request_id, total, nodes } => {
-                let Some(distances) =
-                    self.findnode_requests.accept_response(&request_id, &src_id, total)
-                else {
+                let Some(distances) = self.findnode_requests.accept_response(
+                    &request_id,
+                    &src_id,
+                    src_addr,
+                    total,
+                    now,
+                ) else {
                     debug!(%src_id, %src_addr, "NODES matches no outstanding FINDNODE");
                     return;
                 };
-                self.on_nodes(src_id, nodes, &distances, now);
+                self.on_nodes(src_id, src_addr, nodes, &distances, now);
             }
         }
     }
@@ -643,8 +702,23 @@ impl DiscV5 {
             debug!(%src_addr, peer_enr_seq, "WhoAreYou matches no recent request");
             return;
         };
+        if self.outbound_sessions.len() >= PENDING_PROBES_CAPACITY &&
+            !self.outbound_sessions.contains_key(&(remote_id, src_addr))
+        {
+            return;
+        }
 
-        let Some(remote_pubkey) = self.kbuckets.get(&Key::from(remote_id)).map(|n| n.value.pubkey)
+        let Some(remote_pubkey) = self
+            .kbuckets
+            .get_with_pending(&Key::from(remote_id))
+            .filter(|n| n.value.verifies(src_addr))
+            .map(|n| n.value.pubkey)
+            .or_else(|| {
+                self.candidates
+                    .iter()
+                    .find(|c| c.id == remote_id && c.addr == src_addr)
+                    .map(|c| c.pubkey)
+            })
         else {
             debug!(%remote_id, %src_addr, peer_enr_seq, "WhoAreYou from peer with no kbuckets entry");
             return;
@@ -700,16 +774,23 @@ impl DiscV5 {
         .authenticated_data();
 
         let enc_cipher = make_cipher(&enc_key);
-        let ciphertext = if let Some(PendingFindNode { rid, distances: dists, .. }) =
-            self.pending_findnodes.remove(&remote_id)
+        let request = if self.pending_findnodes.get(&remote_id).is_some_and(|p| p.addr == src_addr) &&
+            let Some(PendingFindNode { rid, distances: dists, .. }) =
+                self.pending_findnodes.remove(&remote_id)
         {
             let request_id = RequestId::from(rid);
-            self.findnode_requests.record(request_id, remote_id, dists, now);
-            let mut plain: ArrayVec<u8, 128> = ArrayVec::new();
-            Message::FindNode { request_id, distances: dists }.encode(&mut plain);
-            encrypt_message(&enc_cipher, &handshake_nonce, &hs_aad, &plain)
+            self.findnode_requests.record(request_id, remote_id, src_addr, dists, now);
+            Message::FindNode { request_id, distances: dists }
         } else {
-            None
+            let request_id = RequestId::from(self.next_id());
+            self.pending_pings.insert(request_id, (remote_id, now));
+            Message::Ping { request_id, enr_seq: self.local_enr.seq() }
+        };
+        let mut plain: ArrayVec<u8, 128> = ArrayVec::new();
+        request.encode(&mut plain);
+        let Some(ciphertext) = encrypt_message(&enc_cipher, &handshake_nonce, &hs_aad, &plain)
+        else {
+            return;
         };
 
         let wire = Packet {
@@ -717,16 +798,14 @@ impl DiscV5 {
             src_id: self.local_id,
             nonce: handshake_nonce,
             kind,
-            message: ciphertext.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
+            message: ciphertext.as_slice(),
         }
         .encode(&remote_id);
 
-        self.insert_session(remote_id, Session::new(enc_key, dec_key, src_addr, now));
+        self.outbound_sessions
+            .insert((remote_id, src_addr), Session::new(enc_key, dec_key, src_addr, now));
 
         self.event_queue.push(DiscoveryEvent::SendMessage { to: src_addr, data: wire });
-        if let Some(enr) = self.decode_enr_for(remote_id) {
-            self.emit_node_found(enr);
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -750,38 +829,31 @@ impl DiscV5 {
             }
         };
 
-        let existing_entry = self.kbuckets.get(&Key::from(src_id)).map(|n| n.value);
-
-        let (remote_pubkey, stored_enr_raw, new_peer) = match existing_entry {
-            Some(e) => (e.pubkey, e.enr_raw, None),
-            None => {
-                // If we don't have the node's record, Handshake must contain it.
-                let raw = match enr_record {
-                    Some(b) => b,
-                    None => {
-                        warn!(%src_id, %src_addr, "handshake missing ENR for unknown peer");
-                        return;
-                    }
-                };
-
-                let enr = match decode_exact::<Enr>(raw.as_slice()) {
-                    Ok(e) => e,
-                    Err(_) => {
-                        warn!(%src_id, %src_addr, "handshake contains invalid ENR");
-                        self.metrics.failed_nodes += 1;
-                        return;
-                    }
-                };
-
-                if enr.node_id() != src_id {
-                    warn!(%src_id, %src_addr, "handshake ENR node-id mismatch");
-                    self.metrics.failed_nodes += 1;
-                    return;
-                }
-
-                let pk_bytes = enr.public_key().serialize();
-                (pk_bytes, Some(raw), Some((enr, raw)))
+        if now.saturating_duration_since(challenge.sent_at) >= self.config.challenge_ttl() {
+            return;
+        }
+        let existing = self.kbuckets.get_with_pending(&Key::from(src_id)).map(|n| n.value);
+        let provided = if let Some(raw) = enr_record {
+            let Ok(enr) = decode_exact::<Enr>(raw.as_slice()) else {
+                warn!(%src_id, %src_addr, "handshake contains invalid ENR");
+                self.metrics.failed_nodes += 1;
+                return;
+            };
+            if enr.node_id() != src_id || src_id == self.local_id {
+                warn!(%src_id, %src_addr, "handshake ENR node-id mismatch");
+                self.metrics.failed_nodes += 1;
+                return;
             }
+            Some((enr, raw))
+        } else {
+            None
+        };
+        let Some(remote_pubkey) = existing
+            .map(|entry| entry.pubkey)
+            .or_else(|| provided.as_ref().map(|(enr, _)| enr.public_key().serialize()))
+        else {
+            warn!(%src_id, %src_addr, "handshake missing ENR for unknown peer");
+            return;
         };
 
         if !verify_id_nonce_sig(
@@ -794,46 +866,6 @@ impl DiscV5 {
             warn!(%src_id, %src_addr, "handshake id-nonce signature verification failed");
             self.metrics.failed_nodes += 1;
             return;
-        }
-
-        if let Some((enr, raw)) = &new_peer {
-            if src_id == self.local_id {
-                warn!(%src_id, %src_addr, "handshake carries local node id; dropping");
-                return;
-            }
-            if enr_advertises(enr, src_addr) {
-                let entry = NodeEntry {
-                    addr: src_addr,
-                    enr_seq: enr.seq(),
-                    pubkey: remote_pubkey,
-                    enr_raw: Some(*raw),
-                };
-                if self.kbuckets.insert_or_update(&Key::from(src_id), entry, now) ==
-                    InsertResult::Inserted
-                {
-                    self.log_table_state(now);
-                }
-            }
-        }
-
-        // Update enr_raw if a fresher record was provided in this Handshake.
-        if let Some(raw) = enr_record {
-            if stored_enr_raw != Some(raw) {
-                if let Ok(enr) = decode_exact::<Enr>(raw.as_slice()) {
-                    if enr.node_id() == src_id {
-                        let _ = self.kbuckets.insert_or_update(
-                            &Key::from(src_id),
-                            NodeEntry {
-                                addr: src_addr,
-                                enr_seq: enr.seq(),
-                                pubkey: enr.public_key().serialize(),
-                                enr_raw: Some(raw),
-                            },
-                            now,
-                        );
-                    }
-                }
-            }
         }
 
         let (initiator_key, recipient_key) = match ecdh_and_derive_keys_responder(
@@ -852,27 +884,35 @@ impl DiscV5 {
 
         let session = Session::new(recipient_key, initiator_key, src_addr, now);
 
-        if message.is_empty() {
-            self.insert_session(src_id, session);
+        let plaintext = if message.is_empty() {
+            None
         } else if let Some(bytes) = decrypt_message(&session.dec, &nonce, aad, message) {
-            self.insert_session(src_id, session);
-            self.handle_message(src_id, src_addr, &bytes, now);
+            Some(bytes)
         } else {
             warn!(%src_id, %src_addr, msg_len = message.len(), "handshake message decryption failed");
             self.metrics.failed_nodes += 1;
             return;
-        }
+        };
 
+        self.outbound_sessions.remove(&(src_id, src_addr));
+        self.insert_session(src_id, session);
         self.request_nonces.forget(&src_id);
 
-        if let Some(enr) = new_peer.map(|(enr, _)| enr).or_else(|| self.decode_enr_for(src_id)) {
-            self.emit_node_found(enr);
+        if let Some((enr, raw)) = provided {
+            self.admit_verified(enr, raw, src_addr, now);
+        } else if let Some(entry) = existing {
+            if entry.verifies(src_addr) {
+                self.kbuckets.insert_or_update(&Key::from(src_id), entry, now);
+            } else if let Some(raw) = entry.enr_raw &&
+                let Ok(enr) = decode_exact::<Enr>(raw.as_slice())
+            {
+                self.admit_verified(enr, raw, src_addr, now);
+            }
         }
-    }
-
-    fn decode_enr_for(&self, id: NodeId) -> Option<Enr> {
-        let raw = self.kbuckets.get(&Key::from(id))?.value.enr_raw?;
-        Enr::decode(&mut raw.as_slice()).ok()
+        if let Some(bytes) = plaintext {
+            self.handle_message(src_id, src_addr, &bytes, now);
+        }
+        self.flush_pending_findnode(src_id, src_addr);
     }
 
     fn record_fork_digest(&mut self, enr: &Enr) {
@@ -941,54 +981,158 @@ impl DiscV5 {
         distances
     }
 
-    fn do_lookup(&mut self) {
-        silver_log::debug!("performing node lookup");
+    fn queue_enr(&mut self, enr: &Enr, source: Option<IpAddr>, bootstrap: bool, now: Instant) {
+        let id = enr.node_id();
+        if id == self.local_id || self.banned_nodes.contains(&id) {
+            return;
+        }
+        let known = self.kbuckets.get_with_pending(&Key::from(id));
+        if known.is_some_and(|node| enr.seq() < node.value.enr_seq) {
+            return;
+        }
+        for addr in [enr.udp4_socket().map(SocketAddr::V4), enr.udp6_socket().map(SocketAddr::V6)]
+            .into_iter()
+            .flatten()
+        {
+            let scope = if bootstrap {
+                addr.ip()
+            } else {
+                source
+                    .or_else(|| match addr.ip() {
+                        IpAddr::V4(_) => self.local_enr.ip4().map(IpAddr::V4),
+                        IpAddr::V6(_) => self.local_enr.ip6().map(IpAddr::V6),
+                    })
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+            };
+            if !relay_addr_allowed(scope, addr) ||
+                known.is_some_and(|node| {
+                    node.value.verifies(addr) && enr.seq() == node.value.enr_seq
+                })
+            {
+                continue;
+            }
+            if let Some(index) = self.candidates.iter().position(|c| c.id == id && c.addr == addr) {
+                if bootstrap && !self.candidates[index].bootstrap {
+                    let mut candidate = self.candidates.remove(index).unwrap();
+                    candidate.source = None;
+                    candidate.bootstrap = true;
+                    candidate.next_probe = now;
+                    let at = self.candidates.partition_point(|c| c.bootstrap);
+                    self.candidates.insert(at, candidate);
+                }
+                continue;
+            }
+            if !bootstrap && self.candidates.len() >= MAX_CANDIDATES {
+                break;
+            }
+            let source = source.map(|ip| rate_limit_key(ip.to_canonical()));
+            if source.is_some() &&
+                self.candidates.iter().filter(|c| c.source == source).count() >=
+                    CANDIDATES_PER_SOURCE
+            {
+                break;
+            }
+            let candidate = Candidate {
+                id,
+                addr,
+                pubkey: enr.public_key().serialize(),
+                source,
+                bootstrap,
+                expires_at: now + CANDIDATE_TTL,
+                next_probe: now,
+            };
+            if bootstrap {
+                if self.candidates.len() == MAX_CANDIDATES {
+                    self.candidates.pop_back();
+                }
+                let at = self.candidates.partition_point(|c| c.bootstrap);
+                self.candidates.insert(at, candidate);
+            } else {
+                self.candidates.push_back(candidate);
+            }
+        }
+    }
 
-        // Probe all un-sessioned peers first (bootstrap / new additions).
+    fn probe_candidates(&mut self, now: Instant) {
+        if self.candidates.is_empty() ||
+            self.last_candidate_probe.is_some_and(|last| {
+                now.saturating_duration_since(last) < CANDIDATE_PROBE_INTERVAL
+            })
+        {
+            return;
+        }
+        self.last_candidate_probe = Some(now);
+        self.candidates.retain(|c| c.bootstrap || c.expires_at > now);
+        let mut probes: ArrayVec<(NodeId, SocketAddr, bool), MAX_PROBES_PER_LOOKUP> =
+            ArrayVec::new();
+        let limit = self.config.probes_per_lookup.min(MAX_PROBES_PER_LOOKUP);
+        for c in &mut self.candidates {
+            if probes.len() == limit {
+                break;
+            }
+            if c.next_probe > now ||
+                self.pending_findnodes.contains_key(&c.id) ||
+                self.findnode_requests.is_outstanding_to(&c.id) ||
+                probes.iter().any(|(id, addr, _)| {
+                    *id == c.id || probe_subnet(addr.ip()) == probe_subnet(c.addr.ip())
+                })
+            {
+                continue;
+            }
+            if c.bootstrap {
+                c.next_probe = now + self.config.lookup_interval().max(FINDNODE_TIMEOUT);
+            } else {
+                c.expires_at = now + FINDNODE_TIMEOUT;
+                c.next_probe = c.expires_at;
+            }
+            probes.push((c.id, c.addr, c.bootstrap));
+        }
+        for (id, addr, bootstrap) in probes {
+            let distances = if bootstrap {
+                Self::random_distances(self.config.lookup_distances, true)
+            } else {
+                self_distance()
+            };
+            self.probe_findnode(id, addr, distances, now);
+        }
+    }
+
+    fn do_lookup(&mut self, now: Instant) {
+        let peers: ArrayVec<(NodeId, SocketAddr), MAX_PROBES_PER_LOOKUP> = self
+            .kbuckets
+            .iter_ref()
+            .filter_map(|n| {
+                let id = n.key.preimage();
+                let session = self.sessions.get(id)?;
+                n.value.verifies(session.addr).then_some((*id, session.addr))
+            })
+            .take(MAX_PROBES_PER_LOOKUP)
+            .collect();
+        if !peers.is_empty() {
+            let (id, addr) = peers[rand::random::<usize>() % peers.len()];
+            let rid = RequestId::from(self.next_id());
+            let distances = Self::random_distances(self.config.lookup_distances, false);
+            self.send_findnode(id, addr, rid, distances);
+            return;
+        }
+
         let without_session: ArrayVec<(NodeId, SocketAddr), MAX_PROBES_PER_LOOKUP> = self
             .kbuckets
             .iter_ref()
             .filter(|n| {
-                let id = n.key.preimage();
-                !self.sessions.contains_key(id) &&
-                    !self.pending_findnodes.contains_key(id) &&
-                    !Self::is_banned(&mut self.banned_nodes, id)
+                !self.pending_findnodes.contains_key(n.key.preimage()) &&
+                    !self.findnode_requests.is_outstanding_to(n.key.preimage())
             })
             .take(self.config.probes_per_lookup.min(MAX_PROBES_PER_LOOKUP))
             .map(|n| (*n.key.preimage(), n.value.addr))
             .collect();
-
-        for (node_id, addr) in &without_session {
-            let rid = self.next_id();
-            let distances = Self::random_distances(self.config.lookup_distances, true);
-            self.pending_findnodes.insert(*node_id, PendingFindNode {
-                rid,
-                distances,
-                sent_at: Instant::now(),
-            });
-            self.send_probe(*node_id, *addr);
-        }
-
-        // Send FindNode to a random sessioned peer for ongoing discovery.
-        if without_session.is_empty() {
-            let with_session: ArrayVec<(NodeId, SocketAddr), MAX_PROBES_PER_LOOKUP> = self
-                .kbuckets
-                .iter_ref()
-                .filter(|n| {
-                    self.sessions.contains_key(n.key.preimage()) &&
-                        !Self::is_banned(&mut self.banned_nodes, n.key.preimage())
-                })
-                .take(self.config.probes_per_lookup.min(MAX_PROBES_PER_LOOKUP))
-                .map(|n| (*n.key.preimage(), n.value.addr))
-                .collect();
-
-            if !with_session.is_empty() {
-                let idx = rand::random::<usize>() % with_session.len();
-                let (node_id, addr) = with_session[idx];
-                let rid = self.next_id();
-                let distances = Self::random_distances(self.config.lookup_distances, false);
-                self.send_findnode(node_id, addr, RequestId::from(rid), distances);
-            }
+        for (id, addr) in without_session {
+            self.probe_findnode(
+                id,
+                addr,
+                Self::random_distances(self.config.lookup_distances, true),
+                now,
+            );
         }
     }
 
@@ -1039,8 +1183,8 @@ impl DiscV5 {
                         continue;
                     }
 
-                    if let Ok(enr) = line.parse::<Enr>() {
-                        self.add_enr(&enr, now);
+                    if let Ok(enr) = Enr::from_base64(line, false) {
+                        self.add_saved_enr(&enr, now);
                         i += 1;
                     }
                 }
@@ -1093,8 +1237,11 @@ impl DiscV5 {
         let request_timeout = self.config.request_timeout();
         self.pending_pings.retain(|_, (_, sent_at)| sent_at.elapsed() < request_timeout);
         self.request_nonces.expire(REQUEST_NONCE_TTL);
-        self.findnode_requests.expire(FINDNODE_TIMEOUT);
+        self.findnode_requests.expire(now);
         self.pending_findnodes.retain(|_, p| p.sent_at.elapsed() < FINDNODE_TIMEOUT);
+        self.outbound_sessions
+            .retain(|_, session| session.last_active.elapsed() < FINDNODE_TIMEOUT);
+        self.kbuckets.apply_pending(now);
         self.ip_votes.expire(now);
 
         let whoareyou_window = self.config.whoareyou_window();
@@ -1112,34 +1259,12 @@ impl Discovery for DiscV5 {
     }
 
     fn add_enr(&mut self, enr: &Enr, now: Instant) {
-        if self.banned_nodes.contains(&enr.node_id()) {
-            return;
-        }
         self.record_fork_digest(enr);
-        let addr = if let (Some(ip4), Some(udp4)) = (enr.ip4(), enr.udp4()) {
-            SocketAddr::new(IpAddr::V4(ip4), udp4)
-        } else if let (Some(ip6), Some(udp6)) = (enr.ip6(), enr.udp6()) {
-            SocketAddr::new(IpAddr::V6(ip6), udp6)
-        } else {
-            warn!("skipping adding node enr with no ip4 / ip6 fields: {enr}");
-            return;
-        };
+        self.queue_enr(enr, None, true, now);
+    }
 
-        let pubkey = enr.public_key().serialize();
-
-        let mut enr_raw: ArrayVec<u8, ENR_RECORD_MAX> = ArrayVec::new();
-        enr.encode(&mut enr_raw);
-
-        let result = self.kbuckets.insert_or_update(
-            &Key::from(enr.node_id()),
-            NodeEntry { addr, enr_seq: enr.seq(), pubkey, enr_raw: Some(enr_raw) },
-            now,
-        );
-        match result {
-            InsertResult::Failed(reason) => silver_log::error!(?reason, "add enr failed"),
-            InsertResult::Inserted => self.log_table_state(now),
-            _ => {}
-        }
+    fn add_saved_enr(&mut self, enr: &Enr, now: Instant) {
+        self.queue_enr(enr, None, false, now);
     }
 
     fn find_nodes(&mut self) {
@@ -1202,12 +1327,8 @@ impl Discovery for DiscV5 {
     fn ban_node(&mut self, id: NodeId) {
         self.banned_nodes.insert(id);
         self.kbuckets.remove(&Key::from(id));
-        self.sessions.remove(&id);
-        self.pending_findnodes.remove(&id);
-        self.request_nonces.forget(&id);
-        self.findnode_requests.forget(&id);
-        self.ip_votes.remove(&id);
-        self.pending_pings.retain(|_, (nid, _)| *nid != id);
+        self.candidates.retain(|c| c.id != id);
+        self.evict_peer(id);
     }
 
     fn unban_node(&mut self, id: NodeId) {
@@ -1228,21 +1349,9 @@ impl Discovery for DiscV5 {
         }
 
         while let Some(applied) = self.kbuckets.take_applied_pending() {
+            self.metrics.nodes_discovered += 1;
             if let Some(evicted) = &applied.evicted {
-                // Pending promotion displaced the LRU: drop its per-peer state
-                // so it doesn't outlive the routing-table entry.
                 self.evict_peer(*evicted.key.preimage());
-            }
-            if let Some(enr) = self.decode_enr_for(*applied.inserted.preimage()) {
-                // Drop our own record (peers echo it back; promoting it here
-                // would otherwise surface us as a dial target → self-dial).
-                if enr.node_id() == self.local_id {
-                    continue;
-                }
-                self.metrics.nodes_discovered += 1;
-                if self.emit_to_pm(&enr) {
-                    f(DiscoveryEvent::NodeFound(enr));
-                }
             }
         }
 
@@ -1257,12 +1366,11 @@ impl Discovery for DiscV5 {
                 }
                 visited += 1;
                 let node_id = *node.key.preimage();
-                let addr = node.value.addr;
                 if Self::is_banned(&mut self.banned_nodes, &node_id) {
                     continue;
                 }
                 let nonce = rand::random();
-                if let Some(s) = self.sessions.get(&node_id) &&
+                if let Some(s) = self.sessions.get(&node_id).filter(|s| node.value.verifies(s.addr)) &&
                     let Some(data) = Packet::encode_message_with_nonce(
                         self.local_id,
                         node_id,
@@ -1274,6 +1382,7 @@ impl Discovery for DiscV5 {
                         },
                     )
                 {
+                    let addr = s.addr;
                     let now = Instant::now();
                     self.pending_pings.insert(RequestId::from(rid), (node_id, now));
                     self.request_nonces.record(nonce, node_id, addr, now);
@@ -1293,14 +1402,16 @@ impl Discovery for DiscV5 {
             }
         }
 
-        let below_capacity = self.sessions.len() < self.config.target_sessions;
+        let now = Instant::now();
+        self.probe_candidates(now);
         let do_lookup = self.lookup_requested ||
-            (below_capacity && self.last_lookup.elapsed() >= self.config.lookup_interval());
+            (self.last_lookup.elapsed() >= self.config.lookup_interval() &&
+                self.sessions.len() < self.config.target_sessions);
         if do_lookup {
             self.lookup_requested = false;
-            self.last_lookup = Instant::now();
+            self.last_lookup = now;
 
-            self.do_lookup();
+            self.do_lookup(now);
         }
 
         for event in self.event_queue.drain(..) {
@@ -1331,6 +1442,41 @@ impl Discovery for DiscV5 {
 
         match packet.kind {
             MessageKind::Message => {
+                let endpoint = (src_id, src_addr);
+                if let Some(s) = self.outbound_sessions.get(&endpoint) &&
+                    !s.seen_nonces.contains(&nonce) &&
+                    let Some(bytes) = decrypt_message(&s.dec, &nonce, &aad, packet.message)
+                {
+                    let mut session = self.outbound_sessions.remove(&endpoint).unwrap();
+                    let has_other_session =
+                        self.sessions.get(&src_id).is_some_and(|s| s.addr != src_addr);
+                    if has_other_session &&
+                        !self
+                            .kbuckets
+                            .get_with_pending(&Key::from(src_id))
+                            .is_some_and(|n| n.value.verifies(src_addr))
+                    {
+                        if matches!(Message::decode(&bytes), Some(Message::Nodes { .. })) {
+                            self.handle_message(src_id, src_addr, &bytes, now);
+                        }
+                        if self
+                            .kbuckets
+                            .get_with_pending(&Key::from(src_id))
+                            .is_some_and(|n| n.value.verifies(src_addr))
+                        {
+                            session.record_authenticated(nonce, now);
+                            self.insert_session(src_id, session);
+                        } else {
+                            session.seen_nonces.push(nonce);
+                            self.outbound_sessions.insert(endpoint, session);
+                        }
+                    } else {
+                        session.record_authenticated(nonce, now);
+                        self.insert_session(src_id, session);
+                        self.handle_message(src_id, src_addr, &bytes, now);
+                    }
+                    return;
+                }
                 if let Some(s) = self.sessions.get_mut(&src_id) {
                     if s.seen_nonces.contains(&nonce) {
                         warn!(%src_id, %src_addr, ?nonce, "replayed nonce, dropping message");
@@ -1339,13 +1485,11 @@ impl Discovery for DiscV5 {
                     }
 
                     let plain = decrypt_message(&s.dec, &nonce, &aad, packet.message);
-                    if plain.is_some() {
-                        s.record_authenticated(nonce, now);
-                    }
                     let addr_matches = s.addr == src_addr;
 
                     match (plain, addr_matches) {
                         (Some(bytes), true) => {
+                            s.record_authenticated(nonce, now);
                             self.handle_message(src_id, src_addr, &bytes, now);
                         }
                         (Some(_), false) => {
@@ -1380,10 +1524,66 @@ impl Discovery for DiscV5 {
                     packet.message,
                     now,
                 );
-
-                self.flush_pending_findnode(src_id, src_addr);
             }
         }
+    }
+}
+
+fn self_distance() -> Distances {
+    let mut distances = Distances::new();
+    distances.push(0);
+    distances
+}
+
+/// Local-scope referrals stay inside the scope of the authenticated sender.
+fn relay_addr_allowed(source: IpAddr, addr: SocketAddr) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
+    let source = source.to_canonical();
+    match addr.ip().to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            if ip.is_loopback() {
+                return source.is_loopback();
+            }
+            if ip.is_private() {
+                return matches!(source, IpAddr::V4(src) if src.is_private());
+            }
+            if a == 100 && (64..=127).contains(&b) {
+                return matches!(source, IpAddr::V4(src)
+                    if matches!(src.octets(), [100, 64..=127, ..]));
+            }
+            !matches!(
+                (a, b, c),
+                (0 | 224..=255, _, _) |
+                    (169, 254, _) |
+                    (192, 0, 0 | 2) |
+                    (192, 88, 99) |
+                    (198, 18 | 19, _) |
+                    (198, 51, 100) |
+                    (203, 0, 113)
+            )
+        }
+        IpAddr::V6(ip) => {
+            if ip.is_loopback() {
+                return source.is_loopback();
+            }
+            if ip.is_unique_local() {
+                return matches!(source, IpAddr::V6(src) if src.is_unique_local());
+            }
+            let [a, b, ..] = ip.segments();
+            matches!(a, 0x2000..=0x3ffe) &&
+                a != 0x2002 &&
+                (a != 0x2001 || (b >= 0x200 && b != 0x0db8))
+        }
+    }
+}
+
+fn probe_subnet(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => IpAddr::V4((u32::from(ip) & 0xffff_ff00).into()),
+        ip => rate_limit_key(ip),
     }
 }
 
@@ -1514,8 +1714,19 @@ impl Session {
 
 struct PendingFindNode {
     rid: u64,
+    addr: SocketAddr,
     distances: Distances,
     sent_at: Instant,
+}
+
+struct Candidate {
+    id: NodeId,
+    addr: SocketAddr,
+    pubkey: [u8; 33],
+    source: Option<IpAddr>,
+    bootstrap: bool,
+    expires_at: Instant,
+    next_probe: Instant,
 }
 
 /// Challenge data: `iv(16) || static_header(23) || auth_data(24)`
@@ -1527,12 +1738,24 @@ struct PendingChallenge {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeEntry {
     pub addr: SocketAddr,
+    other_addr: Option<SocketAddr>,
+    relayable: bool,
     pub enr_seq: u64,
     /// Compressed secp256k1 public key. Required for ECDH during
     /// WhoAreYou response.
     pub pubkey: [u8; 33],
     /// Raw RLP-encoded ENR record, if known.
     pub enr_raw: Option<ArrayVec<u8, ENR_RECORD_MAX>>,
+}
+
+impl NodeEntry {
+    fn verifies(&self, addr: SocketAddr) -> bool {
+        self.addr == addr || self.other_addr == Some(addr)
+    }
+
+    fn verifies_ip(&self, ip: IpAddr) -> bool {
+        self.addr.ip() == ip || self.other_addr.is_some_and(|addr| addr.ip() == ip)
+    }
 }
 
 #[cfg(test)]
@@ -1598,7 +1821,13 @@ mod tests {
         now: Instant,
     ) {
         let request_id = RequestId::from(request_id);
-        from.findnode_requests.record(request_id, to.local_id, distances, now);
+        from.findnode_requests.record(
+            request_id,
+            to.local_id,
+            from.sessions[&to.local_id].addr,
+            distances,
+            now,
+        );
         inject_message(from, to, from_addr, Message::FindNode { request_id, distances }, now);
     }
 
@@ -1612,6 +1841,7 @@ mod tests {
         now: Instant,
     ) {
         a.add_enr(&b.local_enr, now);
+        a.last_candidate_probe = None;
         a.find_nodes();
 
         // A → probe
@@ -1633,18 +1863,37 @@ mod tests {
                 b.handle(a_addr, data, now);
             }
         }
-        // B drains its queue (NodeFound, etc.)
-        collect_events(b);
+        for (to, data) in collect_sends(b) {
+            if to == a_addr {
+                a.handle(b_addr, &data, now);
+            }
+        }
     }
 
     #[test]
     fn first_poll_probes_the_bootnodes() {
         let (mut a, _) = make_node(19021);
         let (b, b_addr) = make_node(19022);
-        a.add_enr(&b.local_enr, Instant::now());
+        let (c, _) = make_node(19023);
+        let now = Instant::now();
+        let boot = Enr::builder()
+            .ip4(Ipv4Addr::LOCALHOST)
+            .udp4(b_addr.port())
+            .ip6(Ipv6Addr::LOCALHOST)
+            .udp6(b_addr.port())
+            .build(&b.local_key)
+            .unwrap();
+        a.add_enr(&boot, now);
+        a.add_enr(&c.local_enr, now);
 
         let sends = collect_sends(&mut a);
-        assert!(sends.iter().any(|(to, _)| *to == b_addr), "no probe on the first poll");
+        assert_eq!(sends[0].0, b_addr, "the first bootnode's IPv4 socket should go first");
+        assert!(!sends.iter().any(|(to, _)| to.is_ipv6()));
+
+        a.admit_verified(boot, raw_enr(&boot), b_addr, now);
+        let alternate = a.candidates.iter().find(|candidate| candidate.id == b.local_id).unwrap();
+        assert!(alternate.addr.is_ipv6());
+        assert!(!alternate.bootstrap, "the second address should expire like other referrals");
     }
 
     #[test]
@@ -1722,16 +1971,24 @@ mod tests {
     }
 
     #[test]
-    fn test_findnode_returns_discovered_peers() {
+    fn findnode_referral_requires_an_authenticated_endpoint_reply() {
         let now = Instant::now();
         let (mut a, a_addr) = make_node(19031);
         let (mut b, b_addr) = make_node(19032);
         // C is a third node known to A with a full ENR.
-        let (c, _) = make_node(19033);
+        let (mut c, c_addr) = make_node(19033);
+        c.local_enr = Enr::builder()
+            .ip4(Ipv4Addr::LOCALHOST)
+            .udp4(c_addr.port())
+            .quic4(19133)
+            .eth2([0; 16])
+            .build(&c.local_key)
+            .unwrap();
+        c.local_enr_raw = raw_enr(&c.local_enr);
         let c_id = c.local_id;
 
         // Pre-populate A's kbuckets with C's ENR.
-        a.add_enr(&c.local_enr, now);
+        a.admit_verified(c.local_enr, c.local_enr_raw, c_addr, now);
 
         do_handshake(&mut a, a_addr, &mut b, b_addr, now);
 
@@ -1746,10 +2003,35 @@ mod tests {
                 b.handle(a_addr, data, now);
             }
         }
-        collect_events(&mut b);
+        assert!(b.candidates.iter().any(|c| c.id == c_id));
+        assert!(b.kbuckets.get(&Key::from(c_id)).is_none());
+        assert!(!b.event_queue.iter().any(|e| matches!(e,
+            DiscoveryEvent::NodeFound { enr, .. } if enr.node_id() == c_id
+        )));
 
-        let has_c = b.kbuckets.iter_ref().any(|n| *n.key.preimage() == c_id);
-        assert!(has_c, "B should have discovered C via A's FindNode reply");
+        b.last_candidate_probe = None;
+        for (to, packet) in collect_sends(&mut b) {
+            if to == c_addr {
+                c.handle(b_addr, &packet, now);
+            }
+        }
+        for (_, packet) in collect_sends(&mut c) {
+            b.handle(c_addr, &packet, now);
+        }
+        assert!(b.kbuckets.get(&Key::from(c_id)).is_none(), "WHOAREYOU is not proof");
+        for (to, packet) in collect_sends(&mut b) {
+            if to == c_addr {
+                c.handle(b_addr, &packet, now);
+            }
+        }
+        for (_, packet) in collect_sends(&mut c) {
+            b.handle(c_addr, &packet, now);
+        }
+        assert!(b.kbuckets.get(&Key::from(c_id)).is_some());
+        assert!(collect_events(&mut b).iter().any(|e| matches!(e,
+            DiscoveryEvent::NodeFound { enr, dial_addr: Some(addr) }
+                if enr.node_id() == c_id && *addr == "127.0.0.1:19133".parse().unwrap()
+        )));
     }
 
     #[test]
@@ -1916,12 +2198,8 @@ mod tests {
         let now = Instant::now();
         let fork_digest = [0x01, 0x02, 0x03, 0x04u8];
         let sk_a = SecretKey::new(&mut rand::thread_rng());
-        let a_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19051);
         let enr_a = Enr::builder().ip4(Ipv4Addr::LOCALHOST).udp4(19051u16).build(&sk_a).unwrap();
         let mut a = DiscV5::new(DiscoveryConfig::default(), sk_a, enr_a, fork_digest);
-
-        let (mut b, b_addr) = make_node(19052);
-        do_handshake(&mut a, a_addr, &mut b, b_addr, now);
 
         // - good: our fork digest (surfaced to PM)
         // - bad: another fork digest (kept for routing, not surfaced)
@@ -1945,26 +2223,9 @@ mod tests {
             Enr::builder().ip4(Ipv4Addr::new(10, 0, 0, 3)).udp4(19055u16).build(&sk_boot).unwrap();
         let id_boot = enr_boot.node_id();
 
-        let mut nodes: ArrayVec<ArrayVec<u8, ENR_RECORD_MAX>, 8> = ArrayVec::new();
-        for enr in [&enr_bad, &enr_good, &enr_boot] {
-            let mut raw: ArrayVec<u8, ENR_RECORD_MAX> = ArrayVec::new();
-            enr.encode(&mut raw);
-            nodes.push(raw);
+        for enr in [enr_bad, enr_good, enr_boot] {
+            a.admit_verified(enr, raw_enr(&enr), enr.udp4_socket().unwrap().into(), now);
         }
-
-        let b_key = Key::from(b.local_id);
-        let mut distances = Distances::new();
-        for id in [id_bad, id_good, id_boot] {
-            distances.push(b_key.distance(&Key::from(id)).log2());
-        }
-        a.findnode_requests.record(RequestId::from(20u64), b.local_id, distances, now);
-        inject_message(
-            &mut b,
-            &mut a,
-            b_addr,
-            Message::Nodes { request_id: RequestId::from(20u64), total: 1, nodes },
-            now,
-        );
         let events = collect_events(&mut a);
 
         // Fork-agnostic routing: every node is kept in the table.
@@ -1979,7 +2240,7 @@ mod tests {
         let surfaced = |id| {
             events
                 .iter()
-                .any(|e| matches!(e, DiscoveryEvent::NodeFound(enr) if enr.node_id() == id))
+                .any(|e| matches!(e, DiscoveryEvent::NodeFound { enr, .. } if enr.node_id() == id))
         };
         assert!(surfaced(id_good), "good node should be surfaced to PM");
         assert!(!surfaced(id_bad), "bad (wrong fork_digest) node should not be surfaced to PM");
@@ -1990,9 +2251,9 @@ mod tests {
     fn ban_evicts_from_kbuckets_and_blocks_readd() {
         let now = Instant::now();
         let (mut a, _) = make_node(19071);
-        let (b, _) = make_node(19072);
+        let (b, b_addr) = make_node(19072);
 
-        a.add_enr(&b.local_enr, now);
+        a.admit_verified(b.local_enr, b.local_enr_raw, b_addr, now);
         assert!(a.kbuckets.get(&Key::from(b.local_id)).is_some(), "node added to kbuckets");
 
         a.ban_node(b.local_id);
@@ -2000,6 +2261,7 @@ mod tests {
 
         // A banned node must not be re-added by a later add_enr / NODES response.
         a.add_enr(&b.local_enr, now);
+        assert!(!a.candidates.iter().any(|c| c.id == b.local_id));
         assert!(
             a.kbuckets.get(&Key::from(b.local_id)).is_none(),
             "banned node should not be re-added"
@@ -2021,7 +2283,7 @@ mod tests {
             let sk = SecretKey::new(&mut rand::thread_rng());
             let port = 20000 + i;
             let mut enr = Enr::builder()
-                .ip4(Ipv4Addr::new(10, 0, 0, (i + 1) as u8))
+                .ip4(Ipv4Addr::new(127, 1, 0, (i + 1) as u8))
                 .udp4(port)
                 .build(&sk)
                 .unwrap();
@@ -2030,7 +2292,7 @@ mod tests {
             enr.set_attnets([0xFF; 8], &sk).unwrap();
             enr.set_syncnets(0x0F, &sk).unwrap();
             let p_id = enr.node_id();
-            let p_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, (i + 1) as u8)), port);
+            let p_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 1, 0, (i + 1) as u8)), port);
             let p_pubkey = sk.public_key(SECP256K1).serialize();
             let mut raw: ArrayVec<u8, ENR_RECORD_MAX> = ArrayVec::new();
             enr.encode(&mut raw);
@@ -2038,6 +2300,8 @@ mod tests {
                 &Key::from(p_id),
                 NodeEntry {
                     addr: p_addr,
+                    other_addr: None,
+                    relayable: true,
                     enr_seq: enr.seq(),
                     pubkey: p_pubkey,
                     enr_raw: Some(raw),
@@ -2064,17 +2328,15 @@ mod tests {
             packets_to_b.len()
         );
 
-        // Deliver all packets to B and verify peers landed in kbuckets.
+        // Deliver all packets to B and verify peers entered the candidate queue.
         for (_, data) in &packets_to_b {
             b.handle(a_addr, data, now);
         }
         collect_events(&mut b);
 
-        // Verify all peers landed in B's kbuckets.
-        let found: Vec<_> = peer_ids
-            .iter()
-            .filter(|id| b.kbuckets.iter_ref().any(|n| n.key.preimage() == *id))
-            .collect();
+        // Verify B has learned all the candidates.
+        let found: Vec<_> =
+            peer_ids.iter().filter(|id| b.candidates.iter().any(|c| &c.id == *id)).collect();
         assert_eq!(found.len(), peer_ids.len(), "B should have discovered all peers");
 
         // Decrypt each packet and verify the `total` field matches the actual count.
@@ -2215,10 +2477,6 @@ mod tests {
 
         do_handshake(&mut a, a_addr, &mut b, b_addr, now);
 
-        // A doesn't have B's ENR yet (add_node sets enr_raw = None, and the
-        // handshake piggybacked FindNode response hasn't been routed yet in
-        // this test). Stored enr_seq for B in A's kbuckets is whatever
-        // add_node set (seq from B's initial ENR, typically 1).
         a.findnode_requests.forget(&b.local_id);
         let stored = a.kbuckets.get(&Key::from(b.local_id)).unwrap().value.enr_seq;
 
@@ -2270,7 +2528,7 @@ mod tests {
         // A should now have B's updated ENR and emit NodeFound.
         assert!(
             a_ev.iter().any(
-                |e| matches!(e, DiscoveryEvent::NodeFound(enr) if enr.node_id() == b.local_id)
+                |e| matches!(e, DiscoveryEvent::NodeFound { enr, .. } if enr.node_id() == b.local_id)
             ),
             "A should emit NodeFound with B's refreshed ENR"
         );
@@ -2442,7 +2700,7 @@ mod tests {
         let now = Instant::now();
         let (mut a, _) = make_node(19191);
         let (b, b_addr) = make_node(19192);
-        a.add_enr(&b.local_enr, now);
+        a.admit_verified(b.local_enr, b.local_enr_raw, b_addr, now);
         collect_sends(&mut a);
 
         let local_id = a.local_id;
@@ -2570,7 +2828,10 @@ mod tests {
         assert!(!a.sessions.contains_key(&b.local_id));
 
         a.handle(b_addr, &wru, now);
-        assert!(a.sessions.contains_key(&b.local_id), "genuine WhoAreYou still completes");
+        assert!(
+            a.outbound_sessions.contains_key(&(b.local_id, b_addr)),
+            "genuine WhoAreYou still starts the handshake"
+        );
     }
 
     #[test]
@@ -2590,7 +2851,7 @@ mod tests {
         assert!(collect_sends(&mut a).is_empty());
 
         a.handle(b_addr, &wru, now);
-        assert!(a.sessions.contains_key(&b.local_id));
+        assert!(a.outbound_sessions.contains_key(&(b.local_id, b_addr)));
     }
 
     #[test]
@@ -2873,6 +3134,7 @@ mod tests {
         let (mut b, b_addr) = make_node(19254);
         let b_key = Key::from(b.local_id);
         let a_bucket = b_key.distance(&Key::from(a.local_id)).log2();
+        let alternate = "[::1]:30000".parse().unwrap();
 
         let mut incumbents = Vec::new();
         while incumbents.len() < MAX_NODES_PER_BUCKET {
@@ -2881,18 +3143,76 @@ mod tests {
                 continue;
             }
             let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 30_000);
-            let entry = NodeEntry { addr, enr_seq: 1, pubkey: [2; 33], enr_raw: None };
+            let entry = NodeEntry {
+                addr,
+                other_addr: incumbents.is_empty().then_some(alternate),
+                relayable: false,
+                enr_seq: 1,
+                pubkey: [2; 33],
+                enr_raw: None,
+            };
             b.kbuckets.insert_or_update(&Key::from(id), entry, now);
             incumbents.push(id);
         }
         let lru = incumbents[0];
-        let lru_addr = b.kbuckets.get(&Key::from(lru)).unwrap().value.addr;
-        b.sessions.insert(lru, Session::new([1; 16], [2; 16], lru_addr, now));
+        b.sessions.insert(lru, Session::new([1; 16], [2; 16], alternate, now));
+
+        a.local_enr = Enr::builder()
+            .ip4(Ipv4Addr::LOCALHOST)
+            .udp4(a_addr.port())
+            .quic4(a_addr.port())
+            .ip6(Ipv6Addr::LOCALHOST)
+            .udp6(a_addr.port())
+            .quic6(a_addr.port())
+            .eth2([0; 16])
+            .build(&a.local_key)
+            .unwrap();
+        a.local_enr_raw = raw_enr(&a.local_enr);
+        let key = Key::from(a.local_id);
+        b.admit_verified(a.local_enr, a.local_enr_raw, a_addr, now);
+        assert!(b.kbuckets.get(&key).is_none());
+        assert!(matches!(b.event_queue.as_slice(), [
+            DiscoveryEvent::SendMessage { to, .. },
+            DiscoveryEvent::NodeFound { dial_addr: Some(dial_addr), .. },
+        ] if *to == alternate && *dial_addr == a_addr));
+        assert!(
+            !b.pending_findnodes.contains_key(&lru),
+            "incumbent already has a verified session"
+        );
+
+        let v6 = a.local_enr.udp6_socket().unwrap().into();
+        b.admit_verified(a.local_enr, a.local_enr_raw, v6, now);
+        let pending = b.kbuckets.get_with_pending(&key).unwrap();
+        assert!(pending.value.verifies(a_addr) && pending.value.verifies(v6));
 
         do_handshake(&mut a, a_addr, &mut b, b_addr, now);
         assert!(b.sessions.contains_key(&a.local_id));
         assert!(b.kbuckets.get(&Key::from(lru)).is_some(), "live LRU evicted");
         assert!(b.sessions.contains_key(&lru), "live LRU session dropped");
+    }
+
+    #[test]
+    fn inbound_handshake_verifies_a_known_peers_other_address() {
+        let now = Instant::now();
+        let (mut a, a_addr) = make_node(19255);
+        let (mut b, b_addr) = make_node(19256);
+        a.local_enr = Enr::builder()
+            .ip4(Ipv4Addr::LOCALHOST)
+            .udp4(a_addr.port())
+            .ip6(Ipv6Addr::LOCALHOST)
+            .udp6(a_addr.port())
+            .build(&a.local_key)
+            .unwrap();
+        a.local_enr_raw = raw_enr(&a.local_enr);
+        let v6 = a.local_enr.udp6_socket().unwrap().into();
+        let key = Key::from(a.local_id);
+        b.admit_verified(a.local_enr, a.local_enr_raw, a_addr, now);
+        assert!(!b.kbuckets.get(&key).unwrap().value.verifies(v6));
+
+        do_handshake(&mut a, v6, &mut b, b_addr, now);
+        let entry = b.kbuckets.get(&key).unwrap().value;
+        assert!(entry.verifies(a_addr) && entry.verifies(v6) && entry.relayable);
+        assert_eq!(b.sessions[&a.local_id].addr, v6);
     }
 
     fn raw_enr(enr: &Enr) -> ArrayVec<u8, ENR_RECORD_MAX> {
@@ -2939,7 +3259,7 @@ mod tests {
 
         let mut distances = Distances::new();
         distances.push(0);
-        a.findnode_requests.record(RequestId::from(778u64), b.local_id, distances, now);
+        a.findnode_requests.record(RequestId::from(778u64), b.local_id, b_addr, distances, now);
         nodes_from(&mut b, &mut a, b_addr, 778, &[&c.local_enr], now);
         assert!(a.kbuckets.get(&Key::from(c.local_id)).is_none());
     }
@@ -2949,22 +3269,74 @@ mod tests {
         let now = Instant::now();
         let (mut a, a_addr) = make_node(19267);
         let (mut b, b_addr) = make_node(19268);
-        let (mut c, _) = make_node(19269);
+        let (mut c, c_addr) = make_node(19269);
         do_handshake(&mut a, a_addr, &mut b, b_addr, now);
 
         let old_enr = c.local_enr;
         c.local_enr.set_eth2([0u8; 16], &c.local_key).unwrap();
-        a.add_enr(&c.local_enr, now);
+        a.admit_verified(c.local_enr, raw_enr(&c.local_enr), c_addr, now);
         let newer_seq = c.local_enr.seq();
 
         let mut distances = Distances::new();
         distances.push(Key::from(b.local_id).distance(&Key::from(c.local_id)).log2());
-        a.findnode_requests.record(RequestId::from(779u64), b.local_id, distances, now);
+        a.findnode_requests.record(RequestId::from(779u64), b.local_id, b_addr, distances, now);
         nodes_from(&mut b, &mut a, b_addr, 779, &[&old_enr], now);
 
         let stored = a.kbuckets.get(&Key::from(c.local_id)).unwrap().value;
         assert_eq!(stored.enr_seq, newer_seq);
         assert_eq!(stored.enr_raw, Some(raw_enr(&c.local_enr)));
+    }
+
+    #[test]
+    fn dual_stack_enr_uses_only_verified_families() {
+        let now = Instant::now();
+        let (mut a, _) = make_node(19281);
+        let sk = SecretKey::new(&mut rand::thread_rng());
+        let enr = Enr::builder()
+            .ip4(Ipv4Addr::LOCALHOST)
+            .udp4(19282)
+            .quic4(19382)
+            .ip6(Ipv6Addr::LOCALHOST)
+            .udp6(19283)
+            .quic6(19383)
+            .eth2([0; 16])
+            .build(&sk)
+            .unwrap();
+        let v6 = enr.udp6_socket().unwrap().into();
+        let key = Key::from(enr.node_id());
+        a.admit_verified(enr, raw_enr(&enr), v6, now);
+        assert!(!a.kbuckets.get(&key).unwrap().value.relayable);
+        assert!(matches!(
+            a.event_queue.pop(),
+            Some(DiscoveryEvent::NodeFound { dial_addr, .. }) if dial_addr == enr.quic6_socket()
+        ));
+
+        a.admit_verified(enr, raw_enr(&enr), enr.udp4_socket().unwrap().into(), now);
+        assert!(a.kbuckets.get(&key).unwrap().value.relayable);
+        assert!(matches!(
+            a.event_queue.pop(),
+            Some(DiscoveryEvent::NodeFound { dial_addr, .. }) if dial_addr == enr.quic4_socket()
+        ));
+    }
+
+    #[test]
+    fn remote_referrals_respect_address_scope_and_expiry() {
+        let now = Instant::now();
+        let (mut a, _) = make_node(19284);
+        let (b, b_addr) = make_node(19285);
+        let public = "1.1.1.1".parse().unwrap();
+        a.queue_enr(&b.local_enr, Some(public), false, now);
+        assert!(a.candidates.is_empty());
+
+        a.add_saved_enr(&b.local_enr, now);
+        assert_eq!(a.candidates.len(), 1);
+        a.probe_candidates(now);
+        assert!(
+            matches!(a.event_queue.pop(), Some(DiscoveryEvent::SendMessage { to, .. }) if to == b_addr)
+        );
+        a.probe_candidates(now + FINDNODE_TIMEOUT);
+        assert!(a.candidates.is_empty());
+        assert!(a.kbuckets.get(&Key::from(b.local_id)).is_none());
     }
 
     #[test]
@@ -3038,7 +3410,12 @@ mod tests {
         let id = NodeId::random();
         let sent_at = Instant::now().checked_sub(FINDNODE_TIMEOUT).unwrap();
         let distances = Distances::new();
-        a.pending_findnodes.insert(id, PendingFindNode { rid: 1, distances, sent_at });
+        a.pending_findnodes.insert(id, PendingFindNode {
+            rid: 1,
+            addr: "127.0.0.1:19000".parse().unwrap(),
+            distances,
+            sent_at,
+        });
         a.cleanup();
         assert!(a.pending_findnodes.is_empty());
     }

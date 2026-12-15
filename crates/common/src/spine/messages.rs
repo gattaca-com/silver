@@ -796,7 +796,11 @@ pub enum PeerEvent {
     },
     DiscNodeFound {
         enr: Enr,
-        reload: bool,
+        #[type_hash(literal = "Option<SocketAddr>")]
+        dial_addr: Option<SocketAddr>,
+    },
+    DiscNodeReload {
+        enr: Enr,
     },
     DiscExternalAddress {
         #[type_hash(literal = "SocketAddr")]
@@ -1206,6 +1210,9 @@ pub enum PeerControl {
         ip: IpAddr,
     },
     DiscoverNodes,
+    VerifySavedEnr {
+        enr: Enr,
+    },
     UpdateEnrForkId {
         epoch: u64,
         enr_fork_id: [u8; 16],

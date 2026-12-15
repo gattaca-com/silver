@@ -9,7 +9,7 @@ use crate::crypto::MAX_PACKET_SIZE;
 #[allow(clippy::large_enum_variant)]
 pub enum DiscoveryEvent {
     SendMessage { to: SocketAddr, data: ArrayVec<u8, MAX_PACKET_SIZE> },
-    NodeFound(Enr),
+    NodeFound { enr: Enr, dial_addr: Option<SocketAddr> },
     ExternalAddrChanged(SocketAddr, u64),
     LocalEnrChanged(Enr),
 }
@@ -31,6 +31,7 @@ pub trait Discovery {
     fn local_id(&self) -> NodeId;
 
     fn add_enr(&mut self, enr: &Enr, now: Instant);
+    fn add_saved_enr(&mut self, _enr: &Enr, _now: Instant) {}
 
     fn find_nodes(&mut self);
 
