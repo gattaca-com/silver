@@ -673,6 +673,18 @@ mod tests {
     }
 
     #[test]
+    fn peer_score_params_allow_a_single_override() {
+        let toml = "[peer_score_params]\ntarget_peers = 200";
+        let params = Config::from_toml(toml, Overrides::default()).unwrap().peer_score_params();
+        let defaults = ScoreParams::default();
+
+        assert_eq!(params.target_peers, 200);
+        assert_eq!(params.graylist_threshold, defaults.graylist_threshold);
+        assert_eq!(params.heartbeat_interval, defaults.heartbeat_interval);
+        assert_eq!(params.d_out, defaults.d_out);
+    }
+
+    #[test]
     fn surround_detection_defaults_on_only_with_all_attestation_subnets() {
         let config = |toml: &str| Config::from_toml(toml, Overrides::default()).unwrap();
 
