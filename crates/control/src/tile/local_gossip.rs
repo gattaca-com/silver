@@ -206,6 +206,7 @@ pub(super) mod tests {
                 protobuf,
                 Some(silver_common::GossipDomain::new([1, 2, 3, 4], silver_common::ForkName::Fulu)),
                 Duration::from_secs(12),
+                128,
             )
             .unwrap();
             gossip.open_tcaches().unwrap();

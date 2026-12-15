@@ -45,7 +45,14 @@ impl TwoStackHarness {
         let echo_kp = keypair_from_seed(2);
 
         let publisher = on_free_loopback_ports(|addr, disc_addr| {
-            PublisherStack::new(tempdir.path(), "_pub", addr, disc_addr, publisher_kp)
+            PublisherStack::new_on_fork(
+                tempdir.path(),
+                "_pub",
+                addr,
+                disc_addr,
+                publisher_kp,
+                &fork_digest_hex,
+            )
         })?;
         let echo = on_free_loopback_ports(|addr, disc_addr| {
             EchoStack::new(
@@ -114,6 +121,7 @@ impl TwoStackHarness {
         // `flux::timing::Instant::now().0` stamp from the publisher and
         // record the one-way latency in the histogram.
         self.echo.stats_adapter.consume::<NewGossipMsg, _>(|new_msg, _p| {
+            self.echo.completions.consumed(new_msg.topic);
             // Saturating subtract guards against garbage/unstamped
             // timestamps: a `recv_ts` that somehow ends up in the future
             // yields 0 ns rather than panicking.
@@ -139,6 +147,7 @@ impl TwoStackHarness {
             }
         });
         self.echo.ssz_consumer.free();
+        self.echo.completions.report(Instant::now(), &mut self.echo.stats_adapter);
 
         self.echo.stats_adapter.consume::<PeerEvent, _>(|event, _p| {
             if let PeerEvent::P2pGossipInvalidMsg { .. } = event {

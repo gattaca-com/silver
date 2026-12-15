@@ -15,9 +15,9 @@ use flux::{spine::SpineAdapter, tile::Tile};
 use quinn_proto::Endpoint;
 use silver_beacon_state_data::SpecConfig;
 use silver_common::{
-    Enr, GossipTopic, Identify, Keypair, PeerId, ProtoIdentify, SilverSpine, TCache, TCacheId,
-    TCacheProducer, TCacheTable, TConsumer, TProducer, TReadMode, routes, ssz_view::METADATA_SIZE,
-    test_util::TestReader, typed,
+    Enr, GossipCompletions, GossipOwner, GossipTopic, Identify, Keypair, NewGossipMsg, PeerId,
+    ProtoIdentify, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheTable, TConsumer,
+    TProducer, TReadMode, routes, ssz_view::METADATA_SIZE, test_util::TestReader, typed,
 };
 use silver_config::{DiscoveryConfig, ScoreParams, SyncingConfig};
 use silver_control::{Controller, sync_engine::SyncEngine};
@@ -97,6 +97,7 @@ pub struct EchoStack {
     /// (PeerEvent); ticked by the harness after each compression cycle to
     /// drain into `stats`.
     pub stats_adapter: SpineAdapter<SilverSpine>,
+    pub(crate) completions: GossipCompletions,
     pub received: AtomicUsize,
     pub stats: Stats,
     _keep_alive: StackKeepAlive,
@@ -126,6 +127,7 @@ pub struct EchoNetworkHalf {
 /// `NewGossipMsg` onto the spine.
 pub struct EchoCompressionHalf {
     pub stats_adapter: SpineAdapter<SilverSpine>,
+    pub completions: GossipCompletions,
     pub ssz_consumer: TestReader,
     pub stats: Stats,
 }
@@ -149,6 +151,7 @@ impl EchoStack {
             },
             EchoCompressionHalf {
                 stats_adapter: self.stats_adapter,
+                completions: self.completions,
                 ssz_consumer: self.ssz_consumer,
                 stats: self.stats,
             },
@@ -223,6 +226,14 @@ fn quic_endpoint(keypair: &Keypair, is_server: bool) -> Endpoint {
     create_endpoint(server_config).expect("create_endpoint")
 }
 
+fn gossip_domain(fork_digest_hex: &str) -> Option<silver_common::GossipDomain> {
+    (!fork_digest_hex.is_empty()).then(|| {
+        let mut digest = [0; 4];
+        hex::decode_to_slice(fork_digest_hex, &mut digest).expect("valid fork digest hex");
+        silver_common::GossipDomain::new(digest, silver_common::ForkName::Fulu)
+    })
+}
+
 impl PublisherStack {
     pub fn new(
         base_dir: &std::path::Path,
@@ -231,7 +242,19 @@ impl PublisherStack {
         disc_addr: SocketAddr,
         keypair: Keypair,
     ) -> std::io::Result<Self> {
+        Self::new_on_fork(base_dir, path_suffix, addr, disc_addr, keypair, "")
+    }
+
+    pub fn new_on_fork(
+        base_dir: &std::path::Path,
+        path_suffix: &str,
+        addr: SocketAddr,
+        disc_addr: SocketAddr,
+        keypair: Keypair,
+        fork_digest_hex: &str,
+    ) -> std::io::Result<Self> {
         let peer_id = keypair.peer_id();
+        let boot_domain = gossip_domain(fork_digest_hex);
 
         // TCaches needed by the network tile on the publisher side.
         // gossip_in: network writes raw inbound gossip here; nobody reads.
@@ -324,9 +347,8 @@ impl PublisherStack {
             .map_err(std::io::Error::other)?;
         network.open_tcaches().map_err(std::io::Error::other)?;
 
-        // Tests don't subscribe to gossip topics, so PeerManager runs with
-        // an empty subscription set — meshes stay empty, score deltas
-        // exercise only the connection / RPC paths.
+        // The publisher subscribes to nothing but still needs to decode
+        // subscription announcements from the echo stack on the same fork.
         let mut controller = Controller::new(
             PeerManager::new(
                 PeerId::default(),
@@ -334,7 +356,7 @@ impl PublisherStack {
                 Vec::new(),
                 ScoreParams::default(),
                 SyncingConfig::default(),
-                [0u8; 4],
+                boot_domain.map(|domain| domain.digest()).unwrap_or_default(),
                 [0u8; METADATA_SIZE],
                 0,
             ),
@@ -342,8 +364,9 @@ impl PublisherStack {
                 gossip_tcaches,
                 ssz_producer,
                 protobuf_producer,
-                None,
+                boot_domain,
                 Duration::from_secs(12),
+                128,
             )
             .unwrap(),
             control_rpc_producer,
@@ -400,11 +423,7 @@ impl EchoStack {
         fork_digest_hex: String,
     ) -> std::io::Result<Self> {
         let peer_id = keypair.peer_id();
-        let boot_domain = (!fork_digest_hex.is_empty()).then(|| {
-            let mut digest = [0u8; 4];
-            hex::decode_to_slice(&fork_digest_hex, &mut digest).expect("valid fork digest hex");
-            silver_common::GossipDomain::new(digest, silver_common::ForkName::Fulu)
-        });
+        let boot_domain = gossip_domain(&fork_digest_hex);
 
         // Inbound gossip raw bytes: network writes, compression consumes.
         let gossip_in_producer = TCache::producer(TCacheId::NetworkIngress, TCACHE_SIZE);
@@ -489,6 +508,7 @@ impl EchoStack {
             protobuf_producer,
             boot_domain,
             Duration::from_secs(12),
+            128,
         )
         .map_err(std::io::Error::other)?;
 
@@ -524,7 +544,8 @@ impl EchoStack {
         let injector_tile = Injector;
         let injector_adapter = SpineAdapter::connect_tile(&injector_tile, &mut spine);
         let stats_tile = StatsSink;
-        let stats_adapter = SpineAdapter::connect_tile(&stats_tile, &mut spine);
+        let mut stats_adapter = SpineAdapter::connect_tile(&stats_tile, &mut spine);
+        stats_adapter.subscribe_broadcast::<NewGossipMsg>();
 
         Ok(Self {
             addr,
@@ -537,6 +558,7 @@ impl EchoStack {
             controller_adapter,
             injector_adapter,
             stats_adapter,
+            completions: GossipCompletions::new(GossipOwner::BeaconState),
             stats: Stats::default(),
             received: AtomicUsize::default(),
             _keep_alive: StackKeepAlive {

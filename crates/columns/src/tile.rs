@@ -6,6 +6,7 @@ use std::{
 };
 
 use flux::{
+    communication::queue::StartPosition,
     spine::{SpineAdapter, SpineProducers},
     tile::Tile,
 };
@@ -15,10 +16,10 @@ use silver_beacon_state_data::{B256, BeaconStateReader, SLOTS_PER_EPOCH, SpecCon
 use silver_common::TCacheRead;
 use silver_common::{
     BeaconStateEvent, BlockStage, ColumnOrigin, DataColumnsEvent, DataKind, EngineResp, ForkName,
-    GossipTopic, LockedProposal, Nanos, NewGossipMsg, Origin, P2pStreamId, PeerEvent, Pending,
-    RequestId, RpcInbound, RpcOffence, RpcSeverity, SilverSpine, SilverSpineProducers, SszCache,
-    SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheTable, TILE_IDLE_WAIT, TProducer,
-    Unblocked, block_root,
+    GossipCompletions, GossipOwner, GossipTopic, LockedProposal, Nanos, NewGossipMsg, Origin,
+    P2pStreamId, PeerEvent, Pending, RequestId, RpcInbound, RpcOffence, RpcSeverity, SilverSpine,
+    SilverSpineProducers, SszCache, SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheTable,
+    TProducer, Unblocked, block_root,
     cell_store::{
         CellStoreConfig, CellStoreEvent, CellValidationOutcome, CommitmentContext, ContextData,
         RetentionEvent, StoreError,
@@ -73,6 +74,7 @@ pub struct DataColumnsTile {
     pending_columns: PendingColumns,
 
     sync_state: SyncStatus,
+    gossip_completions: GossipCompletions,
 
     el_fetcher: ElBlobFetcher,
 
@@ -107,6 +109,7 @@ impl DataColumnsTile {
             tracker: ColumnTracker::new(custody_group_columns, epoch_duration),
             pending_columns: PendingColumns::new(epoch_duration),
             sync_state: SyncStatus::default(),
+            gossip_completions: GossipCompletions::new(GossipOwner::DataColumns),
             el_fetcher: ElBlobFetcher::new(epoch_duration),
             kzg_scratch: KzgScratch::default(),
             cells: None,
@@ -516,7 +519,10 @@ impl DataColumnsTile {
         let sidecar = match gossip.ssz_cache {
             SszCache::DataColumns => {
                 let Some(cells) = self.cells.as_mut() else { return };
-                let Some(read) = cells.acquire(gossip.ssz) else { return };
+                if gossip.ssz.id() != silver_common::TCacheId::ControlSlot {
+                    return;
+                }
+                let Some(read) = cells.reader.acquire_if_live_in(gossip.ssz) else { return };
                 Sidecar::Retained(read)
             }
             SszCache::Gossip => {
@@ -863,12 +869,15 @@ impl DataColumnsTile {
 
 impl Tile<SilverSpine> for DataColumnsTile {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
+        // Control can publish before this tile's thread attaches.
+        adapter.set_start::<NewGossipMsg>(StartPosition::Session);
+        adapter.subscribe_broadcast::<NewGossipMsg>();
         adapter.subscribe_broadcast::<SyncUpdate>();
         adapter.subscribe_broadcast::<BeaconStateEvent>();
     }
 
     fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
-        Some(Instant::now() + TILE_IDLE_WAIT)
+        Some(self.gossip_completions.deadline())
     }
 
     fn try_init(&mut self, _adapter: &mut SpineAdapter<SilverSpine>) -> bool {
@@ -913,17 +922,21 @@ impl Tile<SilverSpine> for DataColumnsTile {
             self.hold_proposal_columns(contents, producers);
         });
 
-        adapter.consume(|gossip: NewGossipMsg, producers| match gossip.topic {
-            silver_common::GossipTopic::BeaconBlock if self.sync_state.is_synced() => {
-                let Some(t_read) = self.reader.acquire_if_live_in(gossip.ssz) else { return };
-                self.handle_beacon_block(t_read, gossip.stream_id, producers);
+        adapter.consume(|gossip: NewGossipMsg, producers| {
+            self.gossip_completions.consumed(gossip.topic);
+            if !self.sync_state.is_synced() {
+                return;
             }
-            silver_common::GossipTopic::DataColumnSidecar(custody_group)
-                if self.sync_state.is_synced() =>
-            {
-                self.gossip_sidecar(custody_group, gossip, producers);
+            match gossip.topic {
+                GossipTopic::BeaconBlock => {
+                    let Some(t_read) = self.reader.acquire_if_live_in(gossip.ssz) else { return };
+                    self.handle_beacon_block(t_read, gossip.stream_id, producers);
+                }
+                GossipTopic::DataColumnSidecar(custody_group) => {
+                    self.gossip_sidecar(custody_group, gossip, producers);
+                }
+                _ => {}
             }
-            _ => {}
         });
 
         adapter.consume(|rpc: RpcInbound, producers| match rpc {
@@ -1017,6 +1030,7 @@ impl Tile<SilverSpine> for DataColumnsTile {
         }
         self.tracker.report_waiting(!self.sync_state.is_synced(), &mut adapter.producers);
         self.el_fetcher.rotate(now);
+        self.gossip_completions.report(now, adapter);
     }
 }
 

@@ -203,8 +203,15 @@ fn build_silver_publisher() -> io::Result<(PublisherStack, ShmemDir)> {
     let addr = loopback_ephemeral()?;
     let disc_addr = loopback_ephemeral()?;
     let kp = keypair_from_seed(11);
-    let mut p = PublisherStack::new(tempdir.path(), "_lh_gossip", addr, disc_addr, kp)
-        .map_err(io::Error::other)?;
+    let mut p = PublisherStack::new_on_fork(
+        tempdir.path(),
+        "_lh_gossip",
+        addr,
+        disc_addr,
+        kp,
+        FORK_DIGEST_HEX,
+    )
+    .map_err(io::Error::other)?;
     p.controller.set_auto_ping(false);
     Ok((p, tempdir))
 }

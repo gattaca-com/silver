@@ -6,6 +6,7 @@ use std::{
 };
 
 use flux::{
+    communication::queue::StartPosition,
     spine::{FluxSpine, SpineAdapter, SpineProducers},
     tile::Tile,
 };
@@ -19,11 +20,11 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
-    DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange, HeadRoots, NewGossipMsg,
-    Origin, PayloadResolution, PayloadValidationStatus, PtcObservation, ReplayBlock, RequestId,
-    RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine, SyncNeed,
-    SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
-    hex32, routes,
+    DataColumnsEvent, DataKind, EngineResp, GossipCompletions, GossipOwner, GossipTopic,
+    HeadChange, HeadRoots, NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus,
+    PtcObservation, ReplayBlock, RequestId, RpcInbound, RpcResponse, RpcResponseInbound,
+    SidecarBidResponse, SilverSpine, SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheRead,
+    TCacheTable, TProducer, hex32, routes,
     ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
     typed,
@@ -230,6 +231,7 @@ impl AggregateBatch {
 
 pub struct BeaconStateTile {
     sync_target: SyncUpdate,
+    gossip_completions: GossipCompletions,
     ticker: SlotTicker,
 
     spec: Arc<SpecConfig>,
@@ -359,6 +361,7 @@ impl BeaconStateTile {
         let (anchor, anchor_header) = Self::roll_anchor(&mut owner, expected_root);
         let mut tile = Self {
             sync_target: SyncUpdate::default(),
+            gossip_completions: GossipCompletions::new(GossipOwner::BeaconState),
             ticker,
             spec,
             state: owner,
@@ -1030,6 +1033,7 @@ impl BeaconStateTile {
         self.consume_shared(adapter);
 
         adapter.consume(|m: NewGossipMsg, producers| {
+            self.gossip_completions.consumed(m.topic);
             silver_log::trace!(
                 topic = ?m.topic,
                 p2p_peer = ?m.stream_id.peer(),
@@ -1138,7 +1142,10 @@ impl BeaconStateTile {
             _ => {}
         });
 
-        adapter.consume(|m: NewGossipMsg, producers| self.on_gossip(m, producers));
+        adapter.consume(|m: NewGossipMsg, producers| {
+            self.gossip_completions.consumed(m.topic);
+            self.on_gossip(m, producers);
+        });
         self.flush_votes(&mut adapter.producers);
         self.flush_aggregates(&mut adapter.producers);
         self.publish_slashings(&mut adapter.producers);
@@ -1483,6 +1490,9 @@ impl BeaconStateTile {
 
 impl Tile<SilverSpine> for BeaconStateTile {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
+        // Control can publish before this tile's thread attaches.
+        adapter.set_start::<NewGossipMsg>(StartPosition::Session);
+        adapter.subscribe_broadcast::<NewGossipMsg>();
         adapter.subscribe_broadcast::<SyncUpdate>();
         adapter.subscribe_broadcast::<ReplayBlock>();
         // Read only once Following; requests made while syncing must wait.
@@ -1490,7 +1500,7 @@ impl Tile<SilverSpine> for BeaconStateTile {
     }
 
     fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
-        let idle = Instant::now() + TILE_IDLE_WAIT;
+        let idle = self.gossip_completions.deadline();
         // Only `following_loop` ticks the ticker; while syncing its next tick
         // stays in the past.
         if self.sync_target.is_syncing() {
@@ -1529,6 +1539,7 @@ impl Tile<SilverSpine> for BeaconStateTile {
         if self.boundary_precompute_step() || self.justified_balances_step() {
             adapter.mark_work();
         }
+        self.gossip_completions.report(Instant::now(), adapter);
     }
 }
 

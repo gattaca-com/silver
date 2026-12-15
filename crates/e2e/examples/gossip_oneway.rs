@@ -112,9 +112,15 @@ fn main() {
     let comp_handle =
         thread::spawn(move || compression_thread(comp_half, pd_comp, ec_comp, cd_comp, stats_tx));
 
-    let mut publisher =
-        PublisherStack::new(tempdir.path(), "_pub", pub_addr, pub_disc_addr, pub_kp)
-            .expect("publisher stack");
+    let mut publisher = PublisherStack::new_on_fork(
+        tempdir.path(),
+        "_pub",
+        pub_addr,
+        pub_disc_addr,
+        pub_kp,
+        FORK_DIGEST_HEX,
+    )
+    .expect("publisher stack");
     publisher.controller.set_auto_ping(false);
     publisher.network.p2p_mut().connect(echo_peer_id, echo_addr, Instant::now()).expect("connect");
 
@@ -262,6 +268,7 @@ fn drain_compression_stats(c: &mut EchoCompressionHalf) {
     let stats = &mut c.stats;
     let consumer = &mut c.ssz_consumer;
     c.stats_adapter.consume::<NewGossipMsg, _>(|new_msg, _p| {
+        c.completions.consumed(new_msg.topic);
         let _ = stats.receive_ns.record(new_msg.recv_ts.elapsed_saturating().0);
         let now_wall = Instant::now();
         stats.gossip_received += 1;
@@ -269,6 +276,8 @@ fn drain_compression_stats(c: &mut EchoCompressionHalf) {
         stats.last_seen_at = Some(now_wall);
         record_latency(consumer, &new_msg, stats);
     });
+    consumer.free();
+    c.completions.report(Instant::now(), &mut c.stats_adapter);
     c.stats_adapter.consume::<PeerEvent, _>(|event, _p| {
         if let PeerEvent::P2pGossipInvalidMsg { .. } = event {
             stats.invalid_msgs += 1;

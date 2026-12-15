@@ -230,6 +230,7 @@ fn drain_compression_stats(c: &mut EchoCompressionHalf) {
     let stats = &mut c.stats;
     let consumer = &mut c.ssz_consumer;
     c.stats_adapter.consume::<NewGossipMsg, _>(|new_msg, _p| {
+        c.completions.consumed(new_msg.topic);
         let _ = stats.receive_ns.record(new_msg.recv_ts.elapsed_saturating().0);
         let now_wall = Instant::now();
         stats.gossip_received += 1;
@@ -237,6 +238,8 @@ fn drain_compression_stats(c: &mut EchoCompressionHalf) {
         stats.last_seen_at = Some(now_wall);
         record_latency(consumer, &new_msg, stats);
     });
+    consumer.free();
+    c.completions.report(Instant::now(), &mut c.stats_adapter);
     c.stats_adapter.consume::<PeerEvent, _>(|event, _p| {
         if let PeerEvent::P2pGossipInvalidMsg { .. } = event {
             stats.invalid_msgs += 1;

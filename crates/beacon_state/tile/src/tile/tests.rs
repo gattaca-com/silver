@@ -12,7 +12,7 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconApiResponse, BidPolicy, BlockStage, EngineFcuResp, EngineGetPayloadResp,
-    EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipTopic, HeadChange,
+    EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipKind, GossipTopic, HeadChange,
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult, MessageId, NodeId, P2pStreamId,
     PayloadResolution, PayloadValidationStatus, PeerConnectionId, PeerEvent, Pending, PoolChange,
     ProduceBlockFailure, ProposerPreparation, StreamProtocol, SyncNeed, TCache, TCacheId,
@@ -6904,6 +6904,69 @@ fn engine_requests(sink: &mut SpineAdapter<SilverSpine>) -> Vec<EngineReq> {
     let mut requests = Vec::new();
     sink.consume(|request: EngineReq, _| requests.push(request));
     requests
+}
+
+#[test]
+fn following_reports_completions_after_both_signature_batches() {
+    let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(31);
+    seed_tile_with_keys(&mut tile, 128, 0);
+    tile.on_attach(&mut adapter);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    sink.subscribe_broadcast::<PeerEvent>();
+    let (attestation, subnet) = batched_att(&tile, 1, 1);
+    let vote = GossipTopic::BeaconAttestation(subnet);
+    let aggregate = GossipTopic::BeaconAggregateAndProof;
+    sink.produce(gossip_msg(&mut gp, &attestation, vote));
+    sink.produce(gossip_msg(&mut gp, &build_agg_for_vi0(&tile), aggregate));
+    tile.loop_body(&mut adapter);
+
+    let mut relayed = Vec::new();
+    let mut reports = Vec::new();
+    sink.consume(|event: PeerEvent, _| match event {
+        PeerEvent::SendGossip { topic, .. } => relayed.push(topic),
+        PeerEvent::GossipFinished { finished, .. } => {
+            assert!(relayed.contains(&vote) && relayed.contains(&aggregate));
+            reports.push(finished);
+        }
+        _ => {}
+    });
+    let mut expected = [0; GossipKind::COUNT];
+    expected[GossipKind::BeaconAttestation as usize] = 1;
+    expected[GossipKind::BeaconAggregateAndProof as usize] = 1;
+    assert_eq!(reports, [expected]);
+}
+
+#[test]
+fn early_gossip_counts_once_while_syncing_and_idle_reports_repeat() {
+    let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(10);
+    seed_tile(&mut tile, 4, 10);
+    tile.sync_target = SyncUpdate::default();
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    sink.subscribe_broadcast::<PeerEvent>();
+    for topic in [
+        GossipTopic::BeaconBlock,
+        GossipTopic::DataColumnSidecar(0),
+        GossipTopic::BeaconAttestation(4),
+    ] {
+        sink.produce(gossip_msg(&mut gp, &[0; 32], topic));
+    }
+    tile.on_attach(&mut adapter);
+    tile.loop_body(&mut adapter);
+    let due = tile.gossip_completions.deadline();
+    assert_eq!(tile.wait_sources(&mut Vec::new()), Some(due));
+    tile.gossip_completions.report(due - Duration::from_nanos(1), &mut adapter);
+    tile.gossip_completions.report(due, &mut adapter);
+    let mut reports = Vec::new();
+    sink.consume(|event: PeerEvent, _| {
+        if let PeerEvent::GossipFinished { owner, finished } = event {
+            assert_eq!(owner, GossipOwner::BeaconState);
+            reports.push(finished);
+        }
+    });
+    let mut expected = [0; GossipKind::COUNT];
+    expected[GossipKind::BeaconBlock as usize] = 1;
+    expected[GossipKind::BeaconAttestation as usize] = 1;
+    assert_eq!(reports, [expected, expected]);
 }
 
 #[test]

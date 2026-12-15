@@ -372,7 +372,7 @@ mod tests {
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
         let wire = topic.to_wire("00000000");
         let mut dedup = DedupCache::default();
-        let mut queues = GossipQueues::default();
+        let mut queues = GossipQueues::new(256);
 
         let mut deliver = || {
             let mut events = Vec::new();
@@ -416,7 +416,7 @@ mod tests {
                 topic,
                 ssz: TCache::producer(TCacheId::ControlProcessing, 1 << 16),
                 tx,
-                queues: GossipQueues::default(),
+                queues: GossipQueues::new(256),
                 dedup: DedupCache::default(),
             }
         }
@@ -495,9 +495,30 @@ mod tests {
     }
 
     #[test]
+    fn waiting_share_follows_the_peer_across_connections() {
+        let mut intake = Intake::new(GossipTopic::BeaconBlock);
+        let id = silver_common::PeerId::from_protobuf_encoded(&[1; 37]);
+        intake.queues.connected(PEER_A, id);
+        for byte in 1..=3 {
+            assert!(intake.deliver(PEER_A, byte).is_some());
+        }
+        intake.queues.disconnected(PEER_A);
+        let reconnect = PeerConnectionId::new(2, 2);
+        intake.queues.connected(reconnect, id);
+        assert!(intake.deliver(reconnect, 4).is_none());
+        let reused_slot = PeerConnectionId::new(1, 2);
+        intake
+            .queues
+            .connected(reused_slot, silver_common::PeerId::from_protobuf_encoded(&[2; 37]));
+        assert!(intake.deliver(reused_slot, 4).is_some());
+        assert_eq!(intake.queues.release().unwrap().stream_id.peer(), PEER_A);
+        assert!(intake.deliver(reconnect, 5).is_some());
+    }
+
+    #[test]
     fn only_a_successful_replacement_evicts_and_the_old_vote_stays_deduplicated() {
         let mut intake = Intake::new(GossipTopic::BeaconAttestation(0));
-        intake.queues.configure(32);
+        intake.queues = GossipQueues::new(32);
         assert!(matches!(intake.deliver(PEER_A, 1), Some(PeerEvent::NewGossip { .. })));
         assert!(intake.receive(PEER_B, &[0x80]).is_err());
         assert!(intake.deliver(PEER_A, 2).is_none());
@@ -525,7 +546,7 @@ mod tests {
         let compressed = snap::raw::Encoder::new().compress_vec(&bytes).unwrap();
         let stream = P2pStreamId::new(PEER_A, 3, StreamProtocol::GossipSubV13, true);
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
-        let mut queues = GossipQueues::default();
+        let mut queues = GossipQueues::new(256);
         let wire = topic.to_wire("00000000");
         handle_incoming(
             &wire,
@@ -557,7 +578,7 @@ mod tests {
         let wire = topic.to_wire("00000000");
         let stream = P2pStreamId::new(PEER_A, 3, StreamProtocol::GossipSubV13, true);
         let mut dedup = DedupCache::default();
-        let mut queues = GossipQueues::default();
+        let mut queues = GossipQueues::new(256);
         let mut deliver = |ssz: &mut TProducer, data: &[u8]| {
             let mut events = Vec::new();
             let result = handle_incoming(
@@ -631,7 +652,7 @@ mod tests {
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
         let wire = topic.to_wire("00000000");
         let mut dedup = DedupCache::default();
-        let mut queues = GossipQueues::default();
+        let mut queues = GossipQueues::new(256);
         let mut relay = GossipTx::new(relay);
         relay.set_subscriptions([(topic, [0; 4])]);
 

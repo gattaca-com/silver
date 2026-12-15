@@ -701,6 +701,8 @@ impl Tile<SilverSpine> for Controller {
 
         let now = Instant::now();
         self.advance_gossip_domains(now, &mut adapter.producers);
+        // A first-pass connection can request the full frame before the sweep.
+        self.refresh_announced_subscriptions();
         self.reader.free();
 
         if let Some(ingress) = &mut self.cell_ingress {
@@ -860,6 +862,13 @@ impl Tile<SilverSpine> for Controller {
         });
 
         adapter.consume(|event: PeerEvent, producers| {
+            if let PeerEvent::GossipFinished { owner, finished } = &event {
+                self.gossip_handler.gossip_finished(*owner, finished);
+                return;
+            }
+            if let PeerEvent::P2pNewConnection { p2p_peer_id, peer_id_full, .. } = event {
+                self.gossip_handler.on_connect(p2p_peer_id, peer_id_full);
+            }
             if let PeerEvent::P2pDisconnect { p2p_peer, .. } = event {
                 self.gossip_handler.on_disconnect(p2p_peer);
             }
@@ -1028,6 +1037,7 @@ impl Tile<SilverSpine> for Controller {
             self.peer_manager.schedule_status();
         }
 
+        // Duty updates in this pass can also change the inbound filter.
         self.refresh_announced_subscriptions();
         let Self { peer_manager, gossip_handler, rpc_producer, .. } = self;
         peer_manager.sweep(now, &mut |output| match output {

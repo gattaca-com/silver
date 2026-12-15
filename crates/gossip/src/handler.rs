@@ -7,12 +7,12 @@ use std::{
 use buffa::MessageView;
 use flux::spine::SpineAdapter;
 use silver_common::{
-    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn, GossipTopic,
-    GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID, MAX_ROUTABLE_GOSSIP_DOMAINS,
-    MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId, PeerEvent, RpcOffence,
-    RpcSeverity, SelfBuiltGossip, SilverSpine, SilverSpineProducers, StreamProtocol, TCacheError,
-    TCacheProducer, TCacheRead, TCacheTable, TProducer, cell_store::PartialColumnsMode,
-    msg_id_valid_snappy, routes, typed,
+    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipKind, GossipMsgIn,
+    GossipOwner, GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
+    MAX_ROUTABLE_GOSSIP_DOMAINS, MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId,
+    PeerEvent, PeerId, RpcOffence, RpcSeverity, SelfBuiltGossip, SilverSpine, SilverSpineProducers,
+    StreamProtocol, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer,
+    cell_store::PartialColumnsMode, msg_id_valid_snappy, routes, typed,
 };
 
 use crate::{
@@ -114,6 +114,7 @@ impl GossipHandler {
         protobuf_gossip_publish: TProducer,
         domain: Option<GossipDomain>,
         slot_duration: Duration,
+        validator_count: usize,
     ) -> Result<Self, Error> {
         let mcache = MessageCache::new();
 
@@ -121,7 +122,7 @@ impl GossipHandler {
             incoming_gossip_publish: ssz_gossip_publish,
             domains: ActiveDomains::new(domain),
             dedup_cache: DedupCache::default(),
-            queues: GossipQueues::default(),
+            queues: GossipQueues::new(validator_count),
             tx: GossipTx::new(protobuf_gossip_publish),
             mcache,
             extensions: ExtensionTracker::default(),
@@ -132,6 +133,10 @@ impl GossipHandler {
             snap_scratch: Vec::new(),
             reader: typed::Reader::new(tcaches),
         })
+    }
+
+    pub fn on_connect(&mut self, connection: PeerConnectionId, id: PeerId) {
+        self.queues.connected(connection, id);
     }
 
     /// The transport publishes final gossip frames before the disconnect, on a
@@ -240,7 +245,8 @@ impl GossipHandler {
     /// `PeerEvent::SendGossip` inserts the message into the mcache.
     ///
     /// Local submissions deliberately bypass inbound deduplication so every
-    /// API request receives a Beacon State validation outcome. `Ok(None)`
+    /// API request receives a Beacon State validation outcome. Each returned
+    /// message already counts as one outstanding publication. `Ok(None)`
     /// means the fork digest is not available yet.
     pub fn inject_local(
         &mut self,
@@ -301,6 +307,9 @@ impl GossipHandler {
             return Err(error.into());
         }
 
+        if let Some(kind) = topic.kind() {
+            self.queues.charge(kind, Some(protobuf));
+        }
         Ok(Some(NewGossipMsg {
             stream_id: LOCAL_GOSSIP_STREAM_ID,
             topic,
@@ -343,8 +352,8 @@ impl GossipHandler {
         self.tx.writer.loop_start();
     }
 
-    pub fn configure_queues(&mut self, validators: usize) {
-        self.queues.configure(validators);
+    pub fn gossip_finished(&mut self, owner: GossipOwner, finished: &[u32; GossipKind::COUNT]) {
+        self.queues.finished(owner, finished);
     }
 
     pub fn current_domain(&self) -> Option<GossipDomain> {
@@ -383,14 +392,16 @@ impl GossipHandler {
         let now = Instant::now();
         self.dedup_cache.maybe_rotate(now);
         self.mcache.maybe_rotate(now);
-        Self::generate_ihave_messages(
-            &mut self.mcache,
-            &self.domains,
-            now,
-            &mut Dispatch::new(&mut self.tx, data_columns.as_deref_mut(), |event, tx, columns| {
-                emit(event, tx, columns, &mut adapter.producers)
-            }),
-        );
+        {
+            let mut out =
+                Dispatch::new(&mut self.tx, data_columns.as_deref_mut(), |event, tx, columns| {
+                    emit(event, tx, columns, &mut adapter.producers)
+                });
+            // Spend returned capacity before testing new arrivals against a
+            // full queue or peer share, including passes with no new frames.
+            out.release(&mut self.queues);
+            Self::generate_ihave_messages(&mut self.mcache, &self.domains, now, &mut out);
+        }
 
         adapter.consume(|msg: GossipMsgIn, producers| {
             let mut out =
@@ -570,12 +581,8 @@ impl GossipHandler {
             GossipTrafficBytes::Recv.add(GossipTraffic::CONTROL, buffer.len() - counted);
         });
 
-        Dispatch::new(&mut self.tx, data_columns, |event, tx, columns| {
-            emit(event, tx, columns, &mut adapter.producers)
-        })
-        .release(&mut self.queues);
-
         for peer in self.disconnected.drain(..) {
+            self.queues.disconnected(peer);
             self.extensions.streams.remove(&peer);
             self.publish_budget.remove(peer);
         }
@@ -751,6 +758,7 @@ mod tests {
             protobuf,
             Some(old),
             Duration::from_secs(12),
+            128,
         )
         .unwrap();
         handler.open_tcaches().unwrap();
@@ -794,6 +802,7 @@ mod tests {
             protobuf,
             None,
             Duration::from_secs(12),
+            128,
         )
         .unwrap();
         handler.open_tcaches().unwrap();
@@ -887,6 +896,7 @@ mod tests {
             protobuf_producer,
             Some(GossipDomain::new([1, 2, 3, 4], silver_common::ForkName::Fulu)),
             Duration::from_secs(12),
+            128,
         )
         .expect("gossip handler");
         handler.open_tcaches().unwrap();
@@ -914,5 +924,42 @@ mod tests {
 
         handler.mcache_insert(msg_id, topic, message.domain, protobuf);
         assert!(handler.mcache.has(&msg_id));
+    }
+
+    #[test]
+    fn local_duplicates_bypass_the_network_limit_and_each_charge_once() {
+        let mut handler = GossipHandler::new(
+            TCacheTable::default(),
+            TCache::producer(TCacheId::ControlProcessing, 1 << 16),
+            TCache::producer(TCacheId::ControlGossip, 1 << 16),
+            Some(GossipDomain::new([1; 4], ForkName::Fulu)),
+            Duration::from_secs(12),
+            128,
+        )
+        .unwrap();
+        let mut inject = || {
+            handler
+                .inject_local(
+                    GossipTopic::BeaconBlock,
+                    &[1],
+                    None,
+                    BroadcastValidation::Gossip,
+                    Nanos::now(),
+                )
+                .unwrap()
+                .unwrap()
+        };
+        for _ in 0..4 {
+            inject();
+        }
+        let mut block = inject();
+        block.stream_id = v13_stream(PEER, 1);
+        handler.queues.push(GossipKind::BeaconBlock, block);
+        let mut finished = [0; GossipKind::COUNT];
+        for count in 0..=2 {
+            finished[GossipKind::BeaconBlock as usize] = count;
+            handler.gossip_finished(GossipOwner::BeaconState, &finished);
+            assert_eq!(handler.queues.release().is_some(), count == 2);
+        }
     }
 }

@@ -491,7 +491,7 @@ impl PeerManager {
             PeerEvent::DiscNodeReload { enr } => {
                 emit(PeerControl::VerifySavedEnr { enr });
             }
-            PeerEvent::LocalEnr { .. } => {}
+            PeerEvent::LocalEnr { .. } | PeerEvent::GossipFinished { .. } => {}
             PeerEvent::DiscExternalAddress { address: _, seq } => {
                 // update metadata seq number so that it matches ENR
                 let seq = seq.max(MetadataView::seq_number(&self.metadata));

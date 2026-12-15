@@ -188,6 +188,7 @@ impl PmBsHarness {
             dummy_protobuf,
             None,
             Duration::from_secs(12),
+            128,
         )
         .unwrap();
         let cluster_in = TCache::producer(TCacheId::ClusterInbound, 1 << 12);

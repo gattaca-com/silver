@@ -315,14 +315,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let network_tile = NetworkTile::new(discv5_addr, discv5, p2p_addr, p2p_endpoint, p2p_context)?;
 
     let checkpoint = boot_checkpoint.decompose(&chain_config.spec);
-    let mut gossip_handler = GossipHandler::new(
+    let gossip_handler = GossipHandler::new(
         tcaches,
         control_processing_producer,
         control_gossip_producer,
         Some(silver_common::GossipDomain::new(fork_digest, spec.fork_at_slot(boot_wall_slot))),
         Duration::from_millis(spec.slot_duration_ms()),
+        checkpoint.state().validators.finalized().validator_count(),
     )?;
-    gossip_handler.configure_queues(checkpoint.state().validators.finalized().validator_count());
 
     let mut control_tile = Controller::new(
         PeerManager::new(

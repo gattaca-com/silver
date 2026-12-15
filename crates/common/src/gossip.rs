@@ -25,9 +25,11 @@ use crate::{
     },
 };
 
+mod completions;
 mod hash;
 mod traffic;
 
+pub use completions::{GossipCompletions, GossipOwner};
 pub use hash::{
     MESSAGE_ID_LEN, MessageId, MessageIdHashState, msg_id_invalid_snappy, msg_id_valid_snappy,
 };

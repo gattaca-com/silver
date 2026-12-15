@@ -16,6 +16,7 @@ use crate::{
     StreamProtocol, TCacheProducer, TCacheRead, TProducer,
     block_contents::BLOCK_CONTENTS_FIXED,
     column_util::columns_of,
+    gossip::{GossipKind, GossipOwner},
     routes::{
         BlockRead, Cells, Columns, ControlProcessing, ControlRpc, ControlSlot, NetworkProcessing,
         PayloadRead, Persist, ProposedColumns, RpcColumns, StorageDelivery, StoredColumns,
@@ -876,6 +877,10 @@ pub enum PeerEvent {
     },
     /// The earliest slot we can serve history from, for our own `Status`.
     EarliestSlot(u64),
+    GossipFinished {
+        owner: GossipOwner,
+        finished: [u32; GossipKind::COUNT],
+    },
 }
 
 pub const PREFILL_SLOTS: u64 = 32;

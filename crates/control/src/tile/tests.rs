@@ -2,11 +2,12 @@ use std::{io::Write, sync::Arc, time::Duration};
 
 use silver_chain_spec::SpecConfig;
 use silver_common::{
-    BeaconApiResponse, BroadcastValidation, ColumnOrigin, ForkName, GossipMsgIn, GossipMsgOut,
-    GossipTraffic, GossipTrafficBytes, HeadChange, IpBytes, Keypair, LOCAL_GOSSIP_STREAM_ID,
-    MessageId, Nanos, NewGossipMsg, P2pStreamId, PayloadResolution, PeerConnectionId, PeerId,
-    RpcOffence, RpcSeverity, SlashingKind, SszCache, StreamProtocol, TCache, TCacheId,
-    TCacheProducer, TCacheRead, TCacheTable, TProducer, TReadMode, TileId, routes,
+    BeaconApiResponse, BroadcastValidation, ColumnOrigin, ForkName, GossipKind, GossipMsgIn,
+    GossipMsgOut, GossipOwner, GossipTraffic, GossipTrafficBytes, HeadChange, IpBytes, Keypair,
+    LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, NewGossipMsg, P2pStreamId, PayloadResolution,
+    PeerConnectionId, PeerId, RpcOffence, RpcSeverity, SlashingKind, SszCache, StreamProtocol,
+    TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer, TReadMode, TileId,
+    routes,
     ssz_view::{
         PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_SLASHING_SIZE, SIGNED_PROPOSER_PREFERENCES_SIZE,
     },
@@ -120,6 +121,7 @@ impl GossipPublications {
                 protobuf,
                 domain,
                 Duration::from_secs(12),
+                128,
             )
             .unwrap(),
             TCache::producer(TCacheId::ControlRpc, 1 << 16),
@@ -227,6 +229,76 @@ fn write_bytes(producer: &mut TProducer, bytes: &[u8]) -> TCacheRead {
     reservation.write_all(bytes).unwrap();
     reservation.flush().unwrap();
     reservation.read()
+}
+
+#[test]
+fn first_connection_receives_the_full_subscription_frame() {
+    let topic = GossipTopic::BeaconBlock;
+    let mut capture = GossipPublications::attach(topic, &[]);
+    capture.adapter.subscribe_broadcast::<PeerEvent>();
+    capture.observer.subscribe_broadcast::<P2pSend>();
+    capture.observer.produce(PeerEvent::P2pNewConnection {
+        p2p_peer_id: PEER_1,
+        peer_id_full: Keypair::from_secret(&[1; 32]).unwrap().peer_id(),
+        ip: IpBytes::V4([10, 0, 0, 1]),
+        port: 4001,
+        local_dial: false,
+    });
+    capture.crank();
+    let wire = topic.to_wire("00000000");
+    assert!(capture.sent().iter().any(|(peer, bytes)| {
+        *peer == PEER_1 && bytes.windows(wire.len()).any(|part| part == wire.as_bytes())
+    }));
+}
+
+#[test]
+fn block_reports_release_waiting_messages_without_new_input() {
+    let topic = GossipTopic::BeaconBlock;
+    let mut sender = GossipPublications::attach(topic, &[]);
+    let mut capture = GossipPublications::new(topic, &[]);
+    capture.observer.subscribe_broadcast::<NewGossipMsg>();
+    let stream = P2pStreamId::new(PEER_1, 0, StreamProtocol::GossipSub, true);
+    let mut send = |capture: &mut GossipPublications, i| {
+        let bytes = vec![i; topic.min_uncompressed_size()];
+        let built = sender
+            .controller
+            .gossip_handler
+            .publish_in_domain(topic, test_domain(), &bytes)
+            .unwrap();
+        let frame = sender.outbound.acquire(built.protobuf);
+        let encoded = frame.buffer().unwrap().0;
+        let (_, offset) = silver_common::decode_varint(encoded, 0).unwrap();
+        let mut packet = stream.as_ref().to_vec();
+        packet.extend_from_slice(&encoded[offset..]);
+        let tcache = write_bytes(&mut capture.incoming, &packet);
+        capture.observer.produce(GossipMsgIn { p2p_id: stream, tcache });
+        built.msg_id
+    };
+    let mut hashes = Vec::new();
+    for i in 0..8 {
+        hashes.push(send(&mut capture, i));
+        capture.crank();
+    }
+    let mut released = Vec::new();
+    capture.observer.consume(|m: NewGossipMsg, _| released.push(m.msg_hash));
+    assert_eq!(released, hashes[..4]);
+
+    let report = |capture: &mut GossipPublications, owner, count| {
+        let mut finished = [0; GossipKind::COUNT];
+        finished[GossipKind::BeaconBlock as usize] = count;
+        capture.observer.produce(PeerEvent::GossipFinished { owner, finished });
+        capture.crank();
+        let mut batch = Vec::new();
+        capture.observer.consume(|m: NewGossipMsg, _| batch.push(m.msg_hash));
+        batch
+    };
+    assert!(report(&mut capture, GossipOwner::DataColumns, 4).is_empty());
+    // The eighth block hit the peer limit. The ninth arrives in the same
+    // pass as a completion, so there is room for it behind the older blocks.
+    let ninth = send(&mut capture, 8);
+    assert_eq!(report(&mut capture, GossipOwner::BeaconState, 1), hashes[4..5]);
+    assert!(report(&mut capture, GossipOwner::BeaconState, 1).is_empty());
+    assert_eq!(report(&mut capture, GossipOwner::BeaconState, 4), [hashes[5], hashes[6], ninth],);
 }
 
 #[test]
@@ -639,6 +711,7 @@ fn assert_column_publication(origin: ColumnOrigin) {
         protobuf,
         Some(test_domain()),
         Duration::from_secs(12),
+        128,
     )
     .unwrap();
     receiver.set_subscriptions([(topic, test_domain().digest())]);
@@ -798,6 +871,7 @@ fn publish_spam_is_dropped_and_reported_once() {
         protobuf,
         Some(test_domain()),
         Duration::from_secs(12),
+        128,
     )
     .unwrap();
     receiver.open_tcaches().unwrap();

@@ -4,7 +4,7 @@ use silver_beacon_state_data::{
     types::{EpochState, Fork, PROPOSER_LOOKAHEAD_SIZE},
 };
 use silver_common::{
-    GossipDomain, TCacheId, TCacheTable, block_root, block_root_fulu,
+    GossipDomain, GossipKind, TCacheId, TCacheTable, block_root, block_root_fulu,
     body_offsets::BodyFork,
     body_root,
     cell_store::{CellKey, CellOrigin, CellValidationRequest},
@@ -184,22 +184,28 @@ impl Rig {
     }
 
     fn cached_gossip(&mut self, read: TCacheRead, column: u64, domain: GossipDomain) {
+        let gossip = self.cached_message(read, column, domain);
+        self.tile.gossip_sidecar(column, gossip, &mut self.conn.producers);
+    }
+
+    fn cached_message(
+        &mut self,
+        read: TCacheRead,
+        column: u64,
+        domain: GossipDomain,
+    ) -> NewGossipMsg {
         let protobuf = tcache_write(&mut self.frame_p, b"encoded frame");
-        self.tile.gossip_sidecar(
-            column,
-            NewGossipMsg {
-                stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSub, true),
-                topic: GossipTopic::DataColumnSidecar(column),
-                domain,
-                ssz_cache: SszCache::DataColumns,
-                msg_hash: MessageId { id: [0; 20] },
-                recv_ts: Nanos::now(),
-                ssz: read,
-                protobuf: Some(protobuf),
-                validation: silver_common::BroadcastValidation::Gossip,
-            },
-            &mut self.conn.producers,
-        );
+        NewGossipMsg {
+            stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSub, true),
+            topic: GossipTopic::DataColumnSidecar(column),
+            domain,
+            ssz_cache: SszCache::DataColumns,
+            msg_hash: MessageId { id: [0; 20] },
+            recv_ts: Nanos::now(),
+            ssz: read,
+            protobuf: Some(protobuf),
+            validation: silver_common::BroadcastValidation::Gossip,
+        }
     }
 
     fn allocate_cells(&mut self, allocator: &mut CellAllocator) {
@@ -618,7 +624,7 @@ fn verified_assemblies_complete_da_persist_and_publish_once_in_both_forks() {
 }
 
 #[test]
-fn strict_ingress_rejects_below_tail_and_expiry_releases_parked_columns() {
+fn expired_sidecar_releases_parked_columns_and_returns_budget_on_arrival() {
     const SLOT: u64 = 7;
     let blob = BlockBlob::counting();
     let mut rig = Rig::gloas(CUSTODY_COLUMNS);
@@ -626,8 +632,26 @@ fn strict_ingress_rejects_below_tail_and_expiry_releases_parked_columns() {
     let domain = rig.tile.validator.domain_at(SLOT).unwrap();
     let root = [9; 32];
     let read = tcache_write(allocator.producer_mut(), &blob.gloas_sidecar(3, SLOT, &root));
-    rig.cached_gossip(read, 3, domain);
+    rig.follow([0xaa; 32]);
+    let sidecar = rig.cached_message(read, 3, domain);
+    rig.inj.produce(sidecar);
+    rig.tile.on_attach(&mut rig.conn);
+    rig.turn();
     assert!(rig.tile.pending_columns.contains(&root));
+    let check_report = |rig: &mut Rig, count| {
+        let mut latest = None;
+        rig.inj.consume(|event: PeerEvent, _| match event {
+            PeerEvent::GossipFinished { owner, finished } => {
+                assert_eq!(owner, GossipOwner::DataColumns);
+                latest = Some(finished);
+            }
+            _ => panic!("unexpected peer event for unvalidated gossip: {event:?}"),
+        });
+        let mut expected = [0; GossipKind::COUNT];
+        expected[GossipKind::DataColumnSidecar as usize] = count;
+        assert_eq!(latest, Some(expected));
+    };
+    check_report(&mut rig, 1);
     tcache_write(allocator.producer_mut(), &[0; 32 * 1024]);
     rig.turn();
     rig.inj.produce(RetentionEvent {
@@ -644,7 +668,20 @@ fn strict_ingress_rejects_below_tail_and_expiry_releases_parked_columns() {
     for _ in 0..3 {
         rig.turn();
     }
-    rig.cached_gossip(read, 3, domain);
+    let expired = rig.cached_message(read, 3, domain);
+    rig.tile.sync_state.set_sync_target(SyncUpdate::default());
+    rig.inj.produce(expired);
+    rig.turn(); // Ignored while syncing.
+    rig.follow([0xaa; 32]);
+    rig.inj.produce(expired);
+    rig.turn(); // Ignored on acquisition.
+    for _ in 0..2 {
+        let due = rig.tile.wait_sources(&mut Vec::new()).unwrap();
+        assert_eq!(due, rig.tile.gossip_completions.deadline());
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        rig.turn();
+        check_report(&mut rig, 3);
+    }
     assert!(rig.tile.pending_columns.is_empty());
     assert!(rig.tile.kzg_batch.is_empty());
     assert!(rig.drain().receipts.is_empty());
