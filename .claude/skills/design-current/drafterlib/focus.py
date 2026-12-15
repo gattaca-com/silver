@@ -145,6 +145,8 @@ class Focus:
         s.text("kind", self.tile_right - 16, self.tile_y + 20, self.p.get("label", "TILE"), anchor="end")
         if self.tile_role:
             s.text("role", self.tile_x + 16, self.tile_y + 20 + ROLE_H, self.tile_role)
+        if self.p.get("folded"):           # `CURRENT/FOLD`: "not drawn: N", inside the tile's bottom edge
+            s.text("note", self.tile_x + 16, self.tile_bottom - 10, self.p["folded"])
 
     def draw_stub(self, out, y):
         s, proposed = self.svg, self.out_proposed(out)
@@ -203,7 +205,7 @@ class Focus:
             entries.append(("fb", labels.get("feedback", "updates an earlier part")))
         if "skip" in labels and any_skip:
             entries.append(("tr", labels["skip"]))
-        any_proposed = self.tile_proposed or any(a.proposed for a in self.areas) or any(map(self.out_proposed, self.outs))
+        any_proposed = self.tile_proposed or any(a.proposed or getattr(a, "changed", False) for a in self.areas) or any(map(self.out_proposed, self.outs))
         any_proposed |= any(w.proposed for a in self.areas for w in getattr(a, "waits", []))
         any_proposed |= any(self.design.proposed(f, f["from"]) for f in self.flows if "from" in f)
         self.svg.draw_legend(MARGIN, self.right, self.legend_y, entries, any_proposed)
@@ -500,6 +502,7 @@ class GridArea:
         if "col" not in spec or "row" not in spec:
             raise Refusal("FOCUS/FIT", f"area {spec['name']} needs `col` and `row` (or `waits`)")
         self.name, self.note, self.proposed = spec["name"], spec.get("note"), design.proposed(spec)
+        self.changed = spec.get("changed", False)        # "changed inside": a part under it is proposed or removed
         self.role = design.role(spec)
         self.label, self.tag = kind_label(spec, design)
         self.col, self.row = spec["col"] - 1, spec["row"] - 1
@@ -761,10 +764,8 @@ class GridFocusView(Focus):
     def draw(self):
         s = self.svg
         self.draw_tile()
-        if self.p.get("folded"):
-            s.text("note", self.tile_x + 16, self.tile_bottom - 10, self.p["folded"])
         for area in self.areas:
-            s.rect("areaP" if area.proposed else "area", area.x, area.y, area.w, area.h, 8)
+            s.rect("areaP" if area.proposed else "areaC" if area.changed else "area", area.x, area.y, area.w, area.h, 8)
             s.text("name", area.x + 12, area.y + 19, area.name)
             if area.label:
                 s.text("kind", area.right - 12, area.y + 19, area.label, anchor="end")

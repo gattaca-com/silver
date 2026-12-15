@@ -1,6 +1,6 @@
 # Diff
 
-Draw a change to a design, or change one already drawn. The inventory ([inventory.md](inventory.md)) is the design; the pictures are built from it and from the view specs.
+Draw a change to a design, or change one already drawn. The design file ([inventory.md](inventory.md)) is the design; design-drafter builds the pictures, the doc and the inventory from it.
 Run it when the user asks to see the design, says it is agreed, or wants a drawn design changed (`FLOW/DISCUSS`). Before that, answer in conversation and write nothing.
 Start at **Baseline** when the design's folder is empty, and at **Change** when it holds a design.
 
@@ -9,59 +9,38 @@ Start at **Baseline** when the design's folder is empty, and at **Change** when 
    - For silver: run `design-drafter draw-from-code <repo> <folder of the design>/base` first. It writes L0: tiles, spine queues, tcaches and their edges, with `file:line`.
      For deeper levels, run the rules in [facts.yml](../design-current/facts.yml) from the repository root: `ast-grep scan -r <design-current folder>/facts.yml --report-style short <file.rs>`. Read code for what they can't see.
      Record those facts in the inventory's `Facts` section, and say so in its `source` (`CURRENT/HAND`).
-   - Start the inventory from `base.design.md`: drop its generated header, then add `PRs`, `Decisions` and `Open questions`.
    - **Gate:** `design-drafter draw-from-code` exits 0 once no gap is left. A hand-written baseline has no gate.
-2. **Change.** Write the change as edits to the inventory, `<design>.design.md`: add, remove, rename or move a part; change an interface; add a state or an event.
-   - The first time, the edits come from the conversation. List every part the change touches as a `proposed` or `removed` row: PRs, new or changed types, states, events and rings.
-   - Later, restate the user's request as edits. If it can be read two ways, ask which. A gap or a contradiction is a question for the user, not something to fill in.
+2. **Change.** Write the change once, in the design file `<design>.design.yaml` ([inventory.md](inventory.md)). It is the only file you edit; design-drafter writes every other source from it.
+   - For a skill design, run `design-drafter template <design>` the first time. It writes the empty file and lists the owner paths and kinds the delta may use.
+   - Fill the delta first. A part with a system kind goes under `system`; any other part under its owner's path, such as `Agent/implement`, at any depth (`DESIGN/KIND`, `DESIGN/OWNER`).
+     A part lives once, and a link once, at its deepest ends. Never repeat a link a deeper one lifts to (`DESIGN/ONCE`). A `change` entry names only the fields it changes (`DESIGN/PRECISE`).
+   - Then write each Problem: its goals, problem, decision, the changes it pays for, and its `cost` (`net`, `counted_from`, `cheaper`).
+     Every added, changed or removed item is claimed by a Problem (`DESIGN/CLAIM`). Two Problems that claim one item each say what they change there, as `{id, what}` (`DESIGN/SHARE`). Each goal has a Problem (`DESIGN/GOAL`).
+   - Then fill each word the build lists as `MISSING`, in its format. A role is verb first, at most six plain words (`SHAPE/ROLE`); a cargo at most three (`LINK/CARRIES`).
+     A call's reply is its link's `answer`. A new link between two components carries its exact `signature`.
+   - The first time, the delta comes from the conversation. Later, restate the user's request as edits. If it can be read two ways, ask which. A gap or a contradiction is a question for the user.
    - Apply a rename with `design-drafter rename OLD NEW <design> --dry-run`: read the counts, then run it without `--dry-run`. Never rename by hand.
-   - Give every part that will be a box its `Role`: what it does, verb first, at most six plain words (`SHAPE/ROLE`). Read the code for it; do not paraphrase the name.
-   - Give every queue row its `Carries`: what is sent, in at most three plain words (`LINK/CARRIES`).
-     A response queue rides its request's line: write what it returns as `back` on the edge, or `answer` on the stub (`LINK/PAIR`).
-   - Update every part the edits touch, so no part is left half-changed:
-     - the ports, messages and tcache readers on the far side of each changed interface;
-     - every consumer of a changed event (the Interfaces table lists them); add a variant rather than change what an existing one means;
-     - the `Role` of each part whose job changed, and the `Carries` of each queue whose cargo changed;
-     - the goals in `<design>.doc.yaml`, when the change touches what the design is for;
-     - the PR that owns each changed part.
-   - Write the `net +N` budget of each `PRs` unit in its `Size` cell. Only the user changes a budget.
-   - An accepted call from a review is one such edit: add its rows, and move its entry from `<design>.decisions.yaml` to `Decisions`.
+   - Update every part the edits touch: the far side of each changed link, every consumer of a changed event, and the goals when the change touches what the design is for.
+     Add a variant rather than change what an existing event means.
+   - Only the user changes a Problem's `net`. A PR's size is the sum of its Problems' nets.
+   - An accepted call from a review is one such edit: add its delta, and move its entry from `<design>.decisions.yaml` to `decisions`.
+   - For silver, until its cut exists, write the inventory `<design>.design.md` and the view specs by hand, from `base.design.md`, as [inventory.md](inventory.md) says.
 3. **Judge.** On a change only, judge the edited parts against `/design-review`'s [rules.md](../design-review/rules.md) (`STATE`, `FIELDS`, `PARAMS`, `ISOLATION`, `COMPACT`, `INVARIANT`, `PERF`), and against code facts. For every wait, ask what happens when its release event comes before the waiter parks: it must be remembered and checked at park, or the waiter hangs. Report a broken rule as a finding with its ID and a fix; never apply the fix silently. A change the code can't support, or one that reopens an earlier decision, goes back to the user before anything is drawn (`FLOW/JUDGE`).
-4. **Cut.** Pick the views, then write the specs.
-   - Run `design-drafter build <design>` first. Until the doc spec lists views, it prints the scope and stops: the changed parts and interfaces per level, then the top view.
-   - Start the doc at the view it names (`SCOPE/TOP`). Never add a view only for context (`SCOPE/EMPTY`).
-   - When a level above the top is dropped, state its one fact in the first view's lines, such as "no new spine queue or message".
-   - A first view below L0 says what it sits in through its caption: ``L1 · `BeaconStateTile` · in system``. That caption is enough context.
-   - A later change can move the top level up or down, so it may add or drop a view. For a dropped view, remove it from `<design>.doc.yaml` and from each PR's `Views` cell, and move its one fact into the new first view's lines.
-   - Then name the question each view answers, such as "who owns what, and how data moves". Pick the view for each level in scope:
-     - a `focus` view when the change sits inside one tile (`BUDGET/FOCUS`);
-     - the `system` view when the scope's top is L0;
-     - a `type` view for a new shared type;
-     - a `focus` view for every tile whose behaviour changes, its waits included (`BUDGET/TWO_VIEWS`).
-   - Write `<design>.doc.yaml` and one `<design>.<view>.view.yaml` per view, starting from the matching spec in [example/](../design-current/example/bprime.v4.md):
-
-     | Kind | Start from |
-     | --- | --- |
-     | `system` | [bprime.L0.view.yaml](../design-current/example/bprime.L0.view.yaml); with no band tile, [pqreplay.L0.view.yaml](../design-current/example/pqreplay/pqreplay.L0.view.yaml) |
-     | `focus`, wait chains | [bprime.L1-BS.view.yaml](../design-current/example/bprime.L1-BS.view.yaml) |
-     | `focus`, grid | [bprime.L1-DC.view.yaml](../design-current/example/bprime.L1-DC.view.yaml); with a file input or a tcache write, [pqreplay.L1-MOCK.view.yaml](../design-current/example/pqreplay/pqreplay.L1-MOCK.view.yaml) |
-     | `type` | [bprime.L2.view.yaml](../design-current/example/bprime.L2.view.yaml) |
-
-   - When a current design exists, start each view from the current design's spec of that view. L0 is the exception: a diff draws the `system` lanes view (`CURRENT/CUT`). Replace its `shows` line with the pairs and Expected. Keep its `parts` rows where the purposes still hold, and add a row for each proposed box (`DOC/PARTS`).
-   - In `<design>.doc.yaml` write the goals, each a `problem` and a `decision`, following `TEXT/PLAIN` (`GOAL/FLOW`).
-     The Problem opens with what the reviewer saw, one complaint per goal, in their words when they gave them (`GOAL/WHY`). Cite it as `source`, verbatim in quotes or as an issue ID.
-     How the code produces it goes to a layer's Problem line. The Decision ends on a number or an effect someone can observe (`GOAL/GAIN`).
-   - Each goal names an outcome no other goal names (`GOAL/DISTINCT`). Rejected options and "nothing new was added" are not goals: they go to the inventory's `Decisions` or a layer's lines.
-   - Spec terms and silver's basic terms need no definition. Say any other jargon in plain words where it first appears, or replace it (`GOAL/FIRST_USE`). Never add an explanation section or a glossary (`DOC/PR`).
-   - Every goal needs a view whose Expected line names it. A goal with no view means a view is missing.
-   - Every fact of a view goes to one place: the `picture`, the three `lines`, or the inventory only.
-   - A part with an `Id` must appear in a view (`INV/HOME`). A part kept on record only has the Id `—`.
-   - Keep about 12 boxes per view. Do not set `status` where the inventory can answer.
-   - Write notes and labels sparingly (`TEXT/EARN`). Roles and cargo are not optional; notes are.
-   - **Gate:** `design-drafter build` fails a doc that starts above the top level, and a view that holds no change (`SCOPE/TOP`, `SCOPE/EMPTY`).
-5. **Version.** On a change only, decide whether it alters what the design does (`DOC/VERSION`).
-   - It does: run `design-drafter bump <design>`. It copies the sources to `<design>-history/v<N>/` and adds a `Versions` row stub. Fill the row: what changed, and why. The next build writes `<design>.v<N+1>.md`.
-   - It does not (a rename, a wording, a layout fix): no bump. The build rewrites the current doc in place.
-   - An unchanged view's SVG is linked from the earlier version, not copied (`DOC/REUSE`). The revision is recorded only in the inventory; it gets no new colour (`BUDGET/COLOUR`).
-   - **Gate:** `design-drafter build` fails a version that changes nothing, and a `Versions` row left as a stub.
+4. **Cut.** Run `design-drafter build <design>`. You write nothing: it merges the design file over `base.facts.yaml` and `base.notes.yaml`, and draws from the result.
+   - Each Problem sits at its home, the lowest owner of all its changes. A view is drawn for each home, and L0 for a new link between two components.
+   - A box with a change inside gets an orange outline, "changed inside". A view above a Problem's home names it under "From below".
+   - A crowded picture is drawn anyway and says "not drawn: N"; the inventory lists what it left out. A fit warning never asks you to change the design.
+   - It refuses a design file that breaks a `DESIGN/*` rule, and lists each empty word as `MISSING`. Fix the design file, then build again.
+   - For silver, write `<design>.doc.yaml` and one `<design>.<view>.view.yaml` per view, starting from the matching spec in [example/](../design-current/example/bprime.v4.md): `system` from [bprime.L0.view.yaml](../design-current/example/bprime.L0.view.yaml), wait chains from [bprime.L1-BS.view.yaml](../design-current/example/bprime.L1-BS.view.yaml), a grid from [bprime.L1-DC.view.yaml](../design-current/example/bprime.L1-DC.view.yaml), a `type` from [bprime.L2.view.yaml](../design-current/example/bprime.L2.view.yaml).
+     Start at the highest level the change reaches, and never add a view only for context.
+   - Goals follow `TEXT/PLAIN` (`GOAL/FLOW`). A goal's problem opens with what the reviewer saw, cited as `source`, verbatim in quotes or as an issue ID (`GOAL/WHY`).
+     Its decision ends on a number or an effect someone can observe (`GOAL/GAIN`). Each goal names an outcome no other goal names (`GOAL/DISTINCT`).
+   - Say any jargon beyond spec and silver terms in plain words where it first appears (`GOAL/FIRST_USE`). Never add an explanation section or a glossary (`DOC/PR`).
+   - **Gate:** `design-drafter build` refuses a design file that breaks a `DESIGN/*` rule.
+5. **Version.** On a change only, keep earlier docs intact: a changed design gets a new doc that names what it removed (`DOC/VERSION`, `DESIGN/BUMP`).
+   - `design-drafter build` compares the parts and links with those the reader last read, and prints each one removed since. A changed graph needs `design-drafter bump <design>`.
+   - The bump copies the sources to `<design>-history/v<N>/` and adds a `versions` entry. Write its `why`. The next build writes `<design>.v<N+1>.md`.
+   - A rename, a wording or a layout fix changes no part or link: no bump. The build rewrites the current doc in place.
+   - An unchanged view's SVG is linked from the earlier version, not copied (`DOC/REUSE`). The revision gets no new colour (`BUDGET/COLOUR`).
+   - **Gate:** `design-drafter build` fails a design that differs from the one last read without a bump, and a `versions` entry with no `why`.
    - Then run [show.md](../design-current/show.md).

@@ -4,7 +4,9 @@ The shared tail of [current.md](current.md) and design-diff's [diff.md](../desig
 A step here is a command or a judgment, never both (`GUARD/ONE`).
 
 1. **Render.** Run `design-drafter build <design>`. It draws every view, writes the doc and runs every check.
-   - A refusal names a rule and the fix: change the spec, the notes or the inventory, not the tool.
+   - A refusal names a rule and the fix: change the design file, the notes or a hand spec, not the tool.
+   - A fit rule only warns. A crowded view is drawn anyway and says "not drawn: N"; the inventory's `Not drawn` section lists what it left out.
+   - An `ASSERT` line is a bug in the tool, never yours to fix in the design: pass it to the user.
    - A role or a cargo that does not fit is shortened, never dropped.
    - **Gate:** `design-drafter build` exits 0.
 2. **Look.** Do what the tool cannot, for each changed view:
@@ -34,11 +36,12 @@ A step here is a command or a judgment, never both (`GUARD/ONE`).
      - a guess means a role, a purpose or a cargo is too thin, or a word needs plain words; in a current design, a word that must stay is defined under `terms` (`TEXT/TERMS`); add a note only when no slot fits;
      - a contradiction between two views is fixed in the lines;
      - a missed fact goes to the picture or the lines if the reader needs it, else it stays in the inventory;
-     - a view named under question 10 is a `SCOPE` finding ([design-diff](../design-diff/rules.md)): drop it, or move its one fact into the next view's lines;
+     - a view named under question 10 means a Problem sits too high: move its changes to their owner in the design file;
      - compare each retell under question 11 with the code: a retell the code contradicts is a wrong statement, and a guessed step means the Problem tells a category, not one case (`TEXT/PLAIN`).
    - Target: 0 wrong statements, and at most 2 guesses per view, not counting domain words. If a statement was wrong, fix it, then repeat step 1, and read again once.
    - Then run `design-drafter explained <design>`. It records the read.
 4. **Reply.** Reply to the user. The first line is the reader's result: wrong statements and guesses, or that the reader was not run and why (`READ/NEWCOMER`).
+   - When the build printed `removed since v<N> was read`, the next line names each removed part and link.
    - Then a few lines: what is verified, what is inferred or proposed, what is left out.
    - Link `<design>.v<N>.md` by its absolute path, so it opens in the T3 side viewer, and give the inventory path.
    - After a change, add the edits, the ripple, the findings, and the old and new file paths.

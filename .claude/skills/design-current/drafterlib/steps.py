@@ -189,7 +189,7 @@ class StepsFocusView(Focus):
             right_need = step.out_y[-1] - y + max(12, self.below(step.outs[-1]) - HANGS) if step.outs else 0
             step.h = max(MIN_H, left_need, right_need)
             y = step.bottom + ROW_GAP
-        self.tile_bottom = self.areas[-1].bottom + 16
+        self.tile_bottom = self.areas[-1].bottom + (32 if self.p.get("folded") else 16)
         exit_lines = self.far_lines(self.exit) if self.exit else []
         self.legend_y = self.tile_bottom + (14 + 20 + FAR_PITCH * len(exit_lines) if self.exit else 14)
         self.height = self.legend_y + 22

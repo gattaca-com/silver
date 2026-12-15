@@ -6,6 +6,7 @@ the inventory's `Not drawn` section, so the cut never drops a fact silently.
 """
 import re
 from collections import defaultdict
+from os.path import commonprefix
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -64,11 +65,37 @@ class CurrentDesign:
             elif not any((x["from"], x["to"], x.get("via")) == (e["from"], e["to"], e.get("via")) for x in self.sends):
                 self.sends.append(noted)
         self.specs, self.left, self.folds = {}, {}, []
+        self.gone = {}          # a diff's removed nodes, by id
+
+    # ---- status, from a diff's merge; a current design has none
+    @staticmethod
+    def proposed(*items):
+        return any(item and item.get("status") == "proposed" for item in items)
+
+    def status(self, *items):
+        return {"status": "proposed"} if self.proposed(*items) else {}
+
+    def node(self, id):
+        return self.f.nodes.get(id) or self.gone[id]
+
+    def chain(self, id):
+        """The ids from the top owner down to `id`."""
+        ids = []
+        while id:
+            ids.insert(0, id)
+            id = self.node(id).get("owner")
+        return ids
+
+    def changed(self, id):
+        """"changed inside": a box drawn as it was, with a proposed or removed part under it."""
+        if self.f.nodes[id].get("status") == "proposed":
+            return {}
+        under = [n for n in self.f.nodes.values() if n.get("status") == "proposed"] + list(self.gone.values())
+        return {"changed": True, "note": "changed inside"} if any(id in self.chain(n["id"])[:-1] for n in under) else {}
 
     # ---- wording, from the notes
     def role(self, id):
-        node = self.f.nodes[id]
-        return self.notes.worded("roles", id, node["seen"])
+        return self.notes.worded("roles", id, self.node(id)["seen"])
 
     def purpose(self, id):
         """What a box is for, in one plain sentence, from the same notes entry as its role: the inventory's `Purpose`, and a row of `DOC/PARTS`."""
@@ -137,7 +164,7 @@ class CurrentDesign:
         boxes = {}
         for k, (id, (writers, readers, stores)) in enumerate(sorted(groups.items()), 1):
             writer = next((w for w in writers if w not in readers), writers[0])
-            name = self.notes.worded("names", id) or f"files {k}"
+            name = next((f.nodes[s]["box"] for s in stores if f.nodes[s].get("box")), None) or self.notes.worded("names", id) or f"files {k}"
             boxes.setdefault((writer, name), StoreBox(name, writer)).add(id, stores, writers, readers)
         self.store_boxes = list(boxes.values())
 
@@ -215,9 +242,11 @@ class CurrentDesign:
         f, name = self.f, self.f.name
         processes = {n["id"] for n in f.nodes.values() if n["kind"] == "process"}
         is_answer = lambda b, e: f.nodes[b]["kind"] == "external" or e.get("answers") or f.nodes.get(e.get("via"), {}).get("form") in ("answer", "output")
-        ways, asks, first_asked = defaultdict(set), set(), {}
+        ways, asks, first_asked, orange, calls = defaultdict(set), set(), {}, set(), set()
         for a, b, e in self.lifted_sends():
             ways[frozenset((a, b))].add((a, b))
+            orange |= {frozenset((a, b))} if self.proposed(e) else set()
+            calls |= {frozenset((a, b))} if f.nodes.get(e.get("via"), {}).get("call") else set()
             if not is_answer(b, e):
                 asks.add((a, b))
             if b in processes:
@@ -227,7 +256,7 @@ class CurrentDesign:
             asked = [d for d in directions if d in asks] or sorted(directions)
             if len(asked) > 1:
                 raise Refusal("CURRENT/CUT", f"{' and '.join(sorted(map(name, pair)))} ask each other")
-            lines.append((*asked[0], len(directions) == 2))
+            lines.append((*asked[0], len(directions) == 2 or pair in calls))
             if asked[0][0] in processes and asked[0][1] not in processes:
                 raise Refusal("CURRENT/CUT", f"{name(asked[0][0])} asks the external {name(asked[0][1])}, which the grid cannot draw")
         entries = [(a, b, both) for a, b, both in lines if f.nodes[a]["kind"] == "external"]
@@ -235,22 +264,41 @@ class CurrentDesign:
             raise Refusal("CURRENT/CUT", "no external enters the system")
         entered = entries[0][1]
         top = [entered] + sorted((b for a, b, _ in lines if a == entered and f.nodes[b].get("form") == "program"), key=name)
-        rest = sorted(processes - set(top), key=lambda id: (first_asked.get(id, [999]), name(id)))
+        orange_ends = {id for pair in orange for id in pair}      # a part an orange line joins sits after the rest of its row, so the trees nest
+        rest = sorted(processes - set(top), key=lambda id: (id in orange_ends, first_asked.get(id, [999]), name(id)))
         place = {id: (k + 1, 1) for k, id in enumerate(top)} | {id: (k + 1, 2) for k, id in enumerate(rest)}
-        areas = [{"name": name(id), **({"label": self.label(f.nodes[id])} if self.label(f.nodes[id]) else {}), "col": col, "row": row}
-                 for id, (col, row) in place.items()]
+        areas = [{"name": name(id), **({"label": self.label(f.nodes[id])} if self.label(f.nodes[id]) else {}), "col": col, "row": row,
+                  **self.status(f.nodes[id]), **self.changed(id)} for id, (col, row) in place.items()]
         ins = [{"external": name(a), **({"label": self.label(f.nodes[a])} if self.label(f.nodes[a]) else {}), "to": name(b), **({"answered": True} if both else {})}
                for a, b, both in entries]
-        flows = [{"from": name(a), "to": name(b), **({"answered": True} if both else {})}
+        flows = [{"from": name(a), "to": name(b), **({"answered": True} if both else {}), **({"status": "proposed"} if frozenset((a, b)) in orange else {})}
                  for a, b, both in sorted(lines, key=lambda line: (place.get(line[1], (0, 0))[::-1])) if a in processes]
         legend = {key: self.vocab["legend"][key] for key in ("send", "answered")}
         picture = {"tile": f.system, "label": "SYSTEM", **({"role": self.role_of_system()} if self.role_of_system() else {}),
                    "areas": areas, "in": ins, "flow": flows, "out": [], "legend": {"message": legend["send"], "answered": legend["answered"]}}
         spec = self.spec("L0", "focus", f"L0 · SYSTEM · {f.system}", picture)
         make_view(spec, self.design_stub()).draw()
+        left = self.store_flows(spec, processes)
         self.parts(spec, self.ids())
         self.absent = [n for n in f.nodes.values() if n["kind"] == "external" and n["id"] not in {a for a, _, _ in entries}]
-        return spec, []
+        return spec, left
+
+    def store_flows(self, spec, processes):
+        """A proposed store at L0, as a line from its writer to each reader that names it (`SYSTEM/BOUNDARY`); one the grid refuses is not drawn."""
+        f, left = self.f, []
+        for box in self.store_boxes:
+            edges = [e for e in f.edges if e["kind"] in ("write", "read") and e["to"] in box.stores]
+            if not self.proposed(*[f.nodes[s] for s in box.stores], *edges):
+                continue
+            for reader in (r for r in box.readers if r in processes and r != box.writer):
+                flow = {"from": f.name(box.writer), "to": f.name(reader), "label": box.name, "status": "proposed"}
+                spec["picture"]["flow"].append(flow)
+                try:
+                    make_view(spec, self.design_stub()).draw()
+                except Refusal as refusal:
+                    spec["picture"]["flow"].remove(flow)
+                    left.append(f"{quote(box.name)} from {quote(flow['from'])} to {quote(flow['to'])}: {refusal}")
+        return left
 
     def role_of_system(self):
         return self.notes.worded("roles", "system")
@@ -507,7 +555,7 @@ class CurrentDesign:
                     if target.get("form") == "program":
                         programs.setdefault(target["name"], None)
                         continue
-                    item = {"queue": self.channel_name(e["via"]), "from": [m["name"]], "far": f"→ {target['name']}"}
+                    item = {"queue": self.channel_name(e["via"]), "from": [m["name"]], "far": f"→ {target['name']}", **self.status(e)}
                     if self.cargo(e["via"]):
                         item["carries"] = self.cargo(e["via"])
                     if self.reply_of(e):
@@ -523,7 +571,7 @@ class CurrentDesign:
             while (row, last) in place.values():
                 row += 1
             place[m] = (row, last)
-        areas = [{"name": m["name"], "label": self.label(m), "col": place[m["name"]][1], "row": place[m["name"]][0]} for m in modes]
+        areas = [{"name": m["name"], "label": self.label(m), "col": place[m["name"]][1], "row": place[m["name"]][0], **self.status(m), **self.changed(m["id"])} for m in modes]
         for flow in flows:
             if place[flow["to"]] < place[flow["from"]]:
                 flow["feedback"] = True
@@ -636,7 +684,7 @@ class CurrentDesign:
         left = list(life.left.get(view, []))
         areas = []
         for s in steps:
-            area = {"name": s["name"]}
+            area = {"name": s["name"], **self.status(s)}
             if self.shared(s["name"]) and self.role(s["id"]):
                 area["role"] = self.role(s["id"])
             if s.get("guard"):
@@ -648,7 +696,7 @@ class CurrentDesign:
         flows = []
         for e in f.edges:
             if e["kind"] == "next" and e["from"] in ids and e["to"] in ids and not e.get("back"):
-                flow = {"from": name(e["from"]), "to": name(e["to"])}
+                flow = {"from": name(e["from"]), "to": name(e["to"]), **self.status(e)}
                 labels = ([verdict(e["from"], "fail")] if e["from"] in retries else []) + ([self.label_of(life.labels[e["from"], e["to"]])] if life.labels.get((e["from"], e["to"])) else [])
                 if labels:
                     flow["label"] = ", ".join(labels)
@@ -704,7 +752,7 @@ class CurrentDesign:
         for e in self.sends:
             if e["from"] in ids and e.get("via"):
                 target = f.nodes[e["to"]]
-                item = {"queue": self.channel_name(e["via"]), "from": [name(e["from"])], "far": f"→ {target['name']}"}
+                item = {"queue": self.channel_name(e["via"]), "from": [name(e["from"])], "far": f"→ {target['name']}", **self.status(e)}
                 gate = f.nodes[e["from"]].get("gate", []) if f.nodes[e["from"]].get("guard") == "checked" else []
                 if f.nodes[e["from"]].get("retry") and item["queue"] in (f"{target['name']} {command}" for command in gate):
                     continue            # `GUARD/RETRY`: drawn as the way back
@@ -719,10 +767,11 @@ class CurrentDesign:
         writes = defaultdict(list)
         for e in f.edges:
             if e["kind"] == "write" and e["from"] in ids:
-                writes[e["from"], self.box_of(e["to"])].append(f.name(e["to"]))
-        for (step, box), files in writes.items():
+                writes[e["from"], self.box_of(e["to"])].append(e)
+        for (step, box), edges in writes.items():
+            files = [f.name(e["to"]) for e in edges]
             carries = f"`{suffix(files[0])}`" if len(files) == 1 else self.notes.worded("cargo", f"write:{step}", f.nodes[step]["seen"])
-            moves.append((2, step, {"tcache": box, "from": [name(step)], **({"carries": carries} if carries else {})}))
+            moves.append((2, step, {"tcache": box, "from": [name(step)], **({"carries": carries} if carries else {}), **self.status(*edges)}))
         outs, per_step, exit = [], defaultdict(int), None
         for _, step, item in sorted(moves, key=lambda m: (ids.index(m[1]), m[0])):
             if "hand" in item and step == ids[-1] and not exit:        # the last step's first hand-over leaves through the bottom
@@ -854,6 +903,9 @@ class CurrentDesign:
             self.specs["L0"], self.left["L0"] = self.system_view()
         views.insert(0, "L0")
         views.sort(key=lambda v: v[:2])         # `LEVEL/ORDER`: top-down by level, the cut order within one
+        for view in views:          # `CURRENT/FOLD`: a crowded picture is drawn anyway, and says how much it left out
+            if self.left[view] and self.specs[view]["kind"] == "focus":
+                self.specs[view]["picture"]["folded"] = f"not drawn: {len(self.left[view])}"
         zoom = Zoom([self.specs[view] for view in views])
         components = {n["name"] for n in f.nodes.values() if n["kind"] == "process"}
         lanes = self.specs["L0"]["kind"] == "system"
@@ -945,19 +997,6 @@ class CurrentDesign:
         rows = ["| " + " | ".join(row.get(key, "").replace("|", "\\|") or "—" for key in FLOW_COLUMNS) + " |" for row in self.f.flow]
         return f"## Flow\n| {' | '.join(FLOW_COLUMNS.values())} |\n|{' --- |' * len(FLOW_COLUMNS)}\n" + "\n".join(rows) + "\n\n"
 
-    def level(self, node, views):
-        """The first L1 or L2 view that draws the part as an area of its owner, as a `Level` cell such as `L2 ADJUST`; else `L0`.
-
-        The scope reads `L2 ADJUST` as the view `L2-ADJUST`, so a diff forked from this current design knows which view a change sits in.
-        """
-        owner = node.get("owner")
-        canvases = {self.f.name(n["id"]) for n in self.f.nodes.values() if owner and (n["id"] == owner or n.get("owner") == owner)}
-        for view in views:
-            picture = self.specs[view]["picture"]
-            if picture.get("tile") in canvases and any(a["name"] == node["name"] for a in picture.get("areas", [])):
-                return view.replace("-", " ", 1)
-        return "L0"
-
     def guard_cell(self, node):
         """`GUARD/KIND`, as a `Guard` cell: the kind, then the gate commands, the rules cited and their checkers; `—` off a step."""
         if "guard" not in node:
@@ -990,33 +1029,158 @@ class CurrentDesign:
         rows = []
         if self.specs["L0"]["picture"].get("tile") == f.system:        # the who-view's canvas is the system itself
             source = f.nodes[self.ids()[self.specs["L0"]["picture"]["areas"][0]["name"]]]["source"]
-            rows.append(f"| {f.system} | {self.role_of_system() or '—'} | L0 | `{f.system}` | system | existing | — | {source} |{guarded('—')} — |")
-        for n in sorted(f.nodes.values(), key=lambda n: n["id"]):
+            rows.append(f"| {f.system} | {self.role_of_system() or '—'} | `{f.system}` | system | existing | — | {source} |{guarded('—')} — |")
+        for n in sorted([*f.nodes.values(), *self.gone.values()], key=lambda n: n["id"]):
             if n["kind"] == "channel":
                 continue
             shown = n["kind"] != "store" and n["name"] in drawn and not self.shared(n["name"])
             worded = shown or n.get("form") == "module"       # a module is drawn nowhere; its row still says what it does
             role = self.role(n["id"]) if worded else None
-            owner = f.name(n["owner"]) if n.get("owner") else "—"
+            shown = shown and n["id"] in f.nodes
+            owner = self.node(n["owner"])["name"] if n.get("owner") else "—"
             kind = n.get("form") or n["kind"]
             purpose = self.purpose(n["id"]) if role else None
-            rows.append(f"| {n['name'] if shown else '—'} | {role or '—'} | {self.level(n, views)} | `{n['name']}` | {kind} | existing | {owner} | {n['source']} |{guarded(self.guard_cell(n))} {purpose or '—'} |")
+            rows.append(f"| {n['name'] if shown else '—'} | {role or '—'} | `{n['name']}` | {kind} | {n.get('status', 'existing')} | {owner} | {n['source']} |{guarded(self.guard_cell(n))}"
+                        f" {purpose or '—'} |")
         for box in self.store_boxes:
-            if box.name in drawn:
-                kinds = ", ".join(quote(f.name(store)) for store in box.stores)
-                rows.append(f"| {box.name} | {self.notes.worded('roles', box.id) or '—'} | L0 | {kinds} | files | existing | {f.name(box.writer)} | {f.nodes[box.stores[0]]['source']} |{guarded('—')}"
-                            f" {self.purpose(box.id) or '—'} |")
+            stores = [f.nodes[s] for s in box.stores]
+            if box.name in drawn or self.proposed(*stores):
+                kinds = ", ".join(quote(store["name"]) for store in stores)
+                rows.append(f"| {box.name} | {self.notes.worded('roles', box.id) or '—'} | {kinds} | files | {'proposed' if self.proposed(*stores) else 'existing'} | {f.name(box.writer)} |"
+                            f" {stores[0]['source']} |{guarded('—')} {self.purpose(box.id) or '—'} |")
         links = []
-        for e in self.sends:
+        for e in self.sends + [e for e in self.gone_edges if e["kind"] == "send"]:
             via = self.channel_name(e["via"]) if e.get("via") else "message"
             variants = ", ".join(f.nodes[e["via"]].get("variants", [])) if e.get("via") in f.nodes else "—"
             carries = (self.cargo(e["via"]) or (f"returns {self.reply_of(e)}" if self.reply_of(e) else None)) if e.get("via") else None
-            links.append(f"| {f.name(e['from'])} | {f.name(e['to'])} | `{via}` | {carries or '—'} | {variants or '—'} | existing |{guarded(self.link_guard(e))}")
+            ends = [self.node(e["from"])["name"], self.node(e["to"])["name"]]
+            links.append(f"| {ends[0]} | {ends[1]} | `{via}` | {carries or '—'} | {variants or '—'} | {e.get('status', 'existing')} |{guarded(self.link_guard(e))}")
         for box in self.store_boxes:
-            links += [f"| {f.name(w)} | {box.name} | write | — | — | existing |{guarded('—')}" for w in box.writers]
-            links += [f"| {box.name} | {f.name(r)} | ref | — | — | existing |{guarded('—')}" for r in box.readers]
+            status = lambda kind, ends: next((e["status"] for e in f.edges if e["kind"] == kind and e.get("status") and {e["from"], e["to"]} & set(box.stores)
+                                              and self.top(e["from"]) in ends), "existing")
+            links += [f"| {f.name(w)} | {box.name} | write | — | — | {status('write', [w])} |{guarded('—')}" for w in box.writers]
+            links += [f"| {box.name} | {f.name(r)} | ref | — | — | {status('read', [r])} |{guarded('—')}" for r in box.readers]
         column, rule = (" Guard |", " --- |") if any("guard" in n for n in f.nodes.values()) else ("", "")
-        return (f"# {self.name} — generated by `design-drafter draw-from-code`; edit `{self.name}.notes.yaml`, not this file\n\n"
-                f"## Parts\n| Id | Role | Level | Part | Kind | Status | Owner | Source |{column} Purpose |\n| --- | --- | --- | --- | --- | --- | --- | --- |{rule} --- |\n"
+        return (self.record_head() + f"## Parts\n| Id | Role | Part | Kind | Status | Owner | Source |{column} Purpose |\n| --- | --- | --- | --- | --- | --- | --- |{rule} --- |\n"
                 + "\n".join(rows) + f"\n\n## Interfaces\n| From | To | Via | Carries | Variants | Status |{column}\n| --- | --- | --- | --- | --- | --- |{rule}\n"
-                + "\n".join(links) + "\n\n" + self.lifecycle() + self.flow_table() + self.not_drawn(views) + "## Versions\n| v | Change | Why |\n| --- | --- | --- |\n| 1 | generated | `design-drafter draw-from-code` |\n")
+                + "\n".join(links) + "\n\n" + self.lifecycle() + self.flow_table() + self.not_drawn(views) + self.record_tail())
+
+    gone_edges = ()
+
+    def record_head(self):
+        return f"# {self.name} — generated by `design-drafter draw-from-code`; edit `{self.name}.notes.yaml`, not this file\n\n"
+
+    def record_tail(self):
+        return "## Versions\n| v | Change | Why |\n| --- | --- | --- |\n| 1 | generated | `design-drafter draw-from-code` |\n"
+
+
+class DiffDesign(CurrentDesign):
+    """A diff cut from base facts merged with `<design>.design.yaml` (`DESIGN/*`).
+
+    Orange comes from the merge's status. Each Problem sits at its home, the lowest common owner of its changes;
+    a view is drawn for each home, and L0 for an orange link between two components. Nothing here is written by hand.
+    """
+
+    def __init__(self, facts, notes, prefix, design_file):
+        super().__init__(facts, notes, prefix)
+        self.d = design_file
+        self.gone = {n["id"]: n for n in design_file.removed if "id" in n}
+        self.gone_edges = [e for e in design_file.removed if "from" in e]
+
+    def spec(self, view, kind, caption, picture):
+        return {"view": view, "kind": kind, "caption": caption, "aria": caption, "lines": {}, "picture": picture}
+
+    def status(self, *items):
+        """Explicit on every drawn item, so no line takes orange from the box it leaves."""
+        return {"status": "proposed" if self.proposed(*items) else "existing"}
+
+    @staticmethod
+    def net(problem):
+        net = (problem.get("cost") or {}).get("net", "")
+        return f"{net_lines(net):+d}" if re.fullmatch(r"\s*[+\-−]?\s*\d+\s*", str(net)) else str(net)
+
+    def item_home(self, item):
+        """A part's home is its owner; a link's, the home of its deeper end, or both ends' lowest common owner."""
+        if isinstance(item, str):
+            return self.chain(item)[:-1]
+        if "from" not in item:
+            return self.chain(item["id"])[:-1]
+        a, b = (self.chain(end)[:-1] for end in (item["from"], item["to"]))
+        return a if len(a) > len(b) else b if len(b) > len(a) else commonprefix([a, b])
+
+    def home(self, problem):
+        items = [self.d.items.get(change["id"] if isinstance(change, dict) else change) for change in problem.get("changes") or []]
+        return commonprefix([self.item_home(item) for item in items if item])
+
+    def view_of(self, chain):
+        """The view that opens the deepest owner of `chain` with a view of its own; L0 for the system."""
+        for id in reversed(chain):
+            node = self.node(id)
+            view = f"L2-{node['name'].upper()}" if node.get("form") == "mode" else f"L1-{node['name'].upper()}" if node["kind"] == "process" else None
+            if view in self.specs:
+                return view
+        return "L0"
+
+    def goal_numbers(self, problems):
+        keys = list(self.d.goals)
+        return sorted({keys.index(g) + 1 for p in problems for g in p.get("goal") or [] if g in keys})
+
+    def build(self):
+        views = super().build()
+        homes = {p["id"]: self.home(p) for p in self.d.problems}
+        at = {id: self.view_of(chain) for id, chain in homes.items()}
+        lifted = any(isinstance(e, dict) and "from" in e and self.top(e["from"]) != self.top(e["to"]) for e in self.d.items.values())
+        views = [v for v in views if v in at.values() or (v == "L0" and lifted)]
+        self.homes = {id: (chain, at[id]) for id, chain in homes.items()}
+        for view in views:
+            own = [p for p in self.d.problems if at[p["id"]] == view]
+            ancestors = lambda p: {self.view_of(homes[p["id"]][:k]) for k in range(len(homes[p["id"]]))}
+            below = [p for p in self.d.problems if at[p["id"]] != view and view in ancestors(p) and at[p["id"]] in views]
+            lines = {key: value for key, value in self.specs[view]["lines"].items() if key == "parts"}
+            pairs = [{"problem": p.get("problem", ""), "decision": p.get("decision", ""), "net": self.net(p)} for p in own]
+            lines.update(pairs[0] if len(pairs) == 1 else {"pairs": pairs} if pairs else {})
+            if below:
+                lines["below"] = [f"{p['id']} · {view_label(self.specs[at[p['id']]]).split(' · ')[1]} · {self.net(p)}" for p in below]
+            lines["goals"] = self.goal_numbers(own + below)
+            self.specs[view]["lines"] = lines
+        return views
+
+    def write(self):
+        views = self.build()
+        for view in views:
+            path = self.prefix.parent / f"{self.name}.{view}.view.yaml"
+            path.write_text(yaml.safe_dump(self.specs[view], sort_keys=False, allow_unicode=True, width=200))
+        goals = [{key: goal[key] for key in ("title", "source", "problem", "decision") if key in goal} for goal in self.d.goals.values()]
+        doc = {"title": self.d.data.get("title") or "", "goals": goals, "views": views}
+        (self.prefix.parent / f"{self.name}.doc.yaml").write_text(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True, width=200))
+        (self.prefix.parent / f"{self.name}.design.md").write_text(self.inventory(views))
+        return views
+
+    def record_head(self):
+        return f"# {self.name} — generated by `design-drafter build` from `{self.d.path.name}` over `base.facts.yaml`; edit the design file, not this file\n\n"
+
+    def record_tail(self):
+        cell = lambda text: str(text).replace("|", "\\|").replace("\n", " ")
+        claims = lambda p: ", ".join(c["id"] if isinstance(c, dict) else str(c) for c in p.get("changes") or [])
+        rows = [f"| {p['id']} | {self.homes[p['id']][1]} | {', '.join(p.get('goal') or [])} | {cell(claims(p))} | {cell(self.net(p))} |"
+                f" {cell((p.get('cost') or {}).get('counted_from', ''))} | {cell((p.get('cost') or {}).get('cheaper', ''))} |" for p in self.d.problems]
+        by_id = {p["id"]: p for p in self.d.problems}
+        prs = []
+        for pr in self.d.data.get("prs") or []:
+            nets = [net_lines((by_id.get(id, {}).get("cost") or {}).get("net")) for id in pr.get("problems") or []]
+            shown = ", ".join(dict.fromkeys(self.homes[id][1] for id in pr.get("problems") or [] if id in self.homes))
+            prs.append(f"| {pr.get('id')} | {cell(pr.get('purpose', ''))} | {shown} | net {sum(nets):+d} |")
+        listed = lambda title, items: f"## {title}\n" + "".join(f"- {cell(item)}\n" for item in items) + "\n" if items else ""
+        versions = [f"| {v.get('v')} | — | {cell(v.get('why', ''))} |" for v in self.d.data.get("versions") or [{"v": 1, "why": ""}]]
+        return ("## Problems\n| Problem | Home | Goal | Changes | Net | Counted from | Cheaper |\n| --- | --- | --- | --- | --- | --- | --- |\n" + "\n".join(rows) + "\n\n"
+                + "## PRs\n| PR | Purpose (one line) | Views | Size |\n| --- | --- | --- | --- |\n" + "\n".join(prs) + "\n\n"
+                + listed("Decisions", self.d.data.get("decisions")) + listed("Open questions", self.d.data.get("open"))
+                + "## Versions\n| v | Change | Why |\n| --- | --- | --- |\n" + "\n".join(versions) + "\n")
+
+
+def net_lines(net):
+    """`+40` or `−330` as an int; anything else counts 0."""
+    found = re.match(r"\s*([+\-−]?)\s*(\d+)", str(net or ""))
+    if not found:
+        return 0
+    return -int(found.group(2)) if found.group(1) in ("-", "−") else int(found.group(2))

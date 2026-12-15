@@ -37,6 +37,7 @@ RULES = [
     (("ringP",), "fill: color-mix(in srgb, var(--warning) 13%, var(--card)); stroke: var(--warning); stroke-width: 1.3;"),
     (("area",), "fill: none; stroke: var(--muted-foreground); stroke-width: 1; stroke-opacity: .55;"),
     (("areaP",), "fill: color-mix(in srgb, var(--warning) 7%, transparent); stroke: var(--warning); stroke-width: 1.2;"),
+    (("areaC",), "fill: none; stroke: var(--warning); stroke-width: 1.2; stroke-dasharray: 5 3;"),
     (("st",), "fill: var(--secondary); stroke: var(--muted-foreground); stroke-width: 1;"),
     (("stP",), "fill: var(--secondary); stroke: var(--warning); stroke-width: 1.2;"),
     (("pause",), "fill: var(--muted-foreground);"),
@@ -237,10 +238,8 @@ class Svg:
         A skeleton keeps it: the legend holds the codes, and a reader cannot explain a picture back without them.
         `owner` says who does every step in place of a kind label (`GUARD/KIND`), so like one it follows the codes and is not counted.
         """
-        if len(entries) > (5 if any_proposed else 6):
-            raise Refusal("TEXT/LEGEND", f"{len(entries)} entries{' plus \"proposed\"' if any_proposed else ''}; at most six in all")
         entries = entries + ([(None, owner)] if owner else [])
-        mid, layer, x = y + 6.5, self.legend, left
+        mid, layer, x, top = y + 6.5, self.legend, left, y
         swatches = {
             "pair": lambda x: (self.rect("st", x, y, 14, 13, 4, layer=layer), self.rect("st", x + 17, y, 14, 13, 4, layer=layer)),
             "wait": lambda x: (self.rect("st", x, y, 22, 13, 5, layer=layer), self.pause(x + 8, mid, layer=layer)),
@@ -271,8 +270,9 @@ class Svg:
         self.draw_kind_meanings(left, right, y, x, layer)
         if any_proposed:
             tail_x = right - math.ceil(text_width(self.orange, "note"))
-            if x - 18 > tail_x - 66:
-                raise Refusal("TEXT/LEGEND", "the legend does not fit one row; shorten an entry")
+            if x - 18 > tail_x - 66:        # `TEXT/LEGEND` warns, never refuses: "proposed" takes a row of its own
+                y = top + self.legend_extra + LEGEND_ROW
+                mid, self.legend_extra = y + 6.5, self.legend_extra + LEGEND_ROW
             self.rect("swP", tail_x - 56, y, 16, 13, 4, layer=layer)
             self.path("msgP", (tail_x - 34, mid), (tail_x - 8, mid), layer=layer)
             self.text("note", right, y + 10.5, self.orange, anchor="end", layer=layer, structural=True)

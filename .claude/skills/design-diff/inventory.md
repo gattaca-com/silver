@@ -1,11 +1,88 @@
-# Diff inventory and doc spec
+# Diff design file and doc spec
 
-A diff's inventory is design-current's ([inventory.md](../design-current/inventory.md)) plus what a change needs: the PRs that build it, the decisions, the open questions, and parts that are `proposed` or `removed`.
-View specs are design-current's, except `lines`, below.
+A skill diff is one file you write, `<design>.design.yaml`. design-drafter merges it over `base.facts.yaml` and `base.notes.yaml`, and writes every other source from the result: the view specs, `<design>.doc.yaml` and `<design>.design.md`.
+The inventory `<design>.design.md` is then a generated record. Never edit it.
 
+## Design file: `<design>.design.yaml`
+
+`design-drafter template <design>` writes an empty one, with the owner paths and kinds its delta may use.
+
+```yaml
+title: "design-current + design-diff: a priced design · layered design"
+base: base.facts.yaml
+goals:                       # GOAL/*; one row each in the doc's goals table
+  G1: {title: size, source: "pq-silver#93", problem: "What the reviewer saw. What it costs.", decision: "What the design does. The gain, with a number."}
+system:                      # parts with a system kind: process (agent, program), external, store (file, tree)
+  add:
+    - {id: Planner, kind: process, form: agent, role: splits the design into pieces, purpose: "One sentence of at most 20 words."}
+    - {id: work plan, kind: store, form: file, path: <design>.plan.yaml, role: "…", purpose: "…"}
+  links:
+    - {from: Planner, to: work plan, kind: write, signature: "pieces[<id>]: {owner, files, budget}"}
+inside:                      # any other part, under its owner's path, at any depth
+  Agent/implement:
+    add:
+      - {id: Plan, kind: part, form: step, after: Brief, guard: agent-only · IMPL/PIECES · user, role: gets work split, purpose: "…"}
+    change:
+      - {id: Code, role: builds the pieces}          # only the fields that change
+    remove:
+      - {id: Audit}                                  # a part, with what it owns and its links
+      - {id: Code > Reviewer}                        # one link
+    links:
+      - {from: Plan, to: Planner, via: plan brief, carries: cost rows, answer: plan summary, signature: "plan brief: <design path>, cost rows"}
+problems:
+  - id: P1
+    goal: [G1]
+    problem: "What goes wrong today, at this Problem's home."
+    decision: "What changes and who gains."
+    changes: [Planner, work plan, Planner > work plan, {id: Code, what: "starts one implementer per piece"}]
+    cost: {net: +15, counted_from: "the comparable code", cheaper: "the cheapest alternative: +0"}
+prs:
+  - {id: 1, problems: [P1], purpose: "one line"}
+decisions: ["An answer the user gave, with what it replaced."]
+open: ["A question the user has not answered."]
+versions:
+  - {v: 1, why: "what the user asked for"}
+```
+
+| Key | Holds |
+| --- | --- |
+| `kind`, `form` | `process` is `agent` or `program`; `store` is `file` or `tree`; `part` is `mode`, `step` or `module` |
+| `after` | a new step's place: it follows that step, and takes over its next edge |
+| `guard` | a step's Guard cell: a kind, then the commands, rule IDs and checkers, joined by ` · ` |
+| `links` | `kind` is `send`, `read`, `write` or `call`; a `via` makes it a send, a command `via` a call |
+| `changes` | each item the Problem pays for: a part's `id`, a link as `A > B`, or `{id, what}` when two Problems share it |
+| `cost` | `net` production lines, the comparable code `counted_from`, and the `cheaper` alternative with its net |
+
+A word left empty is a `MISSING` slot. The build lists each with its format.
+A PR's size is the sum of its Problems' nets; the record prints it as `net +N`.
+A silver diff still has no cut. Write its inventory and view specs by hand, as below.
+
+## Design file rules
+
+`design-drafter build` refuses on the first three; `design-drafter check` fails the rest.
+
+- **[C] DESIGN/KIND.** A part with a system kind sits under `system`, any other under an owner path. Its `form` is one its kind allows.
+- **[C] DESIGN/OWNER.** Every owner path, link end and removed item names a part of the base or of the file.
+- **[C] DESIGN/PRECISE.** A `change` entry names at least one field it changes.
+- **[C] DESIGN/ONCE.** A part or a link is written once, at its deepest ends.
+- **[C] DESIGN/CLAIM.** Every added, changed or removed item is claimed by a Problem, and each claim names such an item.
+- **[C] DESIGN/SHARE.** Two Problems that claim one item each say what they change there, as `{id, what}`.
+- **[C] DESIGN/GOAL.** Every goal id a Problem names exists, and every goal has a Problem.
+- **[C] DESIGN/BUMP.** A design whose parts or links differ from those last read has a new version. The build prints each one removed since.
+- **[C] DESIGN/COST.** `design-drafter agree` refuses a Problem without `net`, `counted_from` and `cheaper`.
+- **[C] DESIGN/SIG.** `design-drafter agree` refuses a link between two components without its `signature`.
+
+## How the cut reads it
+
+- A Problem's home is the lowest owner of all its changes. Its view is that owner's: `L2-<MODE>`, `L1-<PROCESS>`, or L0 for the system.
+- The doc draws one view per home, and L0 too when a link between components changes.
+- A view above a home names the Problem under "From below", with its net.
+- An owner with a change inside, drawn as a box, gets an orange dashed outline, "changed inside".
+
+## Hand inventory, for silver
+
+A silver diff's hand inventory is design-current's ([inventory.md](../design-current/inventory.md)) plus what a change needs: the PRs that build it, the decisions, the open questions, and parts that are `proposed` or `removed`.
 When the change starts from a current design, copy its `.design.md` as the baseline: drop its generated header, then add the sections below.
-
-## Added sections
 
 ```markdown
 ## PRs
@@ -22,25 +99,7 @@ When the change starts from a current design, copy its `.design.md` as the basel
 In `Parts` and `Interfaces`, `Status` is exactly `existing`, `proposed` or `removed`. `Source` is a `file:line` for an existing part and the decision in the conversation for a proposed one.
 In a diff you write `Guard` for each drawn step. `design-drafter drift` compares it with the built current design's.
 
-## Inventory rules
-
-Both are `design-drafter check` findings, beside design-current's `INV/SOURCE` and `INV/HOME`.
-
 - **[C] INV/STATUS.** `Status` is exactly `existing`, `proposed` or `removed`, and it alone drives colour: `proposed` is orange. A `removed` part is never a box; it is named in a `Replaces` row. A spec's explicit `status` must not contradict the part it names.
-- **[C] INV/COVERAGE.** Every PR lists at least one view of the doc in its `Views` cell.
-
-## What the scope reads
-
-The scope report of `design-drafter build` and the `SCOPE` rules ([rules.md](rules.md)) read the inventory alone.
-
-| Column | Read as |
-| --- | --- |
-| `Status` | `proposed` or `removed` marks a change; this holds for `Parts` and `Interfaces` rows |
-| `Level` | the view the part belongs to: `L1 BS` is the view `L1-BS` |
-| `Kind` | at L0 only `tile`, `tcache`, `queue` and `external` count; any other kind there is owned state |
-| `Owner` | the tile whose L1 view draws an owned-state row recorded at L0 |
-
-An `Interfaces` row counts at the deeper level of its two ends. A row from an L0 person into an L2 step is drawn in the L2 view.
 
 ## Where orange comes from
 
@@ -77,9 +136,11 @@ The implementer writes it while it codes, beside the inventory (`IMPL/DECISIONS`
 | `parts`, `views` | the parts and views it touches; at least one of the two |
 
 An entry is `D<n>` by its position. It covers a drift finding when `parts` names its part, by code name or `Id`, or its interface.
-An accepted entry moves to the inventory's `Decisions` through [diff.md](diff.md). A redone one leaves the log with its code.
+An accepted entry moves to the design file's `decisions`, or the inventory's for silver, through [diff.md](diff.md). A redone one leaves the log with its code.
 
 ## Doc spec: `<design>.doc.yaml`
+
+The cut writes it from the design file. For silver you write it.
 
 ```yaml
 title: "B′ · Gloas sync: envelopes and columns · layered design"
@@ -108,8 +169,9 @@ lines:                      # LEVEL/DECISION
   # pairs:
   #   - problem: "One sentence."
   #     decision: "One sentence."
-  expected: "..."
+  expected: "..."            # optional when goals are given
   goals: [3, 1]
+  # written by the cut: net on a line or a pair, and below: ["P2 · `diff` · +60"] for the From below list
   # optional, DOC/PARTS: a list under the picture, one row per box that needs one
   # parts:
   #   - {name: PendingBlocks, purpose: "One sentence of at most 20 words: what the box is for."}

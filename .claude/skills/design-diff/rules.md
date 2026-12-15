@@ -1,22 +1,9 @@
 # Diff rules
 
-A diff is drawn by design-current's rules ([rules.md](../design-current/rules.md)), with the same tags: **R** the renderer, **C** `design-drafter check`, **L** you. The rules below add what a diff has and a current design lacks: a scope, goals, layer lines, orange, versions and the pull request.
-
-## SCOPE — the levels a change touches
-
-A reader pays for every view. A level where nothing visible changes is context, and it costs reading time without showing the change.
-
-- **[C] SCOPE/TOP.** A diff doc's first view is the highest level where something visible changes. Visible means a proposed or removed part drawn as a box, an edge or a queue chip, or a proposed or removed `Interfaces` row. `design-drafter build` computes it from the inventory alone and prints it first. It reads the `Level`, `Kind`, `Status` and `Owner` of each `Parts` row, and the `Status` of each `Interfaces` row.
-  - At L0 only a `tile`, a `tcache`, a `queue` and an `external` are drawn. A proposed `field` owned by a tile does not count at L0: it belongs to that tile's L1 view.
-  - So a system view whose only orange is owned-state rows is out of scope.
-  - Each view above the top level is dropped. Its one useful fact, such as "no new spine message", becomes one sentence in the first view's lines.
-  - The finding names the fix: drop `<view>`; state 'no system change' in `<next view>`'s lines.
-  - A first view below L0 says what it sits in through its caption, such as ``L1 · `BeaconStateTile` · in system`` (`LEVEL/CAPTION`). That caption is enough context.
-- **[C] SCOPE/EMPTY.** A diff-doc view holds at least one proposed or removed part or interface of its level. A view is never added only for context. A part belongs to the view its `Level` cell names: `L1 BS` is the view `L1-BS`. Current-design docs are exempt.
+A diff is drawn by design-current's rules ([rules.md](../design-current/rules.md)), with the same tags: **R** the renderer, **C** `design-drafter check`, **L** you. The rules below add what a diff has and a current design lacks: the design file, goals, layer lines, orange, versions and the pull request.
 
 ## BUDGET — a full design
-- **[C] BUDGET/TWO_VIEWS.** A full design has at least two views in one doc. One view is enough only when the scope report lists every change under it (`SCOPE/TOP`). The system view shows structure: tiles, tcaches, queues. A change of behaviour, such as a new event or state, belongs in the L1 `focus` view of the tile that owns it: its wait chains and areas show the behaviour, and its pairs say what changed. A system view alone shows only structural PRs. `design-drafter check` asks for a `focus` view when the inventory has a proposed state or event.
-- **[C] BUDGET/FULL_DESIGN.** A design is one markdown doc of layers: a one-line `#` title, the goals (`GOAL/*`), then the views top-down by level, each tagged with the goal it serves. The first view is the top of the scope (`SCOPE/TOP`). It has no PR cards: the PR mapping lives in the inventory. Every part with an `Id` appears in a view (`INV/HOME`). Every goal is named by the Expected line of at least one view.
+- **[C] BUDGET/FULL_DESIGN.** A design is one markdown doc of layers: a one-line `#` title, the goals (`GOAL/*`), then the views top-down by level, each tagged with the goal it serves. Each view is the home of a Problem, or L0 when a link between components changes. It has no PR cards: the PR mapping lives in the inventory. Every goal is named by the Expected line of at least one view.
 
 ## GOAL — the goals under the title
 
@@ -32,9 +19,6 @@ A goal is read first, by people who know the least. It says why the work is wort
   - Dropped: "**simplicity:** … This design adds one field and one small queue type. It needs no new spine message and no new thread."
 - **[C+L·reader] GOAL/FIRST_USE.** The reader is expected to know two sets of terms, and these need no definition: spec terms (XMSS, attestation, aggregate, data column, envelope) and repo terms (tile, tcache, spine queue). Any other jargon is said in plain words where it first appears, or replaced: "in steps called merges", not a bare "the merge planner". The doc has no glossary and no "what this is" section (`DOC/PR`). **[C]** `design-drafter check` tests two things in the goals, the layer lines and the `parts` rows. A code name in backticks must be drawn in a picture, or be an inventory `Id` or queue. An acronym outside the expected list (`EL`, `SSZ`, `KZG`, `XMSS`, `RPC`, `HTTP`, `API`, `CPU` and a few more) must carry a gloss in parentheses. **[L]** Plain-word jargon is yours to catch.
 
-## LINK — proposed links
-- **[R] LINK/PROPOSED.** A proposed link keeps its style and turns orange. A queue that exists is proposed when the design adds its producer or its consumer.
-
 ## LEVEL — the layer lines
 - **[C+L·reader] LEVEL/DECISION.** Under each heading, write the layer's pairs and one **Expected** line. A pair is one **Problem** (what is wrong at this layer today) and the one **Decision** that answers it (what this layer changes, in the design's terms). Expected says what improves, with a tag naming the goals it serves.
   **[R]** A layer with one decision writes `problem` and `decision` as plain strings, and the doc renders a **Problem** line and a **Decision** line. A layer with two to four writes `pairs`, and the doc renders a two-column table, `Problem | Decision`, one row per pair. The row is the link: a decision never appears apart from its problem.
@@ -45,11 +29,11 @@ A goal is read first, by people who know the least. It says why the work is wort
 ## DOC — the doc as a PR
 - **[L·reader] DOC/PR.** The doc can go into a pull request as it is. It explains itself through its goals, layer lines, role lines and cargo. It has no "what this is" paragraph and no glossary: a term that needs one is fixed where it is used (`GOAL/FIRST_USE`). A current-design doc, whose reader may know nothing, has both (`DOC/OVERVIEW`, `TEXT/TERMS`). The zoom lines are the same in both (`DOC/ZOOM`).
 - **[R] DOC/REUSE.** A new version links an unchanged view's SVG from the earlier version, rather than copying it.
-- **[C+L·user] DOC/VERSION.** Versions count from v1 per design; the inventory's `Versions` table lists them, and the doc's version is the inventory version. `design-drafter bump` starts a version and keeps the earlier sources in `<design>-history/v<N>/`. **[C]** A `Versions` row left as a stub is a finding. **[L]** Only a change to what the design does bumps it: a part, interface, state or behaviour added, removed or changed. A rename, a wording, layout or drawing fix rebuilds the current doc in place, without a new revision, so the user keeps one file open. A rename the user decided goes under the inventory's `Decisions`. Redrawing the same design another way, such as a pipeline as a set of needs, is a drawing change. When unsure, update in place and ask before bumping. An earlier revision's doc is never overwritten.
+- **[C+L·user] DOC/VERSION.** Versions count from v1 per design; the design file's `versions`, or a silver inventory's `Versions` table, lists them. `design-drafter bump` starts a version and keeps the earlier sources in `<design>-history/v<N>/`. **[C]** A `Versions` row left as a stub, or a `versions` entry with no `why`, is a finding. **[L]** Only a change to what the design does bumps it: a part, interface, state or behaviour added, removed or changed. A rename, a wording, layout or drawing fix rebuilds the current doc in place, without a new revision, so the user keeps one file open. A rename the user decided goes under the inventory's `Decisions`. Redrawing the same design another way, such as a pipeline as a set of needs, is a drawing change. When unsure, update in place and ask before bumping. An earlier revision's doc is never overwritten.
 
 ## FLOW — when a design is written
 
-- **[L·user] FLOW/DISCUSS.** Nothing is written while a design is only discussed. The inventory and the specs are written when the user asks to see the design, or says it is agreed. A question, an option or a "what if" is answered in conversation.
+- **[L·user] FLOW/DISCUSS.** Nothing is written while a design is only discussed. The design file is written when the user asks to see the design, or says it is agreed. A question, an option or a "what if" is answered in conversation.
 - **[L·user] FLOW/JUDGE.** Before a change is drawn, judge it against `/design-review`'s rules and against code facts. A broken rule is a finding for the user, never a silent fix.
 - **[C] FLOW/STATE.** The state of a design is read from its files and its receipts, and `design-drafter build` prints it. `design-drafter agree` refuses an unread doc. `design-drafter brief` and `design-drafter drift` refuse a design that is not agreed, or that changed since. `design-drafter pr` refuses while a finding is unlogged or a call waits in the log.
 
@@ -71,4 +55,5 @@ A goal is read first, by people who know the least. It says why the work is wort
 
 ## INV — the inventory
 
-[inventory.md](inventory.md) states `INV/STATUS` and `INV/COVERAGE`. Both are **[C]**.
+[inventory.md](inventory.md) states the `DESIGN/*` rules and `INV/STATUS`. All are **[C]**.
+

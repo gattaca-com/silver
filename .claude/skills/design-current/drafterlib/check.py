@@ -6,16 +6,15 @@ import shutil
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import yaml
 
-from .design import (CARGO_WORDS, GUARDS, KIND_OF, PURPOSE_WORDS, ROLE_WORDS, STATUSES, Inventory, Zoom, box_names, component_boxes, is_drift, is_current, lines_text,
+from .design import (CARGO_WORDS, GRAPH, GUARDS, KIND_OF, PURPOSE_WORDS, ROLE_WORDS, STATUSES, Inventory, Zoom, box_names, component_boxes, is_drift, is_current, lines_text,
                      doc_errors, spec_errors, view_label)
 from .kinds import make_view
-from .scope import Scope, view_level
 from .svg import FONT, MARKS, MAX_CHIPS, MAX_RUNS, MAX_WIDTH, MAX_WORDS, WIDTH, Refusal, num, plain, text_width, words
 
 NS = "{http://www.w3.org/2000/svg}"
@@ -53,6 +52,14 @@ DIRECTED = ("msg", "msgP", "wr", "wrP", "ref", "refP", "tr", "trP", "trD", "fb",
 NEAR = 3
 ATTACH = 4.5         # `GEOM/NEAR`: text this close to a line, chip or text belongs to it
 AFTER_CHIP = 6       # and a stub's text starts this far after its chip
+
+
+# Fit warns and never refuses: a crowded picture is drawn anyway and says what it left out.
+FIT = re.compile(r"(SYSTEM/(FIT|CALM)|FOCUS/FIT|TYPE/FIT|LAYOUT/|BUDGET/(TEXT|BOXES|NOTES)|TEXT/(LEGEND|SIZES)|DOC/BUDGET|CURRENT/(CUT|FOLD)|LEVEL/APART)\b"
+                 r"|(SHAPE/ROLE|LINK/CARRIES) .* words, at most")
+# What the cut meets by construction: on a generated design a finding is the drafter's fault, never the Agent's to fix.
+BUILT = re.compile(r"(INV/(HOME|COVERAGE)|LEVEL/(CARRY|ORDER|CAPTION|BOX|STUBS|WHOLE|SPAN)|LINK/(OWN|PAIR|ANSWERED|PROPOSED|TRIGGER)|ROUTE/|GEOM/"
+                   r"|SYSTEM/(LANE|STACK|LOOP|BOX|BOUNDARY|GUARD)|FOCUS/(COUNT|FEEDBACK|WAITS)|FLOW/(HANDOVER|ENTRY|FOLD)|DOC/(ZOOM|PARTS|SECTION|OPEN|ESCAPE)|GUARD/KIND)\b")
 
 
 def stems(text):
@@ -473,19 +480,28 @@ def previews(svgs, out_dir):
 # ── report ───────────────────────────────────────────────────────────────────────────────────────
 class Report:
     def __init__(self):
-        self.findings, self.unread = 0, False
+        self.findings, self.warnings, self.asserts, self.unread, self.generated = 0, 0, 0, False, False
 
     def line(self, text):
         print(text)
 
     def fail(self, text):
-        self.findings += 1
-        print("  FAIL", text)
+        """A finding; a fit rule only warns, and on a generated design a rule the cut meets is the drafter's assert."""
+        if FIT.match(text):
+            self.warnings += 1
+            print("  WARN", text)
+        elif self.generated and BUILT.match(text):
+            self.asserts += 1
+            print("  ASSERT", text)
+        else:
+            self.findings += 1
+            print("  FAIL", text)
 
     def close(self):
         """Exit 0 means the mechanical rules hold. `READER NOT RUN` rides on the last line: the doc is not ready to show."""
         verdict = f"{self.findings} findings" if self.findings else "ok"
-        print(f"design-drafter check: {verdict}{', READER NOT RUN' if self.unread else ''}")
+        extra = (f", {self.warnings} fit warnings" if self.warnings else "") + (f", {self.asserts} drafter asserts: report them, edit nothing" if self.asserts else "")
+        print(f"design-drafter check: {verdict}{extra}{', READER NOT RUN' if self.unread else ''}")
         return 0 if not self.findings else 1
 
 
@@ -567,7 +583,7 @@ def check_inventory(report, design, specs, pictures):
         if row.get("Status") not in STATUSES:
             report.fail(f"INV/STATUS interface {row.get('From')} → {row.get('To')} via {row.get('Via')}: Status is {row.get('Status')!r}")
     views = set(design.doc.get("views", []))
-    for pr in inventory.prs:
+    for pr in inventory.prs if not report.generated else []:
         shown = [v.strip() for v in next((cell for key, cell in pr.items() if key.lower().startswith("views")), "").split(",") if v.strip()]
         if not shown or set(shown) - views:
             report.fail(f"INV/COVERAGE PR {next(iter(pr.values()))} lists {shown or 'no view'}; it needs at least one of {sorted(views)}")
@@ -577,7 +593,7 @@ def check_inventory(report, design, specs, pictures):
     written = {spec["view"]: plain(lines_text(spec["lines"]) + " " + spec.get("code", ""))
                for spec in specs}
     homes = Counter()
-    for name, part in inventory.by_id.items():
+    for name, part in inventory.by_id.items() if not report.generated else []:
         in_picture = [view for view, runs in drawn.items() if any(name in run for run in runs)]
         in_text = [view for view, text in written.items() if name in text]
         homes["picture" if in_picture else "lines" if in_text else "nowhere"] += 1
@@ -586,7 +602,8 @@ def check_inventory(report, design, specs, pictures):
         if part.get("Status") == "removed" and any(name in boxes[view] for view in boxes):
             report.fail(f"INV/STATUS {name} is removed, so it is not drawn as a box; name it in the Problem or Decision line")
     record = len(inventory.parts) - len(inventory.by_id)
-    report.line(f"  homes: {homes['picture']} in a picture, {homes['lines']} in lines, {record} on record only")
+    if not report.generated:
+        report.line(f"  homes: {homes['picture']} in a picture, {homes['lines']} in lines, {record} on record only")
     recorded = plain(inventory.text)
     for view, picture in pictures.items():
         for run in picture.runs:
@@ -597,13 +614,11 @@ def check_inventory(report, design, specs, pictures):
             status = inventory.part_status(item["name"]) if isinstance(item.get("name"), str) else None
             if status and "status" in item and item["status"] != status:
                 report.fail(f"INV/STATUS {spec['view']}: {item['name']} is drawn {item['status']}, the inventory says {status}")
-    kinds = {part.get("Kind") for part in inventory.parts if part.get("Status") == "proposed"}
-    if kinds & {"state", "event"} and not any(spec["kind"] == "focus" for spec in specs):
-        report.fail("BUDGET/TWO_VIEWS a proposed state or event needs an L1 focus view of the tile that owns it")
     for row in inventory.versions:
         if "TODO" in " ".join(row.values()):
             report.fail(f"DOC/VERSION the Versions row v{row.get('v')} is a stub: say what changed and why")
-    check_version_bump(report, design)
+    if not design.design_path.exists():        # a design file's version follows `DESIGN/BUMP`
+        check_version_bump(report, design)
     check_guards(report, design, specs)
 
 
@@ -701,7 +716,7 @@ def check_doc(report, design, specs, pictures):
                         f"and say how the code produces it in a layer's Problem line")
         if "source" in goal and not re.search(SOURCE, goal["source"]):
             report.fail(f"GOAL/WHY Goal {number}: source is {goal['source']!r}; give an issue ID, such as CL-294 or #557, or the complaint verbatim in quotes")
-        last = plain(split_sentences(goal["decision"])[-1])
+        last = plain((split_sentences(goal["decision"]) or [""])[-1])
         vague = re.search(VAGUE, last, re.I)
         if vague and not re.search(r"\d", last):
             report.fail(f"GOAL/GAIN Goal {number} ends on {vague.group(0)!r} with no number; say how much, or what someone can observe")
@@ -711,8 +726,6 @@ def check_doc(report, design, specs, pictures):
         if nothing_new and goal.get("gain") == "effect":
             report.fail(f"GOAL/DISTINCT Goal {number} ends on what the design does not add ({nothing_new.group(0)!r}); "
                         f"name an outcome someone gets, or drop the goal and put the fact in a view's Decision line")
-    if len(specs) < 2 and not (design.inventory and len(Scope(design.inventory).groups()) == 1):
-        report.fail("BUDGET/TWO_VIEWS a full design has at least two views; one is enough only when the scope report of `design-drafter build` lists every change under one view")
     served = {goal for spec in specs for goal in spec["lines"]["goals"]}
     for number in range(1, len(doc["goals"]) + 1):
         if number not in served:
@@ -726,7 +739,7 @@ def check_doc(report, design, specs, pictures):
         if not re.match(r"L\d · .+ · .+", spec["caption"]):
             report.fail(f"LEVEL/CAPTION {view}: the caption is `level · node · parent`, got {spec['caption']!r}")
         single = "problem" in lines or "decision" in lines
-        if single == ("pairs" in lines) or (single and not ("problem" in lines and "decision" in lines)):
+        if (single == ("pairs" in lines) and not (lines.get("below") and not single)) or (single and not ("problem" in lines and "decision" in lines)):
             report.fail(f"LEVEL/DECISION {view}: write one decision as problem/decision strings, or two to four as pairs")
         for key in ("problem", "decision", "expected"):
             if key not in lines:
@@ -762,33 +775,56 @@ def check_doc(report, design, specs, pictures):
                 report.fail(f"LEVEL/DECISION {view}: Expected names Goal {goal}, and the doc has {len(doc['goals'])}")
 
 
-def check_scope(report, design, specs):
-    """`SCOPE/TOP`, `SCOPE/EMPTY`: a diff doc starts where something visible changes, and no view is there only for context."""
-    scope = Scope(design.inventory)
-    for label, cell in scope.unplaced:
-        report.fail(f"SCOPE/TOP {label}: its Level is {cell!r}; write L0, L1 or L2, so the scope can place the change")
-    top = scope.top
-    if top is None:
-        report.fail("SCOPE/EMPTY the inventory holds no proposed or removed part or interface; a doc of what exists is a current design (`design-drafter draw-from-code`)")
+def check_bump(report, design):
+    """`DESIGN/BUMP`: a design whose parts or links differ from the version the reader last read needs a bump; name what left."""
+    read, now = design.lock().get(GRAPH), design.graph()
+    if not read or not now:
         return
-    views = [spec["view"] for spec in specs]
-    levelled = [(spec, level) for spec in specs if (level := view_level(spec)) is not None]
-    start = next((spec["view"] for spec, level in levelled if level >= top), None)
-    for spec, level in levelled:
-        view = spec["view"]
-        if level < top:
-            owned = [f"{change.label} of {tile}" for change, tile in scope.owned_state if tile] if level == 0 else []
-            why = f"; its only changes are owned state ({', '.join(owned)}), which the tile's L1 view draws" if owned else ""
-            fact = "no system change" if level == 0 else f"no L{level} change"
-            fix = f"state '{fact}' in `{start}`'s lines" if start else f"start the doc at {', '.join(scope.top_views())}"
-            report.fail(f"SCOPE/TOP {view}: no box, edge or queue chip changes at L{level}{why}; drop `{view}`; {fix}")
-        elif not scope.in_view(spec, views):
-            report.fail(f"SCOPE/EMPTY {view}: the inventory holds no proposed or removed part or interface for this view; "
-                        f"drop it, or record what changes in it. A view is never added only for context")
-    if levelled and levelled[0][1] > top:
-        held = [change.label for change in scope.changes if change.level == top]
-        report.fail(f"SCOPE/TOP the doc starts at {levelled[0][0]['view']}, and L{top} holds {len(held)} changed: {', '.join(held[:4])}; "
-                    f"start the doc at {', '.join(scope.top_views())}")
+    removed = sorted(set(read["graph"]) - set(now))
+    if removed:
+        report.line(f"removed since v{read['v']} was read: {', '.join(removed)}; the reply opens with this line")
+    if read["v"] == design.version and set(read["graph"]) != set(now):
+        report.fail(f"DESIGN/BUMP v{design.version} differs from what the reader read (removed {len(removed)}, added {len(set(now) - set(read['graph']))}); "
+                    f"run `design-drafter bump {design.name}`")
+
+
+def design_file_errors(dfile):
+    """`DESIGN/CLAIM`, `DESIGN/SHARE`, `DESIGN/GOAL`, `DESIGN/ONCE` on a merged design file: what it must hold before anything is drawn."""
+    errors, claims, facts = [], defaultdict(list), dfile.facts
+    key = lambda item: item if isinstance(item, str) else id(item)
+    for problem in dfile.problems:
+        for change in problem.get("changes") or []:
+            name = str(change["id"] if isinstance(change, dict) else change)
+            if dfile.items.get(name) is None:
+                errors.append(f"DESIGN/CLAIM {problem.get('id')} claims {name}, which no add, change, remove or link names")
+            else:
+                claims[key(dfile.items[name])].append((problem.get("id"), name, change))
+        for goal in problem.get("goal") or []:
+            if goal not in dfile.goals:
+                errors.append(f"DESIGN/GOAL {problem.get('id')} cites {goal}; the goals are {', '.join(dfile.goals) or 'none'}")
+    named = {key(item): name for name, item in reversed(list(dfile.items.items())) if item is not None}
+    errors += [f"DESIGN/CLAIM {name} is claimed by no Problem; claim it, or move it to `decisions` if it costs nothing" for k, name in named.items() if k not in claims]
+    for found in claims.values():
+        if len(found) > 1 and not all(isinstance(change, dict) and change.get("what") for _, _, change in found):
+            errors.append(f"DESIGN/SHARE {found[0][1]} is claimed by {', '.join(p for p, _, _ in found)}; write each claim as {{id, what}}, saying what it changes there")
+    cited = {goal for problem in dfile.problems for goal in problem.get("goal") or []}
+    errors += [f"DESIGN/GOAL {goal} has no Problem; give it one, or drop the goal" for goal in dfile.goals if goal not in cited]
+    top = lambda id: facts.nodes[id].get("owner") and top(facts.nodes[id]["owner"]) or id
+    for entry, edge in dfile.links:
+        ends = (edge["from"], edge["to"])
+        if edge["kind"] == "send" and not any(facts.nodes[end].get("owner") for end in ends):
+            lift = next((e for e in facts.edges if e is not edge and e["kind"] == "send" and (top(e["from"]), top(e["to"])) == ends and (e["from"], e["to"]) != ends), None)
+            if lift:
+                errors.append(f"DESIGN/ONCE {dfile.name(entry)} equals the lift of {facts.nodes[lift['from']]['name']} > {facts.nodes[lift['to']]['name']}; drop it, L0 draws the lift")
+    return errors
+
+
+def agree_errors(dfile):
+    """`DESIGN/COST`, `DESIGN/SIG`: at `agree`, each Problem has its price and each new link between components its signature."""
+    errors = [f"DESIGN/COST {p.get('id')} has no {field}; price it, or the user agrees a number nobody counted"
+              for p in dfile.problems for field in ("net", "counted_from", "cheaper") if (p.get("cost") or {}).get(field) in (None, "")]
+    return errors + [f"DESIGN/SIG {dfile.name(entry)} joins two components with no `signature`; write the exact message, command or format"
+                     for entry, edge in dfile.links if edge["kind"] != "next" and dfile.components(edge) and not entry.get("signature")]
 
 
 def check_overview(report, design, specs, pictures, prose):
@@ -996,7 +1032,7 @@ def check_levels(report, design, specs, pictures, zoom):
         names = {a["name"] for a in p["areas"]}
         for name in names:
             rows = [r for r in parts if plain(r.get("Part", "")).strip() == name]
-            if rows and not any(plain(r.get("Owner", "")).strip() == tile or r.get("Level", "").strip() == here for r in rows):
+            if rows and not any(plain(r.get("Owner", "")).strip() in ((tile,) if not top else ("", "—")) or r.get("Level", "").strip() == here for r in rows):
                 report.fail(f"LEVEL/BOX {view}: {name} belongs to {plain(rows[0].get('Owner', ''))}, not to the canvas {tile}; draw it in its owner's view")
         for row in parts:
             name = plain(row.get("Part", "")).strip()
@@ -1116,9 +1152,6 @@ def check_system(report, design, spec):
     view, nodes, edges = spec["view"], spec["picture"]["nodes"], spec["picture"]["edges"]
     inventory = design.inventory
     rows = {name: inventory.by_id.get(plain(name)) for name in (n["name"] for n in nodes)} if inventory else {}
-    for name, row in rows.items():
-        if row and not row.get("Level", "L0").strip().startswith("L0"):
-            report.fail(f"SYSTEM/BOX {view}: {name} is drawn at L0, and its Level is {row['Level']!r}; a part with an owner is drawn in its owner's view")
     components = [n for n in nodes if n["kind"] != "tcache"]
     stores = [n for n in nodes if n["kind"] == "tcache"]
     kind = lambda n: plain(rows[n["name"]].get("Kind", "")).strip() if rows.get(n["name"]) else None
@@ -1149,6 +1182,7 @@ def check_design(report, design, png=True):
     if not design.doc:
         report.fail(f"DOC/SECTION no {design.doc_spec_path.name}: it holds the title, the goals and the view order")
         return
+    report.generated = is_current(design.doc) or design.design_path.exists()
     errors = doc_errors(design.doc, design.doc_spec_path.name)
     specs = []
     for view in design.doc.get("views", []) if not errors else []:
@@ -1191,7 +1225,7 @@ def check_design(report, design, png=True):
     seen = {}
     for view, picture in pictures.items():
         for run in picture.runs:
-            if {"note", "lbl"} & set(run.classes) and len(words(run.text)) >= 3:
+            if {"note", "lbl"} & set(run.classes) and len(words(run.text)) >= 3 and not run.text.startswith("not drawn: "):
                 if run.text in seen and seen[run.text] != view:
                     report.fail(f"TEXT/ONCE {run.text!r} is drawn in {seen[run.text]} and in {view}; explain it once")
                 seen.setdefault(run.text, view)
@@ -1200,8 +1234,7 @@ def check_design(report, design, png=True):
         check_levels(report, design, specs, pictures, zoom)
     if design.inventory:
         check_inventory(report, design, specs, pictures)
-        if not is_current(design.doc) and not is_drift(design.doc):
-            check_scope(report, design, specs)
+        check_bump(report, design)
     else:
         report.fail(f"INV/SOURCE no {design.name}.design.md: every view is drawn from the inventory")
     if not design.doc_path.exists():

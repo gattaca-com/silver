@@ -88,14 +88,14 @@ Run [design-drafter](design-drafter) from any folder. It needs python3 with PyYA
 | Command | Does |
 | --- | --- |
 | `design-drafter draw-from-code <folder> <design> [--with <folder>] [--accept]` | reads the code of skill folders and the notes, draws every view, builds; prints each gap with its format, each `FOLD`, and the `state:` line; exits 1 while a gap is left. On a silver checkout it writes the L0 facts and inventory from tiles, spine queues and tcaches, and draws no view |
-| `design-drafter build <design> [--skeleton]` | prints a diff's scope, renders every view, writes the doc, runs every check, then prints the `state:` line; `--skeleton` draws each view without roles, cargo, notes, labels and far ends, prints its trace, and stops |
-| `design-drafter check <design \| view.yaml \| svg>…` | schema, inventory, a diff's scope (`SCOPE/*`), roles and cargo, a current design's overview, purposes, terms and zoom, sentence length, text budget, geometry, `SYSTEM/CALM`, PNGs in light, dark and at 430 px; prints `READER NOT RUN` until the read is recorded |
+| `design-drafter build <design> [--skeleton]` | for a diff with a design file, cuts it: prints each Problem's home and writes the view specs, the doc spec and the record; then renders every view, writes the doc, runs every check, then prints the `state:` line; `--skeleton` draws each view without roles, cargo, notes, labels and far ends, prints its trace, and stops |
+| `design-drafter check <design \| view.yaml \| svg>…` | schema, inventory, a design file's `DESIGN/*` rules, roles and cargo, a current design's overview, purposes, terms and zoom, sentence length, text budget, geometry, `SYSTEM/CALM`, PNGs in light, dark and at 430 px; prints `READER NOT RUN` until the read is recorded |
 | `design-drafter rename OLD NEW [<design>] [--dry-run]` | whole-name replace in the sources, then build; prints a count per file |
 | `design-drafter explained <design> [view…]` | records that the newcomer reader read the doc head and these views; default every view |
 
 - A build of five views takes about 20 ms, and about 2 s with the PNGs.
 - The output is deterministic: the same specs give the same bytes.
-- A spec the renderer cannot draw is refused with a rule ID and the fix, for example `SYSTEM/FIT`.
+- A spec the renderer cannot draw is refused with a rule ID and the fix. A fit rule, such as `SYSTEM/FIT`, only warns ([rules.md](rules.md)).
 - A view that fits no kind uses `kind: raw` with a hand-drawn SVG. It still gets every check.
 - [facts.yml](facts.yml) holds `ast-grep` rules that list a silver file's tile fields and ports, and its types' methods and asserts. Run `ast-grep scan -r <this folder>/facts.yml --report-style short <file.rs>` from the repository root. It feeds the hand-written L1 and L2 rows of a silver design (`CURRENT/HAND`).
 - `design-drafter draw-from-code` reads silver's L0 with `ast-grep` (`CURRENT/SILVER`).
