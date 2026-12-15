@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
 pub struct ScoreParams {
     // ── Action thresholds ────────────────────────────────────────────────
     /// Below this score, peer is fully graylisted — all inbound messages
