@@ -83,6 +83,8 @@ pub(crate) struct PeerState {
 
     // Outbound requests in flight count per protocol
     pub outbound_in_flight: [u32; N_STREAM_PROTOCOLS],
+    /// A stalled peer is a fallback until a tracked RPC delivers a data chunk.
+    pub rpc_stalled: bool,
 
     // Prune backoff deadlines per wire topic
     pub backoffs: FxHashMap<TopicKey, Instant>,
@@ -140,6 +142,7 @@ impl Default for PeerState {
             idontwant_ids_received: 0,
             outbound_rpc_limits: RpcRateLimitSet::default(),
             outbound_in_flight: [0; N_STREAM_PROTOCOLS],
+            rpc_stalled: false,
             backoffs: FxHashMap::default(),
             advertised_backoffs: FxHashMap::default(),
             cached_score: 0.0,
@@ -183,6 +186,7 @@ impl PeerState {
         self.idontwant_ids_received = 0;
         self.outbound_rpc_limits = RpcRateLimitSet::default();
         self.outbound_in_flight = [0; N_STREAM_PROTOCOLS];
+        self.rpc_stalled = false;
         self.backoffs.clear();
         self.advertised_backoffs.clear();
         self.cached_score = 0.0;
@@ -190,6 +194,10 @@ impl PeerState {
         self.goodbye_sent = false;
         self.evict_spared = false;
         self.is_trusted = false;
+    }
+
+    pub(crate) fn rpc_priority(&self) -> (bool, f64) {
+        (!self.rpc_stalled, self.cached_score)
     }
 
     pub(crate) fn scores(&self, mesh_count: u32) -> PeerScores {
