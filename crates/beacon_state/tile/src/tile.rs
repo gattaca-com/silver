@@ -322,6 +322,9 @@ pub struct BeaconStateTile {
 
 type Producers = <SilverSpine as FluxSpine>::Producers;
 
+// Yield to ticks and duty requests after one batch of incoming aggregates.
+const MAX_GOSSIP_PER_PASS: usize = gossip::AGGREGATE_BATCH_CAP;
+
 impl BeaconStateTile {
     /// Builds the tile owning the checkpoint `state` (from
     /// [`BeaconState::from_checkpoint`]), seeds the anchor + fork choice, and
@@ -1032,18 +1035,16 @@ impl BeaconStateTile {
     fn syncing_loop(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         self.consume_shared(adapter);
 
-        adapter.consume(|m: NewGossipMsg, producers| {
-            self.gossip_completions.consumed(m.topic);
+        self.consume_gossip(adapter, |tile, m, producers| {
             silver_log::trace!(
                 topic = ?m.topic,
                 p2p_peer = ?m.stream_id.peer(),
-                staged_len = self.pending_blocks.staged_len(),
-                head_slot = self.head_state_slot(),
+                staged_len = tile.pending_blocks.staged_len(),
+                head_slot = tile.head_state_slot(),
                 "gossip dropped: BeaconState in Syncing mode"
             );
             Self::local_verdict(&m, Feedback::Ignore, producers);
         });
-        self.reader.free();
     }
 
     fn following_loop(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
@@ -1142,14 +1143,8 @@ impl BeaconStateTile {
             _ => {}
         });
 
-        adapter.consume(|m: NewGossipMsg, producers| {
-            self.gossip_completions.consumed(m.topic);
-            self.on_gossip(m, producers);
-        });
-        self.flush_votes(&mut adapter.producers);
-        self.flush_aggregates(&mut adapter.producers);
+        self.consume_gossip(adapter, Self::on_gossip);
         self.publish_slashings(&mut adapter.producers);
-        self.reader.free();
 
         self.post_shufflings(|event| adapter.producers.produce(event));
 
@@ -1157,6 +1152,29 @@ impl BeaconStateTile {
         let signatures = &mut self.stf_scratch.deposit_signatures;
         if signatures.verify_before_gloas(self.spec.gloas_fork_epoch, &head) {
             adapter.mark_work();
+        }
+    }
+
+    fn consume_gossip(
+        &mut self,
+        adapter: &mut SpineAdapter<SilverSpine>,
+        handle: impl Fn(&mut Self, NewGossipMsg, &mut Producers),
+    ) {
+        let mut consumed = 0;
+        adapter.consume_n(MAX_GOSSIP_PER_PASS, |m: NewGossipMsg, producers| {
+            consumed += 1;
+            self.gossip_completions.consumed(m.topic);
+            handle(self, m, producers);
+        });
+        self.flush_votes(&mut adapter.producers);
+        self.flush_aggregates(&mut adapter.producers);
+
+        // At the limit consume_n hasn't observed an empty queue. Unread messages
+        // may still reference bytes below the latest producer floor.
+        if consumed == MAX_GOSSIP_PER_PASS {
+            self.reader.free_undrained();
+        } else {
+            self.reader.free();
         }
     }
 

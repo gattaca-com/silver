@@ -6907,6 +6907,71 @@ fn engine_requests(sink: &mut SpineAdapter<SilverSpine>) -> Vec<EngineReq> {
 }
 
 #[test]
+fn following_services_ticks_and_duties_between_full_gossip_passes() {
+    let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(10);
+    seed_tile(&mut tile, 4, 10);
+    tile.on_attach(&mut adapter);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    sink.subscribe_broadcast::<BeaconApiResponse>();
+    sink.subscribe_broadcast::<PeerEvent>();
+
+    let count = 2 * MAX_GOSSIP_PER_PASS + 1;
+    for _ in 0..count {
+        sink.produce(gossip_msg(&mut gp, &[0; 32], GossipTopic::BeaconAttestation(0)));
+    }
+
+    for (slot, expected) in [(10, MAX_GOSSIP_PER_PASS), (11, count - 1), (12, count)] {
+        tile.ticker.set_current_slot(slot);
+        sink.produce(BeaconApiRequest::AggregateAttestation {
+            request_id: slot,
+            slot,
+            committee_index: 0,
+            data_root: [0; 32],
+        });
+        tile.loop_body(&mut adapter);
+        assert_eq!(tile.head_state_slot(), slot);
+        assert!(sink.consume_one(|r: BeaconApiResponse, _| assert_eq!(r.request_id(), slot)));
+        assert!(tile.votes.batch.is_empty());
+
+        let due = tile.gossip_completions.deadline();
+        tile.gossip_completions.report(due, &mut adapter);
+        let mut completed = None;
+        sink.consume(|event: PeerEvent, _| {
+            if let PeerEvent::GossipFinished { finished, .. } = event {
+                completed = Some(finished[GossipKind::BeaconAttestation as usize] as usize);
+            }
+        });
+        assert_eq!(completed, Some(expected));
+    }
+}
+
+#[test]
+fn syncing_preserves_unread_gossip_until_following() {
+    let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(31);
+    seed_tile_with_keys(&mut tile, 128, 0);
+    tile.sync_target = SyncUpdate::default();
+    tile.on_attach(&mut adapter);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    sink.subscribe_broadcast::<PeerEvent>();
+    for _ in 0..2 * MAX_GOSSIP_PER_PASS {
+        sink.produce(gossip_msg(&mut gp, &[0; 32], GossipTopic::BeaconBlock));
+    }
+    let (attestation, subnet) = batched_att(&tile, 1, 1);
+    sink.produce(gossip_att_msg(&mut gp, &attestation, subnet));
+    // Advance the published floor beyond the unread vote. The syncing passes
+    // skip SSZ reads, so only the undrained queue keeps this vote live.
+    gp.write_with(TEST_RING_BYTES / 8, |bytes| bytes.fill(0)).unwrap();
+    gp.loop_start();
+
+    tile.loop_body(&mut adapter);
+    sink.produce(SyncUpdate::Following);
+    tile.loop_body(&mut adapter);
+    assert!(non_block_relays(&mut sink).is_empty());
+    tile.loop_body(&mut adapter);
+    assert_eq!(non_block_relays(&mut sink), [GossipTopic::BeaconAttestation(subnet)]);
+}
+
+#[test]
 fn following_reports_completions_after_both_signature_batches() {
     let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(31);
     seed_tile_with_keys(&mut tile, 128, 0);
