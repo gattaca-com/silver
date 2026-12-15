@@ -1,8 +1,21 @@
 use super::{
-    BLST_ERROR, CheckedSignature, DST, G2_POINT_AT_INFINITY, PublicKey, SigBatch,
-    test_keys::{pubkey_pk, sign},
-    verify_one_checked,
+    AggregateSignature, BLST_ERROR, CheckedSignature, DST, G2_POINT_AT_INFINITY, PublicKey,
+    SigBatch, Signature,
+    test_keys::{negated, pubkey_pk, sign},
+    verifiable_signature_bytes, verify_one_checked,
 };
+
+#[test]
+fn signatures_of_inverse_keys_sum_to_no_verifiable_signature() {
+    let bytes = sign(0, &[31u8; 32]);
+    let signature = Signature::from_bytes(&bytes).unwrap();
+    let mut sum = AggregateSignature::from_signature(&signature);
+    assert_eq!(verifiable_signature_bytes(&sum), Some(bytes));
+
+    sum.add_signature(&negated(&signature), false).unwrap();
+
+    assert_eq!(verifiable_signature_bytes(&sum), None);
+}
 
 #[test]
 fn checked_signature_verdict_matches_blst() {

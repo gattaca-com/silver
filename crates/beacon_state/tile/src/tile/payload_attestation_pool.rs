@@ -1,5 +1,5 @@
 use blst::min_pk::{AggregateSignature, Signature};
-use silver_beacon_state_data::{B256, Slot};
+use silver_beacon_state_data::{B256, Slot, bls::verifiable_signature_bytes};
 use silver_common::ssz_view::{
     MAX_PAYLOAD_ATTESTATIONS, PAYLOAD_ATTESTATION_DATA_SIZE, PAYLOAD_ATTESTATION_SIZE,
 };
@@ -71,10 +71,17 @@ impl PayloadAttestationPool {
             .filter(|aggregate| variants.contains(&aggregate.data))
             .take(MAX_PAYLOAD_ATTESTATIONS);
         for aggregate in selected {
+            let Some(signature) = verifiable_signature_bytes(&aggregate.signature) else {
+                silver_log::warn!(
+                    slot = attested_slot,
+                    "payload attestation signers' keys sum to zero; left out"
+                );
+                continue;
+            };
             out.reserve(PAYLOAD_ATTESTATION_SIZE);
             out.extend(aggregate.positions.iter().flat_map(|word| word.to_le_bytes()));
             out.extend_from_slice(&aggregate.data);
-            out.extend_from_slice(&aggregate.signature.to_signature().to_bytes());
+            out.extend_from_slice(&signature);
         }
     }
 
@@ -108,7 +115,7 @@ mod tests {
     use silver_common::ssz_view::{PAYLOAD_ATTESTATION_SIZE, PayloadAttestationView};
 
     use super::*;
-    use crate::test_signing::privkey;
+    use crate::test_signing::{negated, privkey};
 
     const ROOT: B256 = [3; 32];
     const MESSAGE: B256 = [9; 32];
@@ -153,6 +160,19 @@ mod tests {
         let verify = |pubkeys: &[&_]| signature.fast_aggregate_verify(true, &MESSAGE, DST, pubkeys);
         assert_eq!(verify(&[&first, &first, &second]), BLST_ERROR::BLST_SUCCESS);
         assert_ne!(verify(&[&first, &second]), BLST_ERROR::BLST_SUCCESS);
+    }
+
+    #[test]
+    fn an_aggregate_of_inverse_keys_is_not_selected() {
+        let mut pool = PayloadAttestationPool::default();
+        pool.insert(&ROOT, 10, true, false, &mask(&[3]), &signed(0));
+        pool.insert(&ROOT, 10, true, false, &mask(&[5]), &negated(&signed(0)));
+        pool.insert(&ROOT, 10, true, true, &mask(&[7]), &signed(1));
+
+        let [attestation] = &selected(&pool, &ROOT, 11)[..] else { panic!("one aggregate") };
+
+        let attestation: &[u8; PAYLOAD_ATTESTATION_SIZE] = attestation[..].try_into().unwrap();
+        assert_eq!(*PayloadAttestationView::data(attestation), encode_data(&ROOT, 10, true, true));
     }
 
     #[test]

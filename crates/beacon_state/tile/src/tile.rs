@@ -737,9 +737,10 @@ impl BeaconStateTile {
     ) {
         let aggregate = self.attestation_pool.aggregate(slot, committee_index, data_root);
         let ssz = aggregate.and_then(|aggregate| {
+            let mut verifiable = false;
             let written = self
                 .events_producer
-                .write_with(aggregate.ssz_len(), |buffer| aggregate.write_ssz(buffer));
+                .write_with(aggregate.ssz_len(), |buffer| verifiable = aggregate.write_ssz(buffer));
             if written.is_none() {
                 silver_log::error!(
                     slot,
@@ -747,7 +748,7 @@ impl BeaconStateTile {
                     "beacon_state tcache full; aggregate not served"
                 );
             }
-            written
+            written.filter(|_| verifiable)
         });
         producers.produce(BeaconApiResponse::AggregateAttestation { request_id, ssz });
     }
