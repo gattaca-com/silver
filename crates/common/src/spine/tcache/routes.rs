@@ -112,6 +112,15 @@ reader!(BeaconApi {
     BoundaryProcessing, SlidingManualFree, "api_boundary_processing", [Control, BeaconState];
 });
 
+impl Reader<Gossip> {
+    /// Only NetworkIngress reads can remain on gossip_in. Control drains
+    /// relay approvals on peer_events independently of the frame limit.
+    pub fn free_after_ingress(&mut self, drained: bool) {
+        self.inner.consumer(NetworkIngress::ID).pass(drained);
+        self.inner.consumer(ControlGossip::ID).pass(true);
+    }
+}
+
 impl Reader<Network> {
     /// Only negotiated partial-column sends reference the retained cell ring.
     pub fn open_partial_columns(&mut self) -> Result<(), Error> {

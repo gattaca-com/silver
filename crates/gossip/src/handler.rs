@@ -1,11 +1,12 @@
 use std::{
+    collections::VecDeque,
     io::Write,
     str,
     time::{Duration, Instant},
 };
 
 use buffa::MessageView;
-use flux::spine::SpineAdapter;
+use flux::{spine::SpineAdapter, timing::Instant as NetworkInstant};
 use silver_common::{
     BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipKind, GossipMsgIn,
     GossipOwner, GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
@@ -32,7 +33,9 @@ use crate::{
     topic_preview,
 };
 
-/// Reads all incoming gossip protobuf messages (sequential consumer):
+const MAX_FRAMES_PER_PASS: usize = 256;
+
+/// Reads incoming gossip protobuf messages (sequential consumer):
 /// - handles control messages and emits spine messages
 /// - deduplicates individual gossip messages
 ///   - decompresses individual messages and writes SSZ to downstream TCache
@@ -59,7 +62,7 @@ pub struct GossipHandler {
 
     extensions: ExtensionTracker,
     publish_budget: PublishBudget,
-    disconnected: Vec<PeerConnectionId>,
+    disconnected: VecDeque<(PeerConnectionId, NetworkInstant)>,
 
     // Last: the mcache's acquired reads point into it.
     reader: typed::Reader<routes::Gossip>,
@@ -127,7 +130,7 @@ impl GossipHandler {
             mcache,
             extensions: ExtensionTracker::default(),
             publish_budget: PublishBudget::new(slot_duration),
-            disconnected: Vec::new(),
+            disconnected: VecDeque::new(),
             iwant_buffer: Vec::with_capacity(256),
             snap_encoder: snap::raw::Encoder::new(),
             snap_scratch: Vec::new(),
@@ -139,10 +142,10 @@ impl GossipHandler {
         self.queues.connected(connection, id);
     }
 
-    /// The transport publishes final gossip frames before the disconnect, on a
-    /// separate queue.
-    pub fn on_disconnect(&mut self, peer: PeerConnectionId) {
-        self.disconnected.push(peer);
+    /// Network stamps both queues in order, with the disconnect after the
+    /// connection's last frame.
+    pub fn on_disconnect(&mut self, peer: PeerConnectionId, at: NetworkInstant) {
+        self.disconnected.push_back((peer, at));
     }
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
@@ -403,7 +406,9 @@ impl GossipHandler {
             Self::generate_ihave_messages(&mut self.mcache, &self.domains, now, &mut out);
         }
 
-        adapter.consume(|msg: GossipMsgIn, producers| {
+        let mut consumed = 0;
+        adapter.consume_n(MAX_FRAMES_PER_PASS, |msg: GossipMsgIn, producers| {
+            consumed += 1;
             let mut out =
                 Dispatch::new(&mut self.tx, data_columns.as_deref_mut(), |event, tx, columns| {
                     emit(event, tx, columns, producers)
@@ -581,14 +586,20 @@ impl GossipHandler {
             GossipTrafficBytes::Recv.add(GossipTraffic::CONTROL, buffer.len() - counted);
         });
 
-        for peer in self.disconnected.drain(..) {
+        // A later frame lets us retire a disconnect even if ingress never empties.
+        let drained = consumed < MAX_FRAMES_PER_PASS;
+        let last_frame = adapter.ingestion_t().internal();
+        while let Some(&(peer, at)) = self.disconnected.front() {
+            if !drained && last_frame <= at {
+                break;
+            }
+            self.disconnected.pop_front();
             self.queues.disconnected(peer);
             self.extensions.streams.remove(&peer);
             self.publish_budget.remove(peer);
         }
 
-        // Free read data.
-        self.reader.free();
+        self.reader.free_after_ingress(drained);
     }
 }
 
@@ -699,9 +710,12 @@ impl ExtensionTracker {
 
 #[cfg(test)]
 mod tests {
+    use flux::tile::Tile;
     use silver_common::{
-        ForkName, GossipMsgOut, PeerControl, TCache, TCacheId, TCacheProducer, TCacheTable,
-        TReadMode, ssz_view::SINGLE_ATT_SIZE, test_util::TestReader,
+        ForkName, GossipMsgOut, IngestionTime, PeerControl, TCache, TCacheId, TCacheProducer,
+        TCacheTable, TReadMode,
+        ssz_view::SINGLE_ATT_SIZE,
+        test_util::{ShmemDir, TestReader},
     };
 
     use super::*;
@@ -710,6 +724,75 @@ mod tests {
 
     fn v13_stream(peer: PeerConnectionId, stream: u64) -> P2pStreamId {
         P2pStreamId::new(peer, stream, StreamProtocol::GossipSubV13, true)
+    }
+
+    #[test]
+    fn capped_ingress_reclaims_relay_space_and_retires_disconnects_under_backlog() {
+        struct Receiver;
+        impl Tile<SilverSpine> for Receiver {
+            fn loop_body(&mut self, _: &mut SpineAdapter<SilverSpine>) {}
+        }
+
+        let dir = ShmemDir::new().unwrap();
+        let mut spine = Box::new(SilverSpine::new_with_base_dir(dir.path(), None));
+        let mut adapter = SpineAdapter::connect_tile(&Receiver, &mut spine);
+        adapter.subscribe_broadcast::<GossipMsgIn>();
+        let mut incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 20);
+        let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 16);
+        let mut handler = GossipHandler::new(
+            TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
+            TCache::producer(TCacheId::ControlProcessing, 1 << 16),
+            protobuf,
+            None,
+            Duration::from_secs(12),
+            128,
+        )
+        .unwrap();
+        handler.open_tcaches().unwrap();
+        let relay_size = handler.tx.writer.cache_ref().max_payload_len();
+        handler.tx.writer.write_with(relay_size, |_| {}).unwrap();
+        handler.loop_start();
+        assert!(handler.tx.writer.reserve(1, false).is_none());
+
+        // The last frame from each connection lands in the next pass.
+        let next = PeerConnectionId::new(PEER.index(), PEER.generation() + 1);
+        for (peer, count) in [(PEER, MAX_FRAMES_PER_PASS + 1), (next, MAX_FRAMES_PER_PASS)] {
+            adapter.set_ingestion_time(IngestionTime::now());
+            for i in 1..=count {
+                let stream = v13_stream(peer, i as u64);
+                let tcache = incoming
+                    .write_with(size_of::<P2pStreamId>(), |buf| {
+                        buf.copy_from_slice(stream.as_ref())
+                    })
+                    .unwrap();
+                adapter.produce(GossipMsgIn { p2p_id: stream, tcache });
+            }
+            handler.on_disconnect(peer, NetworkInstant::now());
+        }
+        incoming.loop_start();
+
+        let mut spin = |handler: &mut GossipHandler| {
+            let mut frames = 0;
+            handler.spin(&mut adapter, None::<&mut TProducer>, &mut |event, _, _, _| {
+                if matches!(
+                    event,
+                    SpinEvent::Event(GossipHandlerEvent::PeerEvent(
+                        PeerEvent::P2pGossipExtensions { .. }
+                    ))
+                ) {
+                    frames += 1;
+                }
+            });
+            frames
+        };
+        assert_eq!(spin(&mut handler), MAX_FRAMES_PER_PASS);
+        assert!(handler.extensions.streams.contains_key(&PEER));
+        assert_eq!(spin(&mut handler), MAX_FRAMES_PER_PASS);
+        assert!(!handler.extensions.streams.contains_key(&PEER));
+        assert!(handler.extensions.streams.contains_key(&next));
+        assert!(handler.tx.writer.reserve(1, false).is_some());
+        assert_eq!(spin(&mut handler), 1);
+        assert!(handler.extensions.streams.is_empty());
     }
 
     #[test]
