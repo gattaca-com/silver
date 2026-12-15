@@ -12,7 +12,10 @@ use silver_common::{
     msg_id_valid_snappy,
 };
 
-use crate::{GossipHandlerEvent, control::copy_idontwants_to_protobuf_output, dedup::DedupCache};
+use crate::{
+    GossipHandlerEvent, control::copy_idontwants_to_protobuf_output, dedup::DedupCache,
+    topic_preview,
+};
 
 const IDONTWANT_MESSAGE_LEN_THRESHOLD: usize = 1000;
 
@@ -30,7 +33,12 @@ pub(super) fn handle_incoming(
     emit: &mut impl FnMut(GossipHandlerEvent),
 ) -> Result<(), Error> {
     validate_compressed_payload_size(snappy_data.len()).inspect_err(|_| {
-        silver_log::warn!(?stream_id, topic_string, "invalid gossip frame");
+        silver_log::warn!(
+            ?stream_id,
+            topic_string = topic_preview(topic_string),
+            topic_len = topic_string.len(),
+            "invalid gossip frame"
+        );
         emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidFrame {
             p2p_peer: stream_id.peer(),
         }));
@@ -83,7 +91,8 @@ pub(super) fn handle_incoming(
                     silver_log::error!(
                         ?e,
                         len,
-                        topic_string,
+                        topic_string = topic_preview(topic_string),
+                        topic_len = topic_string.len(),
                         "failed to reserve incoming gossip SSZ"
                     );
                 })?;
@@ -98,7 +107,8 @@ pub(super) fn handle_incoming(
                     silver_log::error!(
                         ?stream_id,
                         ?e,
-                        topic_string,
+                        topic_string = topic_preview(topic_string),
+                        topic_len = topic_string.len(),
                         "failed to decompress gossip msg"
                     );
                     return;

@@ -23,6 +23,12 @@ pub use partial::{
 };
 use silver_common::{GossipMsgOut, NewGossipMsg, PeerEvent};
 
+/// Bound peer-supplied topics before the log formatter escapes their contents.
+fn topic_preview(topic: &str) -> &str {
+    const MAX_BYTES: usize = 64;
+    &topic[..topic.floor_char_boundary(MAX_BYTES)]
+}
+
 /// Events emitted by the GossipHandler.
 #[allow(clippy::large_enum_variant)]
 pub enum GossipHandlerEvent {

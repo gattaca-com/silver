@@ -18,6 +18,7 @@ use crate::{
     },
     handler::ActiveDomains,
     mcache::MessageCache,
+    topic_preview,
 };
 
 /// Encoded bytes of the IHAVE entries in a `ControlMessage`: each its field
@@ -579,7 +580,11 @@ fn gossip_topic(
     parsed: Result<(GossipTopic, GossipDomain), Error>,
 ) -> Result<(GossipTopic, [u8; 4]), Error> {
     parsed.map(|(topic, domain)| (topic, domain.digest())).inspect_err(|_| {
-        silver_log::warn!(topic, "invalid gossipsub topic");
+        silver_log::warn!(
+            topic = topic_preview(topic),
+            topic_len = topic.len(),
+            "invalid gossipsub topic"
+        );
     })
 }
 
@@ -591,7 +596,7 @@ fn message_id(
     match (bytes).try_into() {
         Ok(hash) => Some(MessageId { id: hash }),
         Err(_) => {
-            silver_log::warn!(?bytes, ?stream_id, "invalid message hash");
+            silver_log::warn!(message_id_len = bytes.len(), ?stream_id, "invalid message hash");
             emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidControl {
                 p2p_peer: stream_id.peer(),
             }));
@@ -607,6 +612,37 @@ mod tests {
 
     use super::*;
     use crate::generated::RPCView;
+
+    #[test]
+    fn invalid_control_logs_bound_peer_fields() {
+        use std::sync::Mutex;
+
+        use silver_common::LOCAL_GOSSIP_STREAM_ID;
+        use tracing_subscriber::{fmt::MakeWriter, util::SubscriberInitExt};
+
+        static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        let _guard = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(|| LOGS.make_writer())
+            .finish()
+            .set_default();
+
+        assert!(gossip_topic("short", Err(Error::ParseTopicError)).is_err());
+        // The byte limit falls inside a multibyte character.
+        let prefix = "a".repeat(63);
+        let topic = format!("{prefix}é{}", "z".repeat(4096));
+        assert!(gossip_topic(&topic, Err(Error::ParseTopicError)).is_err());
+        assert!(message_id(&[42; 4096], &LOCAL_GOSSIP_STREAM_ID, &mut |_| {}).is_none());
+
+        let logs = String::from_utf8(std::mem::take(&mut *LOGS.lock().unwrap())).unwrap();
+        assert!(logs.len() < 1024);
+        assert!(logs.contains("topic=\"short\""));
+        assert!(logs.contains(&format!("topic=\"{prefix}\"")));
+        assert!(logs.contains(&format!("topic_len={}", topic.len())));
+        assert!(logs.contains("message_id_len=4096"));
+        assert!(!logs.contains("[42,"));
+    }
 
     fn read_bytes(tc: TCacheRead, producer: &silver_common::TProducer) -> Vec<u8> {
         let mut consumer =

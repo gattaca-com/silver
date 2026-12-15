@@ -922,7 +922,7 @@ impl Store {
                     columns.sort_unstable();
                     columns.dedup();
 
-                    silver_log::info!(?stream_id, start, count, "storage query");
+                    silver_log::debug!(?stream_id, start, count, "storage query");
 
                     // `(slot, column)` order per fulu p2p-interface: outer slot,
                     // inner column.

@@ -319,7 +319,7 @@ impl ColumnValidator {
 
         if gossip_subnet.is_some() {
             let elapsed_ms = recv_ts.internal().elapsed().as_millis_u64();
-            silver_log::info!(
+            silver_log::debug!(
                 slot,
                 parent_root = hex::encode(parent_root),
                 ?gossip_subnet,
