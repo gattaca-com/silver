@@ -197,8 +197,7 @@ pub fn collect_sigs_attester_slashings(
 
 /// Walk two ascending index sequences in lockstep, invoking `f(vi)` for each
 /// value present in both. O(n+m). Returning `true` from `f` short-circuits —
-/// used by the gossip path on first slashable match; the block path always
-/// returns `false` and traverses the full intersection.
+/// gossip deduplication can stop at the first unseen validator.
 pub(crate) fn for_each_sorted_intersection(
     i1: impl IntoIterator<Item = u64>,
     i2: impl IntoIterator<Item = u64>,
@@ -225,13 +224,39 @@ fn index_values(indices: &[u8]) -> impl Iterator<Item = u64> + '_ {
     indices.chunks_exact(8).map(|vi| u64::from_le_bytes(vi.try_into().unwrap()))
 }
 
+fn collect_equivocators<'a>(
+    i1: &[u8],
+    i2: &[u8],
+    count: usize,
+    out: &'a mut Vec<u32>,
+) -> Result<&'a [u32], AttesterSlashingError> {
+    if !indices_sorted_unique(i1) || !indices_sorted_unique(i2) {
+        return Err(AttesterSlashingError::IndicesNotSorted);
+    }
+    // Both lists must be in range, including signers outside their intersection.
+    for indices in [i1, i2] {
+        if let Some(last) = indices.chunks_exact(8).next_back() {
+            let vi = u64::from_le_bytes(last.try_into().unwrap());
+            if vi >= count as u64 {
+                return Err(AttesterSlashingError::ValidatorOutOfRange { vi: vi as usize, count });
+            }
+        }
+    }
+    let start = out.len();
+    for_each_sorted_intersection(index_values(i1), index_values(i2), |vi| {
+        out.push(vi as u32);
+        false
+    });
+    Ok(&out[start..])
+}
+
 /// Pass 2 — validate data + state, slash the intersection. BLS verified.
 pub fn process_attester_slashings(
     view: &mut StateWriterView,
     epoch: EpochView,
     cfg: &SpecConfig,
     data: &[u8],
-    slashed_sink: &mut Vec<u32>,
+    equivocators: &mut Vec<u32>,
 ) -> Result<u64, AttesterSlashingError> {
     if data.is_empty() {
         return Ok(0);
@@ -254,37 +279,15 @@ pub fn process_attester_slashings(
             }
             let i1 = attesting_indices_bytes(slashing, off1, off2);
             let i2 = attesting_indices_bytes(slashing, off2, slashing.len());
-            if !indices_sorted_unique(i1) || !indices_sorted_unique(i2) {
-                return Err(AttesterSlashingError::IndicesNotSorted);
-            }
-
-            for indices in [i1, i2] {
-                if let Some(last) = indices.chunks_exact(8).next_back() {
-                    let vi = u64::from_le_bytes(last.try_into().unwrap());
-                    if vi >= n as u64 {
-                        return Err(AttesterSlashingError::ValidatorOutOfRange {
-                            vi: vi as usize,
-                            count: n,
-                        });
-                    }
+            let mut slashed_any = false;
+            for &vi in collect_equivocators(i1, i2, n, equivocators)? {
+                if view.validators.reader().is_slashable(vi as usize, current_epoch) {
+                    proposer_reward += slash_validator(cfg, view, is_gloas, vi, proposer_index);
+                    slashed_any = true;
                 }
             }
-
-            // Spec requires ≥1 currently-slashable validator in the
-            // intersection; a no-op slashing makes the block invalid.
-            let start = slashed_sink.len();
-            let validators = view.validators.reader();
-            for_each_sorted_intersection(index_values(i1), index_values(i2), |vi| {
-                if validators.is_slashable(vi, current_epoch) {
-                    slashed_sink.push(vi as u32);
-                }
-                false
-            });
-            if slashed_sink.len() == start {
+            if !slashed_any {
                 return Err(AttesterSlashingError::NoSlashedIntersection);
-            }
-            for &vi in &slashed_sink[start..] {
-                proposer_reward += slash_validator(cfg, view, is_gloas, vi, proposer_index);
             }
             Ok(())
         },
@@ -352,26 +355,13 @@ pub fn validate_attester_slashing_for_gossip(
     if i1.len() / 8 > MAX_ATTESTING_INDICES || i2.len() / 8 > MAX_ATTESTING_INDICES {
         return false;
     }
-    if !indices_sorted_unique(i1) || !indices_sorted_unique(i2) {
-        return false;
-    }
-
-    let current_epoch = view.slot.current_epoch();
-    let count = view.validators.count();
-    let validators = view.validators;
     equivocating_out.clear();
-    let mut any_slashable = false;
-    for_each_sorted_intersection(index_values(i1), index_values(i2), |vi| {
-        let vi32 = vi as u32;
-        if vi < count {
-            equivocating_out.push(vi32);
-            if validators.is_slashable(vi, current_epoch) {
-                any_slashable = true;
-            }
-        }
-        false
-    });
-    if !any_slashable {
+    let Ok(equivocators) = collect_equivocators(i1, i2, view.validators.count(), equivocating_out)
+    else {
+        return false;
+    };
+    let current_epoch = view.slot.current_epoch();
+    if !equivocators.iter().any(|&vi| view.validators.is_slashable(vi as usize, current_epoch)) {
         return false;
     }
 
@@ -380,13 +370,6 @@ pub fn validate_attester_slashing_for_gossip(
         let ia = &slashing[ia_off..ia_end];
         let target_epoch = IndexedAttestationView::target_epoch(ia);
         let fv = bls::fork_version_at_epoch(fork_epoch, prev_ver, cur_ver, target_epoch);
-        let n_idx = indices.len() / 8;
-        for k in 0..n_idx {
-            let vi = u64::from_le_bytes(indices[k * 8..k * 8 + 8].try_into().unwrap()) as usize;
-            if vi >= count {
-                return false;
-            }
-        }
         let data = IndexedAttestationView::data(ia);
         let sig: &[u8; 96] = IndexedAttestationView::signature(ia);
         let object_root = ssz_hash::hash_attestation_data(data.as_bytes());
@@ -394,10 +377,7 @@ pub fn validate_attester_slashing_for_gossip(
             bls::compute_domain(bls::DOMAIN_BEACON_ATTESTER, fv, &view.imm.genesis_validators_root);
         let signing_root = bls::compute_signing_root(&object_root, &domain);
         sig_batch.push_aggregate(
-            (0..n_idx).map(|k| {
-                let vi = u64::from_le_bytes(indices[k * 8..k * 8 + 8].try_into().unwrap()) as u32;
-                view.validators.pubkey_decompressed(vi as usize)
-            }),
+            index_values(indices).map(|vi| view.validators.pubkey_decompressed(vi as usize)),
             sig,
             signing_root,
         );

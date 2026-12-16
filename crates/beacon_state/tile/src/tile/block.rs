@@ -694,10 +694,7 @@ impl BeaconStateTile {
             timely,
         });
 
-        // Block-included attester slashings: mark the slashed validators
-        // equivocating (spec `on_attester_slashing`), removing any live LMD
-        // weight on the next recompute.
-        for &idx in &votes.slashed {
+        for &idx in &votes.equivocators {
             self.fork_choice.mark_equivocating(idx as usize);
         }
         self.stf_scratch.votes.recycle(votes);

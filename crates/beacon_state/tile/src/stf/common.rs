@@ -121,12 +121,12 @@ impl<K: PartialEq> VoteBatch<K> {
     }
 }
 
-/// What a block's transition hands fork choice: its attesters' votes and the
-/// validators its attester slashings slashed.
+/// The full intersection of each accepted attester slashing loses voting
+/// weight, including validators that were already slashed.
 #[derive(Default)]
 pub struct BlockVotes {
     pub votes: VoteBatch<BlockVote>,
-    pub slashed: Vec<u32>,
+    pub equivocators: Vec<u32>,
     /// Gwei.
     pub proposer_reward: u64,
 }
@@ -135,14 +135,14 @@ impl BlockVotes {
     pub fn with_max_capacity() -> Self {
         Self {
             votes: VoteBatch::with_capacity(MAX_ATTESTATIONS_ELECTRA * MAX_ATTESTING_INDICES),
-            slashed: Vec::with_capacity(MAX_ATTESTING_INDICES),
+            equivocators: Vec::with_capacity(MAX_ATTESTING_INDICES),
             proposer_reward: 0,
         }
     }
 
     pub fn clear(&mut self) {
         self.votes.clear();
-        self.slashed.clear();
+        self.equivocators.clear();
         self.proposer_reward = 0;
     }
 }

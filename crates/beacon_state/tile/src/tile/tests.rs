@@ -3340,6 +3340,25 @@ fn block_accepts(
 }
 
 #[test]
+fn an_attester_slashing_must_still_penalise_someone() {
+    let mut tile = make_tile();
+    seed_tile(&mut tile, 4, 0);
+    let mut fork = tile.state.apply_block_view(tile.canonical_state_id());
+    let epoch = fork.epoch.view_opt(fork.epoch_idx);
+    fork.view.validators.set_slashed(1, true);
+    let slashing = wrap_attester_slashing(
+        &build_ia_with_indices(0, 0xAA, &[0, 1]),
+        &build_ia_with_indices(0, 0xBB, &[1, 2]),
+    );
+    let list = [&4u32.to_le_bytes()[..], &slashing].concat();
+    assert!(matches!(
+        stf::process_attester_slashings(&mut fork.view, epoch, &tile.spec, &list, &mut Vec::new()),
+        Err(crate::error::AttesterSlashingError::NoSlashedIntersection)
+    ));
+    assert_eq!(fork.view.slashings.get(0), 0);
+}
+
+#[test]
 fn slashing_transition_checks_indices_outside_the_intersection() {
     let mut tile = make_tile();
     seed_tile_with_keys(&mut tile, 4, 0);
@@ -8173,7 +8192,7 @@ fn pooled_slashings_land_in_the_produced_block() {
     let (pre_ssz, block_ssz, _) = sanity_fixture("one_blob");
     let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut boundary, _gossip, mut spine, mut adapter) =
+    let (mut tile, mut boundary, mut gossip, mut spine, mut adapter) =
         tile_for_production(slot, state, SpecConfig::mainnet());
 
     let head = tile.state.read_view(tile.canonical_state_id());
@@ -8191,9 +8210,14 @@ fn pooled_slashings_land_in_the_produced_block() {
     };
     let equivocation = proposer_slashing(equivocator);
     let epoch = slot / SLOTS_PER_EPOCH;
+    // The proposer slashing runs first. The attester proof must exclude
+    // both signers from fork choice but only penalise the other signer.
+    let mut indices = [equivocator, double_voter];
+    indices.sort_unstable();
+    let voters = indices.map(|vi| vi as u32);
     let double_vote = wrap_attester_slashing(
-        &build_ia_with_indices(epoch, 0xAA, &[double_voter]),
-        &build_ia_with_indices(epoch, 0xBB, &[double_voter]),
+        &build_ia_with_indices(epoch, 0xAA, &indices),
+        &build_ia_with_indices(epoch, 0xBB, &indices),
     );
     tile.slashing_pool.insert_proposer_slashing(&equivocation, &head, &mut tile.events_producer);
     tile.slashing_pool.insert_proposer_slashing(
@@ -8203,7 +8227,7 @@ fn pooled_slashings_land_in_the_produced_block() {
     );
     tile.slashing_pool.insert_attester_slashing(
         &double_vote,
-        &[double_voter as u32],
+        &voters,
         &head,
         &mut tile.events_producer,
     );
@@ -8236,6 +8260,26 @@ fn pooled_slashings_land_in_the_produced_block() {
         .iter()
         .sum();
     assert_eq!(consensus_value_gwei(&block), whistleblower_rewards);
+
+    let parent = tile.head_block_root();
+    let target = VoteTarget {
+        block_root: parent,
+        target_epoch: epoch,
+        attestation_slot: slot - 1,
+        payload_present: false,
+    };
+    tile.fork_choice.record_votes(&target, &voters, count as usize);
+    let weight = voted_weight(&mut tile, parent);
+    assert!(weight > 0);
+    let root = stage_produced_block(&mut tile, &mut gossip, &mut adapter, &block, &block_ssz);
+    assert_eq!(voted_weight(&mut tile, parent), weight, "no exclusions before import");
+    tile.handle_data_columns_available(root, slot, &mut adapter.producers);
+    assert_eq!(node_weight(&tile, parent), node_weight(&tile, root), "both votes removed");
+
+    let later =
+        VoteTarget { target_epoch: epoch + 1, attestation_slot: slot + SLOTS_PER_EPOCH, ..target };
+    tile.fork_choice.record_votes(&later, &voters, count as usize);
+    assert_eq!(voted_weight(&mut tile, parent), node_weight(&tile, root), "both remain excluded");
 }
 
 /// The produced block's `consensus_block_value`, which is a whole number of

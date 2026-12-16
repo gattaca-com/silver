@@ -536,7 +536,7 @@ fn apply_block_body(
     }
     if let Some(section) = offsets.attester_slashings() {
         proposer_reward +=
-            process_attester_slashings(&mut *view, epoch, cfg, section, &mut out.slashed)?;
+            process_attester_slashings(&mut *view, epoch, cfg, section, &mut out.equivocators)?;
     }
     if let Some(section) = offsets.attestations() {
         let parent_slot = is_gloas.then_some(parent_slot);
