@@ -38,9 +38,14 @@ A step here is a command or a judgment, never both (`GUARD/ONE`).
      - a missed fact goes to the picture or the lines if the reader needs it, else it stays in the inventory;
      - a view named under question 10 means a Problem sits too high: move its changes to their owner in the design file;
      - compare each retell under question 11 with the code: a retell the code contradicts is a wrong statement, and a guessed step means the Problem tells a category, not one case (`TEXT/PLAIN`).
+   - For a diff, also start a second fresh grader agent. Give it the doc's Goals table and [grader/goals.md](grader/goals.md), and no other context: no pictures, no views, no code.
+     - It grades each goal's Problem and Decision from 1 to 10, and marks each finding `improve` or `keep`.
+     - For a side graded below 7, apply its `improve` findings in the design file. Leave every `keep` finding.
+     - After a rewrite, repeat step 1 and grade once more. A side still below 7 goes to the user with its findings.
    - Target: 0 wrong statements, and at most 2 guesses per view, not counting domain words. If a statement was wrong, fix it, then repeat step 1, and read again once.
    - Then run `design-drafter explained <design>`. It records the read.
 4. **Reply.** Reply to the user. The first line is the reader's result: wrong statements and guesses, or that the reader was not run and why (`READ/NEWCOMER`).
+   - For a diff, the second line is the grader's result: the lowest Problem grade and the lowest Decision grade, and each side still below 7.
    - When the build printed `removed since v<N> was read`, the next line names each removed part and link.
    - Then a few lines: what is verified, what is inferred or proposed, what is left out.
    - Link `<design>.v<N>.md` by its absolute path, so it opens in the T3 side viewer, and give the inventory path.

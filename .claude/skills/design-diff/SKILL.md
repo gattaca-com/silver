@@ -95,6 +95,7 @@ diff ends with `<design>.v<N>.md` and one SVG per view. implement ends with the 
 | --- | --- | --- | --- | --- |
 | Agent | 1 | the design file: the delta, Problems, goals, roles and cargo; the reply | — | — |
 | Reader | 1 per build that changes what a reader sees | the newcomer read ([show.md](../design-shared/show.md)) | `brief` | `answers` |
+| Grader | 1 per build that changes a goal | the goals' grades and findings ([goals.md](../design-shared/grader/goals.md)) | `goals` | `grades` |
 | Implementer | 1 per implement run | the code as commits and the decisions log, from the brief | `build brief` | `report` |
 | Reviewer | 2 per implement run | the shape review with `/design-review`, and the lifecycle review | `review brief` | `findings` |
 

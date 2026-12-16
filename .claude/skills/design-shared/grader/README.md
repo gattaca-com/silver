@@ -19,9 +19,9 @@ The suffix names what was graded: `.goals.md` for goals.
 2. It grades each problem and each decision from 1 to 10, and lists what made the read harder.
 3. Each finding is marked `improve` or `keep`, so a goal is not rewritten for a gap that does not matter.
 
-It is meant for two places, and neither is wired in yet.
-Before a design is shown, it takes over the goals from the newcomer read in [show.md](../show.md).
-On the evals here, it shows whether a change to the skills made goals clearer or not.
+It is used in two places.
+Before a design diff is shown, the Read step of [show.md](../show.md) starts it beside the newcomer reader. A side graded below 7 is rewritten from its `improve` findings.
+On the evals here, it shows whether a change to `goals.md` or to the skills made goals clearer or not.
 
 ## The evals
 
