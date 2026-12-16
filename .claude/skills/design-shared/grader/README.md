@@ -28,15 +28,17 @@ Read each problem and each decision once, with nothing else open. Score what the
 | 3–4 | Only a very rough idea of what happens. |
 | 1–2 | No clue what is going on. |
 
-Add a note to every score below 9. To add a reader, copy `evals/reader-1.goals.md` to `reader-<N>.goals.md` and replace the scores and notes.
+Write under each goal what was unclear, in your own words. To add a reader, copy `evals/reader-1.goals.md` to `reader-<N>.goals.md` and replace the scores and the text under `Reader:`.
 
 ## What the grader must satisfy
 
+A reader's score is rough, about 2 points either way, so the targets allow for that.
+
 | The grader should | Target |
 | --- | --- |
-| give a score close to the reader's | 1.5 points apart or less, on average |
+| be within 2 points of the reader | on 8 goals in 10 |
 | never score 7 or more where the reader scored 4 or less | 0 goals |
 | rarely score 6 or less where the reader scored 9 or more | at most 1 goal in 20 |
 
-Left out: scores marked `*`, and scores on a design the reader wrote. That leaves 11 scores today.
+The grader's findings should also name what the reader's note names.
 A change to `goals.md` is kept only if no row gets worse.
