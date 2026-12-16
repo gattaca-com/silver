@@ -15,9 +15,9 @@ use silver_common::TCacheRead;
 use silver_common::{
     BeaconStateEvent, BlockStage, ColumnOrigin, DataColumnsEvent, DataKind, EngineResp, ForkName,
     GossipKind, GossipTopic, LockedProposal, Nanos, NewGossipMsg, Origin, P2pStreamId, PeerEvent,
-    Pending, RequestId, RpcInbound, RpcOffence, RpcSeverity, SilverSpine, SilverSpineProducers,
-    SszCache, StreamProtocol, SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheTable,
-    TProducer, Unblocked, block_root,
+    Pending, RequestId, RpcInbound, RpcOffence, RpcResponse, RpcSeverity, SilverSpine,
+    SilverSpineProducers, SszCache, StreamProtocol, SyncNeed, SyncUpdate, TCacheError,
+    TCacheProducer, TCacheTable, TProducer, Unblocked, block_root,
     cell_store::{
         CellStoreConfig, CellStoreEvent, CellValidationOutcome, CommitmentContext, ContextData,
         RetentionEvent, StoreError,
@@ -1004,34 +1004,37 @@ impl Tile<SilverSpine> for DataColumnsTile {
             }
         });
 
-        adapter.consume(|rpc: RpcInbound, producers| match rpc {
-            RpcInbound::Request(_) | RpcInbound::ConnectionClosed(_) => {}
-            RpcInbound::Response(rsp) => {
-                let id = RequestId::from(rsp.application_id);
-                match rsp.response {
-                silver_common::RpcResponse::BeaconBlock { fork_digest: _, ssz }
-                    if id.is(DataKind::Block, Origin::Live) =>
-                {
-                    let t_read: typed::Pin<routes::PayloadCaches, _> = self.reader.acquire(ssz).into();
+        adapter.consume(|rpc: RpcInbound, producers| {
+            let RpcInbound::Response(rsp) = rpc else { return };
+            let id = RequestId::from(rsp.application_id);
+            match rsp.response {
+                RpcResponse::BeaconBlock { ssz, .. } if id.is(DataKind::Block, Origin::Live) => {
+                    // Beacon State reports the offence for this shared chunk.
+                    let Some(block) = rsp.acquire(ssz, &mut self.reader, |_| {}) else { return };
+                    let t_read: typed::Pin<routes::PayloadCaches, _> = block.into();
                     self.handle_beacon_block(t_read.into(), rsp.stream_id, producers);
                 }
-                silver_common::RpcResponse::DataColumnSidecar { fork_digest: _, ssz } if id.is(DataKind::Columns, Origin::Live) => {
+                RpcResponse::DataColumnSidecar { ssz, .. }
+                    if id.is(DataKind::Columns, Origin::Live) =>
+                {
                     // TODO validate that originating peer has data column index in custody groups
                     silver_log::debug!("data column sidecar over rpc");
-                    let sidecar = Sidecar::Rpc(self.reader.acquire(ssz));
+                    let Some(column) = rsp.acquire(ssz, &mut self.reader, |e| producers.produce(e)) else {
+                        return
+                    };
+                    let sidecar = Sidecar::Rpc(column);
                     self.handle_data_column_sidecar(
                         PendingColumn { sidecar, source: ColumnSource::rpc(rsp.stream_id) },
                         None,
                         producers,
                     );
                 }
-                silver_common::RpcResponse::Error { error, msg, len } if id.is(DataKind::Columns, Origin::Live) => {
+                RpcResponse::Error { error, msg, len } if id.is(DataKind::Columns, Origin::Live) => {
                     let err_msg = String::from_utf8_lossy(&msg[..len]).to_string();
                     silver_log::error!(error, err_msg, "rpc error response");
                 }
                 other => {
                     silver_log::trace!(?other, app_id=rsp.application_id, id=?rsp.stream_id, "ignoring rpc response");
-                }
                 }
             }
         });
@@ -1110,12 +1113,13 @@ mod tests {
     use silver_common::{
         BlockSource, BlockStage, EngineGetBlobsResp, EngineReq, HeadChange, IngestionTime,
         LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, P2pStreamId, PayloadResolution, PeerConnectionId,
-        StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheRead, TProducer, TReadMode, TileId,
-        block_root_fulu,
+        RpcResponseInbound, SlotRange, StreamProtocol, TCache, TCacheId, TCacheProducer,
+        TCacheRead, TProducer, TReadMode, TileId, block_root_fulu,
         column_util::SidecarIdentity,
         ssz_view::{
-            BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_PROOF, DATA_COLUMN_SIDECAR_MIN,
-            DataColumnSidecarFuluView, NUMBER_OF_COLUMNS, SIGNED_BEACON_BLOCK_MIN,
+            BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_PROOF, DATA_COLUMN_SIDECAR_GLOAS_MIN,
+            DATA_COLUMN_SIDECAR_MIN, DataColumnSidecarFuluView, NUMBER_OF_COLUMNS,
+            SIGNED_BEACON_BLOCK_MIN,
         },
         test_util::{ShmemDir, SynthBlock},
     };
@@ -1709,6 +1713,7 @@ mod tests {
         BeaconStateEvent::Status {
             ssz,
             latest_block_slot: head_slot,
+            sync_ancestor: None,
             wall_slot: head_slot,
             head_optimistic: false,
             enr_fork_id: [0u8; 16],
@@ -1718,6 +1723,67 @@ mod tests {
             build_on_full: true,
             head_change: HeadChange::None,
             epoch_transition: false,
+        }
+    }
+
+    #[test]
+    fn only_in_range_rpc_blocks_start_column_recovery() {
+        let mut rig = Rig::new(CUSTODY_COLUMNS);
+        rig.tile.sync_state.set_sync_target(SyncUpdate::Following);
+        rig.turn();
+        for start in [43, 42] {
+            let ssz = typed::Read::produced(tcache_write(&mut rig.rpc_p, &blob_block_bytes(42)));
+            rig.inj.produce(RpcInbound::Response(RpcResponseInbound {
+                application_id: RequestId {
+                    kind: DataKind::Block,
+                    origin: Origin::Live,
+                    seq: start,
+                }
+                .into(),
+                stream_id: P2pStreamId::new(PEER_B, 2, StreamProtocol::BeaconBlocksByRange, false),
+                requested_range: Some(SlotRange { start, count: 1 }),
+                response: RpcResponse::BeaconBlock { fork_digest: [0; 4], ssz },
+            }));
+            rig.turn();
+            let out = rig.drain();
+            assert_eq!(out.missing.len(), usize::from(start == 42));
+            assert_eq!(out.misbehaviours, 0, "Beacon State owns the block offence");
+        }
+    }
+
+    #[test]
+    fn sidecars_in_both_layouts_are_checked_before_validation() {
+        let mut rig = Rig::new(CUSTODY_COLUMNS);
+        rig.turn();
+        let mut gloas = vec![0; DATA_COLUMN_SIDECAR_GLOAS_MIN];
+        for off in [8, 12] {
+            gloas[off..off + 4]
+                .copy_from_slice(&(DATA_COLUMN_SIDECAR_GLOAS_MIN as u32).to_le_bytes());
+        }
+        gloas[16..24].copy_from_slice(&42u64.to_le_bytes());
+        for (seq, bytes) in [synth_fulu_sidecar(3, 42), gloas].into_iter().enumerate() {
+            let ssz = typed::Read::produced(tcache_write(&mut rig.rpc_columns_p, &bytes));
+            let application_id =
+                RequestId { kind: DataKind::Columns, origin: Origin::Live, seq: seq as u64 }.into();
+            rig.inj.produce(RpcInbound::Response(RpcResponseInbound {
+                application_id,
+                stream_id: P2pStreamId::new(
+                    PEER_B,
+                    2,
+                    StreamProtocol::DataColumnSidecarsByRange,
+                    false,
+                ),
+                requested_range: Some(SlotRange { start: 40, count: 2 }),
+                response: RpcResponse::DataColumnSidecar { fork_digest: [0; 4], ssz },
+            }));
+            rig.turn();
+            let mut charges = Vec::new();
+            rig.inj.consume(|event: PeerEvent, _| {
+                if let PeerEvent::RpcMisbehaviour { offence, .. } = event {
+                    charges.push(offence);
+                }
+            });
+            assert_eq!(charges, [RpcOffence::OutsideRange { request_id: application_id }]);
         }
     }
 

@@ -41,11 +41,11 @@ fn pm_drives_single_big_batch_against_real_checkpoint() {
         return;
     };
 
-    let mut h = PmBsHarness::new(&checkpoint, blocks.len());
+    let mut h = PmBsHarness::new(&checkpoint, blocks);
     let first_block_slot = block_slot(&blocks[0]);
     assert_eq!(StatusView::head_slot(h.local_status()) + 1, first_block_slot);
 
-    h.connect_peer(final_slot);
+    h.connect_peer(blocks.last().unwrap());
 
     h.drive_batch((first_block_slot, BATCH), blocks);
 

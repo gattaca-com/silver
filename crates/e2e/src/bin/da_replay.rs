@@ -153,6 +153,7 @@ impl Node {
         self.inj.produce(BeaconStateEvent::Status {
             ssz,
             latest_block_slot: slot - 1,
+            sync_ancestor: None,
             wall_slot: slot,
             head_optimistic: false,
             enr_fork_id: [0u8; 16],

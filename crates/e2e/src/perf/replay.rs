@@ -112,7 +112,7 @@ pub fn replay(fixtures: &Fixtures) -> ReplayOutcome {
     let first_block_slot = block_slot(&blocks[0]);
     assert_eq!(StatusView::head_slot(harness.local_status()) + 1, first_block_slot);
 
-    harness.connect_peer(final_slot);
+    harness.connect_peer(blocks.last().unwrap());
 
     for event in &da_events {
         harness.emit_data_columns_available(*event);
@@ -125,14 +125,17 @@ pub fn replay(fixtures: &Fixtures) -> ReplayOutcome {
     let wall_start = Instant::now();
     while injected < n_blocks {
         let want = BATCH.min(n_blocks - injected);
-        let (start, count, peer, request_id) = harness.next_range_request();
-        assert_eq!((start, count, peer), (first_block_slot + injected, want, SYNTH_PEER_CONN_ID));
+        let (range, peer, request_id) = harness.next_range_request();
+        assert_eq!(
+            (range.start, range.count, peer),
+            (first_block_slot + injected, want, SYNTH_PEER_CONN_ID)
+        );
 
         harness.pump_bs();
         for b in &blocks[injected as usize..(injected + want) as usize] {
-            harness.inject_block(request_id, b);
+            harness.inject_block(request_id, range, b);
         }
-        harness.inject_response_complete(request_id);
+        harness.inject_response_complete(request_id, range);
         harness.pump_ctl();
         injected += want;
     }

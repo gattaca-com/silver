@@ -646,13 +646,21 @@ impl PeerManager {
             Scope::Range { start, .. } => start,
             Scope::Root { slot, .. } => slot,
         };
+        let block_root = match request.scope {
+            Scope::Root { root, .. }
+                if request.kind == DataKind::Block && request.origin == Origin::Live =>
+            {
+                Some(root)
+            }
+            _ => None,
+        };
         // A forward range has to come from a peer claiming the chain we are
         // chasing; backfill and by-root only need a peer that can serve it.
         let peer = match request.scope {
             Scope::Range { start, count } if request.origin == Origin::Live => {
                 self.pick_sync_peer(protocol, start, count, exclude, avoid, now)
             }
-            _ => self.best_peer_for(protocol, avoid, |i| {
+            _ => self.best_peer_for(protocol, block_root, avoid, |i| {
                 Some(i) != exclude &&
                     self.holds_slots_from(i, first_slot) &&
                     self.outbound_has_capacity(
@@ -1415,7 +1423,7 @@ mod tests {
                 RpcInbound::Response(RpcResponseInbound {
                     application_id: id,
                     stream_id: P2pStreamId::new(peer, 13, protocol, false),
-                    block_range: None,
+                    requested_range: None,
                     response: RpcResponse::Error {
                         error: RPC_ERR_RESOURCE_UNAVAILABLE,
                         msg: [0; 256],
@@ -1510,7 +1518,7 @@ mod tests {
         mgr.on_rpc_inbound(
             RpcInbound::Response(RpcResponseInbound {
                 stream_id,
-                block_range: None,
+                requested_range: None,
                 application_id: id,
                 response: RpcResponse::Complete,
             }),
@@ -1521,6 +1529,38 @@ mod tests {
         assert_eq!(mgr.outbound_attempts[0].request_id, sibling_id);
         assert_eq!(mgr.peers[&peer].outbound_in_flight[ord], 1);
         assert_eq!(mgr.peers[&peer].application_score, -10.0);
+    }
+
+    #[test]
+    fn a_block_chase_prefers_the_peer_that_advertised_the_root() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let (other, backer) = (connection_id(1), connection_id(2));
+        for (peer, seed) in [(other, 1), (backer, 2)] {
+            connect(&mut mgr, &mut cap, peer, seed, now);
+            let mut identify = Identify::default();
+            identify.protocols |= 1 << StreamProtocol::BeaconBlocksByRoot.ordinal();
+            mgr.handle_event(
+                PeerEvent::P2pPeerIdentity { p2p_peer: peer, identify },
+                now,
+                &mut |c| cap.0.push(c),
+            );
+            let status = make_status_v2([0; 4], [seed; 32], 1, [seed + 2; 32], 100);
+            send_status(&mut mgr, &mut cap, peer, status);
+        }
+        mgr.peers.get_mut(&other).unwrap().cached_score = 100.0;
+        for (seq, slot, root) in [(0, 100, [4; 32]), (1, 32, [2; 32])] {
+            let request = SyncRequest {
+                kind: DataKind::Block,
+                origin: Origin::Live,
+                scope: Scope::Root { root, slot },
+                columns: 0,
+            };
+            assert!(
+                mgr.place(request, seq, None, AvoidedPeers::default(), now, &mut |c| cap.0.push(c))
+            );
+            assert_eq!(mgr.outbound_attempts.last().unwrap().peer_id, backer);
+        }
     }
 
     #[test]
@@ -1549,7 +1589,10 @@ mod tests {
         let request = mgr.outbound_attempts[0].request;
         mgr.finish_rpc_cancellation(1, stalled, protocol);
 
-        assert_eq!(mgr.best_peer_for(protocol, AvoidedPeers::default(), |_| true), Some(healthy));
+        assert_eq!(
+            mgr.best_peer_for(protocol, None, AvoidedPeers::default(), |_| true),
+            Some(healthy)
+        );
         assert_eq!(
             mgr.pick_sync_peer(
                 StreamProtocol::BeaconBlocksByRange,
@@ -1567,7 +1610,10 @@ mod tests {
         assert_eq!(mgr.outbound_attempts[0].peer_id, stalled);
 
         mgr.progress_outbound_attempt(2, stalled, protocol, later);
-        assert_eq!(mgr.best_peer_for(protocol, AvoidedPeers::default(), |_| true), Some(stalled));
+        assert_eq!(
+            mgr.best_peer_for(protocol, None, AvoidedPeers::default(), |_| true),
+            Some(stalled)
+        );
         assert_eq!(
             mgr.pick_sync_peer(
                 StreamProtocol::BeaconBlocksByRange,
@@ -1635,8 +1681,8 @@ mod tests {
         let mut avoid = AvoidedPeers::default();
         avoid.push(unhelpful);
 
-        assert_eq!(mgr.best_peer_for(protocol, avoid, |_| true), Some(other));
-        assert_eq!(mgr.best_peer_for(protocol, avoid, |peer| peer != other), Some(unhelpful));
+        assert_eq!(mgr.best_peer_for(protocol, None, avoid, |_| true), Some(other));
+        assert_eq!(mgr.best_peer_for(protocol, None, avoid, |peer| peer != other), Some(unhelpful));
     }
 
     #[test]
@@ -1788,7 +1834,7 @@ mod tests {
                     StreamProtocol::BeaconBlocksByRange,
                     false,
                 ),
-                block_range: None,
+                requested_range: None,
                 response: RpcResponse::Complete,
             }),
             now,
@@ -1821,7 +1867,7 @@ mod tests {
                     StreamProtocol::BeaconBlocksByRange,
                     false,
                 ),
-                block_range: None,
+                requested_range: None,
                 response: RpcResponse::Error { error: 2, msg: [0; 256], len: 0 },
             }),
             now,

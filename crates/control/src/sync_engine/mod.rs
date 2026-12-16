@@ -16,9 +16,11 @@ use by_root::ByRootRequests;
 use peers::PeerView;
 use silver_chain_spec::SpecConfig;
 use silver_common::{
-    AvoidedPeers, BeaconStateEvent, BlockStage, DataKind, PeerConnectionId, PeerEvent, PeerStatus,
-    RpcInbound, RpcRequest, RpcRequestInbound, RpcResponse, RpcResponseInbound, SLOTS_PER_EPOCH,
-    SyncNeed, SyncRequest, SyncUpdate, SyncingStrategy, ssz_view::StatusView,
+    AvoidedPeers, BeaconStateEvent, BlockStage, DataKind, Origin, PeerConnectionId, PeerEvent,
+    PeerStatus, RequestId, RpcInbound, RpcOffence, RpcRequest, RpcRequestInbound, RpcResponse,
+    RpcResponseInbound, SLOTS_PER_EPOCH, SyncAncestor, SyncNeed, SyncRequest, SyncUpdate,
+    SyncingStrategy,
+    ssz_view::{STATUS_V2_SIZE, StatusView},
 };
 use silver_peer::SyncingConfig;
 use sync_window::{FETCH_CEILING, SyncWindow, column_ceiling};
@@ -116,25 +118,15 @@ struct LocalView {
     have_status: bool,
     finalized_epoch: u64,
     finalized_root: [u8; 32],
-    head_imported_slot: u64,
+    head_slot: u64,
+    // Reorg gives us the common ancestor's slot before the next Status
+    // supplies the new selected root.
+    head_root: Option<[u8; 32]>,
+    ancestor: Option<SyncAncestor>,
     wall_slot: u64,
 }
 
 impl LocalView {
-    fn update(
-        &mut self,
-        head_slot: u64,
-        finalized_epoch: u64,
-        finalized_root: [u8; 32],
-        wall_slot: u64,
-    ) {
-        self.have_status = true;
-        self.finalized_epoch = finalized_epoch;
-        self.finalized_root = finalized_root;
-        self.head_imported_slot = head_slot;
-        self.wall_slot = wall_slot;
-    }
-
     fn finalized_slot(&self) -> u64 {
         self.finalized_epoch.saturating_mul(SLOTS_PER_EPOCH)
     }
@@ -206,7 +198,7 @@ impl Phase {
 
     fn note_report(&mut self, kind: DataKind, slot: u64) {
         if let Self::Syncing(s) = self {
-            s.note_report(kind, slot);
+            s.ranges.note_report(kind, slot);
         }
     }
 
@@ -359,12 +351,27 @@ impl SyncEngine {
                 }
             }
             PeerEvent::P2pDisconnect { p2p_peer, .. } => self.on_peer_disconnected(*p2p_peer),
+            PeerEvent::RpcMisbehaviour {
+                offence: RpcOffence::OutsideRange { request_id }, ..
+            } => {
+                if let Some(ranges) = self.ranges_for(*request_id) {
+                    ranges.on_chunk_rejected(*request_id);
+                }
+            }
             _ => {}
         }
     }
 
     pub fn rpc_event(&mut self, rpc: &RpcInbound, fork_digest: Option<[u8; 4]>) {
         match rpc {
+            RpcInbound::Response(RpcResponseInbound {
+                application_id,
+                response:
+                    RpcResponse::BeaconBlock { .. } |
+                    RpcResponse::DataColumnSidecar { .. } |
+                    RpcResponse::ExecutionPayloadEnvelope { .. },
+                ..
+            }) => self.on_chunk_received(*application_id),
             RpcInbound::Request(RpcRequestInbound {
                 stream_id,
                 request: RpcRequest::StatusV2(status),
@@ -447,8 +454,11 @@ impl SyncEngine {
                 stage,
                 ..
             } => {
-                self.on_block_received(slot, block_root, parent_slot, stage);
-                if parent_empty && let Some(parent_slot) = parent_slot {
+                self.on_block_received(slot, block_root, stage);
+                if parent_empty &&
+                    matches!(stage, BlockStage::Applied | BlockStage::AlreadyKnown) &&
+                    let Some(parent_slot) = parent_slot
+                {
                     self.window.payload_withheld(parent_slot);
                     self.phase.note_report(DataKind::Envelope, parent_slot);
                     self.phase.note_report(DataKind::Columns, parent_slot);
@@ -481,15 +491,24 @@ impl SyncEngine {
 
     pub fn on_local_status(
         &mut self,
-        head_slot: u64,
-        finalized_epoch: u64,
-        finalized_root: [u8; 32],
+        status: &[u8; STATUS_V2_SIZE],
+        ancestor: Option<SyncAncestor>,
         wall_slot: u64,
     ) {
+        let head_slot = StatusView::head_slot(status);
+        let finalized_epoch = StatusView::finalized_epoch(status);
         silver_log::debug!(head_slot, finalized_epoch, wall_slot, "sync: local status updated");
-        self.ctx.local.update(head_slot, finalized_epoch, finalized_root, wall_slot);
+        self.ctx.local = LocalView {
+            have_status: true,
+            head_slot,
+            head_root: Some(*StatusView::head_root(status)),
+            ancestor,
+            finalized_epoch,
+            finalized_root: *StatusView::finalized_root(status),
+            wall_slot,
+        };
         self.window.set_floor(self.ctx.local.finalized_slot());
-        if self.awaiting_start || matches!(self.phase, Phase::Following) {
+        if self.awaiting_start || matches!(self.phase, Phase::Following | Phase::Stalled) {
             self.window.set_tail(head_slot);
         }
         self.awaiting_start = false;
@@ -529,22 +548,28 @@ impl SyncEngine {
         self.phase.on_terminator(&mut self.ctx, &mut self.window, request_id, peer, delivered, now);
     }
 
-    pub fn on_msg_served(&mut self, request_id: u64) {
-        self.ctx.backfill.on_msg_served(request_id);
-        if let Phase::Syncing(s) = &mut self.phase {
-            s.on_msg_served(request_id);
+    fn ranges_for(&mut self, request_id: u64) -> Option<&mut ranges::Ranges> {
+        match RequestId::from(request_id).origin {
+            Origin::Backfill => Some(&mut self.ctx.backfill.ranges),
+            Origin::Live => match &mut self.phase {
+                Phase::Syncing(s) => Some(&mut s.ranges),
+                _ => None,
+            },
         }
     }
 
-    fn on_block_received(
-        &mut self,
-        slot: u64,
-        block_root: [u8; 32],
-        parent_slot: Option<u64>,
-        stage: BlockStage,
-    ) {
+    fn on_chunk_received(&mut self, request_id: u64) {
+        if let Some(ranges) = self.ranges_for(request_id) {
+            ranges.on_chunk_received(request_id);
+        }
+    }
+
+    fn on_block_received(&mut self, slot: u64, block_root: [u8; 32], stage: BlockStage) {
         let applied = matches!(stage, BlockStage::Applied | BlockStage::AlreadyKnown);
-        self.window.block_received(slot, block_root, parent_slot, applied);
+        self.window.block_received(slot, block_root, applied);
+        if let Phase::Syncing(s) = &mut self.phase {
+            s.note_block(block_root);
+        }
         self.phase.note_report(DataKind::Block, slot);
         self.ctx.root_requests.retire(&block_root, DataKind::Block);
     }
@@ -563,7 +588,12 @@ impl SyncEngine {
 
     fn on_reorg(&mut self, lca_slot: u64) {
         silver_log::info!(lca_slot, "sync: reorg, dropping coverage above the ancestor");
-        self.ctx.local.head_imported_slot = self.ctx.local.head_imported_slot.min(lca_slot);
+        if self.ctx.local.head_slot > lca_slot {
+            self.ctx.local.head_slot = lca_slot;
+            self.ctx.local.head_root = None;
+            self.ctx.local.ancestor = None;
+        }
+        self.mark_dirty();
         self.window.set_tail(self.window.tail().min(lca_slot));
         self.window.drop_above(lca_slot);
         self.phase.on_reorg();
@@ -584,7 +614,7 @@ impl SyncEngine {
         self.enter_phase_for(select::select_target(&self.ctx, has_block_gap, self.phase.target()));
 
         let target = self.phase.target()?;
-        if self.published.is_some_and(|p| p.same_target_as(target)) {
+        if self.published == Some(target) {
             return None;
         }
         let previous = self.published.replace(target);
@@ -605,24 +635,28 @@ impl SyncEngine {
             return;
         }
 
-        if let Phase::Syncing(s) = &mut self.phase &&
-            let Some(target) = chosen &&
-            s.target().same_target_as(target)
-        {
-            s.repin(target);
+        if self.phase.target() == chosen {
             return;
         }
 
+        if let Phase::Syncing(s) = &self.phase {
+            self.ctx.root_requests.retire_target(s.chain_root());
+        }
         self.just_synced |=
             matches!(chosen, Some(SyncUpdate::Following)) && !self.phase.is_following();
         self.phase = match chosen {
             None => Phase::Idle,
-            Some(SyncUpdate::Following) => Phase::Following,
+            Some(SyncUpdate::Following) => {
+                // The status that completed the sync may also have crossed
+                // skipped slots that are still open in the range window.
+                self.window.set_tail(self.ctx.local.head_slot);
+                Phase::Following
+            }
             Some(SyncUpdate::Stalled) => Phase::Stalled,
             Some(target) => {
                 // Coverage above the imported head came from gossip on the
                 // chain we are leaving; the new target is chased from the head.
-                let head = self.ctx.local.head_imported_slot;
+                let head = self.ctx.local.head_slot;
                 self.window.set_tail(self.window.tail().min(head));
                 self.window.drop_above(self.window.tail());
                 Phase::Syncing(Syncing::new(target, self.ctx.custody_columns))
@@ -635,6 +669,9 @@ impl SyncEngine {
             return;
         }
 
+        if let Phase::Syncing(s) = &mut self.phase {
+            s.retry_requests(&mut self.ctx, &self.window, now, emit);
+        }
         let claim = self.phase.column_claim();
         self.ctx.root_requests.drive(
             &mut self.ctx.next_request_id,

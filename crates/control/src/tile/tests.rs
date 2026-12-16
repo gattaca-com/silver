@@ -448,6 +448,7 @@ fn status_published_before_the_first_loop_is_received() {
     capture.observer.produce(BeaconStateEvent::Status {
         ssz: [0; STATUS_V2_SIZE],
         latest_block_slot: 0,
+        sync_ancestor: None,
         wall_slot: 0,
         head_optimistic: false,
         enr_fork_id: [0; 16],
@@ -480,7 +481,10 @@ fn attestation_subnet_rotation_updates_live_topics_metadata_and_enr_during_catch
         // Start following, then fall behind before the assignment rotates at 249.
         let wall_slot = epoch * SLOTS_PER_EPOCH;
         let engine = &mut capture.controller.sync_engine;
-        engine.on_local_status(247 * SLOTS_PER_EPOCH, 0, [0; 32], wall_slot);
+        let mut local = [0; STATUS_V2_SIZE];
+        local[44..76].fill(247);
+        local[76..84].copy_from_slice(&(247 * SLOTS_PER_EPOCH).to_le_bytes());
+        engine.on_local_status(&local, None, wall_slot);
         let mut status = [0; STATUS_V2_SIZE];
         status[44..76].fill(epoch as u8);
         status[76..84].copy_from_slice(&wall_slot.to_le_bytes());
@@ -604,6 +608,7 @@ fn gossip_cutover_uses_clock_despite_delayed_status_and_keeps_old_routing_until_
     capture.observer.produce(BeaconStateEvent::Status {
         ssz: old_status,
         latest_block_slot: 0,
+        sync_ancestor: None,
         wall_slot: 9 * SLOTS_PER_EPOCH,
         head_optimistic: false,
         enr_fork_id: [0; 16],

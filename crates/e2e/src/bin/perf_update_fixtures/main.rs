@@ -126,7 +126,7 @@ fn fetch_finalized_state(fixtures: &BlockFixtures) -> Result<u64, String> {
 /// The sidecar the production checkpoint writer would persist with this state.
 fn write_pubkeys_sidecar(fixtures: &BlockFixtures) -> Result<(), String> {
     let (state, _) = fixtures.root().read_finalized_state()?;
-    let harness = PmBsHarness::new(&state, 1);
+    let harness = PmBsHarness::new(&state, &[]);
     let pubkeys = PersistedCheckpoint::read(&harness.state_reader()).pubkeys;
     let path = fixtures.root().finalized_pubkeys();
     fs::write(&path, pubkeys).map_err(|e| format!("write {}: {e}", path.display()))

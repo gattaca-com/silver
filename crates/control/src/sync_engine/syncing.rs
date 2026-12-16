@@ -20,8 +20,9 @@ struct Stall {
 
 pub(super) struct Syncing {
     target: SyncUpdate,
-    ranges: Ranges,
+    pub(super) ranges: Ranges,
     stall: Stall,
+    target_seen: bool,
 }
 
 impl Syncing {
@@ -31,6 +32,7 @@ impl Syncing {
             target,
             ranges: Ranges::new(Origin::Live, BATCH, custody_columns, SETTLE_TIMEOUT),
             stall: Stall::default(),
+            target_seen: false,
         }
     }
 
@@ -42,28 +44,49 @@ impl Syncing {
         self.target
     }
 
-    pub(super) fn repin(&mut self, target: SyncUpdate) {
-        debug_assert!(self.target.same_target_as(target), "`repin` is for the same chain");
-        self.target = target;
-    }
-
     pub(super) fn restart(&mut self) {
         self.ranges.reset();
         self.stall = Stall::default();
+        self.target_seen = false;
     }
 
     /// The tail did not move, so the stall keeps its age: rejections must not
     /// put off giving up on the chain.
     pub(super) fn on_block_rejected(&mut self) {
         self.ranges.reset();
+        // A parked target may have been dropped along with a rejected parent.
+        self.target_seen = false;
     }
 
-    fn chain_root(&self) -> [u8; 32] {
-        match self.target {
-            SyncUpdate::SyncingFinalized { target_root, .. } => target_root,
-            SyncUpdate::SyncingHead { head_root, .. } => head_root,
-            SyncUpdate::Following | SyncUpdate::Stalled => [0u8; 32],
+    pub(super) fn note_block(&mut self, root: [u8; 32]) {
+        self.target_seen |= root == self.chain_root();
+    }
+
+    pub(super) fn retry_requests(
+        &mut self,
+        ctx: &mut Ctx,
+        window: &SyncWindow,
+        now: Instant,
+        emit: &mut impl FnMut(SyncAction) -> bool,
+    ) {
+        self.ranges.reoffer_unplaced(now, emit);
+        // A sibling can fill the target slot, or a skipped slot can leave
+        // us without a second peer. In either case fetch the block by root
+        // once its parent chain fits in Beacon State's pending window.
+        let slot = self.target.target_slot().expect("syncing has a target");
+        if !self.target_seen &&
+            slot > ctx.local.finalized_slot() &&
+            (ctx.local.head_slot >= slot ||
+                window.tail() >= slot ||
+                window.seen_blocks(slot).count > 0 ||
+                (slot <= window.ceiling() && self.ranges.missing_block_witness()))
+        {
+            ctx.root_requests.want_target(self.chain_root(), slot, now);
         }
+    }
+
+    pub(super) fn chain_root(&self) -> [u8; 32] {
+        self.target.target_root().expect("syncing has a target")
     }
 
     fn needs(&self, ctx: &Ctx) -> Needs {
@@ -79,14 +102,6 @@ impl Syncing {
 
     pub(super) fn inflight_span(&self, kind: DataKind) -> Option<(Slot, Slot)> {
         self.ranges.inflight_span(kind)
-    }
-
-    pub(super) fn on_msg_served(&mut self, request_id: u64) {
-        self.ranges.on_msg_served(request_id);
-    }
-
-    pub(super) fn note_report(&mut self, kind: DataKind, slot: Slot) {
-        self.ranges.note_report(kind, slot);
     }
 
     pub(super) fn on_terminator(
@@ -124,7 +139,6 @@ impl Syncing {
         now: Instant,
         emit: &mut impl FnMut(SyncAction) -> bool,
     ) -> bool {
-        self.ranges.reoffer_unplaced(now, emit);
         self.advance_tail(ctx, window, now);
         self.ranges.retire_overtaken(window.tail());
         let abandoned = self.report_stalled_tail(ctx, window, now, emit);
@@ -166,7 +180,7 @@ impl Syncing {
             silver_log::error!(
                 owed_from = slot,
                 ?owed,
-                applied_head = ctx.local.head_imported_slot,
+                applied_head = ctx.local.head_slot,
                 ?coverage,
                 block_root = (arrivals.count > 0).then(|| hex32(&arrivals.root)),
                 blocks_seen = arrivals.count,

@@ -17,5 +17,8 @@ silver_config.workspace = true
 silver_log.workspace = true
 slab.workspace = true
 
+[dev-dependencies]
+silver_common = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

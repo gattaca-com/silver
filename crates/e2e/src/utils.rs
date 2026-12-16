@@ -3,18 +3,14 @@
 use std::{sync::Arc, time::Duration};
 
 use flux::{spine::SpineAdapter, tile::Tile};
-use silver_beacon_state::{
-    ssz_hash::hash_tree_root_body_fulu,
-    tile::{BeaconStateTile, ValidatorCustody},
-};
-use silver_beacon_state_data::{
-    BeaconBlockHeader, BeaconStateReader, CheckpointState, SpecConfig, hash_tree_root_block_header,
-};
+use silver_beacon_state::tile::{BeaconStateTile, ValidatorCustody};
+use silver_beacon_state_data::{BeaconStateReader, CheckpointState, SpecConfig};
 use silver_common::{
     BeaconStateEvent, DataColumnsEvent, IpBytes, Keypair, NodeId, P2pSend, P2pStreamId,
     PeerConnectionId, PeerControl, PeerEvent, PeerId, RpcInbound, RpcOutbound, RpcRequest,
-    RpcRequestOutbound, RpcResponse, RpcResponseInbound, SilverSpine, StreamProtocol, TCache,
-    TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer,
+    RpcRequestOutbound, RpcResponse, RpcResponseInbound, SLOTS_PER_EPOCH, SilverSpine, SlotRange,
+    StreamProtocol, SyncUpdate, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable,
+    TProducer, block_root_fulu,
     ssz_view::{
         BeaconBlocksByRangeRequestView, METADATA_SIZE, STATUS_V2_SIZE, SignedBeaconBlockView,
         StatusView,
@@ -43,13 +39,7 @@ pub fn data_columns_available(block: &[u8]) -> Option<DataColumnsEvent> {
     if !SignedBeaconBlockView::has_data_columns_fulu(block) {
         return None;
     }
-    let block_root = hash_tree_root_block_header(&BeaconBlockHeader {
-        slot: SignedBeaconBlockView::slot(block),
-        proposer_index: SignedBeaconBlockView::proposer_index(block),
-        parent_root: *SignedBeaconBlockView::parent_root(block),
-        state_root: *SignedBeaconBlockView::state_root(block),
-        body_root: hash_tree_root_body_fulu(SignedBeaconBlockView::body(block)),
-    });
+    let block_root = block_root_fulu(block);
     Some(DataColumnsEvent::Available { block_root, slot: SignedBeaconBlockView::slot(block) })
 }
 
@@ -67,14 +57,14 @@ impl Tile<SilverSpine> for Injector {
 }
 
 /// Synthetic mainnet peer Status: same fork_digest + finalized as ours,
-/// head pinned at `head_slot` with an arbitrary non-rejected root.
-fn peer_status(local: &StatusBytes, head_slot: u64) -> StatusBytes {
+/// head pinned to the block the fixture ends on.
+fn peer_status(local: &StatusBytes, head: &[u8]) -> StatusBytes {
     let mut s = [0u8; STATUS_V2_SIZE];
     s[0..4].copy_from_slice(StatusView::fork_digest(local));
     s[4..36].copy_from_slice(StatusView::finalized_root(local));
     s[36..44].copy_from_slice(&StatusView::finalized_epoch(local).to_le_bytes());
-    s[44..76].copy_from_slice(&[0xee; 32]); // arbitrary; only `head_slot` drives PM.
-    s[76..84].copy_from_slice(&head_slot.to_le_bytes());
+    s[44..76].copy_from_slice(&block_root_fulu(head));
+    s[76..84].copy_from_slice(&block_slot(head).to_le_bytes());
     s[84..92].copy_from_slice(&(StatusView::finalized_epoch(local) * 32).to_le_bytes());
     s
 }
@@ -118,25 +108,29 @@ pub struct PmBsHarness {
 }
 
 impl PmBsHarness {
-    /// The rpc-inbound cache is sized to hold `n_blocks` mainnet blocks
-    /// (~300 KB each).
-    pub fn new(checkpoint: &[u8], n_blocks: usize) -> Self {
-        Self::with_pubkeys(checkpoint, &[], n_blocks)
+    pub fn new(checkpoint: &[u8], blocks: &[Vec<u8>]) -> Self {
+        Self::with_pubkeys(checkpoint, &[], blocks)
     }
 
     /// `pubkeys` is a checkpoint pubkey sidecar; empty decompresses every key
     /// from the SSZ.
-    pub fn with_pubkeys(checkpoint: &[u8], pubkeys: &[u8], n_blocks: usize) -> Self {
+    pub fn with_pubkeys(checkpoint: &[u8], pubkeys: &[u8], blocks: &[Vec<u8>]) -> Self {
         let base = ShmemDir::new().expect("tempdir");
         let mut spine = Box::new(SilverSpine::new_with_base_dir(base.path(), None));
 
-        // Position genesis so `current_slot() ≈ checkpoint slot`; otherwise
-        // `precheck_block` rejects the following blocks as future-slot.
+        // Use the fixture's clock. At today's wall slot the first blocks
+        // after an old checkpoint can be ineligible for fork choice.
         let genesis_time = u64::from_le_bytes(checkpoint[0..8].try_into().unwrap());
-        let ticker = SlotTicker::new(genesis_time, &SpecConfig::mainnet(), Duration::from_secs(4));
+        let mut ticker =
+            SlotTicker::new(genesis_time, &SpecConfig::mainnet(), Duration::from_secs(4));
+        let anchor = CheckpointState::trusted(checkpoint, &SpecConfig::mainnet(), pubkeys);
+        let anchor_slot = anchor.state().slot_states.finalized_view().slot_number();
+        // A peer could only have finalized the anchor two epochs later.
+        let wall_slot = blocks.last().map_or(anchor_slot, |head| block_slot(head) + 1);
+        ticker.set_current_slot(wall_slot.max(anchor_slot + 2 * SLOTS_PER_EPOCH));
 
         let gossip_p = TCache::producer(TCacheId::ControlProcessing, 1 << 20);
-        let rpc_cap = (n_blocks * 300 * 1024).next_power_of_two().max(1 << 22);
+        let rpc_cap = (blocks.len() * 300 * 1024).next_power_of_two().max(1 << 22);
         let rpc_p = TCache::producer(TCacheId::NetworkProcessing, rpc_cap);
         let engine_resp_p = TCache::producer(TCacheId::BoundaryProcessing, 1 << 24);
         let delivery_p = TCache::producer(TCacheId::StorageDelivery, 1 << 20);
@@ -158,7 +152,7 @@ impl PmBsHarness {
             // Replays a committed fixture whose anchor is intentionally old; the
             // weak-subjectivity guard is for live bootstrap, not fixed replay.
             false,
-            CheckpointState::trusted(checkpoint, &SpecConfig::mainnet(), pubkeys),
+            anchor,
             None,
             EngineConfig::default().get_payload_timeout(),
             ValidatorCustody::new(NodeId::new(&[0; 32]), 8),
@@ -256,9 +250,8 @@ impl PmBsHarness {
         &self.local
     }
 
-    /// Connect the synthetic peer advertising a head at `peer_head_slot`,
-    /// then let BS + Controller react.
-    pub fn connect_peer(&mut self, peer_head_slot: u64) {
+    /// Connect a synthetic peer advertising the given block as its head.
+    pub fn connect_peer(&mut self, head: &[u8]) {
         self.inj_a.produce(PeerEvent::P2pNewConnection {
             p2p_peer_id: SYNTH_PEER_CONN_ID,
             peer_id_full: synth_peer_id(),
@@ -266,22 +259,34 @@ impl PmBsHarness {
             port: 9000,
             local_dial: false,
         });
-        let status = peer_status(&self.local, peer_head_slot);
+        self.advertise_head(head);
+    }
+
+    pub fn advertise_head(&mut self, head: &[u8]) {
+        let status = peer_status(&self.local, head);
         self.inj_a.produce(RpcInbound::Response(RpcResponseInbound {
             application_id: 0,
             stream_id: P2pStreamId::new(SYNTH_PEER_CONN_ID, 0, StreamProtocol::StatusV2, true),
-            block_range: None,
+            requested_range: None,
             response: RpcResponse::StatusV2(status),
         }));
         self.pump_bs();
         self.pump_ctl();
     }
 
-    /// Next `BlocksByRange` request on `p2p_send` as `(start_slot, count,
-    /// peer, request_id)`. Control holds the next range until beacon state
+    pub fn selected_head_slot(&self) -> u64 {
+        StatusView::head_slot(self.ctl.peer_manager().status().unwrap())
+    }
+
+    pub fn sync_target(&self) -> SyncUpdate {
+        self.ctl.peer_manager().current_sync_target()
+    }
+
+    /// Next `BlocksByRange` request on `p2p_send` as `(range, peer,
+    /// request_id)`. Control holds the next range until beacon state
     /// reports the previous range's blocks, so both tiles are pumped until it
     /// appears.
-    pub fn next_range_request(&mut self) -> (u64, u64, PeerConnectionId, u64) {
+    pub fn next_range_request(&mut self) -> (SlotRange, PeerConnectionId, u64) {
         const MAX_PASSES: usize = 1024;
         for _ in 0..MAX_PASSES {
             if let Some(request) = self.take_range_request() {
@@ -293,7 +298,7 @@ impl PmBsHarness {
         panic!("expected a BlocksByRange request on p2p_send");
     }
 
-    fn take_range_request(&mut self) -> Option<(u64, u64, PeerConnectionId, u64)> {
+    fn take_range_request(&mut self) -> Option<(SlotRange, PeerConnectionId, u64)> {
         let mut hit = None;
         self.inj_a.consume::<P2pSend, _>(|ev, _| {
             if hit.is_none() &&
@@ -304,8 +309,10 @@ impl PmBsHarness {
                 })) = ev
             {
                 hit = Some((
-                    BeaconBlocksByRangeRequestView::start_slot(&ssz),
-                    BeaconBlocksByRangeRequestView::count(&ssz),
+                    SlotRange {
+                        start: BeaconBlocksByRangeRequestView::start_slot(&ssz),
+                        count: BeaconBlocksByRangeRequestView::count(&ssz),
+                    },
                     peer,
                     application_id,
                 ));
@@ -315,7 +322,7 @@ impl PmBsHarness {
     }
 
     /// Feed one block response from the peer to request `request_id`.
-    pub fn inject_block(&mut self, request_id: u64, block: &[u8]) {
+    pub fn inject_block(&mut self, request_id: u64, range: SlotRange, block: &[u8]) {
         let ssz = tcache_write(&mut self.rpc_p, block);
         self.inj_a.produce(RpcInbound::Response(RpcResponseInbound {
             application_id: request_id,
@@ -325,7 +332,7 @@ impl PmBsHarness {
                 StreamProtocol::BeaconBlocksByRange,
                 true,
             ),
-            block_range: None,
+            requested_range: Some(range),
             response: RpcResponse::BeaconBlock {
                 fork_digest: self.fork_digest,
                 ssz: typed::Read::produced(ssz),
@@ -333,7 +340,7 @@ impl PmBsHarness {
         }));
     }
 
-    pub fn inject_response_complete(&mut self, application_id: u64) {
+    pub fn inject_response_complete(&mut self, application_id: u64, range: SlotRange) {
         self.inj_a.produce(RpcInbound::Response(RpcResponseInbound {
             application_id,
             stream_id: P2pStreamId::new(
@@ -342,7 +349,7 @@ impl PmBsHarness {
                 StreamProtocol::BeaconBlocksByRange,
                 true,
             ),
-            block_range: None,
+            requested_range: Some(range),
             response: RpcResponse::Complete,
         }));
     }
@@ -354,8 +361,8 @@ impl PmBsHarness {
     /// Assert the next `BlocksByRange` request matches `expected = (start,
     /// count)`, mark data columns available, feed all `blocks`, and pump BS.
     pub fn drive_batch(&mut self, expected: (u64, u64), blocks: &[Vec<u8>]) {
-        let (start, count, peer, request_id) = self.next_range_request();
-        assert_eq!((start, count, peer), (expected.0, expected.1, SYNTH_PEER_CONN_ID));
+        let (range, peer, request_id) = self.next_range_request();
+        assert_eq!((range.start, range.count, peer), (expected.0, expected.1, SYNTH_PEER_CONN_ID));
         // DA events first so blob-carrying blocks import on arrival instead
         // of staging (same ordering as perf::replay).
         for sig in blocks.iter().filter_map(|b| data_columns_available(b)) {
@@ -363,21 +370,9 @@ impl PmBsHarness {
         }
         self.pump_bs();
         for b in blocks {
-            self.inject_block(request_id, b);
+            self.inject_block(request_id, range, b);
         }
-        // Stream terminator: SyncReq completion is terminator-driven, so PM
-        // won't issue the next batch without it.
-        self.inj_a.produce(RpcInbound::Response(RpcResponseInbound {
-            application_id: request_id,
-            stream_id: P2pStreamId::new(
-                SYNTH_PEER_CONN_ID,
-                0,
-                StreamProtocol::BeaconBlocksByRange,
-                true,
-            ),
-            block_range: None,
-            response: RpcResponse::Complete,
-        }));
+        self.inject_response_complete(request_id, range);
         self.pump_bs();
     }
 

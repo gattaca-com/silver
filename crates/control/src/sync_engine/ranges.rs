@@ -59,15 +59,15 @@ struct Unhelpful {
 struct Inflight {
     range: Range,
     placement: Placement,
-    served: u32,
+    received: u32,
     reported: u32,
     silent_from: Option<PeerConnectionId>,
 }
 
 #[derive(Clone, Copy)]
 struct Settling {
-    span: (Slot, Slot),
-    served: u32,
+    range: Range,
+    received: u32,
     reported: u32,
     progress_at: u32,
     since: Instant,
@@ -75,17 +75,13 @@ struct Settling {
 
 impl Settling {
     fn holds(&mut self, start: Slot, now: Instant, settle: Duration) -> bool {
-        if !self.covers(start) || self.reported >= self.served {
+        if !self.range.covers(start) || self.reported >= self.received {
             return false;
         }
         if self.reported != self.progress_at {
             (self.progress_at, self.since) = (self.reported, now);
         }
         now.saturating_duration_since(self.since) < settle
-    }
-
-    fn covers(&self, slot: Slot) -> bool {
-        (self.span.0..=self.span.1).contains(&slot)
     }
 }
 
@@ -142,19 +138,41 @@ impl Ranges {
         }
     }
 
-    pub(super) fn on_msg_served(&mut self, request_id: u64) {
+    pub(super) fn on_chunk_received(&mut self, request_id: u64) {
         if let Some((_, r)) = self.inflight_of(request_id) {
-            r.served = r.served.saturating_add(1);
+            r.received = r.received.saturating_add(1);
         }
     }
 
+    pub(super) fn missing_block_witness(&self) -> bool {
+        matches!(
+            self.ranges[DataKind::Block.index()],
+            RangeState::WithPeers(Inflight {
+                silent_from: Some(_),
+                placement: Placement::AwaitingPeer { .. },
+                ..
+            })
+        )
+    }
+
     pub(super) fn note_report(&mut self, kind: DataKind, slot: Slot) {
-        match &mut self.ranges[kind.index()] {
-            RangeState::WithPeers(r) if r.range.covers(slot) => {
-                r.reported = r.reported.saturating_add(1)
-            }
-            RangeState::Settling(s) if s.covers(slot) => s.reported = s.reported.saturating_add(1),
-            RangeState::Idle | RangeState::WithPeers(_) | RangeState::Settling(_) => {}
+        self.report(kind, |range| range.covers(slot));
+    }
+
+    /// A dropped chunk still disproves silence. Its rejection settles exactly
+    /// one receipt, even if the report beats the chunk or follows the EOF.
+    pub(super) fn on_chunk_rejected(&mut self, request_id: u64) {
+        self.report(RequestId::from(request_id).kind, |range| range.request_id == request_id);
+    }
+
+    fn report(&mut self, kind: DataKind, matches: impl FnOnce(Range) -> bool) {
+        let (range, reported) = match &mut self.ranges[kind.index()] {
+            RangeState::WithPeers(r) => (r.range, &mut r.reported),
+            RangeState::Settling(s) => (s.range, &mut s.reported),
+            RangeState::Idle => return,
+        };
+        if matches(range) {
+            *reported = reported.saturating_add(1);
         }
     }
 
@@ -171,21 +189,21 @@ impl Ranges {
         now: Instant,
     ) -> Option<(DataKind, (Slot, Slot))> {
         let (kind, r) = self.inflight_of(request_id)?;
-        let (range, served, reported) = (r.range, r.served, r.reported);
+        let (range, received, reported) = (r.range, r.received, r.reported);
         let span = (range.start, range.end());
         let held_up_to = match kind {
             DataKind::Envelope => span.1.saturating_add(1),
             DataKind::Block | DataKind::Columns => span.1,
         };
         let silent = delivered &&
-            served == 0 &&
+            received == 0 &&
             kind != DataKind::Columns &&
             peers.claims_span(peer, span.0..=held_up_to);
         let confirmed = silent && r.silent_from.is_some_and(|first| first != peer);
         // A confirming request that fails, or lands on a peer without the
         // span, must not erase the first silence: the range would go back to
         // the silent peer.
-        if !confirmed && served == 0 && (silent || r.silent_from.is_some()) {
+        if !confirmed && received == 0 && (silent || r.silent_from.is_some()) {
             silver_log::debug!(?peer, start = span.0, end = span.1, "silent range, confirming");
             r.silent_from.get_or_insert(peer);
             r.placement = Placement::AwaitingPeer { retry_at: now };
@@ -202,10 +220,10 @@ impl Ranges {
 
         // Silence leaves nothing in anyone's hands to wait for, so the span is
         // free to be offered to another peer at once.
-        self.ranges[kind.index()] = match delivered && served > 0 {
+        self.ranges[kind.index()] = match delivered && received > 0 {
             true => RangeState::Settling(Settling {
-                span: (range.start, range.end()),
-                served,
+                range,
+                received,
                 reported,
                 progress_at: reported,
                 since: now,
@@ -236,7 +254,7 @@ impl Ranges {
         for state in &mut self.ranges {
             let end = match state {
                 RangeState::WithPeers(r) => r.range.end(),
-                RangeState::Settling(s) => s.span.1,
+                RangeState::Settling(s) => s.range.end(),
                 RangeState::Idle => continue,
             };
             if end <= tail {
@@ -298,10 +316,15 @@ impl Ranges {
             // hold below, and gossip fills the top of the window while the
             // middle is still being fetched.
             let cap = last.min(start.saturating_add(self.batch.saturating_sub(1)));
-            let end = (start..=cap)
-                .rev()
-                .find(|&slot| window.coverage(slot).owes(kind, slot, needs))
-                .unwrap_or(start);
+            // Isolate a live block gap. A response containing the child
+            // could never give two peers a chance to confirm the gap alone.
+            let owed = |&slot: &Slot| window.coverage(slot).owes(kind, slot, needs);
+            let end = if self.origin == Origin::Live && kind == DataKind::Block {
+                (start..=cap).take_while(owed).last()
+            } else {
+                (start..=cap).rev().find(owed)
+            }
+            .unwrap_or(start);
             let count = end.saturating_sub(start).saturating_add(1);
             let request_id = RequestId::next(kind, self.origin, next_id);
             let columns = match kind {
@@ -327,7 +350,7 @@ impl Ranges {
             self.ranges[kind.index()] = RangeState::WithPeers(Inflight {
                 range,
                 placement: Placement::after_emit(placed, now),
-                served: 0,
+                received: 0,
                 reported: 0,
                 silent_from: None,
             });

@@ -143,13 +143,25 @@ impl PeerManager {
     pub fn best_peer_for(
         &self,
         protocol: StreamProtocol,
+        block_root: Option<[u8; 32]>,
         avoid: AvoidedPeers,
         eligible: impl Fn(PeerConnectionId) -> bool,
     ) -> Option<PeerConnectionId> {
         self.database
             .live_peers_supporting(protocol)
             .filter(|p| eligible(*p))
-            .filter_map(|peer| Some((peer, self.placement_rank(peer, avoid)?)))
+            .filter_map(|peer| {
+                let (responsive, helpful, score) = self.placement_rank(peer, avoid)?;
+                // A higher-scoring peer on a sibling branch may never have
+                // seen this block. Prefer peers that explicitly advertised it.
+                let advertised = block_root.is_some_and(|root| {
+                    self.database.peer_status_bytes(peer).is_some_and(|status| {
+                        *StatusView::head_root(status) == root ||
+                            *StatusView::finalized_root(status) == root
+                    })
+                });
+                Some((peer, (responsive, helpful, advertised, score)))
+            })
             .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(peer, _)| peer)
     }

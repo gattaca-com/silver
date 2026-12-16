@@ -2194,26 +2194,52 @@ mod tests {
     }
 
     #[test]
-    fn rpc_low_tolerance_accumulates_to_eviction() {
+    fn out_of_range_rpc_blocks_accumulate_to_eviction() {
+        use silver_common::{
+            P2pStreamId, RpcResponse, RpcResponseInbound, SlotRange, TCache, TCacheId,
+            TCacheProducer, TCacheTable, routes, test_util::SynthBlock, typed,
+        };
+
         let now = Instant::now();
         // Eight Low reports at -10 each = -80, exactly at graylist (strict <
         // check, so push to nine to trip).
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
-        for _ in 0..9 {
-            mgr.handle_event(
-                PeerEvent::RpcMisbehaviour {
-                    p2p_peer: connection_id(1),
-                    severity: silver_common::RpcSeverity::LowTolerance,
-                    offence: silver_common::RpcOffence::ChunkFraming,
-                },
-                now,
-                &mut |c| cap.0.push(c),
+        let mut rpc = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
+        let columns = TCache::producer(TCacheId::RpcColumns, 1 << 16);
+        let mut reader = typed::Reader::<routes::Backfill>::new(TCacheTable::from_iter([
+            rpc.cache_ref(),
+            columns.cache_ref(),
+        ]));
+        reader.open().unwrap();
+        let block = SynthBlock::fulu(42, &[]);
+        for application_id in 0..9 {
+            let ssz = typed::Read::produced(
+                rpc.write_with(block.bytes().len(), |buf| buf.copy_from_slice(block.bytes()))
+                    .unwrap(),
+            );
+            let rsp = RpcResponseInbound {
+                application_id,
+                stream_id: P2pStreamId::new(
+                    connection_id(1),
+                    0,
+                    StreamProtocol::BeaconBlocksByRange,
+                    false,
+                ),
+                requested_range: Some(SlotRange { start: 40, count: 2 }),
+                response: RpcResponse::BeaconBlock { fork_digest: [0; 4], ssz },
+            };
+            assert!(
+                rsp.acquire(ssz, &mut reader, |event| {
+                    mgr.handle_event(event, now, &mut |c| cap.0.push(c))
+                })
+                .is_none()
             );
         }
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
 
+        assert!(mgr.score(connection_id(1)).is_none());
         assert!(
             cap.0.iter().any(|e| matches!(e, PeerControl::Ban { .. })),
             "9× Low reports should accumulate past graylist, got {:?}",

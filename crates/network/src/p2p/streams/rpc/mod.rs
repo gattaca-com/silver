@@ -22,8 +22,9 @@ use silver_common::{
     rpc_rate_limit::{RPC_ERR_RATE_LIMITED, RPC_RATE_LIMITED_MSG},
     ssz_view::{
         BLOCKS_BY_RANGE_REQ_SIZE, BeaconBlocksByRangeRequestView, DC_BY_RANGE_REQ_MAX,
-        EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE, ExecutionPayloadEnvelopesByRangeRequestView,
-        GOODBYE_SIZE, METADATA_SIZE, PING_SIZE, STATUS_V1_SIZE, STATUS_V2_SIZE,
+        DataColumnSidecarsByRangeRequestView, EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE,
+        ExecutionPayloadEnvelopesByRangeRequestView, GOODBYE_SIZE, METADATA_SIZE, PING_SIZE,
+        STATUS_V1_SIZE, STATUS_V2_SIZE,
     },
     typed::{Pin, Reader},
 };
@@ -254,11 +255,19 @@ impl AcquiredRpcRequest {
         Ok(chunks.max(1))
     }
 
-    pub fn block_range(&self) -> Option<SlotRange> {
+    pub fn requested_range(&self) -> Option<SlotRange> {
         match self {
             Self::BlocksByRange(ssz) => Some(SlotRange {
                 start: BeaconBlocksByRangeRequestView::start_slot(ssz),
                 count: BeaconBlocksByRangeRequestView::count(ssz),
+            }),
+            Self::DataColumnsByRange { ssz, .. } => Some(SlotRange {
+                start: DataColumnSidecarsByRangeRequestView::start_slot(ssz),
+                count: DataColumnSidecarsByRangeRequestView::count(ssz),
+            }),
+            Self::ExecutionPayloadEnvelopesByRange(ssz) => Some(SlotRange {
+                start: ExecutionPayloadEnvelopesByRangeRequestView::start_slot(ssz),
+                count: ExecutionPayloadEnvelopesByRangeRequestView::count(ssz),
             }),
             _ => None,
         }

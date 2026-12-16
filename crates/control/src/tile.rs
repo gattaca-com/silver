@@ -12,10 +12,10 @@ use flux::{
 use silver_chain_spec::SpecConfig;
 use silver_common::{
     BeaconApiRequest, BeaconStateEvent, BroadcastValidation, DataColumnsEvent, Error, GossipDomain,
-    GossipMsgIn, GossipTopic, IngestionTime, LocalGossipFailure, Nanos, P2pSend, PeerControl,
-    PeerEvent, PeerStats, RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound, RpcResponse,
-    RpcResponseInbound, SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers, SlotSubnets, SyncNeed,
-    SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
+    GossipMsgIn, GossipTopic, IngestionTime, LocalGossipFailure, P2pSend, PeerControl, PeerEvent,
+    PeerStats, RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound, SLOTS_PER_EPOCH,
+    SilverSpine, SilverSpineProducers, SlotSubnets, SyncAncestor, SyncNeed, SyncUpdate,
+    TCacheError, TCacheProducer, TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
     cell_store::{CellStoreConfig, CellStoreEvent, PartialColumnsMode, StoreError},
     routes,
     ssz_view::{
@@ -628,16 +628,20 @@ impl Controller {
 
     fn handle_latest_status(
         &mut self,
-        latest_status_event: Option<([u8; 92], u64, u64)>,
+        latest_status_event: Option<([u8; STATUS_V2_SIZE], Option<SyncAncestor>, u64)>,
         producers: &mut SilverSpineProducers,
     ) {
-        if let Some((mut ssz, latest_block_slot, wall_slot)) = latest_status_event {
+        if let Some((mut ssz, sync_ancestor, wall_slot)) = latest_status_event {
             if let Some(ingress) = &mut self.cell_ingress {
                 ingress.set_min_slot(
                     StatusView::finalized_epoch(&ssz).saturating_mul(SLOTS_PER_EPOCH),
                 );
             }
-            silver_log::debug!(wall_slot, latest_block_slot, "new status set");
+            silver_log::debug!(
+                wall_slot,
+                latest_block_slot = StatusView::head_slot(&ssz),
+                "new status set"
+            );
             if let Some(schedule) = &self.gossip_schedule {
                 // Delayed status cannot roll back a wall-clock transition.
                 ssz[..4].copy_from_slice(&schedule.current().digest());
@@ -661,29 +665,7 @@ impl Controller {
                 });
             }
             self.peer_manager.set_status(ssz);
-            self.sync_engine.on_local_status(
-                latest_block_slot,
-                StatusView::finalized_epoch(&ssz),
-                *StatusView::finalized_root(&ssz),
-                wall_slot,
-            );
-        }
-    }
-
-    fn msg_served_for(rpc: &RpcInbound) -> Option<u64> {
-        let RpcInbound::Response(RpcResponseInbound { application_id, response, .. }) = rpc else {
-            return None;
-        };
-        match response {
-            RpcResponse::StatusV1(_) |
-            RpcResponse::StatusV2(_) |
-            RpcResponse::Ping(_) |
-            RpcResponse::MetaData(_) |
-            RpcResponse::Error { .. } |
-            RpcResponse::Complete => None,
-            RpcResponse::BeaconBlock { .. } |
-            RpcResponse::DataColumnSidecar { .. } |
-            RpcResponse::ExecutionPayloadEnvelope { .. } => Some(*application_id),
+            self.sync_engine.on_local_status(&ssz, sync_ancestor, wall_slot);
         }
     }
 }
@@ -757,11 +739,11 @@ impl Tile<SilverSpine> for Controller {
             self.sync_engine.on_beacon_state_event(&beacon_event);
 
             match beacon_event {
-                BeaconStateEvent::Status { ssz, latest_block_slot, wall_slot, .. } => {
+                BeaconStateEvent::Status { ssz, sync_ancestor, wall_slot, .. } => {
                     let synced =
                         matches!(self.sync_engine.current_target(), Some(SyncUpdate::Following));
                     self.slashing_protection.on_status(wall_slot, synced);
-                    latest_status_event = Some((ssz, latest_block_slot, wall_slot));
+                    latest_status_event = Some((ssz, sync_ancestor, wall_slot));
                 }
                 BeaconStateEvent::LocalGossipVerdict { hash, result, block_root } => {
                     self.local_gossip.complete(hash, result, block_root, producers)
@@ -933,9 +915,6 @@ impl Tile<SilverSpine> for Controller {
 
         adapter.consume(|rpc: RpcInbound, producers| {
             self.sync_engine.rpc_event(&rpc, self.peer_manager.our_fork_digest());
-            if let Some(request_id) = Self::msg_served_for(&rpc) {
-                self.sync_engine.on_msg_served(request_id);
-            }
             self.peer_manager.on_rpc_inbound(rpc, now, &mut |evt| {
                 handle_peer_control(
                     &mut self.gossip_handler.tx,

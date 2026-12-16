@@ -12,7 +12,7 @@ use super::{
 
 pub(super) struct Backfill {
     window: SyncWindow,
-    ranges: Ranges,
+    pub(super) ranges: Ranges,
     prefill: Option<Prefill>,
     // When the range last had nothing left to ask.
     finished_at: Option<Instant>,
@@ -91,16 +91,22 @@ impl Backfill {
         parent_slot: Option<Slot>,
     ) {
         match kind {
-            DataKind::Block => self.window.block_received(slot, [0u8; 32], parent_slot, true),
+            DataKind::Block => {
+                self.window.block_received(slot, [0u8; 32], true);
+                // Storage walks by parent root from finalized history. Only
+                // that linked walk can settle a gap from a parent slot alone.
+                if let Some(parent) = parent_slot {
+                    let first = parent.max(self.window.tail()).saturating_add(1);
+                    for empty in first..slot.min(self.window.ceiling().saturating_add(1)) {
+                        self.window.mark_empty(empty);
+                    }
+                }
+            }
             DataKind::Columns if columns_covered => self.window.columns_covered(slot),
             DataKind::Columns => {}
             DataKind::Envelope => self.window.envelope_covered(slot),
         }
         self.ranges.note_report(kind, slot);
-    }
-
-    pub(super) fn on_msg_served(&mut self, request_id: u64) {
-        self.ranges.on_msg_served(request_id);
     }
 
     pub(super) fn on_terminator(
