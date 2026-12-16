@@ -529,12 +529,10 @@ impl SyncEngine {
         self.phase.on_terminator(&mut self.ctx, &mut self.window, request_id, peer, delivered, now);
     }
 
-    /// Returns whether `block_slot` is outside the span its range asked for.
-    pub fn on_msg_served(&mut self, request_id: u64, block_slot: Option<u64>) -> bool {
-        let outside = self.ctx.backfill.on_msg_served(request_id, block_slot);
-        match &mut self.phase {
-            Phase::Syncing(s) => outside | s.on_msg_served(request_id, block_slot),
-            Phase::Idle | Phase::Following | Phase::Stalled => outside,
+    pub fn on_msg_served(&mut self, request_id: u64) {
+        self.ctx.backfill.on_msg_served(request_id);
+        if let Phase::Syncing(s) = &mut self.phase {
+            s.on_msg_served(request_id);
         }
     }
 

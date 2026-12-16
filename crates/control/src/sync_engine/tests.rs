@@ -114,7 +114,7 @@ fn covered(e: &mut SyncEngine, slot: u64, parent_slot: Option<u64>) {
 /// A slot as request `rid` delivered it: the delivery that attributes it to
 /// that peer, then the import report.
 fn served(e: &mut SyncEngine, rid: u64, slot: u64, parent_slot: Option<u64>) {
-    e.on_msg_served(rid, None);
+    e.on_msg_served(rid);
     covered(e, slot, parent_slot);
 }
 
@@ -568,7 +568,7 @@ fn delivery_the_tiles_still_hold_is_not_asked_for_again() {
 
     // Ten blocks came off the wire; beacon state has reported on three.
     for _ in 0..10 {
-        e.on_msg_served(rid, None);
+        e.on_msg_served(rid);
     }
     for slot in 1..=3 {
         block_at(&mut e, slot, Some(slot - 1));
@@ -602,7 +602,7 @@ fn served_slots_are_not_empty_before_beacon_state_reports_them() {
 
     // The batch arrives and the peer completes cleanly, but the only slot
     // beacon state has reported on is the bottom one, parked on its data.
-    e.on_msg_served(rid, None);
+    e.on_msg_served(rid);
     parked_at(&mut e, 1, Some(0));
     e.on_terminator(rid, PEER, true, now);
 
@@ -804,7 +804,7 @@ fn peer_whose_answer_left_the_start_owed_is_avoided() {
     let mut e = engine();
     let (rid, start, count) = issue_one(&mut e, 200, 0, now);
 
-    e.on_msg_served(rid, None);
+    e.on_msg_served(rid);
     parked_at(&mut e, start + count - 1, None);
     e.on_terminator(rid, PEER, true, now);
 
@@ -829,7 +829,7 @@ fn rejection_does_not_forget_who_was_unhelpful() {
     let now = Instant::now();
     let mut e = engine();
     let (rid, start, count) = issue_one(&mut e, 200, 0, now);
-    e.on_msg_served(rid, None);
+    e.on_msg_served(rid);
     parked_at(&mut e, start + count - 1, None);
     e.on_terminator(rid, PEER, true, now);
 
@@ -871,35 +871,17 @@ fn rejected_blocks_do_not_put_off_abandoning_the_chain() {
     assert!(e.ctx.peers.is_excluded(&HEAD_ROOT), "the stall kept its age");
 }
 
+/// The network tile ends a response at a block outside its span, so the
+/// request fails. The next one must not go to the same peer first.
 #[test]
-fn block_outside_the_span_of_its_range_is_told_apart() {
+fn peer_whose_request_failed_is_avoided() {
     let now = Instant::now();
     let mut e = engine();
-    let (rid, start, count) = issue_one(&mut e, 200, 0, now);
-    let end = start + count - 1;
+    let (rid, ..) = issue_one(&mut e, 200, 0, now);
 
-    assert!(!e.on_msg_served(rid, Some(start)));
-    assert!(!e.on_msg_served(rid, Some(end)));
-    assert!(e.on_msg_served(rid, Some(start - 1)));
-    assert!(e.on_msg_served(rid, Some(end + 1)));
-    assert!(!e.on_msg_served(rid, None), "not a block");
-    assert!(!e.on_msg_served(rid + 1000, Some(end + 1)), "not a range in flight");
-}
+    e.on_terminator(rid, PEER, false, now);
 
-/// No report will come for it inside the span, so nothing is left to settle.
-/// It is still an answer: the span is not taken for empty.
-#[test]
-fn block_outside_the_span_does_not_hold_the_range_back() {
-    let now = Instant::now();
-    let mut e = engine();
-    let (rid, start, count) = issue_one(&mut e, 200, 0, now);
-
-    assert!(e.on_msg_served(rid, Some(start + count)));
-    e.on_terminator(rid, PEER, true, now);
-
-    let avoid = avoided(&mut e, now);
-    assert!(avoid.contains(PEER), "asked again at once, and not from the same peer first");
-    assert_eq!(e.window.coverage(start).block, BlockState::Unknown, "the span is still owed");
+    assert!(avoided(&mut e, now).contains(PEER));
 }
 
 /// The slot would otherwise stay parked: ranges skip it and the tail cannot
@@ -909,7 +891,7 @@ fn rejected_block_frees_the_slots_parked_behind_it() {
     let now = Instant::now();
     let mut e = engine();
     let (rid, start, _) = issue_one(&mut e, 200, 0, now);
-    e.on_msg_served(rid, None);
+    e.on_msg_served(rid);
     parked_at(&mut e, start, None);
     e.on_terminator(rid, PEER, true, now);
 
@@ -1171,7 +1153,7 @@ fn parked_block_is_not_refetched_and_does_not_settle_its_slot() {
     }
     // Slot 4 arrives whole — data and all — but beacon state parks it, so
     // the tail stops there while the slots above stay genuinely owed.
-    e.on_msg_served(rid, None);
+    e.on_msg_served(rid);
     parked_at(&mut e, 4, Some(3));
     columns_covered(&mut e, 4, [4; 32]);
     e.on_envelope_covered(4, [4; 32]);
@@ -1515,7 +1497,7 @@ fn prefill_seeds_the_backfill_window() {
     assert_eq!(RequestId::from(rid).origin, Origin::Backfill, "not the live origin");
 
     // Storage reports each envelope landing; the range is then complete.
-    e.on_msg_served(rid, None);
+    e.on_msg_served(rid);
     for slot in RANGE..RANGE + BACKFILL_BATCH {
         e.on_sync_need(persisted(DataKind::Envelope, slot, None), now);
     }
@@ -1548,7 +1530,7 @@ fn persisted_blocks_parent_link_proves_the_slots_between_empty() {
 
     // The peer served one block, at the top of the range, whose parent sits at
     // the bottom: everything between them was empty.
-    e.on_msg_served(rid, None);
+    e.on_msg_served(rid);
     e.on_sync_need(persisted(DataKind::Block, last, Some(RANGE)), now);
     e.on_terminator(rid, PEER, true, now);
 
@@ -1909,7 +1891,7 @@ fn delivered_tip_span_is_not_re_asked_until_it_moves() {
     for _ in 0..24 {
         if let Some((rid, start, ..)) = drive_all(&mut e, at).columns {
             issued += 1;
-            e.on_msg_served(rid, None);
+            e.on_msg_served(rid);
             e.on_terminator(rid, PEER, true, at);
             delivered_for = Some(start);
         }
@@ -1936,7 +1918,7 @@ fn range_is_freed_by_its_one_terminator() {
     let (rid, ..) = drive_all(&mut e, now).columns.expect("column range issued");
     assert!(drive_all(&mut e, now).columns.is_none(), "held while it is out there");
 
-    e.on_msg_served(rid, None);
+    e.on_msg_served(rid);
     e.on_terminator(rid, PEER, true, now);
     assert!(
         drive_all(&mut e, now).columns.is_none(),
@@ -2367,7 +2349,7 @@ fn range_cut_by_the_ceiling_waits_for_a_whole_batch() {
     let mut e = syncing_with_custody(u128::MAX);
     let (rid, _, _, _) = drive_all(&mut e, now).columns.expect("first column range");
     for slot in 1..=ceiling {
-        e.on_msg_served(rid, None);
+        e.on_msg_served(rid);
         columns_covered(&mut e, slot, [slot as u8; 32]);
     }
     e.on_terminator(rid, PEER, true, now);

@@ -45,7 +45,7 @@ pub enum RpcReadResponse {
         start: Instant,
     },
     /// Request read completed
-    Complete { app_id: u64, chunk: u32, msg: RpcResponse },
+    Complete { app_id: u64, chunk: u32, msg: RpcResponse, block_slot: Option<u64> },
 }
 
 enum Spin {
@@ -88,9 +88,10 @@ impl RpcReadResponse {
     }
 
     fn complete(app_id: u64, chunk: u32, reservation: RpcReservation) -> Result<Spin, StreamError> {
+        let block_slot = reservation.block_slot();
         match reservation.into_rpc() {
             Rpc::Request(_) => Err(StreamError::InvalidRpc),
-            Rpc::Response(msg) => Ok(Spin::Ok(Self::Complete { app_id, chunk, msg })),
+            Rpc::Response(msg) => Ok(Spin::Ok(Self::Complete { app_id, chunk, msg, block_slot })),
         }
     }
 
@@ -113,6 +114,7 @@ impl RpcReadResponse {
                             app_id,
                             chunk,
                             msg: RpcResponse::Complete,
+                            block_slot: None,
                         }));
                     }
                     Err(e) => return Err(e),
@@ -301,9 +303,9 @@ impl RpcReadResponse {
                 }
                 Ok(Spin::Next(Self::ReadingBody { app_id, chunk, reservation, remaining, start }))
             }
-            RpcReadResponse::Complete { app_id, chunk, msg } => {
+            RpcReadResponse::Complete { app_id, chunk, msg, block_slot } => {
                 silver_log::debug!(?p2p_id, chunk, "read response");
-                Ok(Spin::Ok(Self::Complete { app_id, chunk, msg }))
+                Ok(Spin::Ok(Self::Complete { app_id, chunk, msg, block_slot }))
             }
         }
     }
@@ -388,8 +390,12 @@ mod tests {
         let mut dec = SnappyDecoder::new_direct();
         let state = RpcReadResponse::new(1, 0, now, &mut dec);
         assert_eq!(state.deadline(), Some(now + READ_RESPONSE_TIMEOUT));
-        let complete =
-            RpcReadResponse::Complete { app_id: 1, chunk: 0, msg: RpcResponse::Complete };
+        let complete = RpcReadResponse::Complete {
+            app_id: 1,
+            chunk: 0,
+            msg: RpcResponse::Complete,
+            block_slot: None,
+        };
         assert_eq!(complete.deadline(), None);
     }
 

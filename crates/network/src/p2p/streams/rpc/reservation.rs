@@ -13,6 +13,7 @@ use silver_common::{
         EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT_REQ_MAX, GOODBYE_SIZE, MAX_PAYLOAD_SIZE, METADATA_SIZE,
         PING_SIZE, SIGNED_BEACON_BLOCK_MAX, SIGNED_BEACON_BLOCK_MIN,
         SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN, STATUS_V1_SIZE, STATUS_V2_SIZE,
+        SignedBeaconBlockView,
     },
     typed,
 };
@@ -218,7 +219,7 @@ pub fn alloc_incoming_rpc(
         }
     };
 
-    Ok(RpcReservation { inbound, offset: 0, tcache })
+    Ok(RpcReservation { inbound, offset: 0, tcache, block_slot: None })
 }
 
 const MAX_ERROR_MESSAGE_LEN: usize = 256;
@@ -235,6 +236,7 @@ pub fn alloc_error_response(error: u8, length: usize) -> Result<RpcReservation, 
         }),
         offset: 0,
         tcache: None,
+        block_slot: None,
     })
 }
 
@@ -255,6 +257,7 @@ pub struct RpcReservation {
     inbound: Rpc,
     offset: usize,
     tcache: Option<TReservation>,
+    block_slot: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -316,6 +319,14 @@ impl RpcReservation {
 
     /// Returns whether or not the write is complete.
     pub fn increment_offset(&mut self, written: usize) -> Result<bool, Error> {
+        // The last byte commits the record, and its bytes cannot be read after.
+        if matches!(self.inbound, Rpc::Response(RpcResponse::BeaconBlock { .. })) &&
+            self.offset >= 4 &&
+            let Some(reservation) = &self.tcache &&
+            reservation.remaining()? == written
+        {
+            self.block_slot = Some(SignedBeaconBlockView::slot(reservation.buffer()?));
+        }
         match &mut self.inbound {
             Rpc::Request(_) => match &mut self.tcache {
                 Some(reservation) => reservation.increment_offset(written),
@@ -349,6 +360,11 @@ impl RpcReservation {
             return Ok(true);
         }
         self.remaining_buffer().map(|b| b.is_empty())
+    }
+
+    /// The slot of a block whose bytes are all written.
+    pub fn block_slot(&self) -> Option<u64> {
+        self.block_slot
     }
 
     pub fn into_rpc(self) -> Rpc {

@@ -142,17 +142,10 @@ impl Ranges {
         }
     }
 
-    /// Returns whether `block_slot` is outside the span its range asked for.
-    pub(super) fn on_msg_served(&mut self, request_id: u64, block_slot: Option<Slot>) -> bool {
-        let Some((_, r)) = self.inflight_of(request_id) else { return false };
-        r.served = r.served.saturating_add(1);
-        let outside = block_slot.is_some_and(|slot| !r.range.covers(slot));
-        if outside {
-            // No report can land inside the span for this chunk, and waiting
-            // for one would hold the span back.
-            r.reported = r.reported.saturating_add(1);
+    pub(super) fn on_msg_served(&mut self, request_id: u64) {
+        if let Some((_, r)) = self.inflight_of(request_id) {
+            r.served = r.served.saturating_add(1);
         }
-        outside
     }
 
     pub(super) fn note_report(&mut self, kind: DataKind, slot: Slot) {
@@ -196,14 +189,12 @@ impl Ranges {
             silver_log::debug!(?peer, start = span.0, end = span.1, "silent range, confirming");
             r.silent_from.get_or_insert(peer);
             r.placement = Placement::AwaitingPeer { retry_at: now };
-            if delivered {
-                self.unhelpful[kind.index()].peers.push(peer);
-            }
+            self.unhelpful[kind.index()].peers.push(peer);
             return None;
         }
 
         // Columns come from several peers, each holding a part.
-        if delivered && kind != DataKind::Columns {
+        if kind != DataKind::Columns {
             self.unhelpful[kind.index()].peers.push(peer);
         }
 

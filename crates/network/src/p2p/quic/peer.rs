@@ -1359,6 +1359,12 @@ impl Stream {
                         severity: RpcSeverity::LowTolerance,
                         offence: RpcOffence::GossipBodySlow,
                     });
+                } else if let StreamError::BlockOutsideRange = e {
+                    on_event(NetEvent::RpcMisbehaviour {
+                        p2p_peer: self.p2p_id.peer(),
+                        severity: RpcSeverity::LowTolerance,
+                        offence: RpcOffence::BlockOutsideRange,
+                    });
                 } else {
                     silver_log::error!(
                         id = ?self.p2p_id,

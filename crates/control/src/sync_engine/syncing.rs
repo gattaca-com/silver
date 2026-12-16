@@ -81,8 +81,8 @@ impl Syncing {
         self.ranges.inflight_span(kind)
     }
 
-    pub(super) fn on_msg_served(&mut self, request_id: u64, block_slot: Option<Slot>) -> bool {
-        self.ranges.on_msg_served(request_id, block_slot)
+    pub(super) fn on_msg_served(&mut self, request_id: u64) {
+        self.ranges.on_msg_served(request_id);
     }
 
     pub(super) fn note_report(&mut self, kind: DataKind, slot: Slot) {

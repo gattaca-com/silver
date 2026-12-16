@@ -109,12 +109,12 @@ pub enum NetEvent {
     /// `RpcResponse::BeaconBlock` and `DataColumnSidecar` carry a
     /// `TCacheRead` ref into the `rpc_in` TCache.
     RpcInbound(silver_common::RpcInbound),
-    /// SSZ-shape / chunk-framing violation observed on an RPC stream.
-    /// Network tile translates this into `PeerEvent::RpcMisbehaviour`
-    /// onto `peer_events`. The peer manager applies the P5 score delta.
+    /// An RPC stream carried something its request did not allow; the stream
+    /// was reset.
     RpcMisbehaviour {
         p2p_peer: PeerConnectionId,
         severity: silver_common::RpcSeverity,
+        offence: silver_common::RpcOffence,
     },
     /// A per-connection inbound quota was exceeded; the offending stream
     /// was reset.

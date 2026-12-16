@@ -46,6 +46,9 @@ pub enum StreamState {
     OutgoingRpc {
         rpc: RpcOut,
         max_chunks: u64,
+        /// First slot of a `BlocksByRange` request, which asks for
+        /// `max_chunks` slots.
+        block_range_start: Option<u64>,
     },
     IncomingIdentify(WriteIdentifyResponse),
     OutgoingIdentify(ReadIdentifyResponse),
@@ -370,11 +373,13 @@ impl StreamState {
                                         _ => return Err(StreamError::InvalidRpc),
                                     };
                                     let max_chunks = request.max_response_chunks()?;
+                                    let block_range_start = request.block_range_start();
                                     Ok(Self::OutgoingRpc {
                                         rpc: RpcOut::WriteRequest(RpcWriteRequest::new(
                                             app_id, request,
                                         )?),
                                         max_chunks,
+                                        block_range_start,
                                     })
                                 }
                             }
@@ -464,7 +469,7 @@ impl StreamState {
                     }
                 }
             }
-            StreamState::OutgoingRpc { rpc, max_chunks } => {
+            StreamState::OutgoingRpc { rpc, max_chunks, block_range_start } => {
                 let codec = codec.ok_or(StreamError::InvalidRpc)?;
                 match rpc {
                     RpcOut::WriteRequest(write_request) => {
@@ -480,12 +485,14 @@ impl StreamState {
                                     Ok(Self::OutgoingRpc {
                                         rpc: RpcOut::ReadResponse(read),
                                         max_chunks,
+                                        block_range_start,
                                     })
                                 }
                             }
                             other => Ok(Self::OutgoingRpc {
                                 rpc: RpcOut::WriteRequest(other),
                                 max_chunks,
+                                block_range_start,
                             }),
                         }
                     }
@@ -499,7 +506,7 @@ impl StreamState {
                                 context.response_producer(id.protocol()),
                                 &mut codec.dec,
                             )? {
-                                RpcReadResponse::Complete { app_id, chunk, msg } => {
+                                RpcReadResponse::Complete { app_id, chunk, msg, block_slot } => {
                                     // For multipart, `RpcResponse::Complete` is the
                                     // synthetic terminator emitted on recv-EOF — at
                                     // that point the stream is done from our side
@@ -522,6 +529,19 @@ impl StreamState {
                                             "rpc response exceeds the requested chunks"
                                         );
                                         return Err(StreamError::ExcessResponseChunks);
+                                    }
+                                    if let (Some(start), Some(slot)) =
+                                        (block_range_start, block_slot) &&
+                                        slot.checked_sub(start).is_none_or(|n| n >= max_chunks)
+                                    {
+                                        silver_log::warn!(
+                                            ?id,
+                                            slot,
+                                            start,
+                                            count = max_chunks,
+                                            "rpc block outside the requested range"
+                                        );
+                                        return Err(StreamError::BlockOutsideRange);
                                     }
                                     emit(NetEvent::RpcInbound(RpcInbound::Response(
                                         RpcResponseInbound {
@@ -547,6 +567,7 @@ impl StreamState {
                                     return Ok(Self::OutgoingRpc {
                                         rpc: RpcOut::ReadResponse(other),
                                         max_chunks,
+                                        block_range_start,
                                     });
                                 }
                             }

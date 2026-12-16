@@ -253,6 +253,13 @@ impl AcquiredRpcRequest {
         };
         Ok(chunks.max(1))
     }
+
+    pub fn block_range_start(&self) -> Option<u64> {
+        match self {
+            Self::BlocksByRange(ssz) => Some(BeaconBlocksByRangeRequestView::start_slot(ssz)),
+            _ => None,
+        }
+    }
 }
 
 impl From<(RpcRequest, &mut Reader<Network>)> for AcquiredRpcRequest {
