@@ -4,7 +4,7 @@ use std::{
 };
 
 use fxhash::FxHashMap;
-use silver_common::{DataKind, Origin, RequestId, Scope, SyncRequest, hex32};
+use silver_common::{AvoidedPeers, DataKind, Origin, RequestId, Scope, SyncRequest, hex32};
 
 use super::{ControlCounters, SyncAction, sync_window::Slot};
 
@@ -267,7 +267,12 @@ fn offer(need: &mut Need, root: [u8; 32], next_id: &mut u64, now: Instant) -> Sy
             "by-root need unanswered; still escalating"
         );
     }
-    SyncAction::Request { request_id, request: need.request(root), exclude: None }
+    SyncAction::Request {
+        request_id,
+        request: need.request(root),
+        exclude: None,
+        avoid: AvoidedPeers::default(),
+    }
 }
 
 #[cfg(test)]

@@ -99,8 +99,8 @@ impl Backfill {
         self.ranges.note_report(kind, slot);
     }
 
-    pub(super) fn on_msg_served(&mut self, request_id: u64) {
-        self.ranges.on_msg_served(request_id);
+    pub(super) fn on_msg_served(&mut self, request_id: u64, block_slot: Option<Slot>) -> bool {
+        self.ranges.on_msg_served(request_id, block_slot)
     }
 
     pub(super) fn on_terminator(

@@ -1137,6 +1137,7 @@ pub enum RpcOffence {
     ErrorResponse,
     OversizedBlock,
     InvalidBlock,
+    BlockOutsideRange,
     InvalidColumn,
     KzgProof,
     InvalidBackfillColumn,
@@ -1153,6 +1154,7 @@ impl RpcOffence {
             Self::ErrorResponse => "rpc error response",
             Self::OversizedBlock => "oversized rpc block",
             Self::InvalidBlock => "invalid rpc block",
+            Self::BlockOutsideRange => "rpc block outside the requested range",
             Self::InvalidColumn => "invalid data column",
             Self::KzgProof => "data column kzg proof failed",
             Self::InvalidBackfillColumn => "invalid backfill data column",
@@ -1963,6 +1965,8 @@ pub enum DataColumnsEvent {
     Persist {
         ssz: PersistColumn,
         origin: ColumnOrigin,
+        /// The stream a peer sent it on; `None` for a column this node built.
+        sender: Option<P2pStreamId>,
         /// Retain the validated fork domain when republishing after a fork
         /// boundary. EL reconstructions without a domain use the
         /// current gossip domain.

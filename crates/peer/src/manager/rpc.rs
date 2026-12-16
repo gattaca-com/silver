@@ -2,9 +2,10 @@ use std::{mem, ops::Deref, time::Instant};
 
 use flux_profiler::timed;
 use silver_common::{
-    DataKind, Origin, P2pSend, PeerConnectionId, PeerControl, PeerEvent, PeerStatus, RpcInbound,
-    RpcOffence, RpcOutbound, RpcRequest, RpcRequestInbound, RpcRequestOutbound, RpcResponse,
-    RpcResponseInbound, RpcResponseOutbound, RpcSeverity, Scope, StreamProtocol, SyncRequest,
+    AvoidedPeers, DataKind, Origin, P2pSend, PeerConnectionId, PeerControl, PeerEvent, PeerStatus,
+    RpcInbound, RpcOffence, RpcOutbound, RpcRequest, RpcRequestInbound, RpcRequestOutbound,
+    RpcResponse, RpcResponseInbound, RpcResponseOutbound, RpcSeverity, Scope, StreamProtocol,
+    SyncRequest,
     rpc_rate_limit::RPC_ERR_RATE_LIMITED,
     ssz_view::{MetadataView, StatusView},
 };
@@ -20,6 +21,9 @@ pub(super) struct ColumnCandidate {
     peer: PeerConnectionId,
     /// The requested columns it custodies.
     custody: u128,
+    /// A custody claim costs nothing to make, so what the peer has served
+    /// ranks ahead of it.
+    column_ranges_unanswered: u32,
     priority: (bool, f64),
 }
 
@@ -196,11 +200,18 @@ impl PeerManager {
             if custody == 0 {
                 return None;
             }
-            Some(ColumnCandidate { peer: p, custody, priority: self.peers.get(&p)?.rpc_priority() })
+            let state = self.peers.get(&p)?;
+            Some(ColumnCandidate {
+                peer: p,
+                custody,
+                column_ranges_unanswered: state.column_ranges_unanswered,
+                priority: state.rpc_priority(),
+            })
         }));
     }
 
-    /// Prefer peers without a stall, then custody overlap and score.
+    /// Prefer peers without a stall, then those whose last live column ranges
+    /// brought columns, then custody overlap and score.
     fn best_column_candidate(
         &self,
         candidates: &[ColumnCandidate],
@@ -234,19 +245,22 @@ impl PeerManager {
                     );
                     return None;
                 }
-                Some((index, overlap, candidate.priority))
+                // Only a live range moves the count, so only one is ranked on it.
+                let unanswered = match (request.origin, request.scope) {
+                    (Origin::Live, Scope::Range { .. }) => candidate.column_ranges_unanswered,
+                    _ => 0,
+                };
+                Some((index, overlap, unanswered, candidate.priority))
             })
-            .max_by(
-                |(_, a_columns, (a_preferred, a_score)), (_, b_columns, (b_preferred, b_score))| {
-                    a_preferred
-                        .cmp(b_preferred)
-                        .then_with(|| a_columns.count_ones().cmp(&b_columns.count_ones()))
-                        .then_with(|| {
-                            a_score.partial_cmp(b_score).unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                },
-            )
-            .map(|(index, overlap, _)| (index, overlap))
+            .max_by(|(_, a_columns, a_unanswered, a), (_, b_columns, b_unanswered, b)| {
+                let ((a_preferred, a_score), (b_preferred, b_score)) = (a, b);
+                a_preferred
+                    .cmp(b_preferred)
+                    .then_with(|| b_unanswered.cmp(a_unanswered))
+                    .then_with(|| a_columns.count_ones().cmp(&b_columns.count_ones()))
+                    .then_with(|| a_score.partial_cmp(b_score).unwrap_or(std::cmp::Ordering::Equal))
+            })
+            .map(|(index, overlap, ..)| (index, overlap))
     }
 
     /// Dispatch an inbound RPC event. For requests this gates on the
@@ -570,6 +584,7 @@ impl PeerManager {
         request: SyncRequest,
         request_id: u64,
         exclude: Option<PeerConnectionId>,
+        avoid: AvoidedPeers,
         now: Instant,
         emit: &mut impl FnMut(PeerControl),
     ) -> bool {
@@ -579,7 +594,7 @@ impl PeerManager {
         match request.kind {
             DataKind::Columns => self.place_across_custody(request, request_id, now, emit),
             DataKind::Block | DataKind::Envelope => {
-                self.place_with_one(request, request_id, exclude, now, emit)
+                self.place_with_one(request, request_id, exclude, avoid, now, emit)
             }
         }
     }
@@ -619,6 +634,7 @@ impl PeerManager {
         request: SyncRequest,
         request_id: u64,
         exclude: Option<PeerConnectionId>,
+        avoid: AvoidedPeers,
         now: Instant,
         emit: &mut impl FnMut(PeerControl),
     ) -> bool {
@@ -631,9 +647,9 @@ impl PeerManager {
         // chasing; backfill and by-root only need a peer that can serve it.
         let peer = match request.scope {
             Scope::Range { start, count } if request.origin == Origin::Live => {
-                self.pick_sync_peer(start, count, exclude, now)
+                self.pick_sync_peer(protocol, start, count, exclude, avoid, now)
             }
-            _ => self.best_peer_for(protocol, |i| {
+            _ => self.best_peer_for(protocol, avoid, |i| {
                 Some(i) != exclude &&
                     self.holds_slots_from(i, first_slot) &&
                     self.outbound_has_capacity(
@@ -684,8 +700,16 @@ impl PeerManager {
                 break;
             };
             let peer = candidates.swap_remove(index).peer;
-            placed |=
+            let sent =
                 self.send(peer, SyncRequest { columns: overlap, ..request }, request_id, now, emit);
+            if sent &&
+                request.origin == Origin::Live &&
+                matches!(request.scope, Scope::Range { .. }) &&
+                let Some(state) = self.peers.get_mut(&peer)
+            {
+                state.column_ranges_unanswered = state.column_ranges_unanswered.saturating_add(1);
+            }
+            placed |= sent;
             remaining &= !overlap;
         }
         self.column_candidates = candidates;
@@ -697,12 +721,14 @@ impl PeerManager {
         placed
     }
 
-    /// Rank peers backing the sync target with capacity for BlocksByRange.
+    /// Rank peers backing the sync target with capacity for a `protocol` range.
     pub(crate) fn pick_sync_peer(
         &self,
+        protocol: StreamProtocol,
         start: u64,
         count: u64,
         exclude: Option<PeerConnectionId>,
+        avoid: AvoidedPeers,
         now: Instant,
     ) -> Option<PeerConnectionId> {
         let target = self.current_sync_target();
@@ -725,22 +751,15 @@ impl PeerManager {
                 );
                 continue;
             }
-            let Some(peer_state) = self.peers.get(&peer) else {
+            let Some(rank) = self.placement_rank(peer, avoid) else {
                 continue;
             };
-            if !self.outbound_has_capacity(
-                peer,
-                StreamProtocol::BeaconBlocksByRange,
-                count,
-                now,
-                MAX_RPC_PROTOCOL_IN_FLIGHT,
-            ) {
-                silver_log::debug!(?peer, "sync peer lacks BlocksByRange outbound capacity");
+            if !self.outbound_has_capacity(peer, protocol, count, now, MAX_RPC_PROTOCOL_IN_FLIGHT) {
+                silver_log::debug!(?peer, ?protocol, "sync peer lacks outbound capacity");
                 continue;
             }
-            let priority = peer_state.rpc_priority();
-            if best.is_none_or(|(_, best)| priority > best) {
-                best = Some((peer, priority));
+            if best.is_none_or(|(_, best)| rank > best) {
+                best = Some((peer, rank));
             }
         }
         best.map(|(p, _)| p)
@@ -1033,7 +1052,7 @@ mod tests {
                 columns,
             };
             let id = RequestId::next(DataKind::Columns, origin, &mut seq);
-            mgr.place(request, id, None, now, &mut |c| cap.0.push(c));
+            mgr.place(request, id, None, AvoidedPeers::default(), now, &mut |c| cap.0.push(c));
         };
         let in_flight =
             |mgr: &PeerManager, peer| mgr.peers.get(&peer).unwrap().outbound_in_flight[dcbr];
@@ -1093,7 +1112,9 @@ mod tests {
 
         let id = u64::from(RequestId { kind: DataKind::Columns, origin: Origin::Live, seq: 99 });
         assert!(
-            !mgr.place(column_root([0xEE; 32]), id, None, now, &mut |c| cap.0.push(c)),
+            !mgr.place(column_root([0xEE; 32]), id, None, AvoidedPeers::default(), now, &mut |c| {
+                cap.0.push(c)
+            }),
             "refused at the cap, not queued"
         );
     }
@@ -1120,12 +1141,20 @@ mod tests {
 
         let second = u64::from(RequestId { kind: DataKind::Columns, origin: Origin::Live, seq: 2 });
         assert!(
-            !mgr.place(column_root(ROOT), second, None, now, &mut |c| cap.0.push(c)),
+            !mgr.place(column_root(ROOT), second, None, AvoidedPeers::default(), now, &mut |c| cap
+                .0
+                .push(c)),
             "already out there"
         );
         assert!(
-            mgr.place(column_root([0xCD; 32]), second, None, now, &mut |c| cap.0.push(c)) ||
-                mgr.outbound_attempts.len() == 1,
+            mgr.place(
+                column_root([0xCD; 32]),
+                second,
+                None,
+                AvoidedPeers::default(),
+                now,
+                &mut |c| cap.0.push(c)
+            ) || mgr.outbound_attempts.len() == 1,
             "another root is not blocked by it"
         );
     }
@@ -1188,7 +1217,14 @@ mod tests {
         cap.0.clear();
 
         assert!(
-            !mgr.place(backfill_column_range(10), 1, None, now, &mut |c| cap.0.push(c)),
+            !mgr.place(
+                backfill_column_range(10),
+                1,
+                None,
+                AvoidedPeers::default(),
+                now,
+                &mut |c| cap.0.push(c)
+            ),
             "a peer that pruned slot 10 cannot serve it"
         );
         assert!(mgr.outbound_attempts.is_empty(), "and nothing goes out to be penalised for");
@@ -1204,7 +1240,14 @@ mod tests {
         cap.0.clear();
 
         assert!(
-            mgr.place(backfill_column_range(200), 2, None, now, &mut |c| cap.0.push(c)),
+            mgr.place(
+                backfill_column_range(200),
+                2,
+                None,
+                AvoidedPeers::default(),
+                now,
+                &mut |c| cap.0.push(c)
+            ),
             "slot 200 is above the peer's floor"
         );
         assert_eq!(mgr.outbound_attempts.len(), 1);
@@ -1237,7 +1280,9 @@ mod tests {
                     };
                     let id = u64::from(RequestId { kind, origin, seq: slot });
                     assert_eq!(
-                        mgr.place(request, id, None, now, &mut |c| cap.0.push(c)),
+                        mgr.place(request, id, None, AvoidedPeers::default(), now, &mut |c| cap
+                            .0
+                            .push(c)),
                         placed,
                         "{origin:?} {kind:?} at slot {slot}"
                     );
@@ -1275,7 +1320,12 @@ mod tests {
                         columns: 0b11,
                     };
                     let id = RequestId::next(request.kind, request.origin, &mut seq);
-                    assert_eq!(mgr.place(request, id, None, now, &mut |c| cap.0.push(c)), placed);
+                    assert_eq!(
+                        mgr.place(request, id, None, AvoidedPeers::default(), now, &mut |c| cap
+                            .0
+                            .push(c)),
+                        placed
+                    );
                 }
             }
 
@@ -1285,7 +1335,9 @@ mod tests {
                     ..backfill_column_range(retention_start - 1)
                 };
                 let id = RequestId::next(request.kind, request.origin, &mut seq);
-                assert!(mgr.place(request, id, None, now, &mut |c| cap.0.push(c)));
+                assert!(mgr.place(request, id, None, AvoidedPeers::default(), now, &mut |c| {
+                    cap.0.push(c)
+                }));
                 assert_eq!(mgr.outbound_attempts.last().unwrap().request.scope, Scope::Range {
                     start: retention_start,
                     count: 63
@@ -1320,7 +1372,12 @@ mod tests {
             scope: Scope::Root { root: [3; 32], slot: 1 },
             columns: 0,
         };
-        assert!(mgr.place(request, request_id, None, now, &mut |c| cap.0.push(c)), "chase placed");
+        assert!(
+            mgr.place(request, request_id, None, AvoidedPeers::default(), now, &mut |c| cap
+                .0
+                .push(c)),
+            "chase placed"
+        );
         assert_eq!(mgr.outbound_attempts.len(), 1, "tracked like a range");
     }
 
@@ -1419,7 +1476,9 @@ mod tests {
         let later = now +
             Duration::from_millis(mgr.syncing.inflight_progress_timeout_ms) +
             Duration::from_millis(1);
-        assert!(mgr.place(request, sibling_id, None, later, &mut |c| cap.0.push(c)));
+        assert!(mgr.place(request, sibling_id, None, AvoidedPeers::default(), later, &mut |c| {
+            cap.0.push(c)
+        }));
         mgr.run_tick(later, &mut |c| cap.0.push(c));
 
         assert!(cap.0.iter().any(|control| matches!(
@@ -1486,14 +1545,157 @@ mod tests {
         let request = mgr.outbound_attempts[0].request;
         mgr.finish_rpc_cancellation(1, stalled, protocol);
 
-        assert_eq!(mgr.best_peer_for(protocol, |_| true), Some(healthy));
-        assert_eq!(mgr.pick_sync_peer(1, 1, None, later), Some(healthy));
-        assert!(mgr.place(request, 2, Some(healthy), later, &mut |c| cap.0.push(c)));
+        assert_eq!(mgr.best_peer_for(protocol, AvoidedPeers::default(), |_| true), Some(healthy));
+        assert_eq!(
+            mgr.pick_sync_peer(
+                StreamProtocol::BeaconBlocksByRange,
+                1,
+                1,
+                None,
+                AvoidedPeers::default(),
+                later
+            ),
+            Some(healthy)
+        );
+        assert!(mgr.place(request, 2, Some(healthy), AvoidedPeers::default(), later, &mut |c| {
+            cap.0.push(c)
+        }));
         assert_eq!(mgr.outbound_attempts[0].peer_id, stalled);
 
         mgr.progress_outbound_attempt(2, stalled, protocol, later);
-        assert_eq!(mgr.best_peer_for(protocol, |_| true), Some(stalled));
-        assert_eq!(mgr.pick_sync_peer(1, 1, None, later), Some(stalled));
+        assert_eq!(mgr.best_peer_for(protocol, AvoidedPeers::default(), |_| true), Some(stalled));
+        assert_eq!(
+            mgr.pick_sync_peer(
+                StreamProtocol::BeaconBlocksByRange,
+                1,
+                1,
+                None,
+                AvoidedPeers::default(),
+                later
+            ),
+            Some(stalled)
+        );
+    }
+
+    #[test]
+    fn avoided_peer_is_picked_only_when_no_other_can_serve() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let (unhelpful, other) = (connection_id(1), connection_id(2));
+        for (peer, seed) in [(unhelpful, 1), (other, 2)] {
+            connect(&mut mgr, &mut cap, peer, seed, now);
+            send_status(&mut mgr, &mut cap, peer, make_status_v2([0; 4], [0; 32], 0, [7; 32], 40));
+        }
+        mgr.set_sync_target(SyncUpdate::SyncingHead { head_slot: 40, head_root: [7; 32] });
+        mgr.peers.get_mut(&unhelpful).unwrap().cached_score = 100.0;
+        let mut avoid = AvoidedPeers::default();
+        assert_eq!(
+            mgr.pick_sync_peer(StreamProtocol::BeaconBlocksByRange, 1, 1, None, avoid, now),
+            Some(unhelpful)
+        );
+
+        avoid.push(unhelpful);
+        let pick = |mgr: &PeerManager, protocol, exclude| {
+            mgr.pick_sync_peer(protocol, 1, 1, exclude, avoid, now)
+        };
+        let (blocks, envelopes) =
+            (StreamProtocol::BeaconBlocksByRange, StreamProtocol::ExecutionPayloadEnvelopesByRange);
+        assert_eq!(pick(&mgr, blocks, None), Some(other));
+        assert_eq!(pick(&mgr, blocks, Some(other)), Some(unhelpful));
+
+        let other_state = mgr.peers.get_mut(&other).unwrap();
+        other_state.outbound_in_flight[envelopes.ordinal() as usize] = MAX_RPC_PROTOCOL_IN_FLIGHT;
+        assert_eq!(pick(&mgr, envelopes, None), Some(unhelpful), "capacity is per protocol");
+
+        mgr.peers.get_mut(&other).unwrap().rpc_stalled = true;
+        assert_eq!(pick(&mgr, blocks, None), Some(unhelpful), "a stalled peer ranks below it");
+    }
+
+    #[test]
+    fn avoided_peer_is_a_last_resort_outside_live_ranges() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let (unhelpful, other) = (connection_id(1), connection_id(2));
+        let protocol = StreamProtocol::BeaconBlocksByRange;
+        for (peer, seed) in [(unhelpful, 1), (other, 2)] {
+            connect(&mut mgr, &mut cap, peer, seed, now);
+            let mut identify = Identify::default();
+            identify.protocols |= 1 << protocol.ordinal();
+            mgr.handle_event(
+                PeerEvent::P2pPeerIdentity { p2p_peer: peer, identify },
+                now,
+                &mut |c| cap.0.push(c),
+            );
+        }
+        mgr.peers.get_mut(&unhelpful).unwrap().cached_score = 100.0;
+        let mut avoid = AvoidedPeers::default();
+        avoid.push(unhelpful);
+
+        assert_eq!(mgr.best_peer_for(protocol, avoid, |_| true), Some(other));
+        assert_eq!(mgr.best_peer_for(protocol, avoid, |peer| peer != other), Some(unhelpful));
+    }
+
+    #[test]
+    fn live_column_range_counts_against_a_peer_until_one_brings_a_column() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        connect_column_peer_pruned_below(&mut mgr, &mut cap, 100, now);
+        let peer = connection_id(1);
+        let unanswered = |mgr: &PeerManager| mgr.peers[&peer].column_ranges_unanswered;
+        let mut place = |mgr: &mut PeerManager, request, request_id| {
+            mgr.place(request, request_id, None, AvoidedPeers::default(), now, &mut |c| {
+                cap.0.push(c)
+            })
+        };
+
+        assert!(place(&mut mgr, backfill_column_range(200), 1));
+        assert_eq!(unanswered(&mgr), 0, "storage judges backfill columns");
+
+        let live = SyncRequest { origin: Origin::Live, ..backfill_column_range(200) };
+        assert!(place(&mut mgr, live, 2));
+        assert_eq!(unanswered(&mgr), 1);
+
+        mgr.progress_outbound_attempt(2, peer, StreamProtocol::DataColumnSidecarsByRange, now);
+        assert_eq!(unanswered(&mgr), 1, "a chunk on the wire proves nothing");
+
+        let a_second_range_went_out = 2;
+        mgr.peers.get_mut(&peer).unwrap().column_ranges_unanswered = a_second_range_went_out;
+        let stream =
+            |n| P2pStreamId::new(peer, n, StreamProtocol::DataColumnSidecarsByRange, false);
+        mgr.column_range_answered(stream(1));
+        assert_eq!(unanswered(&mgr), 1, "the other range is still unanswered");
+        mgr.column_range_answered(stream(1));
+        assert_eq!(unanswered(&mgr), 1, "a range answers once, however many columns it brings");
+        mgr.column_range_answered(stream(2));
+        assert_eq!(unanswered(&mgr), 0);
+    }
+
+    #[test]
+    fn column_peer_that_serves_nothing_ranks_behind_a_narrower_one_that_does() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let (claimant, server) = (connection_id(1), connection_id(2));
+        connect(&mut mgr, &mut cap, claimant, 1, now);
+        connect(&mut mgr, &mut cap, server, 2, now);
+        let best = |mgr: &PeerManager, request: SyncRequest| {
+            let candidates = [(claimant, 0b11), (server, 0b01)].map(|(peer, custody)| {
+                let state = &mgr.peers[&peer];
+                ColumnCandidate {
+                    peer,
+                    custody,
+                    column_ranges_unanswered: state.column_ranges_unanswered,
+                    priority: state.rpc_priority(),
+                }
+            });
+            let (index, _) = mgr.best_column_candidate(&candidates, &request, 0b11, now)?;
+            Some(candidates[index].peer)
+        };
+        let range = column_range();
+        assert_eq!(best(&mgr, range), Some(claimant), "the wider claim wins while both serve");
+
+        mgr.peers.get_mut(&claimant).unwrap().column_ranges_unanswered = 1;
+        assert_eq!(best(&mgr, range), Some(server));
+        assert_eq!(best(&mgr, column_root([1; 32])), Some(claimant), "by-root is not ranked on it");
     }
 
     /// Setup shared by the backfill-range tests: one identified peer and one
@@ -1520,7 +1722,12 @@ mod tests {
             scope: Scope::Range { start, count },
             columns: 0,
         };
-        assert!(mgr.place(request, request_id, None, now, &mut |c| cap.0.push(c)), "range placed");
+        assert!(
+            mgr.place(request, request_id, None, AvoidedPeers::default(), now, &mut |c| cap
+                .0
+                .push(c)),
+            "range placed"
+        );
         assert_eq!(mgr.outbound_attempts.len(), 1);
         assert_eq!(mgr.outbound_attempts[0].request_id, request_id);
     }
@@ -1544,11 +1751,21 @@ mod tests {
             columns: 0,
         };
         assert!(
-            !mgr.place(request, 1, Some(connection_id(1)), now, &mut |c| cap.0.push(c)),
+            !mgr.place(
+                request,
+                1,
+                Some(connection_id(1)),
+                AvoidedPeers::default(),
+                now,
+                &mut |c| cap.0.push(c)
+            ),
             "only peer excluded"
         );
         assert!(mgr.outbound_attempts.is_empty());
-        assert!(mgr.place(request, 1, None, now, &mut |c| cap.0.push(c)), "placed without it");
+        assert!(
+            mgr.place(request, 1, None, AvoidedPeers::default(), now, &mut |c| cap.0.push(c)),
+            "placed without it"
+        );
     }
 
     #[test]

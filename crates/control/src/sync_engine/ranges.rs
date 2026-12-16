@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use silver_common::{DataKind, Origin, PeerConnectionId, RequestId, Scope, SyncRequest};
+use silver_common::{
+    AvoidedPeers, DataKind, Origin, PeerConnectionId, RequestId, Scope, SyncRequest,
+};
 
 use super::{
     ControlCounters, Placement, SyncAction,
@@ -30,6 +32,7 @@ impl Range {
         kind: DataKind,
         origin: Origin,
         exclude: Option<PeerConnectionId>,
+        avoid: AvoidedPeers,
     ) -> SyncAction {
         SyncAction::Request {
             request_id: self.request_id,
@@ -40,8 +43,16 @@ impl Range {
                 columns: self.columns,
             },
             exclude,
+            avoid,
         }
     }
+}
+
+/// Peers whose answer left `start`, the first slot asked for, still owed.
+#[derive(Clone, Copy, Default)]
+struct Unhelpful {
+    start: Slot,
+    peers: AvoidedPeers,
 }
 
 #[derive(Clone, Copy)]
@@ -92,11 +103,19 @@ pub(super) struct Ranges {
     columns: u128,
     settle: Duration,
     ranges: [RangeState; 3],
+    unhelpful: [Unhelpful; 3],
 }
 
 impl Ranges {
     pub(super) fn new(origin: Origin, batch: u64, columns: u128, settle: Duration) -> Self {
-        Self { origin, batch, columns, settle, ranges: [RangeState::Idle; 3] }
+        Self {
+            origin,
+            batch,
+            columns,
+            settle,
+            ranges: [RangeState::Idle; 3],
+            unhelpful: [Unhelpful::default(); 3],
+        }
     }
 
     pub(super) fn set_columns(&mut self, columns: u128) {
@@ -105,6 +124,7 @@ impl Ranges {
 
     pub(super) fn reset(&mut self) {
         self.ranges = [RangeState::Idle; 3];
+        self.unhelpful = [Unhelpful::default(); 3];
     }
 
     fn inflight_of(&mut self, request_id: u64) -> Option<(DataKind, &mut Inflight)> {
@@ -123,10 +143,17 @@ impl Ranges {
         }
     }
 
-    pub(super) fn on_msg_served(&mut self, request_id: u64) {
-        if let Some((_, r)) = self.inflight_of(request_id) {
-            r.served = r.served.saturating_add(1);
+    /// Returns whether `block_slot` is outside the span its range asked for.
+    pub(super) fn on_msg_served(&mut self, request_id: u64, block_slot: Option<Slot>) -> bool {
+        let Some((_, r)) = self.inflight_of(request_id) else { return false };
+        r.served = r.served.saturating_add(1);
+        let outside = block_slot.is_some_and(|slot| !r.range.covers(slot));
+        if outside {
+            // No report can land inside the span for this chunk, and waiting
+            // for one would hold the span back.
+            r.reported = r.reported.saturating_add(1);
         }
+        outside
     }
 
     pub(super) fn note_report(&mut self, kind: DataKind, slot: Slot) {
@@ -173,6 +200,11 @@ impl Ranges {
             return None;
         }
 
+        // Columns come from several peers, each holding a part.
+        if delivered && served > 0 && kind != DataKind::Columns {
+            self.unhelpful[kind.index()].peers.push(peer);
+        }
+
         // Silence leaves nothing in anyone's hands to wait for, so the span is
         // free to be offered to another peer at once.
         self.ranges[kind.index()] = match delivered && served > 0 {
@@ -198,7 +230,8 @@ impl Ranges {
             if !r.placement.needs_reoffer(now) {
                 continue;
             }
-            let placed = emit(r.range.action(kind, self.origin, r.silent_from));
+            let avoid = self.unhelpful[kind.index()].peers;
+            let placed = emit(r.range.action(kind, self.origin, r.silent_from, avoid));
             r.placement = Placement::after_emit(placed, now);
             self.ranges[kind.index()] = RangeState::WithPeers(r);
         }
@@ -282,8 +315,15 @@ impl Ranges {
             };
             let range = Range { request_id, start, count, columns };
 
+            // A good answer covers the first slot it was asked for, so asking
+            // from the same slot again means the last one did not.
+            let unhelpful = &mut self.unhelpful[kind.index()];
+            if unhelpful.start != start {
+                *unhelpful = Unhelpful { start, peers: AvoidedPeers::default() };
+            }
+
             silver_log::debug!(?kind, start, count, origin = ?self.origin, "range request");
-            let placed = emit(range.action(kind, self.origin, None));
+            let placed = emit(range.action(kind, self.origin, None, unhelpful.peers));
             if placed {
                 ControlCounters::RangesIssued.inc();
             } else {

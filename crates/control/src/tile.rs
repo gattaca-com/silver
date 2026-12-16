@@ -12,17 +12,19 @@ use flux::{
 use silver_chain_spec::SpecConfig;
 use silver_common::{
     BeaconApiRequest, BeaconStateEvent, BroadcastValidation, DataColumnsEvent, Error, GossipDomain,
-    GossipMsgIn, GossipTopic, IngestionTime, LocalGossipFailure, P2pSend, PeerControl, PeerEvent,
-    PeerStats, RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound, RpcResponse,
-    RpcResponseInbound, SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers, SlotSubnets, SyncNeed,
-    SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
+    GossipMsgIn, GossipTopic, IngestionTime, LocalGossipFailure, Nanos, P2pSend, PeerConnectionId,
+    PeerControl, PeerEvent, PeerStats, RpcInbound, RpcOffence, RpcOutbound, RpcRequest,
+    RpcRequestOutbound, RpcResponse, RpcResponseInbound, RpcSeverity, SLOTS_PER_EPOCH, SilverSpine,
+    SilverSpineProducers, SlotSubnets, SyncNeed, SyncUpdate, TCacheError, TCacheProducer,
+    TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
     cell_store::{CellStoreConfig, CellStoreEvent, PartialColumnsMode, StoreError},
     routes,
     ssz_view::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, METADATA_SIZE,
         PayloadAttestationDataView, PayloadAttestationMessageView, ProposerPreferencesView,
-        STATUS_V2_SIZE, SignedAggregateAndProofView, SignedExecutionPayloadEnvelopeView,
-        SignedProposerPreferencesView, SignedSyncCommitteeProofView, StatusView, SyncCommitteeView,
+        STATUS_V2_SIZE, SignedAggregateAndProofView, SignedBeaconBlockView,
+        SignedExecutionPayloadEnvelopeView, SignedProposerPreferencesView,
+        SignedSyncCommitteeProofView, StatusView, SyncCommitteeView,
     },
     ticker::SlotTicker,
     typed,
@@ -670,6 +672,22 @@ impl Controller {
         }
     }
 
+    /// `None` for anything but a block whose bytes can still be read.
+    fn rpc_block_slot(&mut self, rpc: &RpcInbound) -> Option<(PeerConnectionId, u64)> {
+        let RpcInbound::Response(RpcResponseInbound {
+            stream_id,
+            response: RpcResponse::BeaconBlock { ssz, .. },
+            ..
+        }) = rpc
+        else {
+            return None;
+        };
+        let pin = self.reader.acquire(*ssz);
+        let (data, _) = pin.buffer().ok()?;
+        SignedBeaconBlockView::check_size(data)
+            .then(|| (stream_id.peer(), SignedBeaconBlockView::slot(data)))
+    }
+
     fn msg_served_for(rpc: &RpcInbound) -> Option<u64> {
         let RpcInbound::Response(RpcResponseInbound { application_id, response, .. }) = rpc else {
             return None;
@@ -933,8 +951,28 @@ impl Tile<SilverSpine> for Controller {
 
         adapter.consume(|rpc: RpcInbound, producers| {
             self.sync_engine.rpc_event(&rpc, self.peer_manager.our_fork_digest());
-            if let Some(request_id) = Self::msg_served_for(&rpc) {
-                self.sync_engine.on_msg_served(request_id);
+            if let Some(request_id) = Self::msg_served_for(&rpc) &&
+                let block = self.rpc_block_slot(&rpc) &&
+                self.sync_engine.on_msg_served(request_id, block.map(|(_, slot)| slot)) &&
+                let Some((peer, slot)) = block
+            {
+                silver_log::warn!(?peer, slot, request_id, "rpc block outside the requested range");
+                self.peer_manager.handle_event(
+                    PeerEvent::RpcMisbehaviour {
+                        p2p_peer: peer,
+                        severity: RpcSeverity::LowTolerance,
+                        offence: RpcOffence::BlockOutsideRange,
+                    },
+                    now,
+                    &mut |evt| {
+                        handle_peer_control(
+                            &mut self.gossip_handler.tx,
+                            &mut self.rpc_producer,
+                            evt,
+                            producers,
+                        )
+                    },
+                );
             }
             self.peer_manager.on_rpc_inbound(rpc, now, &mut |evt| {
                 handle_peer_control(
@@ -1210,8 +1248,8 @@ fn handle_sync_action(
     emit: &mut impl FnMut(PeerControl),
 ) -> bool {
     match action {
-        SyncAction::Request { request_id, request, exclude } => {
-            peer_manager.place(request, request_id, exclude, now, emit)
+        SyncAction::Request { request_id, request, exclude, avoid } => {
+            peer_manager.place(request, request_id, exclude, avoid, now, emit)
         }
         SyncAction::DiscoverPeers => {
             emit(PeerControl::DiscoverNodes);

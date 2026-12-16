@@ -52,6 +52,12 @@ impl Syncing {
         self.stall = Stall::default();
     }
 
+    /// The tail did not move, so the stall keeps its age: rejections must not
+    /// put off giving up on the chain.
+    pub(super) fn on_block_rejected(&mut self) {
+        self.ranges.reset();
+    }
+
     fn chain_root(&self) -> [u8; 32] {
         match self.target {
             SyncUpdate::SyncingFinalized { target_root, .. } => target_root,
@@ -75,8 +81,8 @@ impl Syncing {
         self.ranges.inflight_span(kind)
     }
 
-    pub(super) fn on_msg_served(&mut self, request_id: u64) {
-        self.ranges.on_msg_served(request_id);
+    pub(super) fn on_msg_served(&mut self, request_id: u64, block_slot: Option<Slot>) -> bool {
+        self.ranges.on_msg_served(request_id, block_slot)
     }
 
     pub(super) fn note_report(&mut self, kind: DataKind, slot: Slot) {

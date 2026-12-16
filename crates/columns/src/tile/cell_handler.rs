@@ -627,6 +627,7 @@ impl CellHandler {
                 producers.produce(DataColumnsEvent::Persist {
                     ssz: silver_common::PersistColumn::Validated(ssz),
                     origin: ColumnOrigin::Assembly,
+                    sender: None,
                     domain: Some(available.domain),
                     block_root: root,
                     column_index: column as u64,

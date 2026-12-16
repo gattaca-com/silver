@@ -90,7 +90,7 @@ Two derived questions control the behaviour:
 
 The data-availability floor is the higher of the local finalized slot and a finalized target's slot. Finalized blocks import without their columns.
 
-The difference between `Parked` and `Applied` is important. A slot can hold more than one block. Thus a block that we hold prevents a second request, but settles nothing. Only an apply settles a slot. Thus the tail can not go past a slot that the chain is not built on. `Applied` never changes back: a sibling that parks later tells nothing about the block that applied.
+The difference between `Parked` and `Applied` is important. A slot can hold more than one block. Thus a block that we hold prevents a second request, but settles nothing. Only an apply settles a slot. Thus the tail can not go past a slot that the chain is not built on. `Applied` never changes back: a sibling that parks later tells nothing about the block that applied. A rejected block takes the blocks parked on it down with it, so a `BlockRejected` makes every parked slot owed again.
 
 The tail is the mark of completed work: all slots at the tail and below it are done. The imported head of the beacon state tile sets the tail at the first status, after a replay, and on each status while `Following`. While `Syncing`, only coverage in the window moves the tail up. An apply above the tail is progress on one chain, not proof about the slots between. Finality is a floor: each write of the tail is clamped to the local finalized slot. The beacon state tile refuses a block before finality, thus no request can settle a slot below it.
 
@@ -101,9 +101,10 @@ One cycle uses four tiles:
 3. The responses come in. **beacon_state** applies or parks each block and envelope, then reports it. **columns** validates the sidecars, then reports custody completion.
 4. **control** puts those reports into the window. The tail moves across the consecutive complete slots.
 
-Three guards keep the tail correct. All three are in the engine:
+Four guards keep the tail correct. All four are in the engine:
 
 - **Proof of emptiness.** A `BlockReceived` with a `parent_slot` marks the slots between parent and child `Empty`. A block range can also end with no block at all. If the peer claims that span, its silence marks the full span `Empty`.
+- **Answers that do not help.** A range starts at the first slot that is owed. If the next range starts at the same slot, the last answer did not cover it. The engine then names that peer in `avoid`, and the peer manager ranks it behind every other peer that has not stalled. The list holds the last four peers and resets when the start moves. A block outside the span of its range costs the peer score (`RpcOffence::BlockOutsideRange`). Such a block counts as reported at once, so it does not hold the range in settlement.
 - **Escalation after a stall.** If the tail stops, the engine escalates. After 8 s it looks for more peers. After 32 s it marks the chain unavailable, thus selection tries a different chain.
 - **Settlement.** The end of a response shows that the peer is done, not that the tiles are done. The engine counts the objects from the wire against the reports from the tiles. It holds the span while a tile still owes one, thus it never asks again for a range that a tile still verifies. `SETTLE_TIMEOUT` (2 s without progress) is the backup, because one `Arrived` per slot does not agree with many sidecars per slot.
 

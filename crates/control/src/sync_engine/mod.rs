@@ -16,7 +16,7 @@ use by_root::ByRootRequests;
 use peers::PeerView;
 use silver_chain_spec::SpecConfig;
 use silver_common::{
-    BeaconStateEvent, BlockSource, BlockStage, DataKind, PeerConnectionId, PeerEvent, PeerStatus,
+    AvoidedPeers, BeaconStateEvent, BlockStage, DataKind, PeerConnectionId, PeerEvent, PeerStatus,
     RpcInbound, RpcRequest, RpcRequestInbound, RpcResponse, RpcResponseInbound, SLOTS_PER_EPOCH,
     SyncNeed, SyncRequest, SyncUpdate, SyncingStrategy, ssz_view::StatusView,
 };
@@ -40,9 +40,15 @@ pub(super) const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const BACKFILL_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub enum SyncAction {
-    /// Ask the peer manager to place this, with any peer but `exclude`. It
-    /// answers whether any peer took it.
-    Request { request_id: u64, request: SyncRequest, exclude: Option<PeerConnectionId> },
+    /// Ask the peer manager to place this, with any peer but `exclude`. A peer
+    /// in `avoid` ranks behind every other peer that has not stalled. The
+    /// answer is whether any peer took it.
+    Request {
+        request_id: u64,
+        request: SyncRequest,
+        exclude: Option<PeerConnectionId>,
+        avoid: AvoidedPeers,
+    },
     /// Nobody can serve what we need; go looking for peers who can.
     DiscoverPeers,
 }
@@ -204,13 +210,9 @@ impl Phase {
         }
     }
 
-    fn on_block_rejected(&mut self, ctx: &mut Ctx, source: BlockSource) {
-        let Self::Syncing(s) = self else { return };
-        s.restart();
-        if matches!(source, BlockSource::Rpc) &&
-            let SyncUpdate::SyncingFinalized { target_root, .. } = s.target()
-        {
-            ctx.peers.mark_rejected(target_root);
+    fn on_block_rejected(&mut self) {
+        if let Self::Syncing(s) = self {
+            s.on_block_rejected();
         }
     }
 
@@ -433,8 +435,8 @@ impl SyncEngine {
     /// sync with the other part of the Control tile.
     pub fn on_beacon_state_event(&mut self, event: &BeaconStateEvent) {
         match *event {
-            BeaconStateEvent::BlockRejected { block_root, source } => {
-                self.on_block_rejected(block_root, source)
+            BeaconStateEvent::BlockRejected { block_root, .. } => {
+                self.on_block_rejected(block_root)
             }
             BeaconStateEvent::ReplayComplete => self.on_replay_complete(),
             BeaconStateEvent::BlockReceived {
@@ -495,10 +497,11 @@ impl SyncEngine {
         self.mark_dirty();
     }
 
-    fn on_block_rejected(&mut self, block_root: [u8; 32], source: BlockSource) {
+    fn on_block_rejected(&mut self, block_root: [u8; 32]) {
         self.ctx.peers.mark_rejected(block_root);
         self.ctx.root_requests.retire_all(&block_root);
-        self.phase.on_block_rejected(&mut self.ctx, source);
+        self.window.forget_parked();
+        self.phase.on_block_rejected();
         self.mark_dirty();
     }
 
@@ -526,10 +529,12 @@ impl SyncEngine {
         self.phase.on_terminator(&mut self.ctx, &mut self.window, request_id, peer, delivered, now);
     }
 
-    pub fn on_msg_served(&mut self, request_id: u64) {
-        self.ctx.backfill.on_msg_served(request_id);
-        if let Phase::Syncing(s) = &mut self.phase {
-            s.on_msg_served(request_id);
+    /// Returns whether `block_slot` is outside the span its range asked for.
+    pub fn on_msg_served(&mut self, request_id: u64, block_slot: Option<u64>) -> bool {
+        let outside = self.ctx.backfill.on_msg_served(request_id, block_slot);
+        match &mut self.phase {
+            Phase::Syncing(s) => outside | s.on_msg_served(request_id, block_slot),
+            Phase::Idle | Phase::Following | Phase::Stalled => outside,
         }
     }
 

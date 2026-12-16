@@ -2821,6 +2821,7 @@ mod tests {
                     column_index: index as u64,
                     slot,
                     origin: *origin,
+                    sender: None,
                     ssz: silver_common::PersistColumn::Validated(ssz),
                     domain: None,
                 });

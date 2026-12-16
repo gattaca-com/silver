@@ -5,8 +5,8 @@ use std::{
 
 use silver_chain_spec::SpecConfig;
 use silver_common::{
-    BeaconStateEvent, BlockSource, BlockStage, DataKind, Origin, PeerConnectionId, Prefill,
-    RequestId, Scope, SyncNeed, SyncUpdate, SyncingStrategy,
+    AvoidedPeers, BeaconStateEvent, BlockSource, BlockStage, DataKind, Origin, PeerConnectionId,
+    Prefill, RequestId, Scope, SyncNeed, SyncUpdate, SyncingStrategy,
 };
 use silver_peer::SyncingConfig;
 
@@ -114,7 +114,7 @@ fn covered(e: &mut SyncEngine, slot: u64, parent_slot: Option<u64>) {
 /// A slot as request `rid` delivered it: the delivery that attributes it to
 /// that peer, then the import report.
 fn served(e: &mut SyncEngine, rid: u64, slot: u64, parent_slot: Option<u64>) {
-    e.on_msg_served(rid);
+    e.on_msg_served(rid, None);
     covered(e, slot, parent_slot);
 }
 
@@ -568,7 +568,7 @@ fn delivery_the_tiles_still_hold_is_not_asked_for_again() {
 
     // Ten blocks came off the wire; beacon state has reported on three.
     for _ in 0..10 {
-        e.on_msg_served(rid);
+        e.on_msg_served(rid, None);
     }
     for slot in 1..=3 {
         block_at(&mut e, slot, Some(slot - 1));
@@ -602,7 +602,7 @@ fn served_slots_are_not_empty_before_beacon_state_reports_them() {
 
     // The batch arrives and the peer completes cleanly, but the only slot
     // beacon state has reported on is the bottom one, parked on its data.
-    e.on_msg_served(rid);
+    e.on_msg_served(rid, None);
     parked_at(&mut e, 1, Some(0));
     e.on_terminator(rid, PEER, true, now);
 
@@ -778,6 +778,131 @@ fn silence_is_confirmed_by_a_second_peer() {
     e.on_terminator(rid, WITNESS, true, now);
     drive(&mut e, now);
     assert_eq!(tail(&e), count, "a second peer's silence is");
+}
+
+/// The peers a re-issued block range is kept away from while others can serve.
+fn avoided(e: &mut SyncEngine, now: Instant) -> AvoidedPeers {
+    actions(e, now, true)
+        .into_iter()
+        .find_map(|a| match a {
+            SyncAction::Request { request, avoid, .. }
+                if request.kind == DataKind::Block &&
+                    matches!(request.scope, Scope::Range { .. }) =>
+            {
+                Some(avoid)
+            }
+            _ => None,
+        })
+        .expect("block range issued")
+}
+
+/// One block from the top of the range is an answer, but it leaves the range
+/// where it was. Asking the same peer again would let it hold the tail still.
+#[test]
+fn peer_whose_answer_left_the_start_owed_is_avoided() {
+    let now = Instant::now();
+    let mut e = engine();
+    let (rid, start, count) = issue_one(&mut e, 200, 0, now);
+
+    e.on_msg_served(rid, None);
+    parked_at(&mut e, start + count - 1, None);
+    e.on_terminator(rid, PEER, true, now);
+
+    assert!(avoided(&mut e, now).contains(PEER));
+    assert_eq!(tail(&e), 0);
+}
+
+#[test]
+fn peer_whose_answer_covered_the_start_is_asked_again() {
+    let now = Instant::now();
+    let mut e = engine();
+    let (rid, start, _) = issue_one(&mut e, 200, 0, now);
+
+    served(&mut e, rid, start, Some(0));
+    e.on_terminator(rid, PEER, true, now);
+
+    assert!(!avoided(&mut e, now).contains(PEER));
+}
+
+#[test]
+fn reorg_forgets_who_was_unhelpful() {
+    let now = Instant::now();
+    let mut e = engine();
+    let (rid, start, count) = issue_one(&mut e, 200, 0, now);
+    e.on_msg_served(rid, None);
+    parked_at(&mut e, start + count - 1, None);
+    e.on_terminator(rid, PEER, true, now);
+
+    e.on_reorg(0);
+    assert!(!avoided(&mut e, now).contains(PEER), "the answer was about another branch");
+}
+
+/// Each rejection restarts the ranges. If it also restarted the stall, a peer
+/// could hold us on a chain for as long as it has invalid blocks to serve.
+#[test]
+fn rejected_blocks_do_not_put_off_abandoning_the_chain() {
+    let t0 = Instant::now();
+    let mut e = engine();
+    issue_one(&mut e, 200, 0, t0);
+
+    let mut now = t0;
+    for second in 1..CHAIN_UNAVAILABLE_TIMEOUT.as_secs() {
+        now += Duration::from_secs(1);
+        let not_the_head = [100 + second as u8; 32];
+        e.on_block_rejected(not_the_head);
+        actions(&mut e, now, true);
+    }
+    assert!(!e.ctx.peers.is_excluded(&HEAD_ROOT), "not yet stalled for the full timeout");
+
+    actions(&mut e, now + Duration::from_secs(1), true);
+    assert!(e.ctx.peers.is_excluded(&HEAD_ROOT), "the stall kept its age");
+}
+
+#[test]
+fn block_outside_the_span_of_its_range_is_told_apart() {
+    let now = Instant::now();
+    let mut e = engine();
+    let (rid, start, count) = issue_one(&mut e, 200, 0, now);
+    let end = start + count - 1;
+
+    assert!(!e.on_msg_served(rid, Some(start)));
+    assert!(!e.on_msg_served(rid, Some(end)));
+    assert!(e.on_msg_served(rid, Some(start - 1)));
+    assert!(e.on_msg_served(rid, Some(end + 1)));
+    assert!(!e.on_msg_served(rid, None), "not a block");
+    assert!(!e.on_msg_served(rid + 1000, Some(end + 1)), "not a range in flight");
+}
+
+/// No report will come for it inside the span, so nothing is left to settle.
+/// It is still an answer: the span is not taken for empty.
+#[test]
+fn block_outside_the_span_does_not_hold_the_range_back() {
+    let now = Instant::now();
+    let mut e = engine();
+    let (rid, start, count) = issue_one(&mut e, 200, 0, now);
+
+    assert!(e.on_msg_served(rid, Some(start + count)));
+    e.on_terminator(rid, PEER, true, now);
+
+    let avoid = avoided(&mut e, now);
+    assert!(avoid.contains(PEER), "asked again at once, and not from the same peer first");
+    assert_eq!(e.window.coverage(start).block, BlockState::Unknown, "the span is still owed");
+}
+
+/// The slot would otherwise stay parked: ranges skip it and the tail cannot
+/// pass it.
+#[test]
+fn rejected_block_frees_the_slots_parked_behind_it() {
+    let now = Instant::now();
+    let mut e = engine();
+    let (rid, start, _) = issue_one(&mut e, 200, 0, now);
+    e.on_msg_served(rid, None);
+    parked_at(&mut e, start, None);
+    e.on_terminator(rid, PEER, true, now);
+
+    e.on_block_rejected([start as u8; 32]);
+    let (_, again, _) = drive(&mut e, now).expect("re-issued");
+    assert_eq!(again, start, "the rejected block's slot is owed again");
 }
 
 /// A confirming request that fails keeps the first silence: the range stays
@@ -1017,7 +1142,7 @@ fn parked_block_is_not_refetched_and_does_not_settle_its_slot() {
     }
     // Slot 4 arrives whole — data and all — but beacon state parks it, so
     // the tail stops there while the slots above stay genuinely owed.
-    e.on_msg_served(rid);
+    e.on_msg_served(rid, None);
     parked_at(&mut e, 4, Some(3));
     columns_covered(&mut e, 4, [4; 32]);
     e.on_envelope_covered(4, [4; 32]);
@@ -1361,7 +1486,7 @@ fn prefill_seeds_the_backfill_window() {
     assert_eq!(RequestId::from(rid).origin, Origin::Backfill, "not the live origin");
 
     // Storage reports each envelope landing; the range is then complete.
-    e.on_msg_served(rid);
+    e.on_msg_served(rid, None);
     for slot in RANGE..RANGE + BACKFILL_BATCH {
         e.on_sync_need(persisted(DataKind::Envelope, slot, None), now);
     }
@@ -1394,7 +1519,7 @@ fn persisted_blocks_parent_link_proves_the_slots_between_empty() {
 
     // The peer served one block, at the top of the range, whose parent sits at
     // the bottom: everything between them was empty.
-    e.on_msg_served(rid);
+    e.on_msg_served(rid, None);
     e.on_sync_need(persisted(DataKind::Block, last, Some(RANGE)), now);
     e.on_terminator(rid, PEER, true, now);
 
@@ -1678,8 +1803,9 @@ fn new_chain_does_not_inherit_the_old_chains_coverage() {
     assert_eq!(start, 1, "so chain B is fetched from the anchor, not from 11");
 }
 
+/// Nothing ties the rejected block to the target's chain.
 #[test]
-fn rpc_block_reject_blacklists_finalized_target() {
+fn rpc_block_reject_keeps_the_finalized_target() {
     let mut e = engine();
     peer_finalized(&mut e, PEER, (HEAD_ROOT, 4000), 100);
     local_status(&mut e, 0, 4000);
@@ -1689,11 +1815,23 @@ fn rpc_block_reject_blacklists_finalized_target() {
         matches!(target, Some(SyncUpdate::SyncingFinalized { target_root, .. }) if target_root == [5; 32])
     );
 
-    e.on_block_rejected([1; 32], BlockSource::Rpc);
+    e.on_block_rejected([1; 32]);
+    advance(&mut e);
+    assert_eq!(e.current_target(), target, "one bad block does not condemn the chain");
+}
+
+#[test]
+fn rejected_finalized_root_is_not_a_target() {
+    let mut e = engine();
+    peer_finalized(&mut e, PEER, (HEAD_ROOT, 4000), 100);
+    local_status(&mut e, 0, 4000);
+    advance(&mut e);
+
+    e.on_block_rejected([5; 32]);
     advance(&mut e);
     assert!(
-        !matches!(e.current_target(), Some(SyncUpdate::SyncingFinalized { target_root, .. }) if target_root == [5; 32]),
-        "poisoned finalized target not re-pinned",
+        !matches!(e.current_target(), Some(SyncUpdate::SyncingFinalized { .. })),
+        "a target that is itself the rejected block is dropped",
     );
 }
 
@@ -1742,7 +1880,7 @@ fn delivered_tip_span_is_not_re_asked_until_it_moves() {
     for _ in 0..24 {
         if let Some((rid, start, ..)) = drive_all(&mut e, at).columns {
             issued += 1;
-            e.on_msg_served(rid);
+            e.on_msg_served(rid, None);
             e.on_terminator(rid, PEER, true, at);
             delivered_for = Some(start);
         }
@@ -1769,7 +1907,7 @@ fn range_is_freed_by_its_one_terminator() {
     let (rid, ..) = drive_all(&mut e, now).columns.expect("column range issued");
     assert!(drive_all(&mut e, now).columns.is_none(), "held while it is out there");
 
-    e.on_msg_served(rid);
+    e.on_msg_served(rid, None);
     e.on_terminator(rid, PEER, true, now);
     assert!(
         drive_all(&mut e, now).columns.is_none(),
@@ -2200,7 +2338,7 @@ fn range_cut_by_the_ceiling_waits_for_a_whole_batch() {
     let mut e = syncing_with_custody(u128::MAX);
     let (rid, _, _, _) = drive_all(&mut e, now).columns.expect("first column range");
     for slot in 1..=ceiling {
-        e.on_msg_served(rid);
+        e.on_msg_served(rid, None);
         columns_covered(&mut e, slot, [slot as u8; 32]);
     }
     e.on_terminator(rid, PEER, true, now);

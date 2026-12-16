@@ -487,6 +487,7 @@ impl DataColumnsTile {
                 DataColumnsEvent::Persist {
                     ssz: silver_common::PersistColumn::Validated(ssz),
                     origin,
+                    sender: Some(stream_id),
                     domain: p.domain,
                     block_root,
                     column_index,
