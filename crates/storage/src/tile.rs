@@ -14,9 +14,9 @@ use silver_beacon_state_data::{B256, BeaconStateReader, SLOTS_PER_EPOCH, SpecCon
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, CustodyChange, DataColumnsEvent,
     DataKind, Origin, P2pSend, PayloadResolution, PeerControl, PeerEvent, PersistedCustody,
-    RaisedCustody, ReplayBlock, RequestId, RpcInbound, SilverSpine, SilverSpineProducers, SyncNeed,
-    SyncUpdate, SyncingStrategy, TCacheError, TCacheProducer, TCacheTable, TILE_IDLE_WAIT,
-    TProducer,
+    RaisedCustody, ReplayBlock, RequestId, RpcInbound, RpcOffence, RpcSeverity, SilverSpine,
+    SilverSpineProducers, SyncNeed, SyncUpdate, SyncingStrategy, TCacheError, TCacheProducer,
+    TCacheTable, TILE_IDLE_WAIT, TProducer,
     routes::{Backfill, Persist},
     ssz_view::{SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView, StatusView},
     typed::Reader,
@@ -401,7 +401,28 @@ impl Tile<SilverSpine> for StorageTile {
                         if id.is(DataKind::Block, Origin::Backfill) =>
                     {
                         let t_read = self.reader.acquire(ssz);
-                        self.store.backfill_block(t_read.into_inner());
+                        let outside = rsp.block_range.zip(t_read.buffer().ok()).and_then(
+                            |(range, (block, _))| {
+                                let slot = SignedBeaconBlockView::check_size(block)
+                                    .then(|| SignedBeaconBlockView::slot(block))?;
+                                (!range.contains(slot)).then_some(slot)
+                            },
+                        );
+                        if let Some(slot) = outside {
+                            silver_log::warn!(
+                                stream_id = ?rsp.stream_id,
+                                slot,
+                                "backfill block outside the requested range"
+                            );
+                            IoEvent::PeerEvent(PeerEvent::RpcMisbehaviour {
+                                p2p_peer: rsp.stream_id.peer(),
+                                severity: RpcSeverity::LowTolerance,
+                                offence: RpcOffence::BlockOutsideRange,
+                            })
+                            .produce(producers);
+                        } else {
+                            self.store.backfill_block(t_read.into_inner());
+                        }
                     }
                     silver_common::RpcResponse::DataColumnSidecar { fork_digest: _, ssz }
                         if id.is(DataKind::Columns, Origin::Backfill) =>

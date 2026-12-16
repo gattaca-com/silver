@@ -630,7 +630,22 @@ pub type OutboundResponse = RpcResponse<Read<StorageDelivery>, Read<StorageDeliv
 pub struct RpcResponseInbound {
     pub application_id: u64,
     pub stream_id: P2pStreamId,
+    /// The slots a `BeaconBlocksByRange` request asked for.
+    pub block_range: Option<SlotRange>,
     pub response: InboundResponse,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
+#[repr(C)]
+pub struct SlotRange {
+    pub start: u64,
+    pub count: u64,
+}
+
+impl SlotRange {
+    pub fn contains(&self, slot: u64) -> bool {
+        slot.checked_sub(self.start).is_some_and(|ahead| ahead < self.count)
+    }
 }
 
 #[derive(Clone, Copy, Debug, TypeHash)]

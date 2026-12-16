@@ -871,19 +871,6 @@ fn rejected_blocks_do_not_put_off_abandoning_the_chain() {
     assert!(e.ctx.peers.is_excluded(&HEAD_ROOT), "the stall kept its age");
 }
 
-/// The network tile ends a response at a block outside its span, so the
-/// request fails. The next one must not go to the same peer first.
-#[test]
-fn peer_whose_request_failed_is_avoided() {
-    let now = Instant::now();
-    let mut e = engine();
-    let (rid, ..) = issue_one(&mut e, 200, 0, now);
-
-    e.on_terminator(rid, PEER, false, now);
-
-    assert!(avoided(&mut e, now).contains(PEER));
-}
-
 /// The slot would otherwise stay parked: ranges skip it and the tail cannot
 /// pass it.
 #[test]

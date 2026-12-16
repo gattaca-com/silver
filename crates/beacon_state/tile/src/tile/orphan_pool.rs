@@ -2,7 +2,7 @@ use flux::spine::SpineProducers;
 use silver_beacon_state_data::{B256, SLOTS_PER_EPOCH, Slot};
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, P2pStreamId, PeerEvent, Pending, RpcOffence,
-    RpcSeverity, SyncNeed, Unblocked, hex32,
+    RpcSeverity, SlotRange, SyncNeed, Unblocked, hex32,
     metrics::timed,
     routes::BlockPin,
     ssz_view::{ExecutionPayloadBidView, SignedBeaconBlockView},
@@ -156,7 +156,7 @@ impl BeaconStateTile {
                         self.handle_pinned_gossip(read, g, relay.as_ref(), pre_verified, producers)
                     }
                     BlockArrival::Rpc(stream_id) => {
-                        self.handle_rpc_block(stream_id, read, pre_verified, producers)
+                        self.handle_rpc_block(stream_id, None, read, pre_verified, producers)
                     }
                 };
                 if replayed {
@@ -254,6 +254,7 @@ impl BeaconStateTile {
     pub(super) fn handle_rpc_block(
         &mut self,
         sender: P2pStreamId,
+        requested: Option<SlotRange>,
         acquired: BlockPin,
         pre_verified: bool,
         producers: &mut Producers,
@@ -267,6 +268,17 @@ impl BeaconStateTile {
                 p2p_peer: sender.peer(),
                 severity: RpcSeverity::LowTolerance,
                 offence: RpcOffence::OversizedBlock,
+            });
+            return true;
+        }
+
+        let slot = SignedBeaconBlockView::slot(data);
+        if requested.is_some_and(|range| !range.contains(slot)) {
+            silver_log::warn!(?sender, slot, ?requested, "rpc block outside the requested range");
+            producers.produce(PeerEvent::RpcMisbehaviour {
+                p2p_peer: sender.peer(),
+                severity: RpcSeverity::LowTolerance,
+                offence: RpcOffence::BlockOutsideRange,
             });
             return true;
         }

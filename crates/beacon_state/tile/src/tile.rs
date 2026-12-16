@@ -1264,7 +1264,12 @@ impl BeaconStateTile {
     }
 
     fn on_rpc_inbound(&mut self, m: RpcInbound, producers: &mut Producers) {
-        let RpcInbound::Response(RpcResponseInbound { application_id, stream_id, response }) = m
+        let RpcInbound::Response(RpcResponseInbound {
+            application_id,
+            stream_id,
+            block_range,
+            response,
+        }) = m
         else {
             return;
         };
@@ -1279,6 +1284,7 @@ impl BeaconStateTile {
                 let acquired = self.reader.acquire(ssz);
                 self.handle_rpc_block(
                     stream_id,
+                    block_range,
                     typed::Pin::<routes::PayloadCaches, _>::from(acquired).into(),
                     false,
                     producers,

@@ -17,8 +17,8 @@ use secp256k1::PublicKey;
 use silver_common::{
     BeaconStateEvent, CLUSTER_STATS_INTERVAL, ClusterIn, ClusterMsgIn, ClusterMsgOut, GossipMsgIn,
     GossipMsgOut, IngestionTime, P2pSend, PeerConnectionId, PeerControl, PeerEvent, PeerStats,
-    RpcInbound, RpcOutbound, SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers, TCacheError,
-    TILE_IDLE_WAIT,
+    RpcInbound, RpcOffence, RpcOutbound, SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers,
+    TCacheError, TILE_IDLE_WAIT,
 };
 use silver_discovery::{DiscV5, Discovery, DiscoveryEvent};
 
@@ -284,6 +284,13 @@ impl NetworkTile {
                     NetEvent::RpcInbound(rpc_inbound) => {
                         adapter.produce(rpc_inbound);
                     }
+                    NetEvent::RpcMisbehaviour { p2p_peer, severity } => {
+                        adapter.produce(PeerEvent::RpcMisbehaviour {
+                            p2p_peer,
+                            severity,
+                            offence: RpcOffence::ChunkFraming,
+                        });
+                    }
                     NetEvent::GossipBacklog { p2p_peer, high, bytes, wait_ms, drain_ms } => {
                         match high {
                             true => NetworkCounters::GossipBacklogHigh.inc(),
@@ -301,7 +308,6 @@ impl NetworkTile {
                             drain_ms,
                         });
                     }
-                    NetEvent::RpcMisbehaviour { p2p_peer, severity, offence } |
                     NetEvent::InboundRateLimited { p2p_peer, severity, offence } => {
                         adapter.produce(PeerEvent::RpcMisbehaviour { p2p_peer, severity, offence });
                     }

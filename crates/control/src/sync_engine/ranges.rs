@@ -189,12 +189,14 @@ impl Ranges {
             silver_log::debug!(?peer, start = span.0, end = span.1, "silent range, confirming");
             r.silent_from.get_or_insert(peer);
             r.placement = Placement::AwaitingPeer { retry_at: now };
-            self.unhelpful[kind.index()].peers.push(peer);
+            if delivered {
+                self.unhelpful[kind.index()].peers.push(peer);
+            }
             return None;
         }
 
         // Columns come from several peers, each holding a part.
-        if kind != DataKind::Columns {
+        if delivered && kind != DataKind::Columns {
             self.unhelpful[kind.index()].peers.push(peer);
         }
 

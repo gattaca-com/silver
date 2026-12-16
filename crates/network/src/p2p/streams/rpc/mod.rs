@@ -16,7 +16,7 @@ pub use response_in::RpcReadResponse;
 pub use response_out::RpcWriteResponse;
 use silver_common::{
     OutboundResponse, P2pStreamId, PeerConnectionId, RpcOutbound, RpcRequest, RpcRequestOutbound,
-    RpcResponse, RpcResponseOutbound, StreamProtocol, data_columns_by_range_tokens,
+    RpcResponse, RpcResponseOutbound, SlotRange, StreamProtocol, data_columns_by_range_tokens,
     data_columns_by_root_tokens,
     routes::{ControlRpc, Network, StorageDelivery},
     rpc_rate_limit::{RPC_ERR_RATE_LIMITED, RPC_RATE_LIMITED_MSG},
@@ -254,9 +254,12 @@ impl AcquiredRpcRequest {
         Ok(chunks.max(1))
     }
 
-    pub fn block_range_start(&self) -> Option<u64> {
+    pub fn block_range(&self) -> Option<SlotRange> {
         match self {
-            Self::BlocksByRange(ssz) => Some(BeaconBlocksByRangeRequestView::start_slot(ssz)),
+            Self::BlocksByRange(ssz) => Some(SlotRange {
+                start: BeaconBlocksByRangeRequestView::start_slot(ssz),
+                count: BeaconBlocksByRangeRequestView::count(ssz),
+            }),
             _ => None,
         }
     }

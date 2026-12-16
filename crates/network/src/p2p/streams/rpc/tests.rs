@@ -231,87 +231,23 @@ fn multipart_response_past_the_requested_count_is_rejected() {
         false,
     );
     let mut io = WireIo { data: wire, pos: 0 };
+    let requested = SlotRange { start: 5, count: 1 };
     let state = StreamState::OutgoingRpc {
         rpc: RpcOut::ReadResponse(RpcReadResponse::new(7, 0, now, &mut codec.dec)),
         max_chunks: 1,
-        block_range_start: None,
+        block_range: Some(requested),
     };
     let mut responses = 0;
     let err = state
         .spin(&mut io, &mut id, &mut context, Some(&mut codec), now, &mut limits, &mut |e| {
-            if matches!(e, NetEvent::RpcInbound(RpcInbound::Response(_))) {
+            if let NetEvent::RpcInbound(RpcInbound::Response(rsp)) = e {
+                assert_eq!(rsp.block_range, Some(requested), "the chunk names what was asked for");
                 responses += 1;
             }
         })
         .unwrap_err();
     assert!(matches!(err, StreamError::ExcessResponseChunks), "{err:?}");
     assert_eq!(responses, 1);
-}
-
-#[test]
-fn block_outside_the_requested_slots_ends_the_response() {
-    const START: u64 = 64;
-    const COUNT: u64 = 8;
-    for (slot, inside) in
-        [(START - 1, false), (START, true), (START + COUNT - 1, true), (START + COUNT, false)]
-    {
-        let mut block = vec![0x11u8; SIGNED_BEACON_BLOCK_MIN];
-        block[100..108].copy_from_slice(&slot.to_le_bytes());
-        let mut body = Vec::new();
-        SnappyEncoder::new().compress(&block, &mut body).unwrap();
-        let mut chunk = vec![0u8, 1, 2, 3, 4];
-        let mut varint = [0u8; 10];
-        let n = encode_varint(block.len() as u64, &mut varint).unwrap();
-        chunk.extend_from_slice(&varint[..n]);
-        chunk.extend_from_slice(&body);
-
-        let mut context = Context {
-            gossip_producer: TCache::producer(TCacheId::NetworkIngress, 1 << 16),
-            rpc_producer: TCache::producer(TCacheId::NetworkProcessing, 1 << 16),
-            rpc_columns_producer: TCache::producer(TCacheId::RpcColumns, 1 << 16),
-            identify: None,
-            cluster_nodes: None,
-            cluster_inbound_producer: TCache::producer(TCacheId::ClusterInbound, 1 << 16),
-            evict_ingress: None,
-            partial_columns: false,
-            reader: typed::Reader::new(TCacheTable::from_iter([])),
-        };
-        let now = Instant::now();
-        let mut codec = RpcCodec::allocate();
-        let mut limits = InboundRateLimits::new(InboundLimits::default(), now);
-        let mut id = P2pStreamId::new(
-            PeerConnectionId::new(0, 0),
-            0,
-            StreamProtocol::BeaconBlocksByRange,
-            false,
-        );
-        let mut io = WireIo { data: chunk, pos: 0 };
-        let state = StreamState::OutgoingRpc {
-            rpc: RpcOut::ReadResponse(RpcReadResponse::new(7, 0, now, &mut codec.dec)),
-            max_chunks: COUNT,
-            block_range_start: Some(START),
-        };
-        let mut blocks = 0;
-        let result = state.spin(
-            &mut io,
-            &mut id,
-            &mut context,
-            Some(&mut codec),
-            now,
-            &mut limits,
-            &mut |e| {
-                if let NetEvent::RpcInbound(RpcInbound::Response(rsp)) = e {
-                    blocks += usize::from(matches!(rsp.response, RpcResponse::BeaconBlock { .. }));
-                }
-            },
-        );
-        assert_eq!(blocks, usize::from(inside), "slot {slot}");
-        assert_eq!(
-            matches!(result, Err(StreamError::BlockOutsideRange)),
-            !inside,
-            "slot {slot}: {result:?}"
-        );
-    }
 }
 
 /// Fetched columns wait for their blocks in their own ring, so they lap
@@ -350,7 +286,7 @@ fn column_response_chunks_land_in_their_own_ring() {
         let state = StreamState::OutgoingRpc {
             rpc: RpcOut::ReadResponse(RpcReadResponse::new(7, 0, now, &mut codec.dec)),
             max_chunks: 1,
-            block_range_start: None,
+            block_range: None,
         };
         let mut landed = Vec::new();
         let _ = state.spin(

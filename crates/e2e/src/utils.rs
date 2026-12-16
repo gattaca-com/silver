@@ -270,6 +270,7 @@ impl PmBsHarness {
         self.inj_a.produce(RpcInbound::Response(RpcResponseInbound {
             application_id: 0,
             stream_id: P2pStreamId::new(SYNTH_PEER_CONN_ID, 0, StreamProtocol::StatusV2, true),
+            block_range: None,
             response: RpcResponse::StatusV2(status),
         }));
         self.pump_bs();
@@ -324,6 +325,7 @@ impl PmBsHarness {
                 StreamProtocol::BeaconBlocksByRange,
                 true,
             ),
+            block_range: None,
             response: RpcResponse::BeaconBlock {
                 fork_digest: self.fork_digest,
                 ssz: typed::Read::produced(ssz),
@@ -340,6 +342,7 @@ impl PmBsHarness {
                 StreamProtocol::BeaconBlocksByRange,
                 true,
             ),
+            block_range: None,
             response: RpcResponse::Complete,
         }));
     }
@@ -372,6 +375,7 @@ impl PmBsHarness {
                 StreamProtocol::BeaconBlocksByRange,
                 true,
             ),
+            block_range: None,
             response: RpcResponse::Complete,
         }));
         self.pump_bs();

@@ -420,6 +420,7 @@ impl Harness {
         self.inj_adapter.produce(RpcInbound::Response(RpcResponseInbound {
             application_id: 0,
             stream_id: null_stream_id(),
+            block_range: None,
             response: silver_common::RpcResponse::BeaconBlock {
                 fork_digest: [0, 0, 0, 0],
                 ssz: typed::Read::produced(tcache),
@@ -436,6 +437,7 @@ impl Harness {
         self.inj_adapter.produce(RpcInbound::Response(RpcResponseInbound {
             application_id: id.into(),
             stream_id: null_stream_id(),
+            block_range: None,
             response: silver_common::RpcResponse::ExecutionPayloadEnvelope {
                 fork_digest: [0, 0, 0, 0],
                 ssz: typed::Read::produced(tcache),
@@ -502,6 +504,7 @@ impl Harness {
         self.inj_adapter.produce(RpcInbound::Response(RpcResponseInbound {
             application_id: 0,
             stream_id: null_stream_id(),
+            block_range: None,
             response: silver_common::RpcResponse::StatusV2(buf),
         }));
     }

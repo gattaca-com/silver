@@ -34,7 +34,6 @@ pub enum StreamError {
     InvalidMultiStreamHeader,
     InvalidRpc,
     ExcessResponseChunks,
-    BlockOutsideRange,
     InvalidGossipFrame,
     GossipFrameTooLarge,
     GossipRateLimited { frame_bytes: usize, bytes_per_second: u64 },

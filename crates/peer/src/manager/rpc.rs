@@ -403,7 +403,12 @@ impl PeerManager {
                     RpcRequest::ExecutionPayloadEnvelopesByRoot(_) => {}
                 }
             }
-            RpcInbound::Response(RpcResponseInbound { application_id, stream_id, response }) => {
+            RpcInbound::Response(RpcResponseInbound {
+                application_id,
+                stream_id,
+                response,
+                ..
+            }) => {
                 let terminal_protocol = is_terminal_response(stream_id.protocol(), &response)
                     .then_some(stream_id.protocol());
                 if let Some(protocol) = terminal_protocol &&
@@ -1410,6 +1415,7 @@ mod tests {
                 RpcInbound::Response(RpcResponseInbound {
                     application_id: id,
                     stream_id: P2pStreamId::new(peer, 13, protocol, false),
+                    block_range: None,
                     response: RpcResponse::Error {
                         error: RPC_ERR_RESOURCE_UNAVAILABLE,
                         msg: [0; 256],
@@ -1504,6 +1510,7 @@ mod tests {
         mgr.on_rpc_inbound(
             RpcInbound::Response(RpcResponseInbound {
                 stream_id,
+                block_range: None,
                 application_id: id,
                 response: RpcResponse::Complete,
             }),
@@ -1781,6 +1788,7 @@ mod tests {
                     StreamProtocol::BeaconBlocksByRange,
                     false,
                 ),
+                block_range: None,
                 response: RpcResponse::Complete,
             }),
             now,
@@ -1813,6 +1821,7 @@ mod tests {
                     StreamProtocol::BeaconBlocksByRange,
                     false,
                 ),
+                block_range: None,
                 response: RpcResponse::Error { error: 2, msg: [0; 256], len: 0 },
             }),
             now,

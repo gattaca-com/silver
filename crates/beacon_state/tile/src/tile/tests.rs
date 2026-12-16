@@ -15,8 +15,8 @@ use silver_common::{
     EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipTopic, HeadChange,
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult, MessageId, NodeId, P2pStreamId,
     PayloadResolution, PayloadValidationStatus, PeerConnectionId, PeerEvent, Pending, PoolChange,
-    ProduceBlockFailure, ProposerPreparation, StreamProtocol, SyncNeed, TCache, TCacheId,
-    TCacheProducer, TCacheRead, TCacheTable, TProducer, block_root_fulu, routes,
+    ProduceBlockFailure, ProposerPreparation, RpcOffence, SlotRange, StreamProtocol, SyncNeed,
+    TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer, block_root_fulu, routes,
     routes::BlockPin,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
@@ -2537,6 +2537,7 @@ fn live_block_response(ssz: TCacheRead) -> RpcInbound {
     RpcInbound::Response(RpcResponseInbound {
         application_id: RequestId { kind: DataKind::Block, origin: Origin::Live, seq: 0 }.into(),
         stream_id: TEST_STREAM_ID,
+        block_range: None,
         response: RpcResponse::BeaconBlock {
             fork_digest: [0u8; 4],
             ssz: typed::Read::produced(ssz),
@@ -2863,6 +2864,7 @@ fn backfill_block_response_is_not_parked() {
         RpcInbound::Response(RpcResponseInbound {
             application_id: RequestId { kind, origin, seq: 0 }.into(),
             stream_id: TEST_STREAM_ID,
+            block_range: None,
             response: RpcResponse::BeaconBlock {
                 fork_digest: [0u8; 4],
                 ssz: typed::Read::produced(ssz),
@@ -2883,6 +2885,37 @@ fn backfill_block_response_is_not_parked() {
     assert_eq!(tile.pending_blocks.orphan_parents(), 1, "live block parks on its missing parent");
 }
 
+#[test]
+fn block_outside_the_requested_range_is_dropped_and_charged() {
+    let (mut tile, _gp, mut rp, _spine, mut adapter) = tile_with_producers(200);
+    seed_tile_with_keys(&mut tile, 4, 10);
+
+    adapter.consume(|_: PeerEvent, _| {});
+
+    let mut deliver = |tile: &mut BeaconStateTile, start| {
+        let mut response = live_block_response(rpc_block(&mut rp, 11, [0xB5u8; 32]));
+        if let RpcInbound::Response(inbound) = &mut response {
+            inbound.block_range = Some(SlotRange { start, count: 8 });
+        }
+        tile.on_rpc_inbound(response, &mut adapter.producers);
+
+        let mut charged = 0;
+        adapter.consume(|event: PeerEvent, _| {
+            if let PeerEvent::RpcMisbehaviour { offence: RpcOffence::BlockOutsideRange, .. } = event
+            {
+                charged += 1;
+            }
+        });
+        charged
+    };
+
+    assert_eq!(deliver(&mut tile, 12), 1, "slot 11 was not asked for");
+    assert_eq!(tile.pending_blocks.orphan_parents(), 0, "the block is dropped");
+
+    assert_eq!(deliver(&mut tile, 11), 0);
+    assert_eq!(tile.pending_blocks.orphan_parents(), 1, "a block in the range parks");
+}
+
 /// Storage's historical envelopes ride the same response queue. Their block
 /// is long gone from fork choice, so handling one spends a signature check on
 /// traffic that is not ours.
@@ -2900,6 +2933,7 @@ fn backfill_envelope_response_is_not_parked() {
         RpcInbound::Response(RpcResponseInbound {
             application_id: RequestId { kind, origin, seq: 0 }.into(),
             stream_id: TEST_STREAM_ID,
+            block_range: None,
             response: envelope(ssz),
         })
     };
