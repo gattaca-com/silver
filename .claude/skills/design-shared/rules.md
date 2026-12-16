@@ -228,7 +228,7 @@ A current design draws what exists. Its facts come from a tool, its wording from
 
 ## INV — the inventory
 
-[inventory.md](inventory.md) states `INV/SOURCE`. It is **[C]**. Its `Role` and `Carries` columns feed `SHAPE/ROLE` and `LINK/CARRIES`.
+[inventory.md](../design-current/inventory.md) states `INV/SOURCE`. It is **[C]**. Its `Role` and `Carries` columns feed `SHAPE/ROLE` and `LINK/CARRIES`.
 
 ## Met by construction
 

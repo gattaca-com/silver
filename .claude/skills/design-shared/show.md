@@ -1,6 +1,6 @@
 # Show
 
-The shared tail of [current.md](current.md) and design-diff's [diff.md](../design-diff/diff.md): render, look, have a newcomer read, reply.
+The shared tail of [current.md](../design-current/current.md) and design-diff's [diff.md](../design-diff/diff.md): render, look, have a newcomer read, reply.
 A step here is a command or a judgment, never both (`GUARD/ONE`).
 
 1. **Render.** Run `design-drafter build <design>`. It draws every view, writes the doc and runs every check.

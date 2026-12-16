@@ -5,7 +5,7 @@ The sources of one design share the prefix `<design>` in one folder. It is the s
 - `<design>.design.md`, the inventory: the written record of the design. A current design's is written by `design-drafter draw-from-code`, a skill diff's by `design-drafter build` from its design file, and a silver diff's by you ([design-diff](../design-diff/inventory.md)).
 - `<design>.doc.yaml` and one `<design>.<view>.view.yaml` per view: what `design-drafter` draws. You write them only for silver.
 
-A picture never holds a fact the inventory lacks. [example/](example/bprime.design.md) holds a full set.
+A picture never holds a fact the inventory lacks. [example/](../design-shared/example/bprime.design.md) holds a full set.
 
 ## Inventory template
 
@@ -185,7 +185,7 @@ picture:
 | `edges[].carries` | the cargo of a queue edge, when the Interfaces row has none or another view needs other words |
 | `edges[].back` | what the request returns, such as `EL verdict` for `engine_reqs`: its response queue rides its line, drawn as `← …` after the cargo, with a head at each end (`LINK/PAIR`) |
 
-Three shapes beyond the bprime example, as in [pqreplay.L0.view.yaml](example/pqreplay/pqreplay.L0.view.yaml):
+Three shapes beyond the bprime example, as in [pqreplay.L0.view.yaml](../design-shared/example/pqreplay/pqreplay.L0.view.yaml):
 
 - no band tile: the one queue from a reader back to the writer runs over the top;
 - a tile that reads no tcache sits in the reader column, next to the reader it exchanges a message with;
@@ -201,7 +201,7 @@ Three more shapes the lanes hold:
 
 One tile is the canvas. Its areas either all hold `waits` (chains) or all sit in a grid by `col` and `row`.
 
-Chains, as in [bprime.L1-BS.view.yaml](example/bprime.L1-BS.view.yaml):
+Chains, as in [bprime.L1-BS.view.yaml](../design-shared/example/bprime.L1-BS.view.yaml):
 
 ```yaml
 picture:
@@ -222,7 +222,7 @@ picture:
   legend: {holder: "`Waiting` holder", wait: "waits for this event; skipped if recorded", skip: wait skipped}
 ```
 
-Grid, as in [bprime.L1-DC.view.yaml](example/bprime.L1-DC.view.yaml):
+Grid, as in [bprime.L1-DC.view.yaml](../design-shared/example/bprime.L1-DC.view.yaml):
 
 ```yaml
 picture:
@@ -241,7 +241,7 @@ picture:
   legend: {area: subcomponent, skip: wait skipped}
 ```
 
-A grid may also take a file as input and write a tcache, as in [pqreplay.L1-MOCK.view.yaml](example/pqreplay/pqreplay.L1-MOCK.view.yaml):
+A grid may also take a file as input and write a tcache, as in [pqreplay.L1-MOCK.view.yaml](../design-shared/example/pqreplay/pqreplay.L1-MOCK.view.yaml):
 
 ```yaml
   in:
@@ -275,7 +275,7 @@ A grid may also take a file as input and write a tcache, as in [pqreplay.L1-MOCK
 | `folded` | the fold row inside the tile's bottom edge, such as "not drawn: `svg.py`, which most modules import" (`LEVEL/WHOLE`) |
 | `legend.message`, `legend.answered` | the entries for a one-head and a two-head line, such as "sends" and "asks and gets an answer" |
 
-A skill's steps use `layout: steps`, as in the self-design's [dvskill.L2-IMPLEMENT.view.yaml](example/dvskill/dvskill.L2-IMPLEMENT.view.yaml). The areas stand in one column, in order, with no `col` or `row`:
+A skill's steps use `layout: steps`, as in the self-design's [dvskill.L2-IMPLEMENT.view.yaml](../design-shared/example/dvskill/dvskill.L2-IMPLEMENT.view.yaml). The areas stand in one column, in order, with no `col` or `row`:
 
 ```yaml
 picture:
