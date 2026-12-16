@@ -55,6 +55,10 @@ pub struct SyncRequest {
 }
 
 impl SyncRequest {
+    pub fn is_live_range(&self) -> bool {
+        self.origin == Origin::Live && matches!(self.scope, Scope::Range { .. })
+    }
+
     pub fn protocol(&self) -> StreamProtocol {
         match (self.kind, self.scope) {
             (DataKind::Block, Scope::Range { .. }) => StreamProtocol::BeaconBlocksByRange,

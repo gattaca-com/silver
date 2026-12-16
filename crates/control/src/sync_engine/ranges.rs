@@ -124,7 +124,6 @@ impl Ranges {
 
     pub(super) fn reset(&mut self) {
         self.ranges = [RangeState::Idle; 3];
-        self.unhelpful = [Unhelpful::default(); 3];
     }
 
     fn inflight_of(&mut self, request_id: u64) -> Option<(DataKind, &mut Inflight)> {
@@ -197,11 +196,14 @@ impl Ranges {
             silver_log::debug!(?peer, start = span.0, end = span.1, "silent range, confirming");
             r.silent_from.get_or_insert(peer);
             r.placement = Placement::AwaitingPeer { retry_at: now };
+            if delivered {
+                self.unhelpful[kind.index()].peers.push(peer);
+            }
             return None;
         }
 
         // Columns come from several peers, each holding a part.
-        if delivered && served > 0 && kind != DataKind::Columns {
+        if delivered && kind != DataKind::Columns {
             self.unhelpful[kind.index()].peers.push(peer);
         }
 

@@ -825,7 +825,7 @@ fn peer_whose_answer_covered_the_start_is_asked_again() {
 }
 
 #[test]
-fn reorg_forgets_who_was_unhelpful() {
+fn rejection_does_not_forget_who_was_unhelpful() {
     let now = Instant::now();
     let mut e = engine();
     let (rid, start, count) = issue_one(&mut e, 200, 0, now);
@@ -833,8 +833,21 @@ fn reorg_forgets_who_was_unhelpful() {
     parked_at(&mut e, start + count - 1, None);
     e.on_terminator(rid, PEER, true, now);
 
-    e.on_reorg(0);
-    assert!(!avoided(&mut e, now).contains(PEER), "the answer was about another branch");
+    e.on_block_rejected([9; 32]);
+    assert!(avoided(&mut e, now).contains(PEER));
+}
+
+#[test]
+fn peer_whose_empty_answer_proves_nothing_is_avoided() {
+    let now = Instant::now();
+    const SHORT_PEER: PeerConnectionId = PeerConnectionId::new(2, 1);
+    let mut e = engine();
+    let (rid, _, count) = issue_one(&mut e, 200, 0, now);
+
+    peer_status(&mut e, SHORT_PEER, [8; 32], count / 2);
+    e.on_terminator(rid, SHORT_PEER, true, now);
+
+    assert!(avoided(&mut e, now).contains(SHORT_PEER));
 }
 
 /// Each rejection restarts the ranges. If it also restarted the stall, a peer
@@ -931,6 +944,22 @@ fn failed_confirmation_keeps_the_first_silence() {
     e.on_terminator(rid, WITNESS, true, now);
     drive(&mut e, now);
     assert_eq!(tail(&e), count, "the first silence still counts");
+}
+
+/// Its empty answer cannot confirm the silence, so asking it again only puts
+/// off the peer that can.
+#[test]
+fn peer_that_cannot_confirm_a_silence_is_avoided() {
+    let now = Instant::now();
+    const SHORT_PEER: PeerConnectionId = PeerConnectionId::new(2, 1);
+    let mut e = engine();
+    let (rid, _, count) = issue_one(&mut e, 200, 0, now);
+    peer_status(&mut e, SHORT_PEER, [8; 32], count / 2);
+
+    e.on_terminator(rid, PEER, true, now);
+    e.on_terminator(rid, SHORT_PEER, true, now);
+
+    assert!(avoided(&mut e, now).contains(SHORT_PEER));
 }
 
 /// A peer answering silently over blocks it holds skips nothing: the peer

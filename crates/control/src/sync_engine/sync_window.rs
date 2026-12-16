@@ -214,9 +214,8 @@ impl SyncWindow {
     /// A rejected block takes the blocks parked on it down with it. Nothing
     /// here says which those are, so every parked slot is owed again.
     pub(super) fn forget_parked(&mut self) {
-        let tail = self.tail;
         for entry in &mut self.slots {
-            if entry.slot > tail && entry.coverage.block == BlockState::Parked {
+            if entry.coverage.block == BlockState::Parked {
                 entry.coverage.block = BlockState::Unknown;
             }
         }

@@ -246,10 +246,8 @@ impl PeerManager {
                     return None;
                 }
                 // Only a live range moves the count, so only one is ranked on it.
-                let unanswered = match (request.origin, request.scope) {
-                    (Origin::Live, Scope::Range { .. }) => candidate.column_ranges_unanswered,
-                    _ => 0,
-                };
+                let unanswered =
+                    if request.is_live_range() { candidate.column_ranges_unanswered } else { 0 };
                 Some((index, overlap, unanswered, candidate.priority))
             })
             .max_by(|(_, a_columns, a_unanswered, a), (_, b_columns, b_unanswered, b)| {
@@ -703,8 +701,7 @@ impl PeerManager {
             let sent =
                 self.send(peer, SyncRequest { columns: overlap, ..request }, request_id, now, emit);
             if sent &&
-                request.origin == Origin::Live &&
-                matches!(request.scope, Scope::Range { .. }) &&
+                request.is_live_range() &&
                 let Some(state) = self.peers.get_mut(&peer)
             {
                 state.column_ranges_unanswered = state.column_ranges_unanswered.saturating_add(1);
