@@ -8,15 +8,19 @@ use std::{
 };
 
 use flux_profiler::timed;
+use fxhash::FxHashMap;
 use silver_common::{
     Enr, P2pSend, PeerConnectionId, PeerControl, PeerId, RpcOutbound, RpcRequestOutbound,
     RpcSeverity, StreamProtocol,
 };
 
 use super::{GOODBYE_TOO_MANY_PEERS, IDLE_PEER_MAX_SCORE, IDLE_PEER_MIN_AGE, PeerManager};
-use crate::database::PeerRecord;
+use crate::{database::PeerRecord, state::IpPrefix};
 
 const GOODBYE_CLIENT_SHUTDOWN: u64 = 1;
+
+/// One host or subnet cannot supply the peers this node chooses for itself.
+const MAX_DIALLED_PER_PREFIX: u32 = 2;
 
 const REMOTE_BAN_TTL: Duration = Duration::from_secs(12 * 3600);
 
@@ -178,10 +182,18 @@ impl PeerManager {
         {
             return;
         }
+        let mut dialled_in_prefix = self.dialled_per_public_prefix();
         for record in self.database.redial_candidates(now) {
             let (Some((peer_id, addr)), Some(enr)) = (self.dial_target(record), &record.enr) else {
                 continue;
             };
+            let prefix = IpPrefix::of_public(addr.ip());
+            if prefix
+                .and_then(|prefix| dialled_in_prefix.get(&prefix))
+                .is_some_and(|&dialled| dialled >= MAX_DIALLED_PER_PREFIX)
+            {
+                continue;
+            }
             if self.our_fork_digest.is_some() &&
                 enr.eth2().is_none_or(|e| !self.is_our_fork_digest(&e[..4]))
             {
@@ -220,12 +232,36 @@ impl PeerManager {
             silver_log::debug!(?peer_id, "redialing known peer");
             self.dialing.insert(peer_id, now);
             emit(PeerControl::P2pDial { p2p: peer_id, addr });
+            if let Some(prefix) = prefix {
+                *dialled_in_prefix.entry(prefix).or_default() += 1;
+            }
             connected += 1;
             dialled += 1;
             if connected >= deficit_cap && dialled >= target_dialled {
                 break;
             }
         }
+    }
+
+    /// Counts dials still in flight as well as connected peers.
+    fn dialled_per_public_prefix(&self) -> FxHashMap<IpPrefix, u32> {
+        let connected = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.local_dialler && !peer.goodbye_sent)
+            .map(|(_, peer)| peer.addr);
+        let in_flight = self
+            .dialing
+            .keys()
+            .filter_map(|peer_id| self.database.by_peer_id(peer_id)?.dial_addr());
+
+        let mut dialled = FxHashMap::default();
+        for addr in connected.chain(in_flight) {
+            if let Some(prefix) = IpPrefix::of_public(addr.ip()) {
+                *dialled.entry(prefix).or_default() += 1;
+            }
+        }
+        dialled
     }
 
     fn dial_target(&self, record: &PeerRecord) -> Option<(PeerId, SocketAddr)> {
@@ -1002,6 +1038,40 @@ mod tests {
 
         mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
         assert_eq!(dialled(&cap), [(peer_id(7), addr)]);
+    }
+
+    #[test]
+    fn redial_spreads_across_public_prefixes() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let enr = |seed, ip| test_enr_with(seed, ip, Some([0; 16]), None, None);
+        for seed in 1..=4 {
+            mgr.database.add_enr(enr(seed, std::net::Ipv4Addr::new(8, 8, 8, seed)));
+        }
+        mgr.database.add_enr(enr(5, std::net::Ipv4Addr::new(8, 8, 9, 1)));
+        for seed in 6..=9 {
+            mgr.database.add_enr(enr(seed, std::net::Ipv4Addr::new(10, 0, 0, seed)));
+        }
+
+        mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
+        let dialled_in = |cap: &Captured, prefix: [u8; 3]| {
+            dialled(cap)
+                .iter()
+                .filter(
+                    |(_, addr)| matches!(addr.ip(), IpAddr::V4(ip) if ip.octets()[..3] == prefix),
+                )
+                .count()
+        };
+        assert_eq!(dialled_in(&cap, [8, 8, 8]), MAX_DIALLED_PER_PREFIX as usize);
+        assert_eq!(dialled_in(&cap, [8, 8, 9]), 1);
+        assert_eq!(dialled_in(&cap, [10, 0, 0]), 4, "a private range is one local network");
+
+        mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
+        assert_eq!(
+            dialled_in(&cap, [8, 8, 8]),
+            MAX_DIALLED_PER_PREFIX as usize,
+            "dials in flight count"
+        );
     }
 
     #[test]

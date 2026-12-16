@@ -395,6 +395,17 @@ impl IpPrefix {
         }
         Self(out)
     }
+
+    /// `None` inside loopback and private ranges, where a local devnet puts
+    /// every node in one prefix.
+    pub fn of_public(ip: IpAddr) -> Option<Self> {
+        let ip = ip.to_canonical();
+        let local = match ip {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+        };
+        (!local).then(|| Self::from(ip))
+    }
 }
 
 pub(crate) type MsgIdMap<V> = HashMap<MessageId, V, MessageIdHashState>;
