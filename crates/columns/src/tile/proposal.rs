@@ -318,7 +318,6 @@ impl DataColumnsTile {
                 producers.produce(DataColumnsEvent::Persist {
                     ssz: silver_common::PersistColumn::Proposed(ssz),
                     origin: ColumnOrigin::Assembly,
-                    sender: None,
                     domain: Some(domain),
                     block_root,
                     column_index,

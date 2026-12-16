@@ -15,8 +15,8 @@ use silver_common::{
     GossipMsgIn, GossipTopic, IngestionTime, LocalGossipFailure, Nanos, P2pSend, PeerConnectionId,
     PeerControl, PeerEvent, PeerStats, RpcInbound, RpcOffence, RpcOutbound, RpcRequest,
     RpcRequestOutbound, RpcResponse, RpcResponseInbound, RpcSeverity, SLOTS_PER_EPOCH, SilverSpine,
-    SilverSpineProducers, SlotSubnets, SyncNeed, SyncUpdate, TCacheError, TCacheProducer,
-    TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
+    SilverSpineProducers, SlotSubnets, StreamProtocol, SyncNeed, SyncUpdate, TCacheError,
+    TCacheProducer, TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
     cell_store::{CellStoreConfig, CellStoreEvent, PartialColumnsMode, StoreError},
     routes,
     ssz_view::{
@@ -672,7 +672,7 @@ impl Controller {
         }
     }
 
-    /// `None` for anything but a block whose bytes can still be read.
+    /// `None` for anything but a by-range block whose bytes can still be read.
     fn rpc_block_slot(&mut self, rpc: &RpcInbound) -> Option<(PeerConnectionId, u64)> {
         let RpcInbound::Response(RpcResponseInbound {
             stream_id,
@@ -682,6 +682,9 @@ impl Controller {
         else {
             return None;
         };
+        if stream_id.protocol() != StreamProtocol::BeaconBlocksByRange {
+            return None;
+        }
         let pin = self.reader.acquire(*ssz);
         let (data, _) = pin.buffer().ok()?;
         SignedBeaconBlockView::check_size(data)

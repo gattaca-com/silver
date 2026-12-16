@@ -197,7 +197,6 @@ impl GossipPublications {
         self.observer.produce(DataColumnsEvent::Persist {
             ssz: silver_common::PersistColumn::Validated(ssz),
             origin,
-            sender: None,
             domain,
             block_root: [0x51; 32],
             column_index: 5,

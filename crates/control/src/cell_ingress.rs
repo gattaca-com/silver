@@ -4,7 +4,7 @@ use flux::spine::SpineProducers;
 use fxhash::FxHashMap;
 use silver_common::{
     ColumnOrigin, DataColumnsEvent, ForkName, GossipTopic, PeerControl, PeerEvent,
-    SilverSpineProducers, SszCache, StreamProtocol, TProducer,
+    SilverSpineProducers, SszCache, TProducer,
     cell_store::{
         CellKey, CellStoreConfig, CellStoreEvent, ColumnAvailability, PendingCell, StoreError,
     },
@@ -33,12 +33,7 @@ pub(super) fn handle_data_column_event<F>(
     use silver_common::{PersistColumn, ValidatedColumn};
 
     let (ssz, domain, column_index) = match event {
-        DataColumnsEvent::Persist { ssz, origin, sender, domain, column_index, .. } => {
-            if let Some(stream) = sender &&
-                stream.protocol() == StreamProtocol::DataColumnSidecarsByRange
-            {
-                peer_manager.column_range_answered(stream);
-            }
+        DataColumnsEvent::Persist { ssz, origin, domain, column_index, .. } => {
             if origin == ColumnOrigin::Gossip {
                 return;
             }

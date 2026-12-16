@@ -118,7 +118,7 @@ impl PeerManager {
     // shortcut: one stream is remembered, so two ranges whose columns arrive in
     // turn earn one credit per column. Keep a set of streams if that ranks a
     // peer too well.
-    pub fn column_range_answered(&mut self, stream: P2pStreamId) {
+    pub(super) fn column_range_answered(&mut self, stream: P2pStreamId) {
         if let Some(state) = self.peers.get_mut(&stream.peer()) &&
             state.column_range_credited != Some(stream)
         {

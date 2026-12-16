@@ -750,14 +750,11 @@ fn gossip_columns_are_relayed_and_rpc_columns_only_persisted() {
                 out.publications.is_empty(),
                 "following={following}: RPC columns are republished off `Persist`, not here"
             );
-            for event in &out.receipts {
-                let DataColumnsEvent::Persist { sender, .. } = event else { continue };
-                assert_eq!(
-                    sender.map(|stream| (stream.peer(), stream.protocol())),
-                    Some((PEER_A, StreamProtocol::DataColumnSidecarsByRange)),
-                    "the stored column names the stream it came on"
-                );
-            }
+            assert_eq!(
+                out.range_answers.iter().any(|stream| stream.peer() == PEER_A),
+                CUSTODY_COLUMNS & (1 << index) != 0,
+                "following={following}: a stored by-range column credits its stream"
+            );
         }
     }
 }

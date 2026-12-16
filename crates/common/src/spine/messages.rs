@@ -821,6 +821,10 @@ pub enum PeerEvent {
         recv_ts: Nanos,
         accepted: bool,
     },
+    /// A by-range stream brought a custody column the node did not hold.
+    ColumnRangeAnswered {
+        stream_id: P2pStreamId,
+    },
     P2pGossipInvalidControl {
         p2p_peer: PeerConnectionId,
     },
@@ -1965,8 +1969,6 @@ pub enum DataColumnsEvent {
     Persist {
         ssz: PersistColumn,
         origin: ColumnOrigin,
-        /// The stream a peer sent it on; `None` for a column this node built.
-        sender: Option<P2pStreamId>,
         /// Retain the validated fork domain when republishing after a fork
         /// boundary. EL reconstructions without a domain use the
         /// current gossip domain.

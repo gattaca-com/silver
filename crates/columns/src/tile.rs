@@ -16,8 +16,8 @@ use silver_common::{
     BeaconStateEvent, BlockStage, ColumnOrigin, DataColumnsEvent, DataKind, EngineResp, ForkName,
     GossipKind, GossipTopic, LockedProposal, Nanos, NewGossipMsg, Origin, P2pStreamId, PeerEvent,
     Pending, RequestId, RpcInbound, RpcOffence, RpcSeverity, SilverSpine, SilverSpineProducers,
-    SszCache, SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheTable, TProducer, Unblocked,
-    block_root,
+    SszCache, StreamProtocol, SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheTable,
+    TProducer, Unblocked, block_root,
     cell_store::{
         CellStoreConfig, CellStoreEvent, CellValidationOutcome, CommitmentContext, ContextData,
         RetentionEvent, StoreError,
@@ -487,7 +487,6 @@ impl DataColumnsTile {
                 DataColumnsEvent::Persist {
                     ssz: silver_common::PersistColumn::Validated(ssz),
                     origin,
-                    sender: Some(stream_id),
                     domain: p.domain,
                     block_root,
                     column_index,
@@ -495,6 +494,9 @@ impl DataColumnsTile {
                 },
                 recv_ts,
             );
+            if stream_id.protocol() == StreamProtocol::DataColumnSidecarsByRange {
+                producers.produce(PeerEvent::ColumnRangeAnswered { stream_id });
+            }
         }
     }
 
@@ -764,7 +766,7 @@ pub enum EfVerdict {
 }
 
 #[cfg(feature = "ef_tests")]
-use silver_common::{IngestionTime, PeerConnectionId, StreamProtocol};
+use silver_common::{IngestionTime, PeerConnectionId};
 
 /// EF `gossip_validation` harness API: the spine-fed inputs (clock, blocks)
 /// set directly, and one sidecar carried through validation and its KZG batch.
@@ -1374,6 +1376,10 @@ mod tests {
                         out.misbehaviours += 1;
                         return;
                     }
+                    PeerEvent::ColumnRangeAnswered { stream_id } => {
+                        out.range_answers.push(stream_id);
+                        return;
+                    }
                     _ => return,
                 };
                 let (bytes, _) = sidecar.buffer().expect("published bytes readable");
@@ -1405,6 +1411,7 @@ mod tests {
         missing: Vec<SyncNeed>,
         waiting: Vec<(BlockRoot, u64, u128)>,
         misbehaviours: usize,
+        range_answers: Vec<P2pStreamId>,
     }
 
     impl Produced {
