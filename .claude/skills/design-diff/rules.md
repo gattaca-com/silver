@@ -1,6 +1,6 @@
 # Diff rules
 
-A diff is drawn by design-current's rules ([rules.md](../design-current/rules.md)), with the same tags: **R** the renderer, **C** `design-drafter check`, **L** you. The rules below add what a diff has and a current design lacks: the design file, goals, layer lines, orange, versions and the pull request.
+A diff is drawn by the shared drawing rules ([rules.md](../design-shared/rules.md)), with the same tags: **R** the renderer, **C** `design-drafter check`, **L** you. The rules below add what a diff has and a current design lacks: the design file, goals, layer lines, orange, versions and the pull request.
 
 ## BUDGET — a full design
 - **[C] BUDGET/FULL_DESIGN.** A design is one markdown doc of layers: a one-line `#` title, the goals (`GOAL/*`), then the views top-down by level, each tagged with the goal it serves. Each view is the home of a Problem, or L0 when a link between components changes. It has no PR cards: the PR mapping lives in the inventory. Every goal is named by the Expected line of at least one view.

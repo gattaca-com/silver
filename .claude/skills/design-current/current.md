@@ -12,7 +12,7 @@ Two steps form a loop. Draw reads the code and the notes, and lists every gap in
 | State | On disk | Next |
 | --- | --- | --- |
 | `Gaps N` | facts and pictures; N notes entries are empty, stale, unknown or failing | Word |
-| `Worded` | no gap; no newcomer read recorded | [show.md](show.md) |
+| `Worded` | no gap; no newcomer read recorded | [show.md](../design-shared/show.md) |
 | `Drawn` | a fresh read receipt | nothing, until someone edits the code |
 
 1. **Draw.** Run `design-drafter draw-from-code <folder> <design>`, adding `--with <folder>` for each other skill folder of the same system. It draws every view from the code and the notes, and prints each gap with its format.
@@ -22,7 +22,7 @@ Two steps form a loop. Draw reads the code and the notes, and lists every gap in
    - A `FOLD` line is no gap. It names a relation a view could not hold (`CURRENT/FOLD`).
    - **Gate:** `design-drafter draw-from-code` refuses a folder it cannot read (`CURRENT/EXTRACTOR`). It exits 1 while a gap is left.
    - On `state: Gaps N`, go to step 2.
-   - On `state: Worded`, no gap is left. Then run [show.md](show.md). In its reply, say what was extracted, what the notes added, and what the inventory's `Not drawn` section holds.
+   - On `state: Worded`, no gap is left. Then run [show.md](../design-shared/show.md). In its reply, say what was extracted, what the notes added, and what the inventory's `Not drawn` section holds.
 2. **Word.** Fill each gap in `<design>.notes.yaml`, in the format of its key (`CURRENT/NOTES`). Write for a newcomer: plain words, and no word the doc does not define.
 
    | Key | Format | Rule |
@@ -45,7 +45,7 @@ Two steps form a loop. Draw reads the code and the notes, and lists every gap in
    - `terms`: the few words of the system a reader cannot avoid. First try to define a word where it first appears, in a role, a cargo or a `shows` line. The terms left go into a collapsed section at the end of the doc.
    - `roles.text` is drawn in the box. Never name who does the work: the stub says who. Deny a side effect a reader could assume, such as "changes none". Write the `purpose` first, then cut it down to the role.
    - `purpose` names why the box exists, not how it works. The doc shows it under the picture when a deeper view opens the box; the inventory keeps it.
-   - `closed` is for a component or part that opens no deeper view, such as "No deeper picture yet. Planned, see `design-current/TODO.md`." Boxes with the same reason share it.
+   - `closed` is for a component or part that opens no deeper view, such as "No deeper picture yet. Planned, see `design-shared/TODO.md`." Boxes with the same reason share it.
    - `cargo` says what is sent, never what comes back. A command sends nothing worth a word: its chip is the request.
    - `reply:` says what the caller gets back: "pictures, gaps", never the work inside, "read code, draw". A hand-off's reply is the cargo of its answer channel.
    - A `back` label names who causes the way back, in the active voice, such as "user sends one back". A cause outside the system says so, such as "others edit the code".
@@ -66,6 +66,6 @@ Then write the rest by hand, in the current-design format (`CURRENT/HAND`): the 
 L1 and deeper rows come from `ast-grep scan -r <this folder>/facts.yml --report-style short <file.rs>`, run from the repository root.
 It prints one fact per line with `file:line`: a tile's fields and ports, and each type's methods and asserts. Keep the rows of the tile or type you draw.
 `<design>.doc.yaml` has `current:` in place of `goals`, with an `overview` and the `terms`. Its `source` reads `L0 extracted at <commit>, the rest hand-written`. Each view's `lines` take `parts` rows, one per box.
-Cut L0 by the session test: a box runs alone, owns alone, and talks only through named channels. Then `design-drafter build <design>`, and [show.md](show.md).
+Cut L0 by the session test: a box runs alone, owns alone, and talks only through named channels. Then `design-drafter build <design>`, and [show.md](../design-shared/show.md).
 
-The skills draw their own current design: `design-drafter draw-from-code . example/dvskill/dvskill --with ../design-diff`, run in this folder. Its `example/dvskill/` folder is the baseline a change to either skill is drawn against.
+The skills draw their own current design: `design-drafter draw-from-code ../design-current example/dvskill/dvskill --with ../design-diff --with .`, run in `design-shared`. That `example/dvskill/` folder is the baseline a change to either skill is drawn against.

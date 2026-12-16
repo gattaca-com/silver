@@ -6,7 +6,7 @@ description: Draw the current design of existing code as box-and-arrow views, fr
 # Design current
 
 Draw one design as rectangles and typed connections, like a state machine, in a markdown doc with one section per layer.
-Every box and arrow comes from code. A current design draws what exists; a change to it is drawn with [design-diff](../design-diff/SKILL.md), which uses this skill's tool and drawing rules.
+Every box and arrow comes from code. A current design draws what exists; a change to it is drawn with [design-diff](../design-diff/SKILL.md), which shares this skill's tool and drawing rules. Both live in `design-shared`.
 
 The doc is optimised for time to understand.
 Its reader knows the Ethereum specs and silver's basic vocabulary (tiles, tcaches, spine queues), but not this design.
@@ -33,7 +33,7 @@ A design is a tree you zoom into, the way magic-trace zooms a trace from the who
 | L2 | one part | `type`; `focus` with `layout: steps` for a skill | a subcomponent's type, states and data; a skill's steps in order | public method signatures, invariants as `debug_assert!`; each step's commands and files |
 | L3 | leaf | — | function bodies | none: this is the code, linked by `file:line` |
 
-People settle L0–L2; agents implement L3. The `LEVEL` rules in [rules.md](rules.md) say how a view sits in the tree.
+People settle L0–L2; agents implement L3. The `LEVEL` rules in [rules.md](../design-shared/rules.md) say how a view sits in the tree.
 
 ## Flow
 
@@ -41,7 +41,7 @@ A current design is in one state at a time. The state is what is on disk, and `d
 
 | State | On disk | Event | Runs | Next | Guard |
 | --- | --- | --- | --- | --- | --- |
-| Undrawn | nothing | `current`: the user asks how it works | [current.md](current.md) from **Draw**, then [show.md](show.md) | Drawn | `CURRENT/EXTRACTOR`: `design-drafter draw-from-code` reads a skill folder or a silver checkout, and refuses any other folder |
+| Undrawn | nothing | `current`: the user asks how it works | [current.md](current.md) from **Draw**, then [show.md](../design-shared/show.md) | Drawn | `CURRENT/EXTRACTOR`: `design-drafter draw-from-code` reads a skill folder or a silver checkout, and refuses any other folder |
 | Drawn | facts, notes, inventory, specs, doc, SVGs, the read receipt | `stale`: the code changed | [current.md](current.md) from **Draw** | Drawn | `CURRENT/NOTES`: `design-drafter draw-from-code` prints `STALE` |
 | Drawn | | `diff`: the user asks for a change | design-diff's [diff.md](../design-diff/diff.md) from **Baseline** | a change, Shown | `FLOW/DISCUSS`, the user |
 
@@ -54,7 +54,7 @@ Inside a run, `design-drafter draw-from-code` prints `Gaps N` until the notes ar
 2. A current design draws nothing proposed: no orange, no goals, no decisions.
 3. One diagram answers one question, for example ownership and data forwarding. Other views go to another diagram.
 4. `design-drafter check` exits 0. Then look once at each changed view's PNG before showing it.
-5. A doc whose check prints `READER NOT RUN` is not shown as finished: run the newcomer read first ([show.md](show.md)).
+5. A doc whose check prints `READER NOT RUN` is not shown as finished: run the newcomer read first ([show.md](../design-shared/show.md)).
 6. The reply starts with the reader's result. It then states what was verified, what was inferred, and what was left out.
 
 ## Files of one design
@@ -83,7 +83,7 @@ All files sit in one folder. `<design>` is their shared prefix. A current design
 
 ## Tooling
 
-Run [design-drafter](design-drafter) from any folder. It needs python3 with PyYAML, `ast-grep` and git. Chrome is optional and gives the PNGs.
+Run [design-drafter](../design-shared/design-drafter) from any folder. It needs python3 with PyYAML, `ast-grep` and git. Chrome is optional and gives the PNGs.
 
 | Command | Does |
 | --- | --- |
@@ -95,9 +95,9 @@ Run [design-drafter](design-drafter) from any folder. It needs python3 with PyYA
 
 - A build of five views takes about 20 ms, and about 2 s with the PNGs.
 - The output is deterministic: the same specs give the same bytes.
-- A spec the renderer cannot draw is refused with a rule ID and the fix. A fit rule, such as `SYSTEM/FIT`, only warns ([rules.md](rules.md)).
+- A spec the renderer cannot draw is refused with a rule ID and the fix. A fit rule, such as `SYSTEM/FIT`, only warns ([rules.md](../design-shared/rules.md)).
 - A view that fits no kind uses `kind: raw` with a hand-drawn SVG. It still gets every check.
-- [facts.yml](facts.yml) holds `ast-grep` rules that list a silver file's tile fields and ports, and its types' methods and asserts. Run `ast-grep scan -r <this folder>/facts.yml --report-style short <file.rs>` from the repository root. It feeds the hand-written L1 and L2 rows of a silver design (`CURRENT/HAND`).
+- [facts.yml](../design-shared/facts.yml) holds `ast-grep` rules that list a silver file's tile fields and ports, and its types' methods and asserts. Run `ast-grep scan -r <this folder>/facts.yml --report-style short <file.rs>` from the repository root. It feeds the hand-written L1 and L2 rows of a silver design (`CURRENT/HAND`).
 - `design-drafter draw-from-code` reads silver's L0 with `ast-grep` (`CURRENT/SILVER`).
 
 ## Modes
@@ -105,7 +105,7 @@ Run [design-drafter](design-drafter) from any folder. It needs python3 with PyYA
 | Mode | When | Does |
 | --- | --- | --- |
 | [current.md](current.md) | the user wants to understand what exists today | runs `design-drafter draw-from-code`, words the notes, shows the current design with nothing proposed |
-| [show.md](show.md) | a current design or a change has sources to show | renders, looks, has a newcomer read it, replies |
+| [show.md](../design-shared/show.md) | a current design or a change has sources to show | renders, looks, has a newcomer read it, replies |
 
 "How does it work", "current design", "what exists today" and "draw what exists" mean this skill. "Show a proposal", "move", "rename", "add", "drop", "what if" and "implement" mean design-diff.
 
@@ -114,14 +114,14 @@ Run [design-drafter](design-drafter) from any folder. It needs python3 with PyYA
 | Agent | Count | For | Gets | Returns |
 | --- | --- | --- | --- | --- |
 | Agent | 1 | the notes, the folds, one look at each changed PNG, the reply | — | — |
-| Reader | 1 per build that changes what a reader sees | the newcomer read ([show.md](show.md)) | `brief` | `answers` |
+| Reader | 1 per build that changes what a reader sees | the newcomer read ([show.md](../design-shared/show.md)) | `brief` | `answers` |
 | Drawing agents | 0 | `design-drafter build` draws | — | — |
 
 ## Maintaining this skill
 
-- Every rule in [rules.md](rules.md) has an ID and an owner tag: R (renderer), C (`design-drafter check`) or L (your judgment).
-- A new visual rule changes the renderer in `drafterlib/`, then gets its line in [rules.md](rules.md). A new mechanical check goes into `drafterlib/check.py`. A new inventory field or spec key goes into [inventory.md](inventory.md) and `drafterlib/design.py`.
-- [example/](example/bprime.v4.md) is built from its specs with `design-drafter build example/bprime`. Replace the specs only with a design the user approved.
-- [example/pqreplay/](example/pqreplay/pqreplay.v3.md) shows the shapes bprime lacks: a system view with no band tile, a file input, a tcache write. The user has not reviewed it yet.
+- Every rule in [rules.md](../design-shared/rules.md) has an ID and an owner tag: R (renderer), C (`design-drafter check`) or L (your judgment).
+- A new visual rule changes the renderer in `design-shared/drafterlib/`, then gets its line in [rules.md](../design-shared/rules.md). A new mechanical check goes into `drafterlib/check.py`. A new inventory field or spec key goes into [inventory.md](inventory.md) and `drafterlib/design.py`.
+- [example/](../design-shared/example/bprime.v4.md) is built from its specs with `design-drafter build example/bprime`. Replace the specs only with a design the user approved.
+- [example/pqreplay/](../design-shared/example/pqreplay/pqreplay.v3.md) shows the shapes bprime lacks: a system view with no band tile, a file input, a tcache write. The user has not reviewed it yet.
 - `design-drafter check` must fail when a role or a cargo is removed from an example, and when a purpose is removed from the self-design's specs. Try it after changing a check.
-- [example/dvskill/](example/dvskill/dvskill.v1.md) is this skill and design-diff drawn by `design-drafter draw-from-code . example/dvskill/dvskill --with ../design-diff`. Rerun it after changing `drafterlib/`, a mode file such as [show.md](show.md), or a `SKILL.md` table of either skill, the Flow tables included; a `STALE` line names the wording to redo.
+- [example/dvskill/](../design-shared/example/dvskill/dvskill.v1.md) is this skill and design-diff drawn by `design-drafter draw-from-code ../design-current example/dvskill/dvskill --with ../design-diff --with .`, run in `design-shared`. Rerun it after changing `drafterlib/`, a mode file such as [show.md](../design-shared/show.md), or a `SKILL.md` table of either skill, the Flow tables included; a `STALE` line names the wording to redo.

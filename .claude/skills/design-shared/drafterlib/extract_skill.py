@@ -161,12 +161,15 @@ def runs_segments(runs, root, mode_files):
 
 
 def extract(roots):
-    """One system from one or more skill folders: agents with one name merge, file patterns merge, `drafterlib/` comes from the folder that has it."""
+    """One system from one or more folders: agents with one name merge, file patterns merge, `drafterlib/` comes from the folder that has it.
+
+    A folder with no `SKILL.md` is shared by the skills: it gives rules, mode files and `drafterlib/`, and no tables.
+    """
     roots = [Path(r) for r in roots]
     many = len(roots) > 1
     where = lambda root, rel: f"{root.name}/{rel}" if many else rel
-    skills = [(root, tables(root / "SKILL.md")) for root in roots]
-    facts = Facts(" + ".join(r.name for r in roots), ", ".join(r.name for r in roots), VOCABULARY)
+    skills = [(root, tables(root / "SKILL.md")) for root in roots if (root / "SKILL.md").exists()]
+    facts = Facts(" + ".join(r.name for r, _ in skills), ", ".join(r.name for r, _ in skills), VOCABULARY)
     rules = Rules(roots)
 
     agents, channels = {}, {}
@@ -275,17 +278,18 @@ def extract(roots):
         for n, text in enumerate((root / "SKILL.md").read_text().splitlines(), 1):
             problems += [f"UNKNOWN RULE {cited} at {where(root, f'SKILL.md:{n}')}" for cited in CITED.findall(text) if not rules.matching(cited)]
         for line, row in skill.get("Modes", []):
-            file = unlink(row["Mode"])
-            mode = facts.node(f"part:{facts.name(caller)}.{Path(file).stem}", "part", Path(file).stem, where(root, f"{file}:1"),
+            path = (root / MODE_LINK.search(row["Mode"]).group(2)).resolve()
+            file, at_line = path.name, lambda n: where(path.parent, f"{path.name}:{n}")
+            mode = facts.node(f"part:{facts.name(caller)}.{Path(file).stem}", "part", Path(file).stem, at_line(1),
                               text=" ".join(row.values()), owner=caller, form="mode", skill=root.name, order=order,
                               asked="the user" in row["When"])
-            mode_files[(root / file).resolve()] = mode
+            mode_files[path] = mode
             order += 1
             if "the user" in row["When"]:
                 the_user(where(root, f"SKILL.md:{line}"), row["When"])
-            lines = (root / file).read_text().splitlines()
+            lines = path.read_text().splitlines()
             for n, text in enumerate(lines, 1):
-                problems += [f"UNKNOWN RULE {cited} at {where(root, f'{file}:{n}')}" for cited in CITED.findall(text) if not rules.matching(cited)]
+                problems += [f"UNKNOWN RULE {cited} at {at_line(n)}" for cited in CITED.findall(text) if not rules.matching(cited)]
             starts = [(n, m) for n, text in enumerate(lines, 1) if (m := STEP.match(text))]
             previous, steps = None, []
             for k, (n, match) in enumerate(starts):
@@ -295,7 +299,7 @@ def extract(roots):
                         end = m
                         break
                 body = "\n".join(lines[n - 1:end])
-                source = where(root, f"{file}:{n}")
+                source = at_line(n)
                 guard, gate, unknown = guard_of(body, names)
                 cites = list(dict.fromkeys(CITED.findall(body)))
                 name = step_name(match.group(1))
@@ -323,7 +327,7 @@ def extract(roots):
                 if REPLY.search(body):
                     facts.edge(step, the_user(source, "the user"), "send", source, via=channel("channel:reply", source, "message"))
                 for _, target in HAND_OVER.findall(body):
-                    hand_overs.append((step, ((root / file).parent / target).resolve(), source))
+                    hand_overs.append((step, (path.parent / target).resolve(), source))
             for step, body, source in steps:        # `FLOW/LOOP`: "repeat step N" is a way back
                 for number in REPEAT.findall(body):
                     if 1 <= int(number) <= len(steps):

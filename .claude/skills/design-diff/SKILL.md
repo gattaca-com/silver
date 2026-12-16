@@ -6,7 +6,7 @@ description: Draw a proposed change to a design as box-and-arrow views with goal
 # Design diff
 
 Draw a change to a design: what exists, and in orange what is proposed.
-A diff is drawn with [design-current](../design-current/SKILL.md)'s tool, zoom model and drawing rules ([rules.md](../design-current/rules.md)). This skill adds goals, layer lines, orange, versions and the pull request ([rules.md](rules.md)).
+A diff is drawn with the tool and drawing rules it shares with [design-current](../design-current/SKILL.md) ([rules.md](../design-shared/rules.md)), and with that skill's zoom model. This skill adds goals, layer lines, orange, versions and the pull request ([rules.md](rules.md)).
 When a current design of the same code exists, the diff starts from its inventory.
 
 The doc can go into a pull request as it is. Every goal opens with what the reviewer saw go wrong today.
@@ -18,8 +18,8 @@ A change is in one state at a time. The state is what is on disk, and `design-dr
 
 | State | On disk | Event | Runs | Next | Guard |
 | --- | --- | --- | --- | --- | --- |
-| Discussed | nothing | `diff`: the user agrees in conversation, or asks to see it | [diff.md](diff.md) from **Baseline**, then [show.md](../design-current/show.md) | Shown | `FLOW/DISCUSS`, the user |
-| Shown | `base.*`; the sources; `v<N>.md` and its SVGs; the read receipt | `change`: the user asks for a change | [diff.md](diff.md) from **Change**, then [show.md](../design-current/show.md) | Shown | `FLOW/DISCUSS`, the user |
+| Discussed | nothing | `diff`: the user agrees in conversation, or asks to see it | [diff.md](diff.md) from **Baseline**, then [show.md](../design-shared/show.md) | Shown | `FLOW/DISCUSS`, the user |
+| Shown | `base.*`; the sources; `v<N>.md` and its SVGs; the read receipt | `change`: the user asks for a change | [diff.md](diff.md) from **Change**, then [show.md](../design-shared/show.md) | Shown | `FLOW/DISCUSS`, the user |
 | Shown | | `build`: the user asks to build it | [implement.md](implement.md) from **Brief** | Built | `design-drafter agree` refuses an unread doc |
 | Built | code; `<design>.decisions.yaml`; `built.*`; `<design>-drift.*`; the agreed, brief and drift receipts | `accept`: the user accepts a decision | [diff.md](diff.md) from **Change**, then `design-drafter agree` and [implement.md](implement.md) **Drift** | Built | `IMPL/SHOW`, the user |
 | Built | | `redo`: the user sends a call back | [implement.md](implement.md) from **Brief** | Built | `IMPL/SHOW`, the user |
@@ -66,7 +66,7 @@ The files sit beside design-current's files of one design, with the same `<desig
 
 ## Tooling
 
-[design-drafter](../design-current/design-drafter) is design-current's tool. Beside `design-drafter build`, `design-drafter check`, `design-drafter rename` and `design-drafter explained`, a diff uses:
+[design-drafter](../design-shared/design-drafter) is the tool both skills share. Beside `design-drafter build`, `design-drafter check`, `design-drafter rename` and `design-drafter explained`, a diff uses:
 
 | Command | Does |
 | --- | --- |
@@ -94,7 +94,7 @@ diff ends with `<design>.v<N>.md` and one SVG per view. implement ends with the 
 | Agent | Count | For | Gets | Returns |
 | --- | --- | --- | --- | --- |
 | Agent | 1 | the design file: the delta, Problems, goals, roles and cargo; the reply | — | — |
-| Reader | 1 per build that changes what a reader sees | the newcomer read ([show.md](../design-current/show.md)) | `brief` | `answers` |
+| Reader | 1 per build that changes what a reader sees | the newcomer read ([show.md](../design-shared/show.md)) | `brief` | `answers` |
 | Implementer | 1 per implement run | the code as commits and the decisions log, from the brief | `build brief` | `report` |
 | Reviewer | 2 per implement run | the shape review with `/design-review`, and the lifecycle review | `review brief` | `findings` |
 
@@ -104,4 +104,4 @@ Agents never send work to each other. Each replies to you, you bring every resul
 ## Maintaining this skill
 
 - A new design-change check goes into [diff.md](diff.md). A new flow, scope, goal, line or PR rule gets its ID in [rules.md](rules.md).
-- The tool, the drawing rules and the examples live in design-current; change them there.
+- The tool, the drawing rules, the newcomer read and the examples live in `design-shared`; change them there.
