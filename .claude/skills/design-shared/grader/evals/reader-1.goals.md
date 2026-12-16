@@ -3,6 +3,7 @@
 The score rules are in [README.md](../README.md).
 These scores were converted from one reader's first labels: clear 10, clear with notes 8, partly 6, unclear 3.
 `*` after a score marks one copied from a label that named the whole goal, not this side.
+Neither a `*` score nor a score on the reader's own design counts towards the targets: see the README.
 
 ## PR #643
 
@@ -75,6 +76,8 @@ These scores were converted from one reader's first labels: clear 10, clear with
 
 ## PR #627
 
+The reader wrote this design.
+
 ### 627-1 · size
 
 | Side | Text | Score | Note |
@@ -90,6 +93,8 @@ These scores were converted from one reader's first labels: clear 10, clear with
 | Decision | A plan splits the agreed design into pieces with frozen interfaces and budgets, each built by a fresh implementer. A plan over budget stops before any code, and the target is fewer than 30 logged calls per PR. | 6* | I remember it as: a step splits work into pieces with frozen interfaces, so implementers get more precise work. |
 
 ## PR #624
+
+The reader wrote this design.
 
 ### 624-1 · accuracy
 
@@ -107,6 +112,8 @@ These scores were converted from one reader's first labels: clear 10, clear with
 
 ## PR #619
 
+The reader wrote this design.
+
 ### 619-1 · clarity
 
 | Side | Text | Score | Note |
@@ -122,6 +129,8 @@ These scores were converted from one reader's first labels: clear 10, clear with
 | Decision | Goals now render as a Problem and Decision table, and each Problem says what the reviewer saw. The reviewer then finds their own complaint in each goal's first cell. | 10 |  |
 
 ## PR #557
+
+The reader wrote this design.
 
 ### 557-1 · speed
 

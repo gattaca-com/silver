@@ -7,15 +7,23 @@ import sys
 
 
 def read(path):
-    scores, goal = {}, None
+    """Scores by item id, and the ids that are not trusted: a `*` score, or a design the reader wrote."""
+    scores, untrusted, goal, own = {}, set(), None, False
     for line in open(path):
         heading = re.match(r"### (\d+-\d+)", line)
-        row = re.match(r"\| (Problem|Decision) \|.*\| *(\d+)\*? *\|[^|]*\|$", line)
-        if heading:
+        row = re.match(r"\| (Problem|Decision) \|.*\| *(\d+)(\*?) *\|[^|]*\|$", line)
+        if line.startswith("## PR"):
+            own = False
+        elif line.startswith("The reader wrote this design"):
+            own = True
+        elif heading:
             goal = heading[1]
         elif row:
-            scores[f"{goal}-{row[1].lower()}"] = int(row[2])
-    return scores
+            item = f"{goal}-{row[1].lower()}"
+            scores[item] = int(row[2])
+            if own or row[3]:
+                untrusted.add(item)
+    return scores, untrusted
 
 
 def ranks(values):
@@ -31,16 +39,23 @@ def rank_agreement(xs, ys):
     return cov / spread if spread else 0.0
 
 
-reader, other = read(sys.argv[1]), read(sys.argv[2])
+def report(name, items, reader, other):
+    if not items:
+        return
+    print(f"{name}: {len(items)} items")
+    for side in ("problem", "decision"):
+        diffs = [other[i] - reader[i] for i in items if i.endswith(side)]
+        if diffs:
+            distance = sum(map(abs, diffs)) / len(diffs)
+            print(f"  {side}: average distance {distance:.2f}, bias {sum(diffs) / len(diffs):+.2f}")
+    print(f"  rank agreement {rank_agreement([reader[i] for i in items], [other[i] for i in items]):.2f}")
+    missed = [i for i in items if reader[i] <= 4 and other[i] >= 7]
+    false_alarms = [i for i in items if reader[i] >= 9 and other[i] <= 6]
+    print(f"  missed unclear items ({len(missed)}):", ", ".join(missed) or "none")
+    print(f"  false alarms on clear items ({len(false_alarms)}):", ", ".join(false_alarms) or "none")
+
+
+(reader, untrusted), (other, _) = read(sys.argv[1]), read(sys.argv[2])
 shared = sorted(reader.keys() & other.keys())
-print(f"{len(shared)} shared items")
-for side in ("problem", "decision"):
-    diffs = [other[i] - reader[i] for i in shared if i.endswith(side)]
-    if diffs:
-        distance = sum(map(abs, diffs)) / len(diffs)
-        print(f"{side}: average distance {distance:.2f}, bias {sum(diffs) / len(diffs):+.2f}")
-print(f"rank agreement {rank_agreement([reader[i] for i in shared], [other[i] for i in shared]):.2f}")
-missed = [i for i in shared if reader[i] <= 4 and other[i] >= 7]
-false_alarms = [i for i in shared if reader[i] >= 9 and other[i] <= 6]
-print(f"missed unclear items ({len(missed)}):", ", ".join(missed) or "none")
-print(f"false alarms on clear items ({len(false_alarms)}):", ", ".join(false_alarms) or "none")
+report("trusted scores", [i for i in shared if i not in untrusted], reader, other)
+report("untrusted scores", [i for i in shared if i in untrusted], reader, other)

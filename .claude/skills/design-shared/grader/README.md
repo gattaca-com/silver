@@ -62,7 +62,7 @@ Then: `python3 score.py evals/reader-1.goals.md <grader run>.goals.md`
 
 ## What the grader must satisfy
 
-| Measure | Target | `goals.md` today, two models |
+| Measure | Target | `goals.md` today, two models, all 36 scores |
 | --- | --- | --- |
 | Average distance from the reader, per side | 1.5 or less | 1.6 to 2.8 |
 | Bias, per side | between −1 and +1 | −1.8 to +2.5 |
@@ -74,6 +74,13 @@ The grader does not meet these targets yet. Its findings point at the right word
 
 A missed unclear item is the worst error: the reviewer then reads a goal they cannot follow.
 A false alarm costs a rewrite of a goal that was fine.
+
+Only a trusted score counts towards the targets. Two kinds of score are not trusted, and `score.py` reports them apart:
+
+- A score marked `*`: the reader labelled the whole goal, and the side's score was copied from that label.
+- A score on a design the reader wrote. The reader knows what the text leaves out, so the score runs about 1.5 points above the grader's.
+
+Of the 36 scores, 11 are trusted today. On those, rank agreement is 0.64 to 0.70. On the `*` scores it is below zero.
 
 The targets come from one reader.
 Once a second reader scores the set, the target becomes: the grader is as close to each reader as the readers are to each other.
