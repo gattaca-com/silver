@@ -558,6 +558,7 @@ impl BeaconStateTile {
             anchor_payload,
             anchor,
             validators_capacity,
+            self.spec.gloas_fork_epoch,
         );
 
         self.state.publish_state_id(anchor);

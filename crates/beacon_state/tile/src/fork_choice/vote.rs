@@ -35,6 +35,18 @@ pub(super) struct PendingBlockVote {
     validator_count: usize,
 }
 
+impl VoteTarget {
+    // Spec `update_latest_messages`. A Gloas vote can name a pre-fork
+    // block after skipped slots, so the attestation determines the rule.
+    fn supersedes(&self, previous: &Self, gloas_fork_epoch: Epoch) -> bool {
+        if self.target_epoch >= gloas_fork_epoch {
+            self.attestation_slot > previous.attestation_slot
+        } else {
+            self.target_epoch > previous.target_epoch
+        }
+    }
+}
+
 /// Each vote stores two small ids into `targets`, not the targets themselves.
 /// A vote is then 8 bytes, so a scan over all validators reads far less memory.
 #[derive(Default)]
@@ -44,15 +56,17 @@ pub struct VoteTracker {
     pub(super) dirty: Vec<u32>,
     equivocating: Vec<u64>,
     targets: VoteTargets,
+    gloas_fork_epoch: Epoch,
 }
 
 impl VoteTracker {
-    pub fn with_capacity(capacity: usize) -> Self {
+    pub fn with_capacity(capacity: usize, gloas_fork_epoch: Epoch) -> Self {
         Self {
             votes: vec![Vote::default(); capacity],
             dirty: Vec::with_capacity(capacity),
             equivocating: vec![0u64; capacity.div_ceil(64)],
             targets: VoteTargets::default(),
+            gloas_fork_epoch,
         }
     }
 
@@ -84,17 +98,23 @@ impl VoteTracker {
         }
         let id = self.targets.get_or_insert(target);
         for &validator in validators {
-            self.record_vote(id, target.target_epoch, validator, validator_count);
+            self.record_vote(id, target, validator, validator_count);
         }
     }
 
-    fn record_vote(&mut self, id: u32, epoch: Epoch, validator: u32, validator_count: usize) {
+    fn record_vote(
+        &mut self,
+        id: u32,
+        target: &VoteTarget,
+        validator: u32,
+        validator_count: usize,
+    ) {
         let validator_idx = validator as usize;
         if validator_idx >= validator_count || self.is_equivocating(validator_idx) {
             return;
         }
         let v = &mut self.votes[validator_idx];
-        if v.latest != 0 && epoch <= self.targets.get(v.latest).target_epoch {
+        if v.latest != 0 && !target.supersedes(self.targets.get(v.latest), self.gloas_fork_epoch) {
             return;
         }
         v.latest = id;
@@ -371,7 +391,7 @@ mod tests {
     #[test]
     fn targets_stay_bounded_without_finality() {
         const VALIDATORS: u32 = 64;
-        let mut tracker = VoteTracker::with_capacity(VALIDATORS as usize);
+        let mut tracker = VoteTracker::with_capacity(VALIDATORS as usize, 0);
         let target = |epoch: u64, slot: u64| VoteTarget {
             block_root: [(slot % 251) as u8; 32],
             target_epoch: epoch,
@@ -397,7 +417,7 @@ mod tests {
 
     #[test]
     fn grows_past_boot_capacity() {
-        let mut tracker = VoteTracker::with_capacity(4);
+        let mut tracker = VoteTracker::with_capacity(4, 0);
         let target = VoteTarget {
             block_root: [1; 32],
             target_epoch: 1,

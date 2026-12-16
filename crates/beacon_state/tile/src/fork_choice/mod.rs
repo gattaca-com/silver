@@ -112,6 +112,7 @@ impl ForkChoice {
         anchor_payload: AnchorPayload,
         state_id: StateId,
         capacity: usize,
+        gloas_fork_epoch: Epoch,
     ) -> Self {
         let (execution_block_hash, bid_block_hash, anchor_is_gloas) = match anchor_payload {
             AnchorPayload::PreGloas(block_hash) => (block_hash, block_hash, false),
@@ -164,7 +165,7 @@ impl ForkChoice {
             proposer_boost_score: 0,
             applied_boost_root: [0u8; 32],
             applied_boost_score: 0,
-            vote_tracker: VoteTracker::with_capacity(capacity),
+            vote_tracker: VoteTracker::with_capacity(capacity, gloas_fork_epoch),
             pending_votes: VoteBatch::with_capacity(capacity / SLOTS_PER_EPOCH as usize),
             pending_block_votes: VoteBatch::default(),
             justified: JustifiedBalances::with_capacity(capacity),

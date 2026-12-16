@@ -139,6 +139,10 @@ fn weight(fc: &ForkChoice, block_root: B256) -> u64 {
 
 /// Anchor `root(1)` at epoch 0 with room for `validators` votes.
 fn anchored(validators: usize) -> ForkChoice {
+    anchored_with_gloas(validators, Epoch::MAX)
+}
+
+fn anchored_with_gloas(validators: usize, gloas_fork_epoch: Epoch) -> ForkChoice {
     let fin = cp(0, 1);
     ForkChoice::init(
         fin,
@@ -149,6 +153,7 @@ fn anchored(validators: usize) -> ForkChoice {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         validators,
+        gloas_fork_epoch,
     )
 }
 
@@ -376,6 +381,7 @@ fn decisions_before_the_anchor_are_shared_by_every_branch() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
     fc.on_block(block(101, root(2), root(1), fin, fin));
     fc.on_block(block(102, root(3), root(1), fin, fin));
@@ -399,6 +405,7 @@ fn single_chain_head() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
 
     fc.on_block(block(1, root(2), root(1), jus, fin));
@@ -420,6 +427,7 @@ fn fork_heavier_wins() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
 
     fc.on_block(block(1, root(2), root(1), jus, fin));
@@ -447,6 +455,7 @@ fn finality_excludes_branches_that_do_not_descend_from_it() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
     fc.on_block(block(32, root(2), root(1), genesis, genesis)); // epoch 1 checkpoint block
     fc.on_block(block(33, root(3), root(1), genesis, genesis)); // skips root(2)
@@ -482,6 +491,7 @@ fn two_pass_weight_correctness() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
 
     // root(1) → root(2) [idx 1] and root(3) [idx 2]
@@ -517,6 +527,7 @@ fn prune_below_finalized() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
 
     fc.on_block(block(1, root(2), root(1), jus, fin));
@@ -548,6 +559,7 @@ fn prune_drops_later_imported_siblings() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
 
     fc.on_block(block(1, root(2), root(1), jus, fin)); // finalized-to-be
@@ -587,6 +599,80 @@ fn moved_votes_move_weight() {
     fc.recompute_head();
     assert_eq!(weight(&fc, root(1)), 42 * 16);
     assert_eq!(weight(&fc, root(2)), 42 * 16);
+}
+
+#[test]
+fn latest_vote_order_switches_at_the_attestation_fork() {
+    let g = cp(0, 1);
+    let mut fc = anchored_with_gloas(1, 1);
+    let (group, id) = registry(&[42]);
+    install(&mut fc, &group, id);
+    fc.on_block(block(1, root(2), root(1), g, g));
+    fc.on_block(block(1, root(3), root(1), g, g));
+    let target = |slot, head| VoteTarget {
+        block_root: root(head),
+        target_epoch: slot / SLOTS_PER_EPOCH,
+        attestation_slot: slot,
+        payload_present: false,
+    };
+    let fork = SLOTS_PER_EPOCH;
+    fc.on_tick(fork + 1);
+    fc.record_or_defer_votes(target(fork - 2, 2), &[0], 1, fc.current_slot);
+    fc.record_or_defer_votes(target(fork - 1, 3), &[0], 1, fc.current_slot);
+    fc.recompute_head();
+    assert_eq!(fc.find_head(), root(2), "the first pre-fork vote in an epoch wins");
+
+    // Missed slots can leave both voted blocks on the pre-Gloas side.
+    fc.record_or_defer_votes(target(fork, 3), &[0], 1, fc.current_slot);
+    fc.record_or_defer_votes(target(fork + 1, 2), &[0], 1, fc.current_slot);
+    fc.recompute_head();
+    assert_eq!(fc.find_head(), root(3), "the current-slot vote must wait");
+    fc.on_tick(fork + 2);
+    fc.drain_pending_votes(1, fc.current_slot);
+    fc.recompute_head();
+    assert_eq!(fc.find_head(), root(2), "the later Gloas slot wins");
+
+    for slot in [fork + 1, fork, fork - 1] {
+        fc.record_or_defer_votes(target(slot, 3), &[0], 1, fc.current_slot);
+    }
+    fc.recompute_head();
+    assert_eq!(weight(&fc, root(2)), 42, "equal and older slots cannot replace the vote");
+    assert_eq!(weight(&fc, root(3)), 0);
+}
+
+#[test]
+fn a_late_gloas_payload_moves_weight_between_branches_of_the_same_block() {
+    let g = cp(0, 1);
+    let mut fc = anchored_with_gloas(1, 0);
+    let (group, id) = registry(&[42]);
+    install(&mut fc, &group, id);
+    fc.on_tick(5);
+    fc.on_block(gloas_block(1, root(2), root(1), g, g, PayloadStatus::Full, false));
+    let idx = fc.find_node_idx(&root(2)).unwrap();
+    let shuffling = ShufflingId { epoch: 0, dependent_root: root(1) };
+    let vote = |attestation_slot, payload_present| BlockVote {
+        target: VoteTarget {
+            block_root: root(2),
+            target_epoch: 0,
+            attestation_slot,
+            payload_present,
+        },
+        target_root: root(1),
+    };
+    fc.record_block_vote(vote(2, false), shuffling, &[0], 1);
+    fc.record_block_vote(vote(3, true), shuffling, &[0], 1);
+    fc.recompute_head();
+    assert_eq!((fc.nodes[idx].empty.weight, fc.nodes[idx].full.weight), (42, 0));
+
+    fc.mark_payload_verified(&root(2));
+    fc.recompute_head();
+    assert_eq!((fc.nodes[idx].empty.weight, fc.nodes[idx].full.weight), (0, 42));
+    assert_eq!(weight(&fc, root(1)), 42);
+
+    fc.mark_equivocating(0);
+    fc.record_block_vote(vote(4, false), shuffling, &[0], 1);
+    fc.recompute_head();
+    assert_eq!(weight(&fc, root(1)), 0);
 }
 
 #[test]
@@ -678,6 +764,7 @@ fn split_tie_breaker_no_attestations() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
 
     // Two blocks at slot 1 forking from genesis. root(2) < root(3).
@@ -702,6 +789,7 @@ fn shorter_chain_but_heavier_weight() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
 
     // Long chain: root(1) → root(2) → root(3) → root(4).
@@ -736,6 +824,7 @@ fn on_block_duplicate() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
 
     fc.on_block(block(1, root(2), root(1), jus, fin));
@@ -759,6 +848,7 @@ fn on_block_unknown_parent() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
 
     // root(99) is not known.
@@ -782,6 +872,7 @@ fn node_lookup_equivalence_and_prune() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
     for i in 2..=20u8 {
         fc.on_block(block(i as u64, root(i), root(i - 1), jus, fin));
@@ -816,6 +907,7 @@ fn proposer_boost_flips_then_expires() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
     fc.on_block(block(1, root(2), root(1), jus, fin)); // idx 1
     fc.on_block(block(1, root(3), root(1), jus, fin)); // idx 2
@@ -898,6 +990,7 @@ fn viability_genesis_exception() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
     // Prior-epoch node with a stale (epoch 1) voting source.
     fc.on_block(block(64, root(2), root(1), cp(1, 9), g));
@@ -926,6 +1019,7 @@ fn viability_unrealized_justified_and_plus_two() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
     fc.on_block(block(64, root(2), root(1), cp(2, 2), g)); // A @ epoch 2
     fc.justified_checkpoint = cp(2, 2);
@@ -969,6 +1063,7 @@ fn anchored_at_epoch_one() -> ForkChoice {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
     fc.on_block(block(2 * SLOTS_PER_EPOCH, root(2), root(1), c, c));
     fc
@@ -1041,6 +1136,7 @@ fn gloas_vote_branch_classification() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
+        0,
     );
     fc.on_block(gloas_block(5, root(2), root(1), g, g, PayloadStatus::Full, true));
     let gl = fc.node(fc.find_node_idx(&root(2)).unwrap());
@@ -1068,6 +1164,7 @@ fn gloas_resolves_heavier_payload_branch() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
+        0,
     );
     // A (idx1), then a FULL-edge child C_f (idx2) and EMPTY-edge child C_e (idx3).
     fc.on_block(gloas_block(1, root(2), root(1), g, g, PayloadStatus::Full, true));
@@ -1111,6 +1208,7 @@ fn gloas_full_variant_with_no_viable_descendant_resolves_empty() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        0,
     );
     fc.on_block(gloas_block(64, root(2), root(1), cp(2, 2), g, PayloadStatus::Full, true));
     fc.justified_checkpoint = cp(2, 2);
@@ -1141,6 +1239,7 @@ fn gloas_tie_broken_by_should_extend_payload() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
+        0,
     );
     fc.on_block(gloas_block(1, root(2), root(1), g, g, PayloadStatus::Full, true));
     fc.on_block(gloas_block(2, root(3), root(2), g, g, PayloadStatus::Full, true)); // C_f
@@ -1206,6 +1305,7 @@ fn shuffling_dependent_root_is_ancestor_at_dependent_slot() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
     let last_of_epoch0 = SLOTS_PER_EPOCH - 1;
     // Branch A: genesis → 2 (slot 31) → 3 (slot 33) and 6 (slot 34).
@@ -1247,6 +1347,7 @@ fn gloas_unverified_payload_forces_empty() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
+        0,
     );
     fc.on_block(gloas_block(1, root(2), root(1), g, g, PayloadStatus::Full, false));
     fc.on_block(gloas_block(2, root(3), root(2), g, g, PayloadStatus::Full, true)); // C_f
@@ -1282,6 +1383,7 @@ fn gloas_empty_survives_full_invalid() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
+        0,
     );
     fc.on_block(gloas_block(1, root(2), root(1), g, g, PayloadStatus::Full, true));
     fc.on_block(gloas_block(2, root(3), root(2), g, g, PayloadStatus::Full, true)); // C_f
@@ -1405,6 +1507,7 @@ fn gloas_boost_is_pending_not_empty() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
+        0,
     );
     // Boosted current-slot block, envelope not yet revealed.
     fc.on_block(gloas_block(1, root(2), root(1), g, g, PayloadStatus::Full, false));
@@ -1440,6 +1543,7 @@ fn payload_resolution_follows_the_selected_node() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
+        0,
     );
     assert_eq!(fc.payload_resolution(head_idx(&fc)), PayloadResolution::Full, "pre-Gloas anchor");
 
@@ -1468,6 +1572,7 @@ fn a_gloas_anchor_resolves_empty_until_its_envelope_is_verified() {
         AnchorPayload::Gloas { latest_block_hash: [0u8; 32], bid_block_hash: [0u8; 32] },
         test_state_id(),
         8,
+        0,
     );
     assert_eq!(fc.payload_resolution(head_idx(&fc)), PayloadResolution::Empty);
 
@@ -1490,6 +1595,7 @@ fn gloas_genesis_anchor_heads_the_el_at_latest_block_hash() {
         AnchorPayload::Gloas { latest_block_hash: genesis_hash, bid_block_hash: [0u8; 32] },
         test_state_id(),
         8,
+        0,
     );
     let hashes = fc.fcu_execution_hashes();
     assert_eq!(hashes.head_block_hash, genesis_hash);
@@ -1515,6 +1621,7 @@ fn skipped_slot_forks() -> ForkChoice {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         0,
+        Epoch::MAX,
     );
     fc.on_block(block(2, root(2), root(1), g, g));
     fc.on_block(block(10, root(4), root(2), g, g));
@@ -1565,6 +1672,7 @@ fn a_valid_payload_validates_its_ancestors_and_no_sibling() {
         AnchorPayload::PreGloas([0u8; 32]),
         test_state_id(),
         8,
+        Epoch::MAX,
     );
     fc.on_block(block(1, root(2), root(1), g, g)); // A
     fc.on_block(block(2, root(3), root(2), g, g)); // C, A's child
