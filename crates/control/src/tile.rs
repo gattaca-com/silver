@@ -925,6 +925,13 @@ impl Tile<SilverSpine> for Controller {
             });
         });
 
+        // Settle replies against the old target before selection can discard its
+        // evidence.
+        let sync_engine = &mut self.sync_engine;
+        for (request_id, peer, delivered) in self.peer_manager.drain_finished_requests() {
+            sync_engine.on_terminator(request_id, peer, delivered, now);
+        }
+
         // Target selection: the engine is authoritative. Produce its target
         // onto the `sync_target` queue, and feed it to PM for peer-pick + column
         // gating (PM keeps `current_target` in step; runs its column reset).
@@ -969,11 +976,6 @@ impl Tile<SilverSpine> for Controller {
             self.last_status = now;
             self.peer_manager.schedule_status();
             self.peer_manager.fan_out_subscriptions();
-        }
-
-        let sync_engine = &mut self.sync_engine;
-        for (request_id, peer, delivered) in self.peer_manager.drain_finished_requests() {
-            sync_engine.on_terminator(request_id, peer, delivered, now);
         }
 
         // Sync issuance: the engine (Syncing or Following) decides the ranges +
@@ -1191,6 +1193,10 @@ fn handle_sync_action(
     match action {
         SyncAction::Request { request_id, request, exclude, avoid } => {
             peer_manager.place(request, request_id, exclude, avoid, now, emit)
+        }
+        SyncAction::OmittedBlock(peer) => {
+            peer_manager.record_omitted_block(peer);
+            true
         }
         SyncAction::DiscoverPeers => {
             emit(PeerControl::DiscoverNodes);

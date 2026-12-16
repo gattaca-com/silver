@@ -53,6 +53,7 @@ pub enum SyncAction {
     },
     /// Nobody can serve what we need; go looking for peers who can.
     DiscoverPeers,
+    OmittedBlock(PeerConnectionId),
 }
 
 #[derive(Clone, Copy)]
@@ -414,11 +415,9 @@ impl SyncEngine {
                 DataKind::Envelope => self.on_envelope_covered(slot, root),
                 DataKind::Block => debug_assert!(false, "a block arrives as `BlockReceived`"),
             },
-            // Nothing checked the root yet, so a block already seen at the slot
-            // under another root outranks it.
-            SyncNeed::Waiting { root, slot, .. }
-                if self.window.seen_blocks(slot).count != 0 &&
-                    self.window.seen_blocks(slot).root != root => {}
+            // A waiting report has not been verified. A different root cannot
+            // satisfy a known block or cancel its by-root request.
+            SyncNeed::Waiting { root, slot, .. } if !self.window.accepts_data(slot, root) => {}
             SyncNeed::Waiting { root, slot, kind, columns } => match kind {
                 // A by-root chase is left alone: the columns may still be lost
                 // before their block validates.
@@ -446,18 +445,31 @@ impl SyncEngine {
                 self.on_block_rejected(block_root)
             }
             BeaconStateEvent::ReplayComplete => self.on_replay_complete(),
+            BeaconStateEvent::SyncGap { parent_slot, child_slot, child_root }
+                if matches!(self.phase, Phase::Syncing(_)) =>
+            {
+                self.window.selected_gap(parent_slot, child_slot, child_root);
+            }
             BeaconStateEvent::BlockReceived {
                 slot,
                 block_root,
+                parent_root,
                 parent_slot,
                 parent_empty,
                 stage,
                 ..
             } => {
-                self.on_block_received(slot, block_root, stage);
-                if parent_empty &&
+                let accepted = self.on_block_received(slot, block_root, stage);
+                if matches!(self.phase, Phase::Syncing(_)) &&
+                    matches!(stage, BlockStage::Applied | BlockStage::AlreadyKnown)
+                {
+                    self.ctx.peers.check_empty(slot, block_root, parent_root);
+                }
+                if accepted &&
+                    parent_empty &&
                     matches!(stage, BlockStage::Applied | BlockStage::AlreadyKnown) &&
-                    let Some(parent_slot) = parent_slot
+                    let Some(parent_slot) = parent_slot &&
+                    self.window.accepts_data(parent_slot, parent_root)
                 {
                     self.window.payload_withheld(parent_slot);
                     self.phase.note_report(DataKind::Envelope, parent_slot);
@@ -479,7 +491,11 @@ impl SyncEngine {
         }
         let wall_slot =
             self.ctx.local.have_status.then_some(self.ctx.local.wall_slot).max(self.ctx.clock_slot);
-        if self.ctx.peers.upsert(peer, status, wall_slot, &self.ctx.cfg) {
+        let block_request = match &self.phase {
+            Phase::Syncing(s) => s.ranges.block_request(),
+            _ => None,
+        };
+        if self.ctx.peers.upsert(peer, status, wall_slot, &self.ctx.cfg, block_request) {
             self.ctx.peers.retry_chains_backed_by(peer);
         }
         self.mark_dirty();
@@ -564,29 +580,39 @@ impl SyncEngine {
         }
     }
 
-    fn on_block_received(&mut self, slot: u64, block_root: [u8; 32], stage: BlockStage) {
+    fn on_block_received(&mut self, slot: u64, block_root: [u8; 32], stage: BlockStage) -> bool {
         let applied = matches!(stage, BlockStage::Applied | BlockStage::AlreadyKnown);
-        self.window.block_received(slot, block_root, applied);
+        // An import on a sibling cannot reopen a selected gap. Reorg does that.
+        let accepted = self.window.accepts_block(slot, block_root);
+        if accepted {
+            self.window.block_received(slot, block_root, applied);
+        }
         if let Phase::Syncing(s) = &mut self.phase {
             s.note_block(block_root);
         }
         self.phase.note_report(DataKind::Block, slot);
         self.ctx.root_requests.retire(&block_root, DataKind::Block);
+        accepted
     }
 
     fn on_envelope_covered(&mut self, slot: u64, block_root: [u8; 32]) {
         self.ctx.root_requests.retire(&block_root, DataKind::Envelope);
-        self.window.envelope_covered(slot);
+        if self.window.accepts_data(slot, block_root) {
+            self.window.envelope_covered(slot);
+        }
         self.phase.note_report(DataKind::Envelope, slot);
     }
 
     fn on_columns_covered(&mut self, slot: u64, block_root: [u8; 32]) {
         self.ctx.root_requests.retire(&block_root, DataKind::Columns);
-        self.window.columns_covered(slot);
+        if self.window.accepts_data(slot, block_root) {
+            self.window.columns_covered(slot);
+        }
         self.phase.note_report(DataKind::Columns, slot);
     }
 
     fn on_reorg(&mut self, lca_slot: u64) {
+        self.ctx.peers.clear_empty();
         silver_log::info!(lca_slot, "sync: reorg, dropping coverage above the ancestor");
         if self.ctx.local.head_slot > lca_slot {
             self.ctx.local.head_slot = lca_slot;
@@ -640,6 +666,7 @@ impl SyncEngine {
         }
 
         if let Phase::Syncing(s) = &self.phase {
+            self.ctx.peers.clear_empty();
             self.ctx.root_requests.retire_target(s.chain_root());
         }
         self.just_synced |=
@@ -665,12 +692,15 @@ impl SyncEngine {
     }
 
     pub fn drive_requests(&mut self, now: Instant, emit: &mut impl FnMut(SyncAction) -> bool) {
+        for peer in self.ctx.peers.omissions.drain(..) {
+            emit(SyncAction::OmittedBlock(peer));
+        }
         if self.replay.is_pending() {
             return;
         }
 
         if let Phase::Syncing(s) = &mut self.phase {
-            s.retry_requests(&mut self.ctx, &self.window, now, emit);
+            s.retry_requests(&mut self.ctx, &mut self.window, now, emit);
         }
         let claim = self.phase.column_claim();
         self.ctx.root_requests.drive(

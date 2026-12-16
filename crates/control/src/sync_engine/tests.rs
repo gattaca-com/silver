@@ -654,23 +654,253 @@ fn no_live_block_can_write_off_the_gap_below_it() {
     }
 }
 
+fn gap(e: &mut SyncEngine, parent_slot: u64, child_slot: u64) {
+    e.on_beacon_state_event(&BeaconStateEvent::SyncGap {
+        parent_slot,
+        child_slot,
+        child_root: [child_slot as u8; 32],
+    });
+}
+
+fn linked_block(
+    e: &mut SyncEngine,
+    slot: u64,
+    root: u8,
+    parent: u8,
+    stage: BlockStage,
+) -> Vec<PeerConnectionId> {
+    e.on_beacon_state_event(&BeaconStateEvent::BlockReceived {
+        slot,
+        block_root: [root; 32],
+        parent_root: [parent; 32],
+        stage,
+        source: BlockSource::Rpc,
+        parent_slot: None,
+        parent_empty: false,
+    });
+    std::mem::take(&mut e.ctx.peers.omissions)
+}
+
 #[test]
-fn skipped_slots_are_confirmed_separately_from_their_child() {
+fn empty_replies_cost_only_the_connection_whose_chain_contains_the_block() {
+    let now = Instant::now();
+    let mut e = engine();
+    let (id, ..) = issue_one(&mut e, 100, 0, now);
+    peer_status(&mut e, PEER, HEAD_ROOT, 100); // an unchanged status during the request
+    e.on_terminator(id, PEER, true, now);
+    peer_status(&mut e, WITNESS, [8; 32], 100);
+    assert_eq!(drive(&mut e, now).unwrap().0, id);
+    e.on_terminator(id, WITNESS, true, now);
+    assert!(linked_block(&mut e, 1, 1, 0, BlockStage::Applied).is_empty());
+    assert!(linked_block(&mut e, 70, 2, 1, BlockStage::Applied).is_empty());
+    assert!(linked_block(&mut e, 1, 1, 0, BlockStage::AlreadyKnown).is_empty());
+    assert!(linked_block(&mut e, 100, 8, 0, BlockStage::Applied).is_empty(), "a different fork");
+    assert!(linked_block(&mut e, 100, 7, 2, BlockStage::AwaitData).is_empty());
+    assert_eq!(linked_block(&mut e, 100, 7, 2, BlockStage::Applied), [PEER]);
+    assert!(linked_block(&mut e, 100, 7, 2, BlockStage::AlreadyKnown).is_empty());
+}
+
+#[test]
+fn proof_can_arrive_before_the_empty_reply_finishes() {
+    for early_head in [false, true] {
+        let now = Instant::now();
+        let mut e = engine();
+        let (id, ..) = issue_one(&mut e, 100, 0, now);
+        peer_status(&mut e, WITNESS, [8; 32], 100);
+        e.on_terminator(id, PEER, true, now);
+        assert_eq!(drive(&mut e, now).unwrap().0, id);
+        assert!(linked_block(&mut e, 5, 5, 0, BlockStage::Applied).is_empty());
+        if early_head {
+            assert!(linked_block(&mut e, 100, 8, 5, BlockStage::Applied).is_empty());
+        }
+        e.on_terminator(id, WITNESS, true, now);
+        if early_head {
+            let charged: Vec<_> = actions(&mut e, now, true)
+                .into_iter()
+                .filter_map(|a| match a {
+                    SyncAction::OmittedBlock(peer) => Some(peer),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(charged, [WITNESS]);
+        } else {
+            assert_eq!(linked_block(&mut e, 100, 8, 5, BlockStage::Applied), [WITNESS]);
+        }
+        assert!(linked_block(&mut e, 100, 8, 5, BlockStage::AlreadyKnown).is_empty());
+    }
+}
+
+#[test]
+fn a_finalized_anchor_can_lie_before_its_boundary() {
+    let now = Instant::now();
+    let mut e = engine();
+    peer_finalized(&mut e, PEER, (HEAD_ROOT, 200), 2);
+    local_status(&mut e, 0, 200);
+    advance(&mut e);
+    let (id, ..) = drive(&mut e, now).unwrap();
+    e.on_terminator(id, PEER, true, now);
+    assert_eq!(linked_block(&mut e, 63, 5, 0, BlockStage::Applied), [PEER]);
+}
+
+#[test]
+fn stale_or_incomplete_evidence_never_costs_a_peer() {
+    for scenario in
+        ["new head", "in flight", "disconnect", "reorg", "retarget", "error", "chunk", "parked"]
+    {
+        let now = Instant::now();
+        let mut e = engine();
+        let (id, ..) = issue_one(&mut e, 100, 0, now);
+        if scenario == "chunk" {
+            e.on_chunk_received(id);
+        }
+        if scenario == "in flight" {
+            peer_status(&mut e, PEER, [8; 32], 100);
+        }
+        e.on_terminator(id, PEER, scenario != "error", now);
+        let stage =
+            if scenario == "parked" { BlockStage::AwaitParent } else { BlockStage::Applied };
+        assert!(linked_block(&mut e, 1, 1, 0, stage).is_empty());
+        match scenario {
+            "new head" => peer_status(&mut e, PEER, [8; 32], 100),
+            "disconnect" => e.on_peer_disconnected(PEER),
+            "reorg" => e.on_reorg(0),
+            "retarget" => e.enter_phase_for(Some(SyncUpdate::SyncingHead {
+                head_root: [9; 32],
+                head_slot: 101,
+            })),
+            _ => {}
+        }
+        let root = if scenario == "in flight" { 8 } else { 7 };
+        assert!(linked_block(&mut e, 100, root, 1, BlockStage::Applied).is_empty(), "{scenario}");
+    }
+}
+
+#[test]
+fn gaps_outside_the_ring_wait_for_the_parent_and_survive_a_batch_jump() {
+    let now = Instant::now();
+    let mut e = gloas_engine(CUSTODY, u64::MAX);
+    issue_one(&mut e, 1024, 0, now);
+    block_at(&mut e, 1, Some(0));
+    gap(&mut e, 200, 204);
+    gap(&mut e, 1, 200);
+    gap(&mut e, 1, 200);
+    drive(&mut e, now);
+    assert_eq!(tail(&e), 0);
+    columns_covered(&mut e, 1, [1; 32]);
+    drive(&mut e, now);
+    assert_eq!(tail(&e), 199);
+    block_at(&mut e, 200, Some(1));
+    columns_covered(&mut e, 200, [200; 32]);
+    drive(&mut e, now);
+    assert_eq!(tail(&e), 203);
+    e.on_reorg(1);
+    assert_eq!(drive(&mut e, now).unwrap().1, 2);
+    assert_eq!(tail(&e), 1);
+}
+
+#[test]
+fn a_selected_link_cancels_a_retry_before_it_goes_on_the_wire() {
+    let now = Instant::now();
+    let mut e = engine();
+    let (id, ..) = issue_one(&mut e, 200, 0, now);
+    e.on_terminator(id, PEER, true, now);
+    gap(&mut e, 0, BATCH + 1);
+    let issued = ranges(&actions(&mut e, now, true), DataKind::Block);
+    assert_eq!(issued.len(), 1);
+    assert_eq!(issued[0].1, BATCH + 1);
+    assert_eq!(tail(&e), BATCH);
+}
+
+#[test]
+fn reselected_child_needs_its_own_block_and_data_in_either_order() {
+    for child in [5, 200] {
+        for data_first in [false, true] {
+            let now = Instant::now();
+            let mut e = gloas_engine(CUSTODY, 0);
+            issue_one(&mut e, 512, 0, now);
+            let root = [child as u8; 32];
+            if data_first {
+                columns_covered(&mut e, child, [9; 32]);
+                e.on_envelope_covered(child, [9; 32]);
+            }
+            gap(&mut e, 0, child);
+            drive(&mut e, now);
+            assert_eq!(tail(&e), child - 1);
+            linked_block(&mut e, child, 9, 0, BlockStage::Applied);
+            columns_covered(&mut e, child, [9; 32]);
+            e.on_envelope_covered(child, [9; 32]);
+            drive(&mut e, now);
+            assert_eq!(e.window.coverage(child), Coverage::default());
+            block_at(&mut e, child, Some(0));
+            linked_block(&mut e, child, 9, 0, BlockStage::AlreadyKnown);
+            columns_covered(&mut e, child, [9; 32]);
+            e.on_envelope_covered(child, [9; 32]);
+            drive(&mut e, now);
+            assert_eq!(tail(&e), child - 1);
+            assert_eq!(e.window.seen_blocks(child).root, root);
+            columns_covered(&mut e, child, root);
+            drive(&mut e, now);
+            assert_eq!(tail(&e), child - 1);
+            e.on_envelope_covered(child, root);
+            drive(&mut e, now);
+            assert_eq!(tail(&e), child);
+        }
+    }
+}
+
+#[test]
+fn a_replayed_link_resolves_a_gap_far_behind_the_selected_head() {
+    let now = Instant::now();
+    let mut e = engine();
+    issue_one(&mut e, 500, 70, now);
+    local_status(&mut e, 200, 500);
+    gap(&mut e, 70, 72);
+    e.enter_phase_for(Some(SyncUpdate::SyncingHead { head_root: [9; 32], head_slot: 510 }));
+    assert_eq!(tail(&e), 70);
+    gap(&mut e, 70, 72);
+    let (_, first, _) = drive(&mut e, now).unwrap();
+    assert_eq!((tail(&e), first), (71, 72));
+}
+
+#[test]
+fn selected_links_settle_multiple_skips_without_another_request() {
     let now = Instant::now();
     let mut e = engine();
     let (rid, ..) = issue_one(&mut e, 200, 0, now);
     served(&mut e, rid, 5, Some(0));
     served(&mut e, rid, 7, Some(5));
     e.on_terminator(rid, PEER, true, now);
-    let (gap, start, count) = drive(&mut e, now).unwrap();
-    assert_eq!((start, count), (1, 4));
-    silent(&mut e, gap, 200, now);
-    let (gap, start, count) = drive(&mut e, now).unwrap();
-    assert_eq!(tail(&e), 5);
-    assert_eq!((start, count), (6, 1));
-    silent(&mut e, gap, 200, now);
+    gap(&mut e, 0, 5);
+    gap(&mut e, 5, 7);
+    let (_, start, _) = drive(&mut e, now).unwrap();
+    assert_eq!((tail(&e), start), (7, 8));
+
+    e.on_reorg(5);
+    let (_, start, _) = drive(&mut e, now).unwrap();
+    assert_eq!((tail(&e), start), (5, 6));
+}
+
+#[test]
+fn a_selected_gap_cannot_retire_an_unfinished_parent_or_its_child() {
+    let now = Instant::now();
+    let mut e = gloas_engine(CUSTODY, 0);
+    issue_one(&mut e, 200, 0, now);
+    block_at(&mut e, 1, Some(0));
+    block_at(&mut e, 5, Some(1));
+    parked_at(&mut e, 2, Some(1));
+    gap(&mut e, 1, 5);
+    parked_at(&mut e, 3, Some(1));
     drive(&mut e, now);
-    assert_eq!(tail(&e), 7);
+    assert_eq!(tail(&e), 0);
+    covered(&mut e, 1, Some(0));
+    drive(&mut e, now);
+    assert_eq!(tail(&e), 4);
+    columns_covered(&mut e, 5, [5; 32]);
+    drive(&mut e, now);
+    assert_eq!(tail(&e), 4);
+    e.on_envelope_covered(5, [5; 32]);
+    drive(&mut e, now);
+    assert_eq!(tail(&e), 5);
 }
 
 #[test]
@@ -697,17 +927,196 @@ fn one_peer_can_supply_a_nearby_target_without_proving_a_gap_empty() {
 }
 
 #[test]
-fn terminator_marks_unfilled_slots_empty() {
+fn empty_block_replies_leave_all_kinds_owed_and_do_not_reset_the_stall() {
     let now = Instant::now();
-    let mut e = engine();
+    let mut e = gloas_engine(CUSTODY, 0);
     let (rid, start, count) = issue_one(&mut e, 200, 0, now);
-    // One batch size for both targets — no separate head-sync batch.
     assert_eq!((start, count), (1, BATCH));
-
-    // Two peers served nothing across the whole range and completed cleanly.
     silent(&mut e, rid, 200, now);
+    let (probe, start, count) = drive(&mut e, now).expect("search for a child");
+    assert_eq!((start, count), (BATCH + 1, BATCH / 2));
+    assert_eq!(tail(&e), 0);
+    for slot in 1..=BATCH {
+        assert_eq!(e.window.coverage(slot), Coverage::default());
+    }
+
+    e.on_terminator(probe, PEER, true, now);
+    assert!(actions(&mut e, now, true).into_iter().any(|a| matches!(a,
+        SyncAction::Request { request_id, exclude: Some(PEER), .. } if request_id == probe)));
+    e.on_terminator(probe, WITNESS, true, now);
+    let (_, start, _) = drive(&mut e, now).expect("return to the missing batch");
+    assert_eq!(start, 1);
+    drive(&mut e, now + CHAIN_UNAVAILABLE_TIMEOUT);
+    assert!(e.ctx.peers.is_excluded(&HEAD_ROOT));
+}
+
+#[test]
+fn a_withheld_parent_can_find_its_child_past_the_column_ceiling() {
+    let now = Instant::now();
+    let mut e = gloas_engine(u128::MAX, 0);
+    let (rid, _, ceiling) = issue_one(&mut e, 512, 0, now);
+    assert!(ceiling < BATCH);
+    e.on_chunk_received(rid);
+    block_at(&mut e, 1, Some(0));
+    e.on_terminator(rid, PEER, true, now);
+    let (retry, start, count) = drive(&mut e, now).expect("short range above withheld parent");
+    assert_eq!(start, 2);
+    e.on_terminator(retry, PEER, true, now);
+    let mut placed = Vec::new();
+    e.drive_requests(now, &mut |a| {
+        if matches!(a, SyncAction::Request { exclude: Some(PEER), .. }) {
+            return false;
+        }
+        placed.push(a);
+        true
+    });
+    let (probe, child, _) = block_range(placed).expect("look beyond the short range");
+    assert_eq!(child, start + count);
+    assert!(child > ceiling);
+    assert_eq!(tail(&e), 0);
+    e.on_chunk_received(probe);
+    e.on_beacon_state_event(&BeaconStateEvent::BlockReceived {
+        slot: child,
+        block_root: [child as u8; 32],
+        parent_root: [1; 32],
+        parent_slot: Some(1),
+        parent_empty: true,
+        stage: BlockStage::Applied,
+        source: BlockSource::Rpc,
+    });
+    e.on_terminator(probe, PEER, true, now);
+    gap(&mut e, 1, child);
     drive(&mut e, now);
-    assert_eq!(tail(&e), BATCH, "a clean Complete is positive emptiness evidence");
+    assert_eq!(tail(&e), child - 1);
+}
+
+#[test]
+fn a_distant_direct_child_can_use_the_root_quota_after_two_full_batches() {
+    use silver_common::{
+        StreamProtocol,
+        rpc_rate_limit::{RpcRateLimit, RpcRateLimitSet},
+    };
+    let start = Instant::now();
+    let mut now = start;
+    let target = 456;
+    let target_root = [target as u8; 32];
+    let mut e = gloas_engine(0, u64::MAX);
+    peer_status(&mut e, PEER, target_root, target);
+    local_status(&mut e, 0, target);
+    advance(&mut e);
+    let mut quota = RpcRateLimitSet::default();
+    let mut found = false;
+    let mut refetched = false;
+    while tail(&e) < target {
+        assert!(now.duration_since(start) < CHAIN_UNAVAILABLE_TIMEOUT);
+        let mut placed = Vec::new();
+        e.drive_requests(now, &mut |action| {
+            let SyncAction::Request { request_id, request, exclude, .. } = action else {
+                return true
+            };
+            if exclude == Some(PEER) {
+                return false;
+            }
+            let (protocol, count) = match request.scope {
+                Scope::Range { count, .. } => (StreamProtocol::BeaconBlocksByRange, count),
+                Scope::Root { .. } => (StreamProtocol::BeaconBlocksByRoot, 1),
+            };
+            if quota.admit_outbound(protocol, count, now) != RpcRateLimit::Allowed {
+                return false;
+            }
+            placed.push((request_id, request.scope));
+            true
+        });
+        for (id, scope) in placed {
+            match scope {
+                Scope::Range { start, count } if start <= 2 * BATCH => {
+                    for slot in start..start + count {
+                        served(&mut e, id, slot, Some(slot - 1));
+                    }
+                }
+                Scope::Range { start, .. } if start == target => {
+                    assert!(found);
+                    served(&mut e, id, target, Some(2 * BATCH));
+                    refetched = true;
+                }
+                Scope::Range { .. } => {}
+                Scope::Root { root, slot } => {
+                    assert_eq!((root, slot), (target_root, target));
+                    assert_eq!(tail(&e), 2 * BATCH);
+                    block_at(&mut e, target, Some(2 * BATCH));
+                    gap(&mut e, 2 * BATCH, target);
+                    found = true;
+                }
+            }
+            e.on_terminator(id, PEER, true, now);
+        }
+        advance(&mut e);
+        assert!(!e.ctx.peers.is_excluded(&target_root));
+        now += awaiting_peer_backoff();
+    }
+    assert!(refetched);
+    e.on_local_status(&status_ssz(target_root, target, (0, [0; 32])), None, target);
+    assert_eq!(e.advance(), Some(SyncUpdate::Following));
+}
+
+#[test]
+fn a_single_peer_can_bridge_a_skip_longer_than_the_window() {
+    use silver_common::{
+        StreamProtocol,
+        rpc_rate_limit::{RpcRateLimit, RpcRateLimitSet},
+    };
+
+    let start = Instant::now();
+    let mut now = start;
+    let mut e = engine();
+    peer_status(&mut e, PEER, HEAD_ROOT, 512);
+    local_status(&mut e, 0, 512);
+    advance(&mut e);
+    let child = e.window.ceiling() + 3;
+    let mut quota = RpcRateLimitSet::default();
+    let mut next = 1;
+    loop {
+        assert!(now.duration_since(start) < CHAIN_UNAVAILABLE_TIMEOUT);
+        let mut placed = None;
+        e.drive_requests(now, &mut |action| {
+            let SyncAction::Request { request_id, request, exclude, .. } = action else {
+                return true
+            };
+            let Scope::Range { start, count } = request.scope else { return true };
+            if request.kind != DataKind::Block {
+                return true;
+            }
+            if exclude == Some(PEER) ||
+                quota.admit_outbound(StreamProtocol::BeaconBlocksByRange, count, now) !=
+                    RpcRateLimit::Allowed
+            {
+                return false;
+            }
+            assert!(placed.replace((request_id, start, count)).is_none());
+            true
+        });
+        assert_eq!(tail(&e), 0);
+        if let Some((id, first, count)) = placed {
+            assert!(first == 1 || first == next);
+            next = next.max(first + count);
+            if (first..first + count).contains(&child) {
+                e.on_chunk_received(id);
+                block_at(&mut e, child, Some(0));
+                e.on_terminator(id, PEER, true, now);
+                break;
+            }
+            e.on_terminator(id, PEER, true, now);
+        }
+        now += awaiting_peer_backoff();
+    }
+    columns_covered(&mut e, child, [child as u8; 32]);
+    gap(&mut e, 0, child);
+    let (issued, start, _) = drive(&mut e, now).unwrap();
+    assert_eq!(start, child, "re-fetch the child to recover early data reports");
+    assert_eq!(tail(&e), child - 1);
+    served(&mut e, issued, child, Some(0));
+    drive(&mut e, now);
+    assert_eq!(tail(&e), child);
 }
 
 /// Serving fewer slots than asked is legal, so a clean terminator says
@@ -863,22 +1272,22 @@ fn served_slots_are_not_empty_before_beacon_state_reports_them() {
     assert_eq!(start, 2, "slots the peer served are still owed, not written off empty");
 }
 
-/// A block in hand disproves an emptiness assumed from a peer's silence.
-/// Only an apply is a settled answer, so the assumption yields to the
-/// block and the slot goes back to owed.
 #[test]
-fn block_in_hand_disproves_an_assumed_empty_slot() {
+fn late_blocks_after_silence_still_count() {
     let now = Instant::now();
     let mut e = engine();
     let (rid, ..) = issue_one(&mut e, 200, 0, now);
-
-    // Two peers hold the span and served nothing, so the batch reads as
-    // empty — while beacon state is holding a block for slot 3.
     silent(&mut e, rid, 200, now);
-    parked_at(&mut e, 3, Some(2));
-
     drive(&mut e, now);
-    assert_eq!(tail(&e), 2, "the tail stops at the slot found to hold a block");
+    parked_at(&mut e, 3, Some(2));
+    drive(&mut e, now);
+    assert_eq!(tail(&e), 0);
+    assert_eq!(e.window.coverage(3).block, BlockState::Parked);
+    for slot in 1..=3 {
+        covered(&mut e, slot, Some(slot - 1));
+    }
+    drive(&mut e, now);
+    assert_eq!(tail(&e), 3);
 }
 
 /// A retarget invalidates the whole window above the imported head: coverage
@@ -891,7 +1300,7 @@ fn retarget_drops_the_window_and_re_asks_for_what_it_held() {
     let mut e = engine();
     let (rid, ..) = issue_one(&mut e, 200, 0, now);
 
-    // Slot 1: columns in hand, and the peer's silence read as empty.
+    // Slot 1 has columns but still needs its block.
     columns_covered(&mut e, 1, [1; 32]);
     e.on_terminator(rid, PEER, true, now);
     assert!(e.window.coverage(1).columns_covered);
@@ -964,9 +1373,7 @@ fn chain_abandoned_for_a_head_target_does_not_carry_its_coverage() {
     );
 }
 
-/// Delivering nothing is only evidence of emptiness from a peer that
-/// claims to hold the range. From one that does not, its silence says
-/// nothing about the chain — and reading it as proof skips live slots.
+/// Only a peer claiming the whole span can prompt a search for a child.
 #[test]
 fn peer_that_does_not_claim_the_range_proves_nothing_by_silence() {
     let now = Instant::now();
@@ -980,10 +1387,10 @@ fn peer_that_does_not_claim_the_range_proves_nothing_by_silence() {
     let (rid, ..) = drive(&mut e, now).expect("range re-asked, not written off");
     assert_eq!(tail(&e), 0, "silence from a peer without the range is not emptiness");
 
-    // Peers that do claim it say the same thing, and are believed.
+    // Even an eligible answer can only start a search.
     silent(&mut e, rid, 200, now);
     drive(&mut e, now);
-    assert_eq!(tail(&e), count, "a peer holding the range proves it empty");
+    assert_eq!(tail(&e), 0);
 }
 
 /// A peer whose history starts above the range answers a request for it
@@ -1007,13 +1414,11 @@ fn peer_that_pruned_the_range_proves_nothing_by_silence() {
 
     silent(&mut e, rid, 200, now);
     drive(&mut e, now);
-    assert_eq!(tail(&e), count, "peers holding the whole span prove it empty");
+    assert_eq!(tail(&e), 0);
 }
 
-/// One peer's silence is not believed: the same range goes to any other peer,
-/// and only a second silence proves the span empty.
 #[test]
-fn silence_is_confirmed_by_a_second_peer() {
+fn retry_excludes_the_silent_connection_then_searches_ahead() {
     let now = Instant::now();
     let mut e = engine();
     let (rid, _, count) = issue_one(&mut e, 200, 0, now);
@@ -1028,8 +1433,9 @@ fn silence_is_confirmed_by_a_second_peer() {
 
     peer_status(&mut e, WITNESS, HEAD_ROOT, 200);
     e.on_terminator(rid, WITNESS, true, now);
-    drive(&mut e, now);
-    assert_eq!(tail(&e), count, "a second peer's silence is");
+    let (_, start, _) = drive(&mut e, now).unwrap();
+    assert_eq!(start, count + 1);
+    assert_eq!(tail(&e), 0);
 }
 
 /// The peers a re-issued block range is kept away from while others can serve.
@@ -1139,10 +1545,8 @@ fn rejected_block_frees_the_slots_parked_behind_it() {
     assert_eq!(again, start, "the rejected block's slot is owed again");
 }
 
-/// A confirming request that fails keeps the first silence: the range stays
-/// away from the silent peer, and a later silence still confirms.
 #[test]
-fn failed_confirmation_keeps_the_first_silence() {
+fn failed_second_attempt_does_not_block_the_search_for_a_child() {
     let now = Instant::now();
     const FAILING: PeerConnectionId = PeerConnectionId::new(5, 1);
     let mut e = engine();
@@ -1158,17 +1562,12 @@ fn failed_confirmation_keeps_the_first_silence() {
     assert_eq!(excluded(&mut e), Some(PEER));
 
     e.on_terminator(rid, FAILING, false, now);
-    assert_eq!(excluded(&mut e), Some(PEER), "still kept from the silent peer");
+    let (_, start, _) = drive(&mut e, now).unwrap();
+    assert_eq!(start, count + 1);
     assert_eq!(tail(&e), 0);
-
-    peer_status(&mut e, WITNESS, HEAD_ROOT, 200);
-    e.on_terminator(rid, WITNESS, true, now);
-    drive(&mut e, now);
-    assert_eq!(tail(&e), count, "the first silence still counts");
 }
 
-/// Its empty answer cannot confirm the silence, so asking it again only puts
-/// off the peer that can.
+/// A peer short of the range is a poor choice for the next request.
 #[test]
 fn peer_that_cannot_confirm_a_silence_is_avoided() {
     let now = Instant::now();
@@ -2200,10 +2599,11 @@ fn proven_empty_slots_are_not_asked_for() {
 
     block_at(&mut e, 5, Some(0));
     let first = drive_all(&mut e, now);
-    let (gap, _, _) = first.block.unwrap();
+    let (request, _, _) = first.block.unwrap();
     let (columns, start, ..) = first.columns.unwrap();
     assert_eq!(start, 1);
-    silent(&mut e, gap, 200, now);
+    e.on_terminator(request, PEER, true, now);
+    gap(&mut e, 0, 5);
     e.on_terminator(columns, PEER, false, now);
     let issued = drive_all(&mut e, now);
     let (_, cstart, _, _) = issued.columns.expect("column range issued");
@@ -2244,7 +2644,7 @@ fn empty_parent_owes_no_envelope() {
         block_root: [2; 32],
         stage: BlockStage::Applied,
         source: BlockSource::Rpc,
-        parent_root: [0; 32],
+        parent_root: [1; 32],
         parent_slot: Some(1),
         parent_empty: true,
     });
@@ -2270,7 +2670,7 @@ fn empty_parent_owes_no_columns() {
         block_root: [2; 32],
         stage: BlockStage::Applied,
         source: BlockSource::Rpc,
-        parent_root: [0; 32],
+        parent_root: [1; 32],
         parent_slot: Some(1),
         parent_empty: true,
     });
@@ -2283,9 +2683,8 @@ fn empty_parent_owes_no_columns() {
 
 /// A withheld payload's child can sit past the fetch window (the chain went
 /// quiet), so no `parent_empty` ever covers it. Two peers holding the span
-/// that serve no envelope prove the payloads withheld, as silence proves
-/// blocks absent; column silence proves nothing, the peer may custody none
-/// of ours.
+/// that serve no envelope count as withholding. Column silence proves
+/// nothing because the peer may custody none of ours.
 #[test]
 fn silent_envelope_range_proves_payloads_withheld() {
     let now = Instant::now();

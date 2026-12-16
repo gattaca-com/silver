@@ -19,6 +19,28 @@ use silver_e2e::{
 const EXPECTED_BLOCKS: usize = 4;
 
 #[test]
+#[ignore = "requires the mainnet perf fixtures from Git LFS"]
+fn a_lone_peer_can_recover_after_an_empty_batch() {
+    let fixtures = Fixtures::load(BlockFixtures::perf()).unwrap();
+    let blocks = &fixtures.blocks[..BATCH as usize];
+    let mut h = fixtures.harness();
+    let head = blocks.last().unwrap();
+    h.connect_peer(head);
+    let start = block_slot(&blocks[0]);
+    let target = h.sync_target();
+    h.drive_batch((start, BATCH), &[]);
+    h.pump_ctl();
+    assert_eq!(h.selected_head_slot(), fixtures.finalized_slot);
+    assert_eq!(h.sync_target(), target);
+
+    h.drive_batch((start, BATCH), blocks);
+    h.pump_ctl();
+    assert_eq!(h.sync_target(), SyncUpdate::Following);
+    assert_eq!(h.selected_head_slot(), block_slot(head));
+    assert_eq!(&h.head_state_root(), SignedBeaconBlockView::state_root(head));
+}
+
+#[test]
 #[ignore]
 fn truncated_responses_drive_two_batches_against_real_checkpoint() {
     // Skip cleanly when fixtures are missing or the API is unreachable —

@@ -1,28 +1,41 @@
-use std::ops::RangeInclusive;
+use std::{collections::VecDeque, ops::RangeInclusive};
 
 use fxhash::FxHashMap;
 use silver_common::{PeerConnectionId, SyncUpdate, ssz_view::StatusView};
 use silver_peer::{RejectedRoots, SyncingConfig};
 
-use super::{SLOTS_PER_EPOCH, sync_window::Slot};
+use super::{FETCH_CEILING, SLOTS_PER_EPOCH, ranges::BlockAttempt, sync_window::Slot};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct PeerClaim {
     finalized_epoch: u64,
     finalized_root: [u8; 32],
     head_root: [u8; 32],
     head_slot: u64,
     earliest_available_slot: Slot,
+    changed_during: Option<BlockAttempt>,
 }
 
 impl PeerClaim {
-    fn new(status: &[u8]) -> Self {
+    fn new(status: &[u8], changed_during: Option<BlockAttempt>) -> Self {
         Self {
             finalized_epoch: StatusView::finalized_epoch(status),
             finalized_root: *StatusView::finalized_root(status),
             head_root: *StatusView::head_root(status),
             head_slot: StatusView::head_slot(status),
             earliest_available_slot: StatusView::earliest_available_slot(status).unwrap_or(0),
+            changed_during,
+        }
+    }
+
+    fn anchor(&self, end: Slot) -> SyncUpdate {
+        if self.finalized_epoch.saturating_mul(SLOTS_PER_EPOCH) >= end {
+            SyncUpdate::SyncingFinalized {
+                target_epoch: self.finalized_epoch,
+                target_root: self.finalized_root,
+            }
+        } else {
+            SyncUpdate::SyncingHead { head_slot: self.head_slot, head_root: self.head_root }
         }
     }
 
@@ -39,8 +52,49 @@ impl PeerClaim {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Link {
+    slot: Slot,
+    root: [u8; 32],
+    parent: [u8; 32],
+}
+
+struct EmptyReply {
+    peer: PeerConnectionId,
+    span: RangeInclusive<Slot>,
+    anchor: SyncUpdate,
+    descendant: Option<(Slot, [u8; 32])>,
+}
+
+impl EmptyReply {
+    /// Only an applied chain leading to the advertised root can disprove a
+    /// reply. Losing track of a competing path can only forgo a penalty.
+    fn contradicted(&mut self, Link { slot, root, parent }: Link) -> bool {
+        let extends = self.descendant.is_some_and(|(_, tip)| tip == parent);
+        if !extends && !self.span.contains(&slot) {
+            return false;
+        }
+        // A duplicate inside the span must not erase a later descendant.
+        if self.descendant.is_none_or(|(tip, _)| slot > tip) {
+            self.descendant = Some((slot, root));
+        }
+        match self.anchor {
+            SyncUpdate::SyncingHead { head_slot, head_root } => {
+                slot == head_slot && root == head_root
+            }
+            SyncUpdate::SyncingFinalized { target_epoch, target_root } => {
+                slot <= target_epoch.saturating_mul(SLOTS_PER_EPOCH) && root == target_root
+            }
+            _ => false,
+        }
+    }
+}
+
 pub(super) struct PeerView {
     claims: FxHashMap<PeerConnectionId, PeerClaim>,
+    empty: VecDeque<EmptyReply>,
+    recent: VecDeque<Link>,
+    pub(super) omissions: Vec<PeerConnectionId>,
     counts: FxHashMap<SyncUpdate, usize>,
     rejected: RejectedRoots,
     /// Roots whose chain stalled on a slot nobody served.
@@ -51,6 +105,9 @@ impl PeerView {
     pub(super) fn new(cap: usize) -> Self {
         Self {
             claims: FxHashMap::default(),
+            empty: VecDeque::new(),
+            recent: VecDeque::new(),
+            omissions: Vec::new(),
             counts: FxHashMap::default(),
             rejected: RejectedRoots::new(cap),
             unavailable: RejectedRoots::new(cap),
@@ -81,6 +138,49 @@ impl PeerView {
         })
     }
 
+    pub(super) fn note_empty(
+        &mut self,
+        peer: PeerConnectionId,
+        attempt: Option<BlockAttempt>,
+        span: RangeInclusive<Slot>,
+    ) {
+        let Some(c) = self.claims.get(&peer) else { return };
+        if attempt.is_none() || c.changed_during == attempt {
+            return;
+        }
+        let anchor = c.anchor(*span.end());
+        // Beacon State can report the full path before the RPC ends.
+        let mut reply = EmptyReply { peer, span, anchor, descendant: None };
+        if self.recent.iter().any(|&link| reply.contradicted(link)) {
+            self.omissions.push(peer);
+            return;
+        }
+        if self.empty.len() == FETCH_CEILING as usize {
+            self.empty.pop_front();
+        }
+        self.empty.push_back(reply);
+    }
+
+    pub(super) fn check_empty(&mut self, slot: Slot, root: [u8; 32], parent: [u8; 32]) {
+        let link = Link { slot, root, parent };
+        if self.recent.len() == FETCH_CEILING as usize {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(link);
+        self.empty.retain_mut(|reply| {
+            if reply.contradicted(link) {
+                self.omissions.push(reply.peer);
+                return false;
+            }
+            true
+        });
+    }
+
+    pub(super) fn clear_empty(&mut self) {
+        self.empty.clear();
+        self.recent.clear();
+    }
+
     pub(super) fn is_rejected(&self, root: &[u8; 32]) -> bool {
         self.rejected.contains(root)
     }
@@ -106,8 +206,10 @@ impl PeerView {
         status: &[u8],
         wall_slot: Option<u64>,
         cfg: &SyncingConfig,
+        block_request: Option<BlockAttempt>,
     ) -> bool {
-        let claim = PeerClaim::new(status);
+        let previous = self.claims.get(&peer);
+        let mut claim = PeerClaim::new(status, previous.and_then(|c| c.changed_during));
         if wall_slot.is_some_and(|wall_slot| !claim.is_plausible(wall_slot, cfg)) {
             silver_log::debug!(
                 ?peer,
@@ -119,12 +221,22 @@ impl PeerView {
             self.remove(peer);
             return false;
         }
+        if previous == Some(&claim) {
+            return false;
+        }
+        claim.changed_during = block_request;
+        self.empty.retain(|r| {
+            r.peer != peer ||
+                (claim.anchor(*r.span.end()) == r.anchor &&
+                    claim.earliest_available_slot <= *r.span.start())
+        });
         let first_time = self.claims.insert(peer, claim).is_none();
         self.rebuild_counts();
         first_time
     }
 
     pub(super) fn remove(&mut self, peer: PeerConnectionId) -> bool {
+        self.empty.retain(|r| r.peer != peer);
         let removed = self.claims.remove(&peer).is_some();
         if removed {
             self.rebuild_counts();

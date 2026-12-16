@@ -67,6 +67,10 @@ impl PeerManager {
         self.rejected.mark(block_root);
     }
 
+    pub fn record_omitted_block(&mut self, peer: PeerConnectionId) {
+        self.on_rpc_misbehaviour(peer, RpcSeverity::HighTolerance, "empty range omitted a block");
+    }
+
     pub fn record_finalized_rejected(&mut self, root: [u8; 32]) {
         self.rejected.mark(root);
     }
@@ -320,6 +324,18 @@ mod tests {
 
     fn fork_b() -> [u8; 4] {
         [0x05, 0x06, 0x07, 0x08]
+    }
+
+    #[test]
+    fn an_omission_only_costs_the_answering_connection() {
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let peer = connection_id(1);
+        connect(&mut mgr, &mut cap, peer, 1, Instant::now());
+        let before = mgr.peers[&peer].application_score;
+        mgr.record_omitted_block(PeerConnectionId::new(peer.index(), peer.generation() + 1));
+        assert_eq!(mgr.peers[&peer].application_score, before);
+        mgr.record_omitted_block(peer);
+        assert_eq!(mgr.peers[&peer].application_score, before - 2.0);
     }
 
     #[test]
