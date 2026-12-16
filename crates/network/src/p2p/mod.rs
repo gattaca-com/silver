@@ -231,6 +231,12 @@ impl P2p {
         }
     }
 
+    /// Keeps `slots` of the connection cap for peers this node dials.
+    pub fn with_dial_reserve(mut self, slots: usize) -> Self {
+        self.admission.reserve_for_dials(slots);
+        self
+    }
+
     /// Round-robin by connection handle from the last sampled position, so
     /// periodic small batches cover every peer without a full sweep.
     pub fn sample_stats(

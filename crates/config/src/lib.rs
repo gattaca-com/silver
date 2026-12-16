@@ -489,6 +489,10 @@ impl Config {
         self.peer_score_params.max_connections()
     }
 
+    pub fn target_dialled_peers(&self) -> usize {
+        self.peer_score_params.target_dialled_peers
+    }
+
     pub fn gossip_max_bytes_per_second(&self) -> u64 {
         self.gossip_max_bytes_per_second
     }
