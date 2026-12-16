@@ -245,6 +245,7 @@ impl BeaconStateTile {
             block_root,
             stage,
             source,
+            parent_root,
             parent_slot: parent.map(|parent| parent.slot),
             parent_empty,
         });

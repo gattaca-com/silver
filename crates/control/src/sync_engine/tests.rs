@@ -93,6 +93,7 @@ fn block_at(e: &mut SyncEngine, slot: u64, parent_slot: Option<u64>) {
         block_root: [slot as u8; 32],
         stage: BlockStage::Applied,
         source: BlockSource::Rpc,
+        parent_root: [0; 32],
         parent_slot,
         parent_empty: false,
     });
@@ -106,6 +107,7 @@ fn parked_at(e: &mut SyncEngine, slot: u64, parent_slot: Option<u64>) {
         block_root: [slot as u8; 32],
         stage: BlockStage::AwaitParent,
         source: BlockSource::Rpc,
+        parent_root: [0; 32],
         parent_slot,
         parent_empty: false,
     });
@@ -639,6 +641,7 @@ fn no_live_block_can_write_off_the_gap_below_it() {
                 block_root: [3; 32],
                 stage,
                 source,
+                parent_root: [0; 32],
                 parent_slot: Some(0),
                 parent_empty: false,
             });
@@ -2241,6 +2244,7 @@ fn empty_parent_owes_no_envelope() {
         block_root: [2; 32],
         stage: BlockStage::Applied,
         source: BlockSource::Rpc,
+        parent_root: [0; 32],
         parent_slot: Some(1),
         parent_empty: true,
     });
@@ -2266,6 +2270,7 @@ fn empty_parent_owes_no_columns() {
         block_root: [2; 32],
         stage: BlockStage::Applied,
         source: BlockSource::Rpc,
+        parent_root: [0; 32],
         parent_slot: Some(1),
         parent_empty: true,
     });
@@ -2575,6 +2580,7 @@ fn waiting_report_for_another_root_than_the_seen_block_is_ignored() {
         block_root: [2; 32],
         stage: BlockStage::AwaitData,
         source: BlockSource::Rpc,
+        parent_root: [0; 32],
         parent_slot: Some(1),
         parent_empty: false,
     });

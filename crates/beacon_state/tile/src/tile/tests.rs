@@ -15,9 +15,9 @@ use silver_common::{
     EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipTopic, HeadChange,
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult, MessageId, NodeId, P2pStreamId,
     PayloadResolution, PayloadValidationStatus, PeerConnectionId, PeerEvent, Pending, PoolChange,
-    ProduceBlockFailure, ProposerPreparation, RpcOffence, RpcResponseInbound, SlotRange,
-    StreamProtocol, SyncNeed, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer,
-    block_root_fulu, routes,
+    ProduceBlockFailure, ProposerPreparation, RpcOffence, RpcResponseInbound, SYNC_FETCH_CEILING,
+    SlotRange, StreamProtocol, SyncNeed, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable,
+    TProducer, block_root_fulu, routes,
     routes::BlockPin,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
@@ -959,6 +959,18 @@ impl Published {
             .collect()
     }
 
+    fn gaps(&self) -> Vec<(Slot, Slot, B256)> {
+        self.0
+            .iter()
+            .filter_map(|event| match *event {
+                BeaconStateEvent::SyncGap { parent_slot, child_slot, child_root } => {
+                    Some((parent_slot, child_slot, child_root))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn last_head(&self) -> StatusHead {
         self.heads().pop().expect("expected a published head")
     }
@@ -1010,6 +1022,7 @@ impl HeadRig {
             8,
             tile.spec.gloas_fork_epoch,
         );
+        tile.last_seen_head_root = ANCHOR_ROOT;
         let mut rig = Self { sink, adapter, tile, anchor, gossip, _rpc: rpc, _spine: spine };
         let _ = rig.crank();
         rig
@@ -1331,6 +1344,47 @@ fn startup_status_uses_the_seeded_anchor_on_both_forks() {
 }
 
 #[test]
+fn a_batch_reports_every_selected_gap_including_a_skip_longer_than_the_window() {
+    let mut rig = HeadRig::new();
+    let a = rig.import(A_ROOT, 200, A_PREVIOUS, A_CURRENT);
+    rig.import(B_ROOT, 201, B_PREVIOUS, B_CURRENT);
+    let c = rig.import_child([3; 32], 201, A_ROOT, a, A_PREVIOUS, A_CURRENT);
+    rig.import_child([4; 32], 205, [3; 32], c, A_PREVIOUS, A_CURRENT);
+
+    let gaps = [(70, 200, A_ROOT), (201, 205, [4; 32])];
+    assert_eq!(rig.crank().gaps(), gaps);
+    rig.tile.publish_status(&mut rig.adapter.producers);
+    assert!(rig.crank().gaps().is_empty());
+
+    let target = SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] };
+    rig.sink.produce(target);
+    assert_eq!(rig.crank().gaps(), gaps);
+    rig.sink.produce(target);
+    assert!(rig.crank().gaps().is_empty());
+}
+
+#[test]
+fn a_deep_branch_reports_older_gaps_on_the_next_pass() {
+    let mut rig = HeadRig::new();
+    let mut parent_root = ANCHOR_ROOT;
+    for slot in 72..=72 + SYNC_FETCH_CEILING {
+        let root = [slot as u8; 32];
+        rig.tile.fork_choice.on_block(BlockImport {
+            slot,
+            parent_root,
+            ..anchor_child(root, rig.anchor)
+        });
+        parent_root = root;
+    }
+    assert!(rig.crank().gaps().is_empty());
+    assert_eq!(rig.crank().gaps(), [(70, 72, [72; 32])]);
+    rig.sink.produce(SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] });
+    assert!(rig.crank().gaps().is_empty());
+    assert_eq!(rig.crank().gaps(), [(70, 72, [72; 32])], "a retarget also replays deeper gaps");
+    assert!(rig.crank().gaps().is_empty());
+}
+
+#[test]
 fn a_late_sync_target_gets_the_selected_ancestor_even_across_a_skip() {
     let mut rig = HeadRig::new();
     let a = rig.import(A_ROOT, 95, A_PREVIOUS, A_CURRENT);
@@ -1343,13 +1397,19 @@ fn a_late_sync_target_gets_the_selected_ancestor_even_across_a_skip() {
         SyncUpdate::SyncingHead { head_slot: 95, head_root: B_ROOT },
         SyncUpdate::SyncingFinalized { target_epoch: 3, target_root: A_ROOT },
     ] {
-        rig.tile.on_sync_update(target, &mut rig.adapter.producers);
-        let published = rig.drain();
-        let [BeaconStateEvent::Status { ssz, sync_ancestor: Some(ancestor), .. }] =
-            published.0.as_slice()
-        else {
-            panic!("expected a fresh status with the ancestor for {target:?}")
-        };
+        rig.sink.produce(target);
+        let published = rig.crank();
+        assert_eq!(published.gaps(), [(70, 95, A_ROOT), (95, 97, child)]);
+        let (ssz, ancestor) = published
+            .0
+            .iter()
+            .find_map(|event| match event {
+                BeaconStateEvent::Status { ssz, sync_ancestor: Some(ancestor), .. } => {
+                    Some((ssz, ancestor))
+                }
+                _ => None,
+            })
+            .expect("a fresh status with the target ancestor");
         assert_eq!(StatusView::head_root(ssz), &child);
         assert_eq!(ancestor.target_slot, target.target_slot().unwrap());
         assert_eq!((ancestor.block_slot, ancestor.block_root), (95, A_ROOT));
@@ -1416,11 +1476,16 @@ fn epoch_transition_follows_the_parent_through_a_reorg() {
     rig.import(B_ROOT, 97, B_PREVIOUS, B_CURRENT);
     let events = rig.crank();
     assert_eq!(events.last_head().root, A_ROOT);
+    assert_eq!(events.gaps(), [(70, 96, A_ROOT)]);
     assert!(events.transitions().iter().all(|&t| t), "epoch 3 heads over the epoch 2 anchor");
 
     rig.verdict(A_ROOT, PayloadValidationStatus::Invalid);
     let events = rig.crank();
     assert_eq!(events.reorgs(), [70], "the head left A's branch for its sibling");
+    assert!(events.0.windows(2).any(|pair| matches!(pair, [
+        BeaconStateEvent::Reorg { lca_slot: 70 },
+        BeaconStateEvent::SyncGap { parent_slot: 70, child_slot: 97, child_root: B_ROOT }
+    ])));
     assert_eq!(events.last_head().root, B_ROOT);
     assert_eq!(
         events.transitions().last(),
@@ -1904,7 +1969,8 @@ fn heze_block_reports_empty_or_full_parent_from_its_bid() {
         );
         let mut result = None;
         sink.consume(|event: BeaconStateEvent, _| {
-            if let BeaconStateEvent::BlockReceived { parent_empty, .. } = event {
+            if let BeaconStateEvent::BlockReceived { parent_root, parent_empty, .. } = event {
+                assert_eq!(parent_root, ANCHOR_ROOT);
                 result = Some(parent_empty);
             }
         });
@@ -2098,9 +2164,10 @@ fn an_imported_block_publishes_its_own_head_metadata() {
 #[cfg(feature = "ef_tests")]
 #[test]
 fn a_replayed_block_publishes_its_own_head_metadata() {
-    let (pre_ssz, block_ssz, post_ssz) = sanity_fixture("attestation");
+    let (pre_ssz, block_ssz, post_ssz) = sanity_fixture("skipped_slots");
     let state = BeaconState::from_checkpoint(&pre_ssz, &fulu_from_genesis(), &[])
         .unwrap_or_else(|e| panic!("decompose checkpoint: {e}"));
+    let parent_slot = state.slot_states.finalized_view().state().latest_block_header.slot;
     let expected = fixture_head_roots(&block_ssz, &post_ssz);
     let slot = SignedBeaconBlockView::slot(&block_ssz);
     let (mut tile, _gp, _rp, mut replay) =
@@ -2115,7 +2182,9 @@ fn a_replayed_block_publishes_its_own_head_metadata() {
     sink.produce(ReplayBlock::Block { ssz: read });
     tile.loop_body(&mut adapter);
 
-    assert_eq!(Published::drain(&mut sink).last_head(), StatusHead {
+    let events = Published::drain(&mut sink);
+    assert_eq!(events.gaps(), [(parent_slot, slot, block_root_fulu(&block_ssz))]);
+    assert_eq!(events.last_head(), StatusHead {
         root: block_root_fulu(&block_ssz),
         slot,
         optimistic: true,
@@ -2592,12 +2661,20 @@ fn parked_orphan_pins_its_bytes_until_replay() {
     seed_tile_with_keys(&mut tile, 4, 10);
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     sink.consume(|_: SyncNeed, _| {});
+    sink.consume(|_: BeaconStateEvent, _| {});
 
-    let parent_root = [0xAAu8; 32];
-    let child = empty_block_at(11, 0, parent_root);
+    let child = empty_block_at(11, 0, A_ROOT);
     let (_, ssz) = publish_block_bytes(&mut rp, &child);
     tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
-    assert_eq!(missing_blocks(&mut sink), [(parent_root, 11)], "the child chases its parent");
+    assert_eq!(missing_blocks(&mut sink), [(A_ROOT, 11)], "the child chases its parent");
+    assert!(matches!(Published::drain(&mut sink).0.as_slice(), [
+        BeaconStateEvent::BlockReceived {
+            stage: BlockStage::AwaitParent,
+            parent_root: A_ROOT,
+            parent_slot: None,
+            ..
+        }
+    ]));
 
     // Junk responses fail the size check and are released like real traffic;
     // the tail follows them up to the pinned child and the producer blocks.
@@ -2615,8 +2692,8 @@ fn parked_orphan_pins_its_bytes_until_replay() {
 
     // The parent is still unknown here, so the intact child parks again and
     // chases it; a lapped child would have had to ask for itself.
-    tile.replay_blocked(BlockBlocker::ParentImported(parent_root), &mut adapter.producers);
-    assert_eq!(missing_blocks(&mut sink), [(parent_root, 11)], "the replayed child is intact");
+    tile.replay_blocked(BlockBlocker::ParentImported(A_ROOT), &mut adapter.producers);
+    assert_eq!(missing_blocks(&mut sink), [(A_ROOT, 11)], "the replayed child is intact");
     assert_eq!(tile.pending_blocks.orphan_parents(), 1);
 }
 
