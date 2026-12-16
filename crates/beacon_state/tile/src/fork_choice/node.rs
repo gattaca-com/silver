@@ -121,7 +121,7 @@ pub(super) struct PtcVotes {
 }
 
 impl PtcVotes {
-    #[inline]
+    #[cfg(test)]
     pub(super) fn record(&mut self, idx: usize, present: bool, da: bool) {
         self.record_word(idx / 64, 1u64 << (idx % 64), present, da);
     }

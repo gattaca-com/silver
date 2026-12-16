@@ -4821,6 +4821,83 @@ fn ptc_vote_records_every_matching_committee_position() {
     assert_eq!(non_block_relays(&mut adapter), [GossipTopic::PayloadAttestationMessage]);
 }
 
+#[test]
+fn block_ptc_checks_the_parent_slot_and_expands_signers_in_body_order() {
+    use silver_beacon_state_data::gloas::zeroed_ptc_window;
+    use silver_ssz::{
+        block_body::{BeaconBlockBodyGloas, EMPTY_SYNC_AGGREGATE},
+        ssz_view::{PAYLOAD_ATTESTATION_SIZE, PTC_AGGREGATION_BITS_SIZE},
+    };
+
+    let slot = 30;
+    let spec = SpecConfig { gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
+    let (mut tile, ..) = tile_with_producers_on(slot, BeaconState::empty_test(0), spec);
+    seed_tile_with_keys(&mut tile, 4, slot);
+    let root = tile.head_block_root();
+    let mut window = zeroed_ptc_window();
+    let members = &mut window[(SLOTS_PER_EPOCH + slot) as usize];
+    for i in [0, 65] {
+        members[i] = 1;
+        members[i + 1] = 2;
+    }
+    tile.fork_choice.nodes[0].state_id.epoch_idx = Some({
+        let mut state = tile.state.write();
+        let mut epoch = state.epoch.roll_fresh();
+        epoch.set_ptc_window(window);
+        epoch.commit()
+    });
+
+    let block = |vote_slot: Slot| {
+        let aggregate = |bits, present, da| {
+            let mut pa = [0; PAYLOAD_ATTESTATION_SIZE];
+            pa[0] = bits;
+            let data = &mut pa[PTC_AGGREGATION_BITS_SIZE..];
+            data[..32].copy_from_slice(&root);
+            data[32..40].copy_from_slice(&vote_slot.to_le_bytes());
+            data[40] = present;
+            data[41] = da;
+            pa
+        };
+        let attestations = [aggregate(0b11, 1, 0), aggregate(0b01, 0, 1)];
+        let body = BeaconBlockBodyGloas {
+            randao_reveal: &[0; 96],
+            eth1_data: Some(&[0; 72]),
+            graffiti: &[0; 32],
+            proposer_slashings: &[],
+            attester_slashings: &[],
+            attestations: &[],
+            deposits: &[],
+            voluntary_exits: &[],
+            sync_aggregate: &EMPTY_SYNC_AGGREGATE,
+            bls_to_execution_changes: &[],
+            signed_execution_payload_bid: &[],
+            payload_attestations: attestations.as_flattened(),
+            parent_execution_requests: &[],
+        };
+        let mut signed = vec![0; BODY + body.ssz_len()];
+        body.encode(&mut signed[BODY..]);
+        signed
+    };
+
+    tile.notify_ptc_from_block(&block(slot + 1), BodyFork::Gloas);
+    assert!(tile.fork_choice.ptc_timeliness_votes(&root).iter().all(Option::is_none));
+    assert!(tile.fork_choice.ptc_data_availability_votes(&root).iter().all(Option::is_none));
+
+    tile.notify_ptc_from_block(&block(slot), BodyFork::Gloas);
+    let present = tile.fork_choice.ptc_timeliness_votes(&root);
+    let da = tile.fork_choice.ptc_data_availability_votes(&root);
+    for i in 0..present.len() {
+        let expected = match i {
+            0 | 65 => Some(false),
+            1 | 66 => Some(true),
+            _ => None,
+        };
+        assert_eq!(present[i], expected);
+        assert_eq!(da[i], expected.map(|v| !v));
+    }
+    assert!(!tile.seen_ptc.contains(slot, 1));
+}
+
 /// The vote is buffered; the block it names is fetched by root.
 #[test]
 fn single_att_unknown_block_requests_it() {
