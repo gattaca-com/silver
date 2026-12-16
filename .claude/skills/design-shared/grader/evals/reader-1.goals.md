@@ -20,6 +20,10 @@ Reader:
 > Potential unclear places:
 > * unclear why block wait attestations (I guess it is because they share same queue and we need to process all of them before reach the block)
 > * How controller separate messages and where it keep results as we receiving more and more data. (I guess number of types help with understanding here, so probably controller create local buffer with storing all messages in them and track how many messages currently in queue, when processing tile somehow notify controller and it put more messages from its local buffer to queues)
+>
+> An ideal decision, written by the reader later:
+>
+> Controller add separate queues for each gossip type before putting into shared queue. It limits how many messages of single type go to queue per call, so blocks not limited on attestations spikes
 
 ### 643-2 · fairness
 
