@@ -2,7 +2,7 @@ use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BodyFork, BodyOffsets, Checkpoint, Epoch, ForkWriter, SLOTS_PER_EPOCH,
-    Slot, StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
+    ShufflingId, Slot, StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
@@ -663,12 +663,15 @@ impl BeaconStateTile {
         let timely = parsed.header.slot == current_slot &&
             self.ticker.is_before_attesting_interval(is_gloas);
 
-        // `process_attestation` leaves the head/target consistency of
-        // `validate_on_attestation` to fork choice.
-        let n = self.head_validator_count();
+        let view = self.state.read_view(new_id);
         for (vote, validators) in votes.votes.iter() {
-            if self.fork_choice.is_consistent_vote(vote) {
-                self.fork_choice.record_votes(&vote.target, validators, n);
+            if let Some(shuffling) = ShufflingId::from_state(&view, vote.target.target_epoch) {
+                self.fork_choice.record_block_vote(
+                    *vote,
+                    shuffling,
+                    validators,
+                    view.validators.count(),
+                );
             }
         }
 

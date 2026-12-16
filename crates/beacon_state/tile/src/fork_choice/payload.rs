@@ -115,6 +115,7 @@ impl ForkChoice {
     pub fn mark_payload_verified(&mut self, block_root: &B256) {
         if let Some(idx) = self.find_node_idx(block_root) {
             self.nodes[idx].payload.verified = true;
+            self.retry_block_votes(block_root);
             self.head_moved = true;
         }
     }

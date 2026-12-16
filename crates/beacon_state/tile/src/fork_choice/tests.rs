@@ -169,12 +169,184 @@ fn vote_consistency_follows_validate_on_attestation() {
         target_root,
     };
 
-    // The ancestor of `root(3)` at slot 32 is `root(2)`.
-    assert!(fc.is_consistent_vote(&vote(root(3), root(2), 40)));
-    assert!(!fc.is_consistent_vote(&vote(root(3), root(4), 40)), "target off the branch");
-    assert!(!fc.is_consistent_vote(&vote(root(3), root(3), 40)), "target after the epoch start");
-    assert!(!fc.is_consistent_vote(&vote(root(3), root(2), 39)), "block newer than the vote");
-    assert!(fc.is_consistent_vote(&vote(root(9), root(2), 40)), "unknown block");
+    let shuffling = ShufflingId { epoch: 1, dependent_root: root(1) };
+    let check = |v| fc.check_vote(&v, shuffling, VoteSource::Block);
+    assert_eq!(check(vote(root(3), root(2), 40)), VoteStatus::Eligible);
+    assert_eq!(check(vote(root(3), root(4), 40)), VoteStatus::WrongTarget);
+    assert_eq!(check(vote(root(3), root(3), 40)), VoteStatus::WrongTarget);
+    assert_eq!(check(vote(root(3), root(2), 39)), VoteStatus::NewerThanVote);
+    assert_eq!(check(vote(root(9), root(2), 40)), VoteStatus::UnknownBlock);
+    assert_eq!(check(vote(root(3), root(2), 64)), VoteStatus::BadEpoch);
+}
+
+#[test]
+fn late_block_votes_move_only_credited_weight() {
+    let fin = cp(0, 1);
+    let (group, id) = registry(&[42, 23]);
+    let mut fc = anchored(2);
+    install(&mut fc, &group, id);
+    fc.on_tick(44);
+    fc.on_block(block(10, root(2), root(1), fin, fin));
+    fc.on_block(block(20, root(4), root(1), fin, fin));
+    vote(&mut fc, 0, root(4), 0);
+    vote(&mut fc, 1, root(4), 0);
+    fc.recompute_head();
+
+    let shuffling = ShufflingId { epoch: 1, dependent_root: root(1) };
+    let late = BlockVote {
+        target: VoteTarget {
+            block_root: root(3),
+            target_epoch: 1,
+            attestation_slot: 41,
+            payload_present: false,
+        },
+        target_root: root(2),
+    };
+    for _ in 0..2 {
+        fc.record_block_vote(late, shuffling, &[0], 2);
+        fc.record_block_vote(BlockVote { target_root: root(4), ..late }, shuffling, &[1], 2);
+    }
+    assert_eq!(fc.pending_block_votes.iter().count(), 2);
+    fc.recompute_head();
+    assert_eq!(weight(&fc, root(4)), 65);
+
+    fc.on_block(block(40, root(3), root(2), fin, fin));
+    fc.recompute_head();
+    assert_eq!(fc.pending_block_votes.iter().count(), 0);
+    assert_eq!(weight(&fc, root(3)), 42);
+    assert_eq!(weight(&fc, root(4)), 23, "wrong target discarded on arrival");
+
+    vote(&mut fc, 0, root(4), 2);
+    fc.recompute_head();
+    assert_eq!(weight(&fc, root(3)), 0);
+    assert_eq!(weight(&fc, root(4)), 65);
+    assert_eq!(weight(&fc, root(1)), 65);
+}
+
+#[test]
+fn bounded_vote_groups_limit_both_keys_and_signers() {
+    let mut votes = VoteBatch::default();
+    votes.push_unique(1, &[1], 2, 3, |_| true);
+    votes.push_unique(2, &[2, 3, 4], 2, 3, |_| true);
+    votes.push_unique(3, &[3], 2, 3, |_| true);
+    votes.push_unique(4, &[4], 2, 3, |_| true);
+    assert_eq!(votes.iter().map(|(k, v)| (*k, v[0])).collect::<Vec<_>>(), [(1, 1), (3, 3)]);
+}
+
+#[test]
+fn a_full_buffer_makes_room_for_recent_block_votes_without_finality() {
+    use silver_ssz::ssz_view::MAX_ATTESTATIONS_ELECTRA;
+
+    let mut fc = anchored(1);
+    fc.on_tick(20 * SLOTS_PER_EPOCH);
+    let buffer = |fc: &mut ForkChoice, epoch: Epoch, id: u64| {
+        let mut block_root = [0; 32];
+        block_root[..8].copy_from_slice(&id.to_le_bytes());
+        let vote = BlockVote {
+            target: VoteTarget {
+                block_root,
+                target_epoch: epoch,
+                attestation_slot: epoch * SLOTS_PER_EPOCH + 1,
+                payload_present: false,
+            },
+            target_root: root(1),
+        };
+        let shuffling = ShufflingId { epoch, dependent_root: root(1) };
+        fc.record_block_vote(vote, shuffling, &[0], 1);
+    };
+    let capacity = 2 * SLOTS_PER_EPOCH as usize * MAX_ATTESTATIONS_ELECTRA;
+    for id in 0..capacity - 1 {
+        buffer(&mut fc, 1, 10 + id as u64);
+    }
+    buffer(&mut fc, 2, 2);
+    assert_eq!(fc.pending_block_votes.iter().count(), capacity);
+
+    buffer(&mut fc, 3, 3);
+    let epochs = fc.pending_block_votes.iter().map(|(p, _)| p.vote.target.target_epoch);
+    assert!(epochs.eq([2, 3]), "use the imported epochs even when the clock is far ahead");
+}
+
+#[test]
+fn pending_votes_recheck_committee_assignment_and_expire_at_finality() {
+    let fin = cp(0, 1);
+    let (group, id) = registry(&[42]);
+    let mut fc = anchored(1);
+    install(&mut fc, &group, id);
+    fc.on_tick(75);
+    fc.on_block(block(20, root(2), root(1), fin, fin));
+    fc.on_block(block(21, root(3), root(1), fin, fin));
+    let shuffling = ShufflingId { epoch: 2, dependent_root: root(2) };
+    let mut vote = BlockVote {
+        target: VoteTarget {
+            block_root: root(4),
+            target_epoch: 2,
+            attestation_slot: 70,
+            payload_present: false,
+        },
+        target_root: root(3),
+    };
+    fc.record_block_vote(vote, shuffling, &[0], 1);
+    fc.on_block(block(69, root(4), root(3), fin, fin));
+    fc.recompute_head();
+    assert_eq!(weight(&fc, root(4)), 0, "signers came from another shuffling");
+    assert_eq!(fc.pending_block_votes.iter().count(), 0);
+
+    vote.target.block_root = root(5);
+    fc.record_block_vote(vote, shuffling, &[0], 1);
+    assert_eq!(fc.pending_block_votes.iter().count(), 1);
+    fc.set_finalized_checkpoint(cp(3, 4));
+    assert_eq!(fc.pending_block_votes.iter().count(), 0);
+}
+
+#[test]
+fn full_block_votes_need_a_prior_slot_and_a_judged_non_invalid_payload() {
+    let fin = cp(0, 1);
+    let (group, id) = registry(&[42, 23]);
+    let mut fc = anchored(2);
+    install(&mut fc, &group, id);
+    fc.on_tick(12);
+    let shuffling = ShufflingId { epoch: 0, dependent_root: root(1) };
+    let full = BlockVote {
+        target: VoteTarget {
+            block_root: root(2),
+            target_epoch: 0,
+            attestation_slot: 11,
+            payload_present: true,
+        },
+        target_root: root(1),
+    };
+    fc.record_block_vote(full, shuffling, &[0], 2);
+    fc.on_block(gloas_block(10, root(2), root(1), fin, fin, PayloadStatus::Full, false));
+    let mut same_slot = full;
+    same_slot.target.attestation_slot = 10;
+    fc.record_block_vote(same_slot, shuffling, &[1], 2);
+    fc.recompute_head();
+    assert_eq!(fc.pending_block_votes.iter().count(), 1);
+    assert_eq!(weight(&fc, root(2)), 0);
+
+    fc.mark_payload_verified(&root(2));
+    fc.recompute_head();
+    assert_eq!(weight(&fc, root(2)), 42);
+    assert_eq!(fc.check_vote(&full, shuffling, VoteSource::Gossip), VoteStatus::AwaitingPayload);
+    fc.on_payload_valid(&root(2));
+    assert_eq!(fc.check_vote(&full, shuffling, VoteSource::Gossip), VoteStatus::Eligible);
+
+    let mut invalid = full;
+    invalid.target.block_root = root(3);
+    fc.on_block(gloas_block(10, root(3), root(1), fin, fin, PayloadStatus::Full, false));
+    fc.record_block_vote(invalid, shuffling, &[1], 2);
+    fc.on_payload_invalid(&root(3), None);
+    assert_eq!(fc.check_vote(&invalid, shuffling, VoteSource::Block), VoteStatus::InvalidPayload);
+    assert_eq!(fc.check_vote(&invalid, shuffling, VoteSource::Gossip), VoteStatus::AwaitingPayload);
+    fc.mark_payload_verified(&root(3));
+    assert_eq!(fc.check_vote(&invalid, shuffling, VoteSource::Gossip), VoteStatus::InvalidPayload);
+    fc.recompute_head();
+    assert_eq!(fc.pending_block_votes.iter().count(), 0);
+    assert_eq!(weight(&fc, root(3)), 0);
+    invalid.target.payload_present = false;
+    fc.record_block_vote(invalid, shuffling, &[1], 2);
+    fc.recompute_head();
+    assert_eq!(weight(&fc, root(3)), 23, "the EMPTY branch survives");
 }
 
 #[test]
@@ -187,10 +359,9 @@ fn shufflings_are_shared_through_the_decision_block() {
     let decided_by_root_2 = ShufflingId { epoch: 2, dependent_root: root(2) };
     assert_eq!(decided_by_root_2.decision_slot(), 31);
 
-    assert!(fc.shares_shuffling(&root(2), decided_by_root_2));
-    assert!(fc.shares_shuffling(&root(3), decided_by_root_2));
-    assert!(!fc.shares_shuffling(&root(4), decided_by_root_2));
-    assert!(!fc.shares_shuffling(&root(9), decided_by_root_2), "unknown block");
+    assert!(fc.shares_shuffling(fc.find_node_idx(&root(2)).unwrap(), decided_by_root_2));
+    assert!(fc.shares_shuffling(fc.find_node_idx(&root(3)).unwrap(), decided_by_root_2));
+    assert!(!fc.shares_shuffling(fc.find_node_idx(&root(4)).unwrap(), decided_by_root_2));
 }
 
 #[test]
@@ -211,8 +382,8 @@ fn decisions_before_the_anchor_are_shared_by_every_branch() {
     let before_anchor = ShufflingId { epoch: 3, dependent_root: root(7) };
     assert!(before_anchor.decision_slot() < 100);
 
-    assert!(fc.shares_shuffling(&root(2), before_anchor));
-    assert!(fc.shares_shuffling(&root(3), before_anchor));
+    assert!(fc.shares_shuffling(fc.find_node_idx(&root(2)).unwrap(), before_anchor));
+    assert!(fc.shares_shuffling(fc.find_node_idx(&root(3)).unwrap(), before_anchor));
 }
 
 #[test]

@@ -1,8 +1,39 @@
 use flux_profiler::timed;
-use silver_beacon_state_data::{Epoch, Slot, validator_capacity};
+use silver_beacon_state_data::{
+    B256, Epoch, SLOTS_PER_EPOCH, ShufflingId, Slot, validator_capacity,
+};
+use silver_ssz::ssz_view::{MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTING_INDICES};
 
-use super::{ForkChoice, ForkChoiceNode, PayloadStatus, vote_targets::VoteTargets};
-use crate::stf::VoteTarget;
+use super::{
+    ExecutionStatus, ForkChoice, ForkChoiceNode, PayloadStatus, vote_targets::VoteTargets,
+};
+use crate::stf::{BlockVote, VoteTarget};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VoteSource {
+    Block,
+    Gossip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VoteStatus {
+    Eligible,
+    UnknownBlock,
+    AwaitingPayload,
+    NewerThanVote,
+    BadEpoch,
+    WrongTarget,
+    Unverifiable,
+    SameSlotPayload,
+    InvalidPayload,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct PendingBlockVote {
+    pub(super) vote: BlockVote,
+    shuffling: ShufflingId,
+    validator_count: usize,
+}
 
 /// Each vote stores two small ids into `targets`, not the targets themselves.
 /// A vote is then 8 bytes, so a scan over all validators reads far less memory.
@@ -164,11 +195,10 @@ impl ForkChoice {
             }
             if let Some((node, branch)) = resolved[vote.latest as usize] {
                 add_vote_weight_changes(&mut deltas[node], branch, new_balance as i64);
+                vote.applied = vote.latest;
+            } else {
+                vote.applied = 0;
             }
-            // Mark the vote applied even if its block is not in the tree. It then
-            // carries no weight until the validator attests again. Lighthouse's
-            // proto_array does the same.
-            vote.applied = vote.latest;
         };
 
         // `applied_balances` may be shorter than the current validator set;
@@ -190,6 +220,105 @@ impl ForkChoice {
 }
 
 impl ForkChoice {
+    /// Both sources have checked the data index and use signers from
+    /// `shuffling`. Only the voted branch can establish the remaining facts.
+    pub(crate) fn check_vote(
+        &self,
+        vote: &BlockVote,
+        shuffling: ShufflingId,
+        source: VoteSource,
+    ) -> VoteStatus {
+        let target = &vote.target;
+        if target.target_epoch != target.attestation_slot / SLOTS_PER_EPOCH {
+            return VoteStatus::BadEpoch;
+        }
+        let Some(idx) = self.find_node_idx(&target.block_root) else {
+            return VoteStatus::UnknownBlock;
+        };
+        match self.checkpoint_block_of(idx, target.target_epoch * SLOTS_PER_EPOCH) {
+            Some(root) if root == vote.target_root => {}
+            Some(_) => return VoteStatus::WrongTarget,
+            None => return VoteStatus::Unverifiable,
+        }
+        if target.target_epoch != shuffling.epoch || !self.shares_shuffling(idx, shuffling) {
+            return VoteStatus::Unverifiable;
+        }
+        let node = self.node(idx);
+        // Gossip can still pool a vote for a newer block, so its payload
+        // checks apply even when the vote cannot carry weight.
+        let newer = node.slot > target.attestation_slot;
+        if target.payload_present && (!newer || source == VoteSource::Gossip) {
+            if node.slot == target.attestation_slot {
+                return VoteStatus::SameSlotPayload;
+            }
+            // An ancestor can invalidate the payload before its envelope
+            // arrives. Gossip waits for the envelope before rejecting a vote.
+            if node.execution_status == ExecutionStatus::Invalid &&
+                (node.payload.verified || source == VoteSource::Block)
+            {
+                return VoteStatus::InvalidPayload;
+            }
+            // Optimistic sync admits a judged payload to the store while
+            // gossip still needs the EL's final verdict.
+            if !node.payload.verified ||
+                (source == VoteSource::Gossip &&
+                    node.execution_status == ExecutionStatus::Optimistic)
+            {
+                return VoteStatus::AwaitingPayload;
+            }
+        }
+        if newer { VoteStatus::NewerThanVote } else { VoteStatus::Eligible }
+    }
+
+    pub(crate) fn record_block_vote(
+        &mut self,
+        vote: BlockVote,
+        shuffling: ShufflingId,
+        validators: &[u32],
+        validator_count: usize,
+    ) {
+        let pending = PendingBlockVote { vote, shuffling, validator_count };
+        if !self.apply_block_vote(&pending, validators) &&
+            vote.target.target_epoch >= self.finalized_checkpoint.epoch
+        {
+            // Under pressure, prefer the two most recent target epochs.
+            // Use the incoming vote's epoch because sync can lag the clock.
+            let keep_from = vote.target.target_epoch.saturating_sub(1);
+            self.pending_block_votes.push_unique(
+                pending,
+                validators,
+                2 * SLOTS_PER_EPOCH as usize * MAX_ATTESTATIONS_ELECTRA,
+                MAX_ATTESTATIONS_ELECTRA * MAX_ATTESTING_INDICES,
+                |p| p.vote.target.target_epoch >= keep_from,
+            );
+        }
+    }
+
+    /// Returns false only for evidence that can still arrive.
+    fn apply_block_vote(&mut self, pending: &PendingBlockVote, validators: &[u32]) -> bool {
+        let vote = &pending.vote;
+        match self.check_vote(vote, pending.shuffling, VoteSource::Block) {
+            VoteStatus::Eligible => self.record_or_defer_votes(
+                vote.target,
+                validators,
+                pending.validator_count,
+                self.current_slot,
+            ),
+            VoteStatus::UnknownBlock | VoteStatus::AwaitingPayload => return false,
+            _ => {}
+        }
+        true
+    }
+
+    pub(super) fn retry_block_votes(&mut self, root: &B256) {
+        let mut pending = std::mem::take(&mut self.pending_block_votes);
+        pending.retain(|p, validators| {
+            p.vote.target.block_root != *root || !self.apply_block_vote(p, validators)
+        });
+        self.pending_block_votes = pending;
+    }
+
+    #[cfg(test)]
     pub fn record_votes(
         &mut self,
         target: &VoteTarget,

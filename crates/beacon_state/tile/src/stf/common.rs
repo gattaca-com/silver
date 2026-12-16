@@ -60,6 +60,33 @@ impl<K: PartialEq> VoteBatch<K> {
         }
     }
 
+    /// Keep groups separate so repeated inclusions can be recognised even
+    /// when adjacent groups have the same target and different signers.
+    pub fn push_unique(
+        &mut self,
+        key: K,
+        validators: &[u32],
+        max_groups: usize,
+        max_validators: usize,
+        keep_on_full: impl Fn(&K) -> bool,
+    ) {
+        if self.iter().any(|(k, v)| *k == key && v == validators) {
+            return;
+        }
+        let fits = |batch: &Self| {
+            batch.groups.len() < max_groups &&
+                batch.validators.len() + validators.len() <= max_validators
+        };
+        if !fits(self) {
+            self.retain(|key, _| keep_on_full(key));
+            if !fits(self) {
+                return;
+            }
+        }
+        self.validators.extend_from_slice(validators);
+        self.groups.push(VoteGroup { key, len: validators.len() as u32 });
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&K, &[u32])> {
         let mut start = 0;
         self.groups.iter().map(move |g| {
@@ -77,7 +104,9 @@ impl<K: PartialEq> VoteBatch<K> {
             let end = read + g.len as usize;
             let kept = keep(&g.key, &self.validators[read..end]);
             if kept {
-                self.validators.copy_within(read..end, write);
+                if read != write {
+                    self.validators.copy_within(read..end, write);
+                }
                 write += g.len as usize;
             }
             read = end;

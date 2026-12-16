@@ -7360,6 +7360,38 @@ fn import_produced_fixture_block(reuse_produced_state: bool) {
     assert_eq!(tile.block_production.state_ids_mut().count(), 0, "import takes the post-state");
 }
 
+#[cfg(feature = "ef_tests")]
+fn stage_produced_block(
+    tile: &mut BeaconStateTile,
+    gossip: &mut TProducer,
+    adapter: &mut SpineAdapter<SilverSpine>,
+    block: &ProducedBlock,
+    fixture: &[u8],
+) -> B256 {
+    let frame = fixture_payload_frame(fixture);
+    let frame = silver_common::PayloadFrame::parse(&frame).unwrap();
+    let header = tile.events_producer.read_buffer(block.header).unwrap();
+    let (before, after) = header.split_at(block.payload_at as usize);
+    let end = frame.commitments.len() + frame.execution_requests.len();
+    let signed = [
+        &100u32.to_le_bytes()[..],
+        &[0; 96],
+        &before[12..],
+        frame.execution_payload,
+        after,
+        &frame.after_payload[..end],
+    ]
+    .concat();
+    let (data, read) = publish_block_bytes(gossip, &signed);
+    let pin = tile.reader.acquire_in::<routes::PersistCaches>(read);
+    let feedback =
+        tile.apply_block(&data, &pin, BlockSource::Gossip, true, &mut adapter.producers, |_, _| {});
+    let Feedback::AwaitData(root) = feedback else {
+        panic!("expected a staged block, got {feedback:?}")
+    };
+    root
+}
+
 /// Serves a block request on the `one_blob` fixture's payload through the
 /// engine round trip.
 #[cfg(feature = "ef_tests")]
@@ -8203,7 +8235,7 @@ fn pooled_attestations_land_in_the_produced_block() {
     let (pre_ssz, block_ssz, _) = sanity_fixture("one_blob");
     let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut boundary, _gossip, mut spine, mut adapter) =
+    let (mut tile, mut boundary, mut gossip, mut spine, mut adapter) =
         tile_for_production(slot, state, SpecConfig::mainnet());
 
     let parent = tile.canonical_state_id();
@@ -8297,6 +8329,14 @@ fn pooled_attestations_land_in_the_produced_block() {
         assert_ne!(post_state.current_participation.get(vi as usize), 0, "validator {vi}");
     }
     assert!(consensus_value_gwei(&block) > 0, "the attestation pays the proposer");
+
+    let attesting_balance: u64 =
+        attesters.iter().map(|&vi| view.validators.effective_balance(vi as usize)).sum();
+    let root = stage_produced_block(&mut tile, &mut gossip, &mut adapter, &block, &block_ssz);
+    assert_eq!(voted_weight(&mut tile, parent_root), 0, "still awaiting columns");
+    tile.handle_data_columns_available(root, slot, &mut adapter.producers);
+    // The child and parent both carry any proposer boost.
+    assert_eq!(node_weight(&tile, parent_root) - node_weight(&tile, root), attesting_balance);
 }
 
 #[cfg(feature = "ef_tests")]
