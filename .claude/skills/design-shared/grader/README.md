@@ -33,6 +33,7 @@ Write under each goal what was unclear, in your own words. To add a reader, copy
 ## What the grader must satisfy
 
 A reader's score is rough, about 2 points either way, so the targets allow for that.
+A goal's score is the lower of its two sides, because one unclear side makes the goal unclear.
 
 | The grader should | Target |
 | --- | --- |

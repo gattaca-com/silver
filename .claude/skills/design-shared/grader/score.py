@@ -31,17 +31,25 @@ def rank_agreement(xs, ys):
     return cov / spread if spread else 0.0
 
 
+def by_goal(scores):
+    goals = {}
+    for item, score in scores.items():
+        goal = item.rsplit("-", 1)[0]
+        goals[goal] = min(goals.get(goal, 10), score)
+    return goals
+
+
+def report(reader, other, unit):
+    items = sorted(reader.keys() & other.keys())
+    close = sum(1 for i in items if abs(other[i] - reader[i]) <= 2)
+    missed = [i for i in items if reader[i] <= 4 and other[i] >= 7]
+    false_alarms = [i for i in items if reader[i] >= 9 and other[i] <= 6]
+    print(f"{len(items)} {unit}, within 2 points of the reader: {close}")
+    print(f"  scored 7 or more where the reader scored 4 or less ({len(missed)}):", ", ".join(missed) or "none")
+    print(f"  scored 6 or less where the reader scored 9 or more ({len(false_alarms)}):", ", ".join(false_alarms) or "none")
+    print(f"  rank agreement {rank_agreement([reader[i] for i in items], [other[i] for i in items]):.2f}")
+
+
 reader, other = read(sys.argv[1]), read(sys.argv[2])
-items = sorted(reader.keys() & other.keys())
-print(f"{len(items)} items")
-close = sum(1 for i in items if abs(other[i] - reader[i]) <= 2)
-print(f"within 2 points of the reader: {close} of {len(items)}")
-for side in ("problem", "decision"):
-    diffs = [other[i] - reader[i] for i in items if i.endswith(side)]
-    if diffs:
-        print(f"{side}: average distance {sum(map(abs, diffs)) / len(diffs):.2f}, bias {sum(diffs) / len(diffs):+.2f}")
-print(f"rank agreement {rank_agreement([reader[i] for i in items], [other[i] for i in items]):.2f}")
-missed = [i for i in items if reader[i] <= 4 and other[i] >= 7]
-false_alarms = [i for i in items if reader[i] >= 9 and other[i] <= 6]
-print(f"scored 7 or more where the reader scored 4 or less ({len(missed)}):", ", ".join(missed) or "none")
-print(f"scored 6 or less where the reader scored 9 or more ({len(false_alarms)}):", ", ".join(false_alarms) or "none")
+report(by_goal(reader), by_goal(other), "goals")
+report(reader, other, "sides")
