@@ -16,13 +16,13 @@ A general reader of a silver design doc: an engineer on the team, or a reviewer 
 
 Each side gets a grade from 1 to 10.
 
-| Grade | Meaning |
+| Grade | For the reader, after one read |
 | --- | --- |
-| 9–10 | Clear. The reader retells it after one read, with nothing to guess. |
-| 7–8 | Clear, with small gaps. The retell is right, but the reader notices a word or a step they would ask about. |
-| 5–6 | Partly clear. The reader retells it only by guessing one step, even if the guess is likely right. |
-| 3–4 | Unclear. The reader must guess the main point: what goes wrong, why it matters, or what changes. |
-| 1–2 | The reader cannot retell it at all. |
+| 9–10 | Clear. Nothing needs to change for me to understand it. |
+| 7–8 | Understood, but some pieces could be described better. |
+| 5–6 | Probably understandable, but hard to read. |
+| 3–4 | Only a very rough idea of what happens. |
+| 1–2 | No clue what is going on. |
 
 What to retell:
 

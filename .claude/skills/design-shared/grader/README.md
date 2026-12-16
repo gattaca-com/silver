@@ -22,14 +22,11 @@ Read each problem and each decision once, with nothing else open. Score what the
 
 | Score | After one read |
 | --- | --- |
-| 9–10 | I can say in my own words what the problem is, or what the decision changes. Nothing was missing. |
-| 7–8 | I can say it. One word or detail was new to me, but it did not stop me. |
-| 5–6 | I think I understand it, but I had to fill in one missing piece myself, and I am not sure I filled it in right. |
-| 3–4 | I can only guess what the main point is. |
-| 1–2 | I understood nothing. |
-
-Example of a 7–8: "Each such message uses 0 bytes for decompressed SSZ or relay copies." The decision is clear, and "relay copies" is the new word.
-Example of a 5–6: "A decoded publication waited in Control while the handler read the remaining gossip frames." The reader guesses that Control does not pass a message on while it reads more.
+| 9–10 | Clear. Nothing needs to change for me to understand it. |
+| 7–8 | Understood, but some pieces could be described better. |
+| 5–6 | Probably understandable, but hard to read. |
+| 3–4 | Only a very rough idea of what happens. |
+| 1–2 | No clue what is going on. |
 
 Add a note to every score below 9. To add a reader, copy `evals/reader-1.goals.md` to `reader-<N>.goals.md` and replace the scores and notes.
 
