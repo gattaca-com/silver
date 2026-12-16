@@ -32,14 +32,21 @@ Add a note to every score below 9. To add a reader, copy `evals/reader-1.goals.m
 
 ## What the grader must satisfy
 
-| Measure | Target |
+The grader is good when its scores match a reader's scores on the evals.
+
+| The grader should | Target |
 | --- | --- |
-| Average distance from the reader | 1.5 or less |
-| Same order as the reader (rank agreement) | 0.7 or more |
-| Unclear goals it calls clear (reader ≤ 4, grader ≥ 7) | none |
-| Clear goals it calls unclear (reader ≥ 9, grader ≤ 6) | at most 1 in 20 |
+| give a score close to the reader's | 1.5 points apart or less, on average |
+| order the goals as the reader does, from clearest to least clear | 0.7 or more, where 1 is the same order |
+| never score 7 or more where the reader scored 4 or less | 0 goals |
+| rarely score 6 or less where the reader scored 9 or more | at most 1 goal in 20 |
 
-Only trusted scores count. A score is not trusted when it is marked `*` (copied from a label for the whole goal), or when the reader wrote the design.
+The third row matters most: there the grader lets through a goal the reader could not follow.
 
-Today the grader meets the order target and misses the distance target, on 11 trusted scores.
-A change to `goals.md` is kept only if no measure gets worse.
+Two kinds of reader score are left out, because they do not show how a new reader sees the text:
+
+- a score marked `*`: the reader labelled the whole goal, and the same score was copied to both sides;
+- a score on a design the reader wrote, since the reader already knows what the text leaves out.
+
+Today 11 scores count. On them the grader orders the goals well enough, and its scores are still too far from the reader's.
+A change to `goals.md` is kept only if no row gets worse.
