@@ -80,7 +80,7 @@ impl Syncing {
         // the next child. Beacon State still bounds any missing-parent chase.
         let slot = self.target.target_slot().expect("syncing has a target");
         if !self.target_seen &&
-            slot > ctx.local.finalized_slot() &&
+            ctx.admits_live_slot(slot) &&
             (ctx.local.head_slot >= slot ||
                 window.tail() >= slot ||
                 window.seen_blocks(slot).count > 0 ||

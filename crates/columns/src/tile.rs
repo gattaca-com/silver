@@ -177,7 +177,8 @@ impl DataColumnsTile {
             return None;
         }
         let slot = SignedBeaconBlockView::slot(buffer);
-        if slot <= self.sync_state.data_availability_floor() {
+        if slot <= self.sync_state.data_availability_floor() || self.validator.block_in_future(slot)
+        {
             return None;
         }
         let fork = self.spec.body_fork_at_slot(slot);
@@ -221,7 +222,12 @@ impl DataColumnsTile {
             "data columns by root request: {to_request:b}"
         );
 
-        producers.produce(SyncNeed::missing_columns(block_root, slot, to_request));
+        producers.produce(SyncNeed::Lookup {
+            root: block_root,
+            slot,
+            kind: DataKind::Columns,
+            columns: to_request,
+        });
         Some((block_root, is_gloas))
     }
 
@@ -588,7 +594,27 @@ impl DataColumnsTile {
                 producers,
             );
             if let Some(column) = column {
-                producers.produce(SyncNeed::missing_column(block_root, slot, column));
+                self.request_column(block_root, slot, column, producers);
+            }
+        }
+    }
+
+    fn request_column(
+        &self,
+        root: BlockRoot,
+        slot: u64,
+        column: u64,
+        producers: &SilverSpineProducers,
+    ) {
+        let columns = 1u128 << column;
+        if self.tracker.not_received(&root, slot) & columns == 0 {
+            return;
+        }
+        match self.validator.validated_slot(&root) {
+            Some(verified) if verified != slot => {}
+            Some(_) => producers.produce(SyncNeed::missing_column(root, slot, column)),
+            None => {
+                producers.produce(SyncNeed::Lookup { root, slot, kind: DataKind::Columns, columns })
             }
         }
     }
@@ -706,7 +732,7 @@ impl DataColumnsTile {
             if batch::kzg_entry(&p, &self.validator).is_none() {
                 silver_log::error!(stream_id = ?p.stream_id, "batched sidecar inputs unavailable at flush");
                 self.tracker.forget(p.block_root, p.column_index);
-                producers.produce(SyncNeed::missing_column(p.block_root, p.slot, p.column_index));
+                self.request_column(p.block_root, p.slot, p.column_index, producers);
                 continue;
             }
             let valid = all_ok ||
@@ -752,7 +778,7 @@ impl DataColumnsTile {
         DataColumnCounters::KzgBatchRejects.inc();
         self.tracker.forget(p.block_root, p.column_index);
         self.reject_column(p.stream_id, p.gossip, RpcOffence::KzgProof, producers);
-        producers.produce(SyncNeed::missing_column(p.block_root, p.slot, p.column_index));
+        self.request_column(p.block_root, p.slot, p.column_index, producers);
     }
 }
 
@@ -1122,6 +1148,7 @@ mod tests {
             SIGNED_BEACON_BLOCK_MIN,
         },
         test_util::{ShmemDir, SynthBlock},
+        ticker::MAXIMUM_GOSSIP_CLOCK_DISPARITY,
     };
 
     use super::*;
@@ -1347,11 +1374,12 @@ mod tests {
                 }
             });
             self.inj.consume(|need: SyncNeed, _| match need {
-                SyncNeed::Missing { .. } => out.missing.push(need),
+                SyncNeed::Lookup { .. } | SyncNeed::Missing { .. } => out.missing.push(need),
                 SyncNeed::Arrived { kind: DataKind::Columns, .. } => out.custody_complete += 1,
                 SyncNeed::Waiting { root, slot, kind: DataKind::Columns, columns } => {
                     out.waiting.push((root, slot, columns))
                 }
+                SyncNeed::Dependency { .. } |
                 SyncNeed::Arrived { .. } |
                 SyncNeed::Waiting { .. } |
                 SyncNeed::Persisted { .. } |
@@ -1789,6 +1817,32 @@ mod tests {
     }
 
     #[test]
+    fn raw_blocks_respect_clock_disparity_even_while_syncing() {
+        let slot = 42;
+        let bytes = blob_block_bytes(slot);
+        let root = block_root_fulu(&bytes);
+        for target in [SyncUpdate::default(), SyncUpdate::Following] {
+            let mut rig = Rig::new(CUSTODY_COLUMNS);
+            rig.tile.sync_state.set_sync_target(target);
+            let bound = slot * rig.tile.spec.slot_duration_ms() -
+                MAXIMUM_GOSSIP_CLOCK_DISPARITY.as_millis() as u64;
+            for protocol in [StreamProtocol::GossipSub, StreamProtocol::BeaconBlocksByRoot] {
+                for (tick, admitted) in [(bound - 1, false), (bound, true)] {
+                    rig.tile.validator.ef_tick(tick);
+                    let read = rig.block_pin(protocol, &bytes);
+                    let received = rig.tile.beacon_block(
+                        P2pStreamId::new(PEER_B, 2, protocol, true),
+                        read,
+                        &mut rig.conn.producers,
+                    );
+                    assert_eq!(received, admitted.then_some((root, false)));
+                    assert_eq!(rig.drain().missing.len(), usize::from(admitted));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn block_reports_its_missing_custody_columns() {
         let block_bytes = blob_block_bytes(42);
         let block_root = block_root_fulu(&block_bytes);
@@ -1806,15 +1860,18 @@ mod tests {
             let out = rig.drain();
 
             assert_eq!(out.missing.len(), 1, "{protocol:?}");
-            let SyncNeed::Missing { root, slot, kind, columns, origin } = out.missing[0] else {
+            let SyncNeed::Lookup { root, slot, kind, columns } = out.missing[0] else {
                 panic!("expected a missing-columns need from {protocol:?}");
             };
             assert_eq!(kind, DataKind::Columns);
             assert_eq!(columns, CUSTODY_COLUMNS);
             assert_eq!(root, block_root);
             assert_eq!(slot, 42, "the need carries the slot the engine suppresses against");
-            assert_eq!(origin, Origin::Live, "tip need, not backfill");
             assert_eq!(out.available, 0, "commitments owed: nothing is available yet");
+
+            rig.tile.tracker.receive(root, slot, 1 << 3, true);
+            rig.persist(&block_bytes);
+            assert_eq!(rig.drain().missing, [SyncNeed::missing_column(root, slot, 7)]);
         }
     }
 

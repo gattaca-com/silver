@@ -12,7 +12,7 @@ use silver_beacon_state_data::{
     bls::{self, CheckedSignature, PublicKey, Signature, VerifiedSingleAttestation},
 };
 use silver_common::{
-    BeaconStateEvent, BlockSource, BroadcastValidation, EngineNewPayloadEnvelopeReq, EngineReq,
+    BeaconStateEvent, BlockSource, BroadcastValidation, DataKind, EngineNewPayloadEnvelopeReq, EngineReq,
     ExecutionBlockHeader, GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure,
     MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus, PeerConnectionId, PeerEvent,
     Pending, SyncNeed, TCacheRead, compute_subnet_for_attestation, hex32,
@@ -501,11 +501,22 @@ impl BeaconStateTile {
     ) -> Option<SyncNeed> {
         match attested {
             AttestedBlock::Ready { .. } | AttestedBlock::NewerThanVote => None,
-            AttestedBlock::Unknown => (!self.pending_blocks.holds(block_root))
-                .then(|| SyncNeed::missing_block(*block_root, att_slot)),
+            AttestedBlock::Unknown => {
+                (!self.pending_blocks.holds(block_root)).then_some(SyncNeed::Lookup {
+                    root: *block_root,
+                    slot: att_slot,
+                    kind: DataKind::Block,
+                    columns: 0,
+                })
+            }
             AttestedBlock::AwaitingPayload => (!self.fork_choice.is_payload_verified(block_root) &&
                 !self.pending_envelopes.holds(block_root))
-            .then(|| SyncNeed::missing_envelope(*block_root, att_slot)),
+            .then_some(SyncNeed::Lookup {
+                root: *block_root,
+                slot: att_slot,
+                kind: DataKind::Envelope,
+                columns: 0,
+            }),
         }
     }
 
@@ -1616,7 +1627,12 @@ impl BeaconStateTile {
                 self.pending_aggregates.insert(root, self.ticker.current_slot(), *message) &&
                 !self.pending_blocks.holds(&root)
             {
-                return Err(Feedback::Request(SyncNeed::missing_block(root, parsed.agg_slot)));
+                return Err(Feedback::Request(SyncNeed::Lookup {
+                    root,
+                    slot: parsed.agg_slot,
+                    kind: DataKind::Block,
+                    columns: 0,
+                }));
             }
             return Err(Feedback::Ignore);
         }

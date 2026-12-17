@@ -133,6 +133,17 @@ fn pending_sparse_cells_join_full_sidecars_in_the_kzg_batch_and_isolate_invalid_
         rig.turn();
         assert!(rig.tile.cells.as_ref().unwrap().store().context(&root).is_none());
         assert!(!rig.tile.tracker.holds(&root, 3));
+        let requests_for_block = rig.drain().missing;
+        if format.since_gloas() {
+            assert_eq!(requests_for_block, [SyncNeed::Lookup {
+                root,
+                slot: SLOT,
+                kind: DataKind::Block,
+                columns: 0,
+            }]);
+        } else {
+            assert!(requests_for_block.is_empty());
+        }
         rig.inj.consume(|event: CellStoreEvent, _| {
             assert!(!matches!(event, CellStoreEvent::Validation { .. }))
         });

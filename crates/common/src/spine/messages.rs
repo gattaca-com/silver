@@ -1031,6 +1031,21 @@ pub enum SyncNeed {
     },
     /// The range backfill is working on.
     BackfillPrefill(Prefill),
+    /// Unconfirmed demand. The referring slot may be later than the block.
+    Lookup {
+        root: [u8; 32],
+        slot: u64,
+        kind: DataKind,
+        columns: u128,
+    },
+    /// A parked child needs its parent or the parent's envelope.
+    /// `None` releases the last wait on this queue, in order with the request.
+    Dependency {
+        root: [u8; 32],
+        slot: Option<u64>,
+        kind: DataKind,
+    },
+    /// Lost bytes or outstanding custody for a verified block.
     Missing {
         root: [u8; 32],
         slot: u64,

@@ -27,8 +27,8 @@ flowchart LR
   DC["Columns"]
 
   BS -->|"beacon_events: Status · BlockReceived · BlockRejected · Reorg · SyncGap · ReplayComplete"| CTL
-  BS -->|"sync_needs: Missing · Arrived"| CTL
-  DC -->|"sync_needs: Missing · Arrived"| CTL
+  BS -->|"sync_needs: Lookup · Dependency · Missing · Waiting · Arrived"| CTL
+  DC -->|"sync_needs: Lookup · Missing · Waiting · Arrived"| CTL
   ST -->|"sync_needs: Missing · Persisted · BackfillPrefill"| CTL
   CTL -->|"sync_target: SyncUpdate"| BS
   CTL -->|"sync_target: SyncUpdate"| ST
@@ -43,7 +43,8 @@ flowchart LR
 Four channels carry the protocol.
 
 - **`sync_needs`**: the one "I need X" / "I have X" channel. Its variants:
-  - `Missing { root, slot, kind, columns, origin }` and `Arrived { root, slot, kind }` drive requests by root.
+  - `Lookup` reports a temporary hint. `Dependency` reports when a buffered child starts or stops waiting. `Missing` reports data the node needs to recover (§7).
+  - `Waiting` reports buffered data. `Arrived` reports completed custody or an envelope.
   - `Persisted { kind, slot, columns, parent_slot }` and `BackfillPrefill(Prefill)` drive backfill.
 - **`beacon_events`** carries chain facts.
   - `BlockReceived { slot, block_root, stage, parent_slot, parent_root, parent_empty, .. }` accounts for one block. A block on another branch can have a different parent at the same slot.
@@ -146,9 +147,27 @@ From the window the engine calculates the block gap: the consecutive slots above
 
 ## 7. Requests by root
 
-A slot range can not name some of the gaps: the missing parent of a block, the missing columns of a parked block, or a missing envelope. **beacon_state**, the **columns** tile and **storage** send `Missing { root, slot, kind, .. }` on `sync_needs`. When the object comes in, `Arrived` (or `BlockReceived` for a block) removes the need. A rejected block removes every need for its root. The backfill walk adds one need of its own: the `wanted_parent` of a silent range (§5).
+A vote can name an unknown block. An orphan can wait for that same block as its parent. Storage can also need it to bridge a gap in finalized history. Control can serve the first two with one live request. Storage needs a separate request because each tile checks the origin in the request ID before taking a reply.
 
-The same division is applicable here. Those tiles report what blocks them. The engine decides if, how frequently and how to request it. The engine owns the limit on the set: `max_parents + 2 × max_dc` (512 by default). It does not reuse the limits of the emitters, because the need of the storage tile has no pending buffer behind it. At the limit the engine refuses the newest need. It serves the needs with the oldest slot first, because that need may be blocking the tail. A live column need waits while a column range in flight covers its slot.
+The tile that notices a gap reports why it needs the data on `sync_needs`. Control’s `ByRootRequests` decides when to try a peer and when to stop.
+
+| Reason | What starts the request | What ends it |
+| --- | --- | --- |
+| Temporary lookup | A vote, a raw block or a partial column points to unconfirmed data. An expired orphan can trigger a final lookup. | The lookup expires three slot durations after first admission on the local clock. Repeats preserve the deadline. |
+| Buffered dependency | A retained child needs a parent block or its payload envelope. | The data arrives or Beacon State releases the wait when the last child leaves. |
+| Repair | A validated block lacks custody columns or a tile loses bytes it still needs. | The data arrives, the block is rejected or the request becomes obsolete. |
+| Selected target | The sync engine needs the selected block by root (§4). | The block arrives, is rejected or the target changes. |
+| Backfill parent | Two empty replies leave Storage waiting for a parent (§5). | Storage names a different `wanted_parent` in its next prefill. |
+
+A slot hint from a vote or child can be later than the missing block. Control checks the hint against local time plus `pending.future_tolerance` (two slots by default) on both insertion and refresh. Finality bounds live work and columns also have a data availability floor. Data Columns applies Beacon State’s clock disparity check to raw gossip and live RPC blocks before reading commitments or computing the block root.
+
+A column availability marker can release a staged block and remains available for a later import. Beacon State suppresses a block fetch only if it has the block staged or holds a readable copy waiting on its parent or its parent’s payload.
+
+A live `BlockReceived` ends the block fetch at any stage. `Arrived` ends the matching column or envelope fetch. A buffered envelope can also end the fetch, while buffered columns only update range coverage. Rejection clears live work for all three kinds. In the example above, the vote can expire while the child keeps the request active. The live block can then arrive while Storage still needs the history reply.
+
+The engine allows `max_parents + 2 × max_dc` ordinary live entries (512 by default). A repair or dependency can displace a speculative lookup when the table fills. The selected target and backfill parent each have a reserved place.
+
+Control offers the earliest eligible slot first. Columns wait 400 ms for gossip and pause while a column range covers their slot. Each attempt schedules a retry after 3 s for columns or 500 ms for blocks and envelopes, even when no peer takes it. Adding another reason preserves that schedule.
 
 ## 8. Startup syncing strategy
 

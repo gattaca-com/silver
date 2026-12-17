@@ -5,7 +5,7 @@ use std::{
 
 use fxhash::{FxHashMap, FxHashSet};
 use silver_common::{
-    DataColumnsEvent, GossipDomain, GossipTopic, PeerConnectionId, SyncNeed,
+    DataColumnsEvent, DataKind, GossipDomain, GossipTopic, PeerConnectionId, SyncNeed,
     cell_store::{AssemblyRequest, CellStoreConfig, ColumnGroupKey},
     column_util::columns_of,
 };
@@ -161,7 +161,18 @@ impl BlockAcquisition {
         }
         self.recovering = true;
         ControlCounters::PartialFullFallbacks.inc();
-        Some(SyncNeed::missing_columns(root, self.slot, self.columns))
+        // Fulu can start from a signed header alone. Gloas commitments
+        // come from a validated block.
+        Some(if self.domain.format().since_gloas() {
+            SyncNeed::missing_columns(root, self.slot, self.columns)
+        } else {
+            SyncNeed::Lookup {
+                root,
+                slot: self.slot,
+                kind: DataKind::Columns,
+                columns: self.columns,
+            }
+        })
     }
 }
 

@@ -190,7 +190,7 @@ impl PmBsHarness {
         let mut ctl = Controller::new(
             pm,
             gossip_handler,
-            TCache::producer(TCacheId::ControlRpc, 32),
+            TCache::producer(TCacheId::ControlRpc, 1 << 16),
             TCacheTable::from_iter([
                 rpc_p.cache_ref(),
                 TCache::producer(TCacheId::RpcColumns, 32).cache_ref(),
@@ -407,4 +407,88 @@ impl PmBsHarness {
     pub fn state_reader(&self) -> BeaconStateReader {
         self.bs.reader()
     }
+}
+
+#[test]
+#[ignore = "requires the mainnet perf fixtures from Git LFS"]
+fn columns_before_the_parent_still_allow_recovery_by_root() {
+    use silver_common::{BlockStage, DataKind, Identify, Origin, RequestId};
+    use silver_control::sync_engine::BATCH;
+
+    use crate::perf::Fixtures;
+
+    let fixtures = Fixtures::load(BlockFixtures::perf()).unwrap();
+    let batch = &fixtures.blocks[..BATCH as usize];
+    let head = batch.last().unwrap();
+    let parent = batch.iter().position(|b| data_columns_available(b).is_some()).unwrap();
+    let child = parent + 1;
+    let mut h = fixtures.harness();
+    h.connect_peer(head);
+    let (range, _, range_id) = h.next_range_request();
+    let identify = Identify {
+        protocols: (1 << StreamProtocol::BeaconBlocksByRoot.ordinal()) |
+            (1 << StreamProtocol::BeaconBlocksByRange.ordinal()),
+        ..Identify::default()
+    };
+    h.inj_a.produce(PeerEvent::P2pPeerIdentity { p2p_peer: SYNTH_PEER_CONN_ID, identify });
+    h.pump_ctl();
+
+    // Hold the range open so neither its terminator nor a retry can repair the gap.
+    for event in batch.iter().filter_map(|b| data_columns_available(b)) {
+        h.emit_data_columns_available(event);
+    }
+    h.pump_bs();
+    for block in &batch[..parent] {
+        h.inject_block(range_id, range, block);
+    }
+    h.inject_block(range_id, range, &batch[child]);
+    h.pump_bs();
+    h.pump_ctl();
+
+    let mut request = None;
+    h.inj_a.consume(|ev: P2pSend, _| {
+        if let P2pSend::Rpc(RpcOutbound::Request(RpcRequestOutbound {
+            request: RpcRequest::BlockByRoot(_),
+            application_id,
+            ..
+        })) = ev
+        {
+            assert!(request.replace(application_id).is_none());
+        }
+    });
+    let application_id = request.expect("immediate parent request");
+    assert!(RequestId::from(application_id).is(DataKind::Block, Origin::Live));
+    let ssz = tcache_write(&mut h.rpc_p, &batch[parent]);
+    h.inj_a.produce(RpcInbound::Response(RpcResponseInbound {
+        application_id,
+        stream_id: P2pStreamId::new(
+            SYNTH_PEER_CONN_ID,
+            2,
+            StreamProtocol::BeaconBlocksByRoot,
+            true,
+        ),
+        requested_range: None,
+        response: RpcResponse::BeaconBlock {
+            fork_digest: h.fork_digest,
+            ssz: typed::Read::produced(ssz),
+        },
+    }));
+    h.pump_bs();
+    let mut applied = Vec::new();
+    h.inj_a.consume(|ev: BeaconStateEvent, _| {
+        if let BeaconStateEvent::BlockReceived { slot, stage: BlockStage::Applied, .. } = ev {
+            applied.push(slot);
+        }
+    });
+    assert!(applied.ends_with(&[block_slot(&batch[parent]), block_slot(&batch[child])]));
+
+    for block in &batch[child + 1..] {
+        h.inject_block(range_id, range, block);
+    }
+    h.inject_response_complete(range_id, range);
+    h.pump_bs();
+    h.pump_ctl();
+    assert_eq!(h.sync_target(), SyncUpdate::Following);
+    assert_eq!(h.selected_head_slot(), block_slot(head));
+    assert_eq!(&h.head_state_root(), SignedBeaconBlockView::state_root(head));
 }
