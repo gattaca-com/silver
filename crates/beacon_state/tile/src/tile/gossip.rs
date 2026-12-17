@@ -49,7 +49,7 @@ use crate::{
     counters::BeaconStateCounters,
     error::{EnvelopeError, RejectReason, VoluntaryExitError},
     fork_choice::{
-        ExecutionStatus, PTC_MASK_WORDS, PayloadAxis, compute_shuffling_dependent_slot,
+        PTC_MASK_WORDS, PayloadAxis, VoteSource, VoteStatus, compute_shuffling_dependent_slot,
         compute_shuffling_lookahead_start_slot,
     },
     merkle, ssz_hash,
@@ -1225,12 +1225,12 @@ impl BeaconStateTile {
         use silver_common::ssz_view::AttestationView;
 
         let data = AttestationView::data(att);
-        match self.validate_attestation_target(data) {
-            Ok(Some(idx)) if self.fork_choice.node(idx).slot <= data.slot() => {}
-            Ok(_) => return Feedback::Ignore,
-            Err(f) => return f,
+        if !validate::attestation_index_ok(
+            self.spec.gloas_active_at(data.target_epoch()),
+            data.index(),
+        ) {
+            return Feedback::reject("attestation data index");
         }
-
         let canon_id = self.epoch_start_state(self.canonical_state_id(), data.slot());
         let att_epoch = data.slot() / SLOTS_PER_EPOCH;
         {
@@ -1239,7 +1239,9 @@ impl BeaconStateTile {
             let Some(request) = ShufflingRequest::new(&view, att_epoch) else {
                 return Feedback::Ignore;
             };
-            if !self.fork_choice.shares_shuffling(data.beacon_block_root(), request.id()) {
+            if self.fork_choice.check_vote(&data.into(), request.id(), VoteSource::Block) !=
+                VoteStatus::Eligible
+            {
                 return Feedback::Ignore;
             }
             let shuffling = self.shuffling_cache.get(request);
@@ -1260,14 +1262,8 @@ impl BeaconStateTile {
     }
 
     fn record_attester_votes(&mut self, data: AttestationDataView<'_>, validator_count: usize) {
-        let target = stf::VoteTarget {
-            block_root: *data.beacon_block_root(),
-            target_epoch: data.target_epoch(),
-            attestation_slot: data.slot(),
-            payload_present: data.index() == 1,
-        };
         self.fork_choice.record_or_defer_votes(
-            target,
+            stf::BlockVote::from(data).target,
             &self.stf_scratch.active,
             validator_count,
             self.ticker.current_slot(),
@@ -1523,7 +1519,12 @@ impl BeaconStateTile {
             return Err(Feedback::reject("aggregator index out of range"));
         }
 
-        let Some(idx) = self.validate_attestation_target(parsed.agg_data)? else {
+        let Some(request) = ShufflingRequest::new(&view, parsed.att_epoch) else {
+            return Err(Feedback::Ignore);
+        };
+        let shuffling_id = request.id();
+        let attested = self.check_attested_block(parsed.agg_data, shuffling_id)?;
+        if attested == AttestedBlock::Unknown {
             let root = *parsed.agg_data.beacon_block_root();
             if let Some(message) = incoming &&
                 message.stream_id != LOCAL_GOSSIP_STREAM_ID &&
@@ -1533,12 +1534,7 @@ impl BeaconStateTile {
                 return Err(Feedback::Request(SyncNeed::missing_block(root, parsed.agg_slot)));
             }
             return Err(Feedback::Ignore);
-        };
-        let Some(request) = ShufflingRequest::new(&view, parsed.att_epoch) else {
-            return Err(Feedback::Ignore);
-        };
-        let shuffling_id = request.id();
-        let attested = self.check_known_attested_block(parsed.agg_data, shuffling_id, idx)?;
+        }
         let shuffling = self.shuffling_cache.get(request);
         if committee_index >= shuffling.committees_per_slot {
             return Err(attested.committee_reject("aggregate committee index out of range"));
@@ -2054,45 +2050,31 @@ impl BeaconStateTile {
         data: AttestationDataView<'_>,
         shuffling: ShufflingId,
     ) -> Result<AttestedBlock, Feedback> {
-        let Some(idx) = self.validate_attestation_target(data)? else {
-            return Ok(AttestedBlock::Unknown);
-        };
-        self.check_known_attested_block(data, shuffling, idx)
-    }
-
-    fn check_known_attested_block(
-        &self,
-        data: AttestationDataView<'_>,
-        shuffling: ShufflingId,
-        idx: usize,
-    ) -> Result<AttestedBlock, Feedback> {
-        let block_root = data.beacon_block_root();
-        if !self.fork_choice.shares_shuffling(block_root, shuffling) {
-            return Err(Feedback::Ignore);
-        }
-        let newer_than_vote = self.fork_choice.node(idx).slot > data.slot();
-        let ready = |payload_present| {
-            if newer_than_vote {
-                AttestedBlock::NewerThanVote
-            } else {
-                AttestedBlock::Ready { payload_present }
+        let vote = stf::BlockVote::from(data);
+        match self.fork_choice.check_vote(&vote, shuffling, VoteSource::Gossip) {
+            VoteStatus::Eligible => {
+                Ok(AttestedBlock::Ready { payload_present: vote.target.payload_present })
             }
-        };
-        if !self.spec.gloas_active_at(data.target_epoch()) || data.index() != 1 {
-            return Ok(ready(false));
-        }
-        if self.fork_choice.node(idx).slot == data.slot() {
-            return Err(Feedback::reject("payload present for same-slot block"));
-        }
-        if !self.fork_choice.is_payload_verified(block_root) {
-            return Ok(AttestedBlock::AwaitingPayload);
-        }
-        // Spec `verify_attestation_payload_status`: the EL's verdict on the
-        // attested payload decides, an outstanding one defers the vote.
-        match self.fork_choice.node(idx).execution_status {
-            ExecutionStatus::Valid => Ok(ready(true)),
-            ExecutionStatus::Optimistic => Ok(AttestedBlock::AwaitingPayload),
-            ExecutionStatus::Invalid => Err(Feedback::reject("attested payload invalid")),
+            VoteStatus::NewerThanVote => Ok(AttestedBlock::NewerThanVote),
+            VoteStatus::AwaitingPayload => Ok(AttestedBlock::AwaitingPayload),
+            VoteStatus::UnknownBlock => {
+                match self.pending_blocks.rejected_reason(data.beacon_block_root()) {
+                    Some(RejectReason::FailedTransition) => {
+                        return Err(Feedback::reject("attested block failed validation"));
+                    }
+                    Some(RejectReason::InvalidPayload) => return Err(Feedback::Ignore),
+                    None => {}
+                }
+                BeaconStateCounters::AttestationUnknownRoot.inc();
+                Ok(AttestedBlock::Unknown)
+            }
+            VoteStatus::Unverifiable => Err(Feedback::Ignore),
+            VoteStatus::BadEpoch => Err(Feedback::reject("attestation target epoch mismatch")),
+            VoteStatus::WrongTarget => Err(Feedback::reject("attestation target root mismatch")),
+            VoteStatus::SameSlotPayload => {
+                Err(Feedback::reject("payload present for same-slot block"))
+            }
+            VoteStatus::InvalidPayload => Err(Feedback::reject("attested payload invalid")),
         }
     }
 
@@ -2124,35 +2106,6 @@ impl BeaconStateTile {
     /// legitimately carry right now, so an early next-epoch vote has a lane.
     fn seen_window_epoch(&self) -> Epoch {
         self.ticker.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY) / SLOTS_PER_EPOCH
-    }
-
-    /// The attested block's fork-choice index; `None` while it is unknown.
-    fn validate_attestation_target(
-        &self,
-        data: AttestationDataView<'_>,
-    ) -> Result<Option<usize>, Feedback> {
-        let att_slot = data.slot();
-        let target_epoch = data.target_epoch();
-        if target_epoch != att_slot / SLOTS_PER_EPOCH {
-            return Err(Feedback::reject("attestation target epoch mismatch"));
-        }
-        let Some(idx) = self.fork_choice.find_node_idx(data.beacon_block_root()) else {
-            match self.pending_blocks.rejected_reason(data.beacon_block_root()) {
-                Some(RejectReason::FailedTransition) => {
-                    return Err(Feedback::reject("attested block failed validation"));
-                }
-                Some(RejectReason::InvalidPayload) => return Err(Feedback::Ignore),
-                None => {}
-            }
-            BeaconStateCounters::AttestationUnknownRoot.inc();
-            return Ok(None);
-        };
-        match self.fork_choice.checkpoint_block_of(idx, target_epoch * SLOTS_PER_EPOCH) {
-            Some(r) if r == *data.target_root() => {}
-            Some(_) => return Err(Feedback::reject("attestation target root mismatch")),
-            None => return Err(Feedback::Ignore),
-        }
-        Ok(Some(idx))
     }
 
     #[timed]

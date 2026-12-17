@@ -1,8 +1,60 @@
 use flux_profiler::timed;
-use silver_beacon_state_data::{Epoch, Slot, validator_capacity};
+use silver_beacon_state_data::{
+    B256, Epoch, SLOTS_PER_EPOCH, ShufflingId, Slot, validator_capacity,
+};
+use silver_ssz::ssz_view::{MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTING_INDICES};
 
-use super::{ForkChoice, ForkChoiceNode, PayloadStatus, vote_targets::VoteTargets};
-use crate::stf::VoteTarget;
+use super::{
+    ExecutionStatus, ForkChoice, ForkChoiceNode, PayloadStatus, vote_targets::VoteTargets,
+};
+use crate::{
+    BeaconStateCounters,
+    stf::{BlockVote, VoteInsert, VoteTarget},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VoteSource {
+    Block,
+    Gossip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VoteStatus {
+    Eligible,
+    UnknownBlock,
+    AwaitingPayload,
+    NewerThanVote,
+    BadEpoch,
+    WrongTarget,
+    Unverifiable,
+    SameSlotPayload,
+    InvalidPayload,
+}
+
+impl VoteStatus {
+    fn needs_evidence(self) -> bool {
+        matches!(self, Self::UnknownBlock | Self::AwaitingPayload)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct PendingBlockVote {
+    pub(super) vote: BlockVote,
+    shuffling: ShufflingId,
+    validator_count: usize,
+}
+
+impl VoteTarget {
+    // Spec `update_latest_messages`. A Gloas vote can name a pre-fork
+    // block after skipped slots, so the attestation determines the rule.
+    fn supersedes(&self, previous: &Self, gloas_fork_epoch: Epoch) -> bool {
+        if self.target_epoch >= gloas_fork_epoch {
+            self.attestation_slot > previous.attestation_slot
+        } else {
+            self.target_epoch > previous.target_epoch
+        }
+    }
+}
 
 /// Each vote stores two small ids into `targets`, not the targets themselves.
 /// A vote is then 8 bytes, so a scan over all validators reads far less memory.
@@ -13,15 +65,17 @@ pub struct VoteTracker {
     pub(super) dirty: Vec<u32>,
     equivocating: Vec<u64>,
     targets: VoteTargets,
+    gloas_fork_epoch: Epoch,
 }
 
 impl VoteTracker {
-    pub fn with_capacity(capacity: usize) -> Self {
+    pub fn with_capacity(capacity: usize, gloas_fork_epoch: Epoch) -> Self {
         Self {
             votes: vec![Vote::default(); capacity],
             dirty: Vec::with_capacity(capacity),
             equivocating: vec![0u64; capacity.div_ceil(64)],
             targets: VoteTargets::default(),
+            gloas_fork_epoch,
         }
     }
 
@@ -53,17 +107,23 @@ impl VoteTracker {
         }
         let id = self.targets.get_or_insert(target);
         for &validator in validators {
-            self.record_vote(id, target.target_epoch, validator, validator_count);
+            self.record_vote(id, target, validator, validator_count);
         }
     }
 
-    fn record_vote(&mut self, id: u32, epoch: Epoch, validator: u32, validator_count: usize) {
+    fn record_vote(
+        &mut self,
+        id: u32,
+        target: &VoteTarget,
+        validator: u32,
+        validator_count: usize,
+    ) {
         let validator_idx = validator as usize;
         if validator_idx >= validator_count || self.is_equivocating(validator_idx) {
             return;
         }
         let v = &mut self.votes[validator_idx];
-        if v.latest != 0 && epoch <= self.targets.get(v.latest).target_epoch {
+        if v.latest != 0 && !target.supersedes(self.targets.get(v.latest), self.gloas_fork_epoch) {
             return;
         }
         v.latest = id;
@@ -164,11 +224,10 @@ impl ForkChoice {
             }
             if let Some((node, branch)) = resolved[vote.latest as usize] {
                 add_vote_weight_changes(&mut deltas[node], branch, new_balance as i64);
+                vote.applied = vote.latest;
+            } else {
+                vote.applied = 0;
             }
-            // Mark the vote applied even if its block is not in the tree. It then
-            // carries no weight until the validator attests again. Lighthouse's
-            // proto_array does the same.
-            vote.applied = vote.latest;
         };
 
         // `applied_balances` may be shorter than the current validator set;
@@ -190,6 +249,129 @@ impl ForkChoice {
 }
 
 impl ForkChoice {
+    /// Both sources have checked the data index and use signers from
+    /// `shuffling`. Only the voted branch can establish the remaining facts.
+    pub(crate) fn check_vote(
+        &self,
+        vote: &BlockVote,
+        shuffling: ShufflingId,
+        source: VoteSource,
+    ) -> VoteStatus {
+        let target = &vote.target;
+        if target.target_epoch != target.attestation_slot / SLOTS_PER_EPOCH {
+            return VoteStatus::BadEpoch;
+        }
+        let Some(idx) = self.find_node_idx(&target.block_root) else {
+            return VoteStatus::UnknownBlock;
+        };
+        match self.checkpoint_block_of(idx, target.target_epoch * SLOTS_PER_EPOCH) {
+            Some(root) if root == vote.target_root => {}
+            Some(_) => return VoteStatus::WrongTarget,
+            None => return VoteStatus::Unverifiable,
+        }
+        if target.target_epoch != shuffling.epoch || !self.shares_shuffling(idx, shuffling) {
+            return VoteStatus::Unverifiable;
+        }
+        let node = self.node(idx);
+        // Gossip can still pool a vote for a newer block, so its payload
+        // checks apply even when the vote cannot carry weight.
+        let newer = node.slot > target.attestation_slot;
+        if target.payload_present && (!newer || source == VoteSource::Gossip) {
+            if node.slot == target.attestation_slot {
+                return VoteStatus::SameSlotPayload;
+            }
+            // An ancestor can invalidate the payload before its envelope
+            // arrives. Gossip waits for the envelope before rejecting a vote.
+            if node.execution_status == ExecutionStatus::Invalid &&
+                (node.payload.verified || source == VoteSource::Block)
+            {
+                return VoteStatus::InvalidPayload;
+            }
+            // Optimistic sync admits a judged payload to the store while
+            // gossip still needs the EL's final verdict.
+            if !node.payload.verified ||
+                (source == VoteSource::Gossip &&
+                    node.execution_status == ExecutionStatus::Optimistic)
+            {
+                return VoteStatus::AwaitingPayload;
+            }
+        }
+        if newer { VoteStatus::NewerThanVote } else { VoteStatus::Eligible }
+    }
+
+    pub(crate) fn record_block_vote(
+        &mut self,
+        vote: BlockVote,
+        shuffling: ShufflingId,
+        validators: &[u32],
+        validator_count: usize,
+    ) {
+        let pending = PendingBlockVote { vote, shuffling, validator_count };
+        if self.apply_block_vote(&pending, validators).needs_evidence() &&
+            vote.target.target_epoch >= self.finalized_checkpoint.epoch
+        {
+            self.park_block_vote(pending, validators);
+        }
+    }
+
+    fn park_block_vote(&mut self, pending: PendingBlockVote, validators: &[u32]) {
+        // Under pressure, prefer the two most recent target epochs.
+        // Use the incoming vote's epoch because sync can lag the clock.
+        let keep_from = pending.vote.target.target_epoch.saturating_sub(1);
+        let result = self.pending_block_votes.push_unique(
+            pending,
+            validators,
+            2 * SLOTS_PER_EPOCH as usize * MAX_ATTESTATIONS_ELECTRA,
+            MAX_ATTESTATIONS_ELECTRA * MAX_ATTESTING_INDICES,
+            |p| p.vote.target.target_epoch >= keep_from,
+        );
+        let (counter, reclaimed) = match result {
+            VoteInsert::Duplicate => return,
+            VoteInsert::Inserted { reclaimed } => {
+                (BeaconStateCounters::BlockVotesParked, reclaimed)
+            }
+            VoteInsert::Full { reclaimed } => {
+                (BeaconStateCounters::BlockVotesDroppedAtCapacity, reclaimed)
+            }
+        };
+        counter.add(validators.len() as u64);
+        if reclaimed != 0 {
+            BeaconStateCounters::BlockVotesReclaimed.add(reclaimed as u64);
+        }
+    }
+
+    fn apply_block_vote(&mut self, pending: &PendingBlockVote, validators: &[u32]) -> VoteStatus {
+        let vote = &pending.vote;
+        let status = self.check_vote(vote, pending.shuffling, VoteSource::Block);
+        if status == VoteStatus::Eligible {
+            self.record_or_defer_votes(
+                vote.target,
+                validators,
+                pending.validator_count,
+                self.current_slot,
+            );
+        }
+        status
+    }
+
+    pub(super) fn retry_block_votes(&mut self, root: &B256) {
+        let mut pending = std::mem::take(&mut self.pending_block_votes);
+        pending.retain(|p, validators| {
+            if p.vote.target.block_root != *root {
+                return true;
+            }
+            let counter = match self.apply_block_vote(p, validators) {
+                status if status.needs_evidence() => return true,
+                VoteStatus::Eligible => BeaconStateCounters::BlockVotesPromoted,
+                _ => BeaconStateCounters::BlockVotesRejectedOnRetry,
+            };
+            counter.add(validators.len() as u64);
+            false
+        });
+        self.pending_block_votes = pending;
+    }
+
+    #[cfg(test)]
     pub fn record_votes(
         &mut self,
         target: &VoteTarget,
@@ -242,7 +424,7 @@ mod tests {
     #[test]
     fn targets_stay_bounded_without_finality() {
         const VALIDATORS: u32 = 64;
-        let mut tracker = VoteTracker::with_capacity(VALIDATORS as usize);
+        let mut tracker = VoteTracker::with_capacity(VALIDATORS as usize, 0);
         let target = |epoch: u64, slot: u64| VoteTarget {
             block_root: [(slot % 251) as u8; 32],
             target_epoch: epoch,
@@ -268,7 +450,7 @@ mod tests {
 
     #[test]
     fn grows_past_boot_capacity() {
-        let mut tracker = VoteTracker::with_capacity(4);
+        let mut tracker = VoteTracker::with_capacity(4, 0);
         let target = VoteTarget {
             block_root: [1; 32],
             target_epoch: 1,

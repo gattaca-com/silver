@@ -45,5 +45,15 @@ silver_common::declare_counters! {
         // Aggregate batch-verify failures that fell back to per-aggregate
         // verifies (non-zero = someone is feeding us invalid signatures).
         AggregateBatchFallback,
+        // Block-included votes waiting for a missing block or payload, one
+        // per attester. Duplicates and the current-slot delay are separate.
+        BlockVotesParked,
+        BlockVotesPromoted,
+        BlockVotesRejectedOnRetry,
+        BlockVotesExpired,
+        // Pressure can evict old votes and still leave too little room for
+        // the new group. Count each loss on the side where it happened.
+        BlockVotesReclaimed,
+        BlockVotesDroppedAtCapacity,
     }
 }

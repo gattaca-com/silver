@@ -39,6 +39,25 @@ also reads. `value` is the reading at the end of the slot. `delta` is the change
 during it, negative for a falling gauge. To export another group, add its name
 to `EXPORTED`; its names come from `silver_stages::counter_names`.
 
+### Block votes waiting for a block or payload
+
+These `beacon_state` counters count one vote per attester in a block-included
+attestation. An exact repeat of a pending group adds nothing. An eligible vote
+waiting only for its attestation slot to pass bypasses this queue.
+
+| Counter | When it increases |
+| --- | --- |
+| `BlockVotesParked` | The queue accepts a new group waiting for a block or payload. |
+| `BlockVotesPromoted` | The missing evidence arrives and the vote passes the checks. Slot timing and latest-vote ordering still apply. |
+| `BlockVotesRejectedOnRetry` | The missing evidence arrives and the vote fails a check. |
+| `BlockVotesExpired` | Finality advances past a queued vote’s target epoch. |
+| `BlockVotesReclaimed` | Under pressure, the queue removes votes more than one epoch older than the incoming target epoch. |
+| `BlockVotesDroppedAtCapacity` | The new group still exceeds the group or signer limit after reclamation. |
+
+When investigating a head divergence, check the per-slot `delta` for both
+`BlockVotesReclaimed` and `BlockVotesDroppedAtCapacity`. The same insertion
+can evict older votes and still lose the incoming votes.
+
 ## Finding the data
 
 `silver_telemetry` reads its ClickHouse address from the node config it gets

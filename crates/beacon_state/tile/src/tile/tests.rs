@@ -57,7 +57,7 @@ use crate::{
         PayloadStatus,
     },
     merkle, ssz_hash,
-    stf::{self, VoteTarget},
+    stf::{self, BlockVote, BlockVotes, VoteTarget},
     test_signing,
 };
 
@@ -364,6 +364,7 @@ fn arm_tile_state(
         AnchorPayload::PreGloas([0u8; 32]),
         anchor,
         seeds.len(),
+        tile.spec.gloas_fork_epoch,
     );
 
     let view = tile.state.read_view(anchor);
@@ -978,6 +979,7 @@ impl HeadRig {
             AnchorPayload::PreGloas([0u8; 32]),
             anchor,
             8,
+            tile.spec.gloas_fork_epoch,
         );
         let mut rig = Self { sink, adapter, tile, anchor, gossip, _rpc: rpc, _spine: spine };
         let _ = rig.crank();
@@ -2113,6 +2115,7 @@ fn an_anchor_whose_state_outran_the_ring_reports_no_head_metadata() {
             AnchorPayload::PreGloas([0u8; 32]),
             tile.last_applied,
             4,
+            tile.spec.gloas_fork_epoch,
         );
         tile
     };
@@ -3340,6 +3343,25 @@ fn block_accepts(
 }
 
 #[test]
+fn an_attester_slashing_must_still_penalise_someone() {
+    let mut tile = make_tile();
+    seed_tile(&mut tile, 4, 0);
+    let mut fork = tile.state.apply_block_view(tile.canonical_state_id());
+    let epoch = fork.epoch.view_opt(fork.epoch_idx);
+    fork.view.validators.set_slashed(1, true);
+    let slashing = wrap_attester_slashing(
+        &build_ia_with_indices(0, 0xAA, &[0, 1]),
+        &build_ia_with_indices(0, 0xBB, &[1, 2]),
+    );
+    let list = [&4u32.to_le_bytes()[..], &slashing].concat();
+    assert!(matches!(
+        stf::process_attester_slashings(&mut fork.view, epoch, &tile.spec, &list, &mut Vec::new()),
+        Err(crate::error::AttesterSlashingError::NoSlashedIntersection)
+    ));
+    assert_eq!(fork.view.slashings.get(0), 0);
+}
+
+#[test]
 fn slashing_transition_checks_indices_outside_the_intersection() {
     let mut tile = make_tile();
     seed_tile_with_keys(&mut tile, 4, 0);
@@ -3715,6 +3737,7 @@ fn block_known_parent_bad_sig_rejected() {
         AnchorPayload::PreGloas([0u8; 32]),
         tile.last_applied,
         0,
+        tile.spec.gloas_fork_epoch,
     );
 
     // Valid structure, zeroed BLS signature → precheck reaches and fails
@@ -3785,6 +3808,65 @@ fn build_agg_for_vi0_voting(tile: &BeaconStateTile, beacon_block_root: B256) -> 
 }
 
 #[test]
+fn block_import_preserves_the_previous_vote_until_the_voted_block_arrives() {
+    let slot = SLOTS_PER_EPOCH + 3;
+    let (mut tile, mut gossip, _rpc, _spine, mut adapter) = tile_with_producers(slot + 1);
+    seed_tile(&mut tile, 1, 0);
+    let parent_root = anchor_at_header_root(&mut tile);
+    let parent = tile.last_applied;
+
+    // Stage the transition result, then let the tile import each sibling
+    // and recompute the head when its columns arrive.
+    let mut import = |tile: &mut BeaconStateTile, block_root, slot, votes| {
+        let mut id = tile.state_at(parent, slot);
+        {
+            let mut state = tile.state.write();
+            let mut writer = state.slot_states.roll_from(id.slot_idx);
+            writer.state_mut().latest_block_root = block_root;
+            id.slot_idx = writer.commit();
+        }
+        let parsed = ParsedBlock {
+            header: BeaconBlockHeader { slot, parent_root, ..Default::default() },
+            block_root,
+            has_data_columns: true,
+            parent_state_id: parent,
+            fork: BlockFork::Fulu { payload_roots: Default::default() },
+            parent_payload_status: PayloadStatus::Full,
+        };
+        let ssz = gossip_pending(tile, &mut gossip, slot).read;
+        let staged = StagedBlock::with_state_id(parsed, id, ssz, BlockSource::Gossip, votes);
+        tile.pending_blocks.stage(staged);
+        tile.handle_data_columns_available(block_root, slot, &mut adapter.producers);
+    };
+
+    let vote_for = |block_root, attestation_slot| {
+        let target = VoteTarget {
+            block_root,
+            target_epoch: attestation_slot / SLOTS_PER_EPOCH,
+            attestation_slot,
+            payload_present: false,
+        };
+        let mut votes = BlockVotes::default();
+        votes.votes.push(BlockVote { target, target_root: parent_root }, &[0]);
+        votes
+    };
+
+    let prior = [0x11; 32];
+    let late = [0x22; 32];
+    import(&mut tile, prior, 1, BlockVotes::default());
+    import(&mut tile, [0x33; 32], 3, vote_for(prior, 2));
+    assert_eq!(node_weight(&tile, prior), MAX_EFFECTIVE_BALANCE);
+
+    import(&mut tile, [0x44; 32], slot, vote_for(late, slot - 1));
+    assert_eq!(node_weight(&tile, prior), MAX_EFFECTIVE_BALANCE);
+
+    import(&mut tile, late, slot - 2, BlockVotes::default());
+    assert_eq!(node_weight(&tile, prior), 0);
+    assert_eq!(node_weight(&tile, late), MAX_EFFECTIVE_BALANCE);
+    assert_eq!(node_weight(&tile, parent_root), MAX_EFFECTIVE_BALANCE);
+}
+
+#[test]
 fn attestation_weighs_its_block() {
     let mut tile = make_tile_at_wall_slot(31);
     seed_tile_with_keys(&mut tile, 128, 0);
@@ -3835,6 +3917,7 @@ fn anchor_at_header_root(tile: &mut BeaconStateTile) -> B256 {
         AnchorPayload::PreGloas([0u8; 32]),
         anchor,
         validators,
+        tile.spec.gloas_fork_epoch,
     );
     root
 }
@@ -4819,6 +4902,83 @@ fn ptc_vote_records_every_matching_committee_position() {
         tile.fork_choice.ptc_data_availability_votes(&root).iter().all(|vote| *vote == Some(true))
     );
     assert_eq!(non_block_relays(&mut adapter), [GossipTopic::PayloadAttestationMessage]);
+}
+
+#[test]
+fn block_ptc_checks_the_parent_slot_and_expands_signers_in_body_order() {
+    use silver_beacon_state_data::gloas::zeroed_ptc_window;
+    use silver_ssz::{
+        block_body::{BeaconBlockBodyGloas, EMPTY_SYNC_AGGREGATE},
+        ssz_view::{PAYLOAD_ATTESTATION_SIZE, PTC_AGGREGATION_BITS_SIZE},
+    };
+
+    let slot = 30;
+    let spec = SpecConfig { gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
+    let (mut tile, ..) = tile_with_producers_on(slot, BeaconState::empty_test(0), spec);
+    seed_tile_with_keys(&mut tile, 4, slot);
+    let root = tile.head_block_root();
+    let mut window = zeroed_ptc_window();
+    let members = &mut window[(SLOTS_PER_EPOCH + slot) as usize];
+    for i in [0, 65] {
+        members[i] = 1;
+        members[i + 1] = 2;
+    }
+    tile.fork_choice.nodes[0].state_id.epoch_idx = Some({
+        let mut state = tile.state.write();
+        let mut epoch = state.epoch.roll_fresh();
+        epoch.set_ptc_window(window);
+        epoch.commit()
+    });
+
+    let block = |vote_slot: Slot| {
+        let aggregate = |bits, present, da| {
+            let mut pa = [0; PAYLOAD_ATTESTATION_SIZE];
+            pa[0] = bits;
+            let data = &mut pa[PTC_AGGREGATION_BITS_SIZE..];
+            data[..32].copy_from_slice(&root);
+            data[32..40].copy_from_slice(&vote_slot.to_le_bytes());
+            data[40] = present;
+            data[41] = da;
+            pa
+        };
+        let attestations = [aggregate(0b11, 1, 0), aggregate(0b01, 0, 1)];
+        let body = BeaconBlockBodyGloas {
+            randao_reveal: &[0; 96],
+            eth1_data: Some(&[0; 72]),
+            graffiti: &[0; 32],
+            proposer_slashings: &[],
+            attester_slashings: &[],
+            attestations: &[],
+            deposits: &[],
+            voluntary_exits: &[],
+            sync_aggregate: &EMPTY_SYNC_AGGREGATE,
+            bls_to_execution_changes: &[],
+            signed_execution_payload_bid: &[],
+            payload_attestations: attestations.as_flattened(),
+            parent_execution_requests: &[],
+        };
+        let mut signed = vec![0; BODY + body.ssz_len()];
+        body.encode(&mut signed[BODY..]);
+        signed
+    };
+
+    tile.notify_ptc_from_block(&block(slot + 1), BodyFork::Gloas);
+    assert!(tile.fork_choice.ptc_timeliness_votes(&root).iter().all(Option::is_none));
+    assert!(tile.fork_choice.ptc_data_availability_votes(&root).iter().all(Option::is_none));
+
+    tile.notify_ptc_from_block(&block(slot), BodyFork::Gloas);
+    let present = tile.fork_choice.ptc_timeliness_votes(&root);
+    let da = tile.fork_choice.ptc_data_availability_votes(&root);
+    for i in 0..present.len() {
+        let expected = match i {
+            0 | 65 => Some(false),
+            1 | 66 => Some(true),
+            _ => None,
+        };
+        assert_eq!(present[i], expected);
+        assert_eq!(da[i], expected.map(|v| !v));
+    }
+    assert!(!tile.seen_ptc.contains(slot, 1));
 }
 
 /// The vote is buffered; the block it names is fetched by root.
@@ -6032,6 +6192,7 @@ impl ThreeForks {
             id,
             ssz,
             BlockSource::Gossip,
+            BlockVotes::default(),
         ));
         id
     }
@@ -7360,6 +7521,38 @@ fn import_produced_fixture_block(reuse_produced_state: bool) {
     assert_eq!(tile.block_production.state_ids_mut().count(), 0, "import takes the post-state");
 }
 
+#[cfg(feature = "ef_tests")]
+fn stage_produced_block(
+    tile: &mut BeaconStateTile,
+    gossip: &mut TProducer,
+    adapter: &mut SpineAdapter<SilverSpine>,
+    block: &ProducedBlock,
+    fixture: &[u8],
+) -> B256 {
+    let frame = fixture_payload_frame(fixture);
+    let frame = silver_common::PayloadFrame::parse(&frame).unwrap();
+    let header = tile.events_producer.read_buffer(block.header).unwrap();
+    let (before, after) = header.split_at(block.payload_at as usize);
+    let end = frame.commitments.len() + frame.execution_requests.len();
+    let signed = [
+        &100u32.to_le_bytes()[..],
+        &[0; 96],
+        &before[12..],
+        frame.execution_payload,
+        after,
+        &frame.after_payload[..end],
+    ]
+    .concat();
+    let (data, read) = publish_block_bytes(gossip, &signed);
+    let pin = tile.reader.acquire_in::<routes::PersistCaches>(read);
+    let feedback =
+        tile.apply_block(&data, &pin, BlockSource::Gossip, true, &mut adapter.producers, |_, _| {});
+    let Feedback::AwaitData(root) = feedback else {
+        panic!("expected a staged block, got {feedback:?}")
+    };
+    root
+}
+
 /// Serves a block request on the `one_blob` fixture's payload through the
 /// engine round trip.
 #[cfg(feature = "ef_tests")]
@@ -8064,7 +8257,7 @@ fn pooled_slashings_land_in_the_produced_block() {
     let (pre_ssz, block_ssz, _) = sanity_fixture("one_blob");
     let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut boundary, _gossip, mut spine, mut adapter) =
+    let (mut tile, mut boundary, mut gossip, mut spine, mut adapter) =
         tile_for_production(slot, state, SpecConfig::mainnet());
 
     let head = tile.state.read_view(tile.canonical_state_id());
@@ -8082,9 +8275,14 @@ fn pooled_slashings_land_in_the_produced_block() {
     };
     let equivocation = proposer_slashing(equivocator);
     let epoch = slot / SLOTS_PER_EPOCH;
+    // The proposer slashing runs first. The attester proof must exclude
+    // both signers from fork choice but only penalise the other signer.
+    let mut indices = [equivocator, double_voter];
+    indices.sort_unstable();
+    let voters = indices.map(|vi| vi as u32);
     let double_vote = wrap_attester_slashing(
-        &build_ia_with_indices(epoch, 0xAA, &[double_voter]),
-        &build_ia_with_indices(epoch, 0xBB, &[double_voter]),
+        &build_ia_with_indices(epoch, 0xAA, &indices),
+        &build_ia_with_indices(epoch, 0xBB, &indices),
     );
     tile.slashing_pool.insert_proposer_slashing(&equivocation, &head, &mut tile.events_producer);
     tile.slashing_pool.insert_proposer_slashing(
@@ -8094,7 +8292,7 @@ fn pooled_slashings_land_in_the_produced_block() {
     );
     tile.slashing_pool.insert_attester_slashing(
         &double_vote,
-        &[double_voter as u32],
+        &voters,
         &head,
         &mut tile.events_producer,
     );
@@ -8127,6 +8325,26 @@ fn pooled_slashings_land_in_the_produced_block() {
         .iter()
         .sum();
     assert_eq!(consensus_value_gwei(&block), whistleblower_rewards);
+
+    let parent = tile.head_block_root();
+    let target = VoteTarget {
+        block_root: parent,
+        target_epoch: epoch,
+        attestation_slot: slot - 1,
+        payload_present: false,
+    };
+    tile.fork_choice.record_votes(&target, &voters, count as usize);
+    let weight = voted_weight(&mut tile, parent);
+    assert!(weight > 0);
+    let root = stage_produced_block(&mut tile, &mut gossip, &mut adapter, &block, &block_ssz);
+    assert_eq!(voted_weight(&mut tile, parent), weight, "no exclusions before import");
+    tile.handle_data_columns_available(root, slot, &mut adapter.producers);
+    assert_eq!(node_weight(&tile, parent), node_weight(&tile, root), "both votes removed");
+
+    let later =
+        VoteTarget { target_epoch: epoch + 1, attestation_slot: slot + SLOTS_PER_EPOCH, ..target };
+    tile.fork_choice.record_votes(&later, &voters, count as usize);
+    assert_eq!(voted_weight(&mut tile, parent), node_weight(&tile, root), "both remain excluded");
 }
 
 /// The produced block's `consensus_block_value`, which is a whole number of
@@ -8203,7 +8421,7 @@ fn pooled_attestations_land_in_the_produced_block() {
     let (pre_ssz, block_ssz, _) = sanity_fixture("one_blob");
     let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
     let slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut boundary, _gossip, mut spine, mut adapter) =
+    let (mut tile, mut boundary, mut gossip, mut spine, mut adapter) =
         tile_for_production(slot, state, SpecConfig::mainnet());
 
     let parent = tile.canonical_state_id();
@@ -8297,6 +8515,14 @@ fn pooled_attestations_land_in_the_produced_block() {
         assert_ne!(post_state.current_participation.get(vi as usize), 0, "validator {vi}");
     }
     assert!(consensus_value_gwei(&block) > 0, "the attestation pays the proposer");
+
+    let attesting_balance: u64 =
+        attesters.iter().map(|&vi| view.validators.effective_balance(vi as usize)).sum();
+    let root = stage_produced_block(&mut tile, &mut gossip, &mut adapter, &block, &block_ssz);
+    assert_eq!(voted_weight(&mut tile, parent_root), 0, "still awaiting columns");
+    tile.handle_data_columns_available(root, slot, &mut adapter.producers);
+    // The child and parent both carry any proposer boost.
+    assert_eq!(node_weight(&tile, parent_root) - node_weight(&tile, root), attesting_balance);
 }
 
 #[cfg(feature = "ef_tests")]

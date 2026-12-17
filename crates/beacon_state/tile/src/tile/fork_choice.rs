@@ -3,7 +3,8 @@ use std::mem;
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BodyFork, BodyOffsets, Checkpoint, SLOTS_PER_EPOCH, StateId,
+    B256, BodyFork, BodyOffsets, Checkpoint, PTC_SIZE, PtcCommittee, SLOTS_PER_EPOCH, Slot,
+    StateId, StateView,
     bls::{self, CheckedSignature},
 };
 use silver_common::{
@@ -22,6 +23,36 @@ use crate::{
     stf,
     tile::{Feedback, gossip::PreparedPtc},
 };
+
+struct PayloadCommittee<'a>(&'a PtcCommittee);
+
+impl PayloadCommittee<'_> {
+    fn positions(&self, signed: impl Fn(u64) -> bool) -> [u64; PTC_MASK_WORDS] {
+        let mut positions = [0; PTC_MASK_WORDS];
+        for (position, &member) in self.0.iter().enumerate() {
+            if signed(member) {
+                positions[position / 64] |= 1 << (position % 64);
+            }
+        }
+        positions
+    }
+
+    // The PTC samples with replacement. Each signer votes in all their
+    // seats, even when the aggregate signature covered only one of them.
+    fn aggregate_positions(&self, bits: &[u8]) -> [u64; PTC_MASK_WORDS] {
+        let mut signers = [0; PTC_SIZE];
+        let mut count = 0;
+        for (position, &member) in self.0.iter().enumerate() {
+            if bits[position / 8] & (1 << (position % 8)) != 0 {
+                signers[count] = member;
+                count += 1;
+            }
+        }
+        let signers = &mut signers[..count];
+        signers.sort_unstable();
+        self.positions(|member| signers.binary_search(&member).is_ok())
+    }
+}
 
 impl BeaconStateTile {
     #[timed]
@@ -170,6 +201,22 @@ impl BeaconStateTile {
         }
     }
 
+    fn payload_committee(
+        &self,
+        root: &B256,
+        slot: Slot,
+    ) -> Option<(StateView<'_>, PayloadCommittee<'_>)> {
+        let idx = self.fork_choice.find_node_idx(root)?;
+        let node = self.fork_choice.node(idx);
+        if node.slot != slot {
+            return None;
+        }
+        let view = self.state.read_view(node.state_id);
+        let committee =
+            stf::get_ptc(&view.epoch, self.spec.gloas_fork_epoch, view.slot.current_epoch(), slot)?;
+        Some((view, PayloadCommittee(committee)))
+    }
+
     pub(super) fn prepare_ptc(&mut self, ssz: &[u8]) -> Result<PreparedPtc, Feedback> {
         if ssz.len() != PAYLOAD_ATTESTATION_MESSAGE_SIZE {
             return Err(Feedback::reject("ptc message size"));
@@ -196,30 +243,13 @@ impl BeaconStateTile {
             return Err(Feedback::AlreadySeen);
         }
 
-        let Some(idx) = self.fork_choice.find_node_idx(&block_root) else {
+        let Some((rv, committee)) = self.payload_committee(&block_root, slot) else {
             if self.pending_blocks.failed_transition(&block_root) {
                 return Err(Feedback::reject("ptc block failed validation"));
             }
             return Err(Feedback::Ignore);
         };
-        let node = self.fork_choice.node(idx);
-        if node.slot != slot {
-            return Err(Feedback::Ignore);
-        }
-        let state_id = node.state_id;
-
-        let rv = self.state.read_view(state_id);
-        let state_epoch = rv.slot.slot_number() / SLOTS_PER_EPOCH;
-        let Some(ptc) = stf::get_ptc(&rv.epoch, self.spec.gloas_fork_epoch, state_epoch, slot)
-        else {
-            return Err(Feedback::Ignore);
-        };
-        let mut ptc_positions = [0u64; PTC_MASK_WORDS];
-        for (position, &member) in ptc.iter().enumerate() {
-            if member == validator_index {
-                ptc_positions[position / 64] |= 1 << (position % 64);
-            }
-        }
+        let ptc_positions = committee.positions(|member| member == validator_index);
         if ptc_positions.iter().all(|&word| word == 0) {
             return Err(Feedback::reject("ptc validator not in committee"));
         };
@@ -227,10 +257,12 @@ impl BeaconStateTile {
             return Err(Feedback::reject("ptc validator out of range"));
         }
 
+        let pubkey = *rv.validators.pubkey_decompressed(validator_index as usize);
+        let genesis_validators_root = rv.imm.genesis_validators_root;
         let fork_version = rv.epoch.fork_version_at(slot / SLOTS_PER_EPOCH);
         let domain = bls::domain_from_fork_data(
             bls::DOMAIN_PTC_ATTESTER,
-            &self.fork_data_roots.root(fork_version, &rv.imm.genesis_validators_root),
+            &self.fork_data_roots.root(fork_version, &genesis_validators_root),
         );
         let signing_root =
             bls::compute_signing_root(&stf::hash_payload_attestation_data(data), &domain);
@@ -243,7 +275,7 @@ impl BeaconStateTile {
             ptc_positions,
             present,
             da,
-            pubkey: *rv.validators.pubkey_decompressed(validator_index as usize),
+            pubkey,
             signing_root,
             signature,
         })
@@ -270,21 +302,20 @@ impl BeaconStateTile {
             return;
         };
 
-        for pa in section.chunks_exact(PAYLOAD_ATTESTATION_SIZE) {
-            let Ok(pa) = <&[u8; PAYLOAD_ATTESTATION_SIZE]>::try_from(pa) else {
+        for pa in section.as_chunks::<PAYLOAD_ATTESTATION_SIZE>().0 {
+            let data = PayloadAttestation::data(pa);
+            let root = PayloadAttestationData::beacon_block_root(data);
+            let slot = PayloadAttestationData::slot(data);
+            let Some((_, committee)) = self.payload_committee(root, slot) else {
                 continue;
             };
-            let data = PayloadAttestation::data(pa);
-            let block_root = *PayloadAttestationData::beacon_block_root(data);
-            let present = PayloadAttestationData::payload_present(data);
-            let da = PayloadAttestationData::blob_data_available(data);
-
-            let bits = PayloadAttestation::aggregation_bits(pa);
-            for i in 0..bits.len() * 8 {
-                if bits[i / 8] >> (i % 8) & 1 == 1 {
-                    self.fork_choice.record_ptc_vote(&block_root, i, present, da);
-                }
-            }
+            let positions = committee.aggregate_positions(PayloadAttestation::aggregation_bits(pa));
+            self.fork_choice.record_ptc_votes(
+                root,
+                &positions,
+                PayloadAttestationData::payload_present(data),
+                PayloadAttestationData::blob_data_available(data),
+            );
         }
     }
 }

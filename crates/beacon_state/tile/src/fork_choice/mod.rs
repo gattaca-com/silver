@@ -1,7 +1,7 @@
 use flux_profiler::timed;
 use silver_beacon_state_data::{B256, Checkpoint, Epoch, SLOTS_PER_EPOCH, Slot, StateId};
 
-use crate::stf::VoteBatch;
+use crate::{BeaconStateCounters, stf::VoteBatch};
 
 mod head;
 mod justified_balances;
@@ -20,6 +20,8 @@ pub use lookup::NodeLookup;
 pub(crate) use node::PTC_MASK_WORDS;
 use node::{Branch, NodeCheckpoints, PtcVotes};
 pub use node::{ExecutionStatus, ForkChoiceNode, PayloadAxis, PayloadStatus};
+use vote::PendingBlockVote;
+pub(crate) use vote::{VoteSource, VoteStatus};
 pub use vote::{VoteTracker, WeightDelta};
 
 /// Pre-allocation hint only — the node table and the state rings both grow
@@ -57,9 +59,10 @@ pub struct ForkChoice {
     pub(super) applied_boost_score: u64,
 
     vote_tracker: VoteTracker,
-    /// Gossip votes for the current slot or later, folded once their slot has
-    /// passed.
+    /// Eligible gossip and block votes waiting for their slot to pass.
     pub(super) pending_votes: VoteBatch,
+    /// Block votes waiting for a missing block or payload.
+    pending_block_votes: VoteBatch<PendingBlockVote>,
 
     pub justified: JustifiedBalances,
 
@@ -109,6 +112,7 @@ impl ForkChoice {
         anchor_payload: AnchorPayload,
         state_id: StateId,
         capacity: usize,
+        gloas_fork_epoch: Epoch,
     ) -> Self {
         let (execution_block_hash, bid_block_hash, anchor_is_gloas) = match anchor_payload {
             AnchorPayload::PreGloas(block_hash) => (block_hash, block_hash, false),
@@ -161,8 +165,9 @@ impl ForkChoice {
             proposer_boost_score: 0,
             applied_boost_root: [0u8; 32],
             applied_boost_score: 0,
-            vote_tracker: VoteTracker::with_capacity(capacity),
+            vote_tracker: VoteTracker::with_capacity(capacity, gloas_fork_epoch),
             pending_votes: VoteBatch::with_capacity(capacity / SLOTS_PER_EPOCH as usize),
+            pending_block_votes: VoteBatch::default(),
             justified: JustifiedBalances::with_capacity(capacity),
             current_slot: finalized_slot,
             weight_deltas: Vec::with_capacity(FORK_CHOICE_NODES_HINT),
@@ -212,6 +217,7 @@ impl ForkChoice {
             timely: b.timely,
         });
         self.lookup.insert(b.block_root, node_idx);
+        self.retry_block_votes(&b.block_root);
         self.compute_pulled_up_tip(b.slot, b.unrealized_justified, b.unrealized_finalized);
 
         // Propagate best-child/best-descendant up to the root so find_head is
@@ -358,6 +364,11 @@ impl ForkChoice {
 
     fn set_finalized(&mut self, cp: Checkpoint) {
         self.finalized_checkpoint = cp;
+        let expired =
+            self.pending_block_votes.retain(|p, _| p.vote.target.target_epoch >= cp.epoch);
+        if expired != 0 {
+            BeaconStateCounters::BlockVotesExpired.add(expired as u64);
+        }
         // Parents precede children, so one forward pass sees each parent's
         // refreshed flag before its children.
         for i in 0..self.nodes.len() {

@@ -1,5 +1,7 @@
 use flux_profiler::timed;
-use silver_beacon_state_data::{B256, PTC_SIZE};
+use silver_beacon_state_data::B256;
+#[cfg(any(test, feature = "ef_tests"))]
+use silver_beacon_state_data::PTC_SIZE;
 use silver_log::{info, warn};
 
 use super::{ExecutionStatus, ForkChoice, NULL, PTC_MASK_WORDS, PayloadStatus};
@@ -115,6 +117,7 @@ impl ForkChoice {
     pub fn mark_payload_verified(&mut self, block_root: &B256) {
         if let Some(idx) = self.find_node_idx(block_root) {
             self.nodes[idx].payload.verified = true;
+            self.retry_block_votes(block_root);
             self.head_moved = true;
         }
     }
@@ -142,6 +145,7 @@ impl ForkChoice {
         self.find_node_idx(block_root).is_some_and(|idx| self.nodes[idx].payload.verified)
     }
 
+    #[cfg(test)]
     pub fn record_ptc_vote(&mut self, block_root: &B256, ptc_idx: usize, present: bool, da: bool) {
         let Some(idx) = self.find_node_idx(block_root) else {
             return;

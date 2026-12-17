@@ -327,7 +327,8 @@ impl<'a> BlockAttestations<'a> {
             is_gloas,
         )?;
 
-        let parsed = ParsedAttestationData::parse(AttestationView::data(att));
+        let data = AttestationView::data(att);
+        let parsed = ParsedAttestationData::parse(data);
         let is_current = self.target_is_current(parsed.target_epoch)?;
         parsed.check_source(self.justified(is_current))?;
 
@@ -339,14 +340,8 @@ impl<'a> BlockAttestations<'a> {
         let flags =
             parsed.flags(|slot| view.block_roots.at_slot(slot), current_slot, payload_index)?;
 
-        let target = VoteTarget {
-            block_root: *parsed.beacon_block_root,
-            target_epoch: parsed.target_epoch,
-            attestation_slot: parsed.att_slot,
-            payload_present: parsed.payload_present(),
-        };
         self.collect_participants(view.validators.count(), att, is_current, &mut scratch.active)?;
-        votes_sink.push(BlockVote { target, target_root: *parsed.target_root }, &scratch.active);
+        votes_sink.push(BlockVote::from(data), &scratch.active);
         let attesters = &scratch.active;
 
         if flags == 0 {
@@ -485,6 +480,20 @@ fn accrue_builder_payment_weight(
     }
 }
 
+impl From<AttestationDataView<'_>> for BlockVote {
+    fn from(data: AttestationDataView<'_>) -> Self {
+        Self {
+            target: VoteTarget {
+                block_root: *data.beacon_block_root(),
+                target_epoch: data.target_epoch(),
+                attestation_slot: data.slot(),
+                payload_present: data.index() == GLOAS_PAYLOAD_PRESENT,
+            },
+            target_root: *data.target_root(),
+        }
+    }
+}
+
 pub(crate) struct ParsedAttestationData<'a> {
     pub(crate) att_slot: Slot,
     index: u64,
@@ -526,10 +535,6 @@ impl<'a> ParsedAttestationData<'a> {
         self.att_slot == 0 ||
             (*self.beacon_block_root == root_at(self.att_slot) &&
                 *self.beacon_block_root != root_at(self.att_slot - 1))
-    }
-
-    pub(crate) fn payload_present(&self) -> bool {
-        self.index == GLOAS_PAYLOAD_PRESENT
     }
 
     /// Gloas: whether `index` names the attested block's payload status,

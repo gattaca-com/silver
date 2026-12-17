@@ -28,6 +28,15 @@ struct VoteGroup<K> {
     len: u32,
 }
 
+/// A bounded insert can reclaim older votes and still lack room for the
+/// incoming group. Reclaimed votes are counted by attester.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VoteInsert {
+    Duplicate,
+    Inserted { reclaimed: usize },
+    Full { reclaimed: usize },
+}
+
 /// Votes grouped by target: one key per attestation and a flat run of
 /// attester indices, instead of a 56-byte copy of the target per attester.
 /// Consecutive pushes of the same target merge, so the single attestations of
@@ -60,6 +69,35 @@ impl<K: PartialEq> VoteBatch<K> {
         }
     }
 
+    /// Keep groups separate so repeated inclusions can be recognised even
+    /// when adjacent groups have the same target and different signers.
+    pub fn push_unique(
+        &mut self,
+        key: K,
+        validators: &[u32],
+        max_groups: usize,
+        max_validators: usize,
+        keep_on_full: impl Fn(&K) -> bool,
+    ) -> VoteInsert {
+        if self.iter().any(|(k, v)| *k == key && v == validators) {
+            return VoteInsert::Duplicate;
+        }
+        let fits = |batch: &Self| {
+            batch.groups.len() < max_groups &&
+                batch.validators.len() + validators.len() <= max_validators
+        };
+        let mut reclaimed = 0;
+        if !fits(self) {
+            reclaimed = self.retain(|key, _| keep_on_full(key));
+            if !fits(self) {
+                return VoteInsert::Full { reclaimed };
+            }
+        }
+        self.validators.extend_from_slice(validators);
+        self.groups.push(VoteGroup { key, len: validators.len() as u32 });
+        VoteInsert::Inserted { reclaimed }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&K, &[u32])> {
         let mut start = 0;
         self.groups.iter().map(move |g| {
@@ -70,20 +108,24 @@ impl<K: PartialEq> VoteBatch<K> {
         })
     }
 
-    /// Keep the groups `keep` accepts, compacting the index array in place.
-    pub fn retain(&mut self, mut keep: impl FnMut(&K, &[u32]) -> bool) {
+    /// Compact the groups in place and return the number of removed attester
+    /// indices.
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &[u32]) -> bool) -> usize {
         let (mut read, mut write) = (0, 0);
         self.groups.retain(|g| {
             let end = read + g.len as usize;
             let kept = keep(&g.key, &self.validators[read..end]);
             if kept {
-                self.validators.copy_within(read..end, write);
+                if read != write {
+                    self.validators.copy_within(read..end, write);
+                }
                 write += g.len as usize;
             }
             read = end;
             kept
         });
         self.validators.truncate(write);
+        read - write
     }
 
     pub fn clear(&mut self) {
@@ -92,12 +134,12 @@ impl<K: PartialEq> VoteBatch<K> {
     }
 }
 
-/// What a block's transition hands fork choice: its attesters' votes and the
-/// validators its attester slashings slashed.
+/// The full intersection of each accepted attester slashing loses voting
+/// weight, including validators that were already slashed.
 #[derive(Default)]
 pub struct BlockVotes {
     pub votes: VoteBatch<BlockVote>,
-    pub slashed: Vec<u32>,
+    pub equivocators: Vec<u32>,
     /// Gwei.
     pub proposer_reward: u64,
 }
@@ -106,14 +148,14 @@ impl BlockVotes {
     pub fn with_max_capacity() -> Self {
         Self {
             votes: VoteBatch::with_capacity(MAX_ATTESTATIONS_ELECTRA * MAX_ATTESTING_INDICES),
-            slashed: Vec::with_capacity(MAX_ATTESTING_INDICES),
+            equivocators: Vec::with_capacity(MAX_ATTESTING_INDICES),
             proposer_reward: 0,
         }
     }
 
     pub fn clear(&mut self) {
         self.votes.clear();
-        self.slashed.clear();
+        self.equivocators.clear();
         self.proposer_reward = 0;
     }
 }

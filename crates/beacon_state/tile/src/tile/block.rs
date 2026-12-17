@@ -2,7 +2,7 @@ use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BodyFork, BodyOffsets, Checkpoint, Epoch, ForkWriter, SLOTS_PER_EPOCH,
-    Slot, StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
+    ShufflingId, Slot, StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
@@ -112,6 +112,7 @@ impl StagedBlock {
         id: StateId,
         ssz: BlockPin,
         source: BlockSource,
+        votes: stf::BlockVotes,
     ) -> Self {
         let applied = AppliedBlock {
             id,
@@ -119,7 +120,7 @@ impl StagedBlock {
             unrealized: Default::default(),
             execution_block_hash: [0u8; 32],
             bid_block_hash: [0u8; 32],
-            votes: stf::BlockVotes::default(),
+            votes,
         };
         Self { parsed, applied, ssz, source, el_valid: false }
     }
@@ -663,12 +664,15 @@ impl BeaconStateTile {
         let timely = parsed.header.slot == current_slot &&
             self.ticker.is_before_attesting_interval(is_gloas);
 
-        // `process_attestation` leaves the head/target consistency of
-        // `validate_on_attestation` to fork choice.
-        let n = self.head_validator_count();
+        let view = self.state.read_view(new_id);
         for (vote, validators) in votes.votes.iter() {
-            if self.fork_choice.is_consistent_vote(vote) {
-                self.fork_choice.record_votes(&vote.target, validators, n);
+            if let Some(shuffling) = ShufflingId::from_state(&view, vote.target.target_epoch) {
+                self.fork_choice.record_block_vote(
+                    *vote,
+                    shuffling,
+                    validators,
+                    view.validators.count(),
+                );
             }
         }
 
@@ -691,10 +695,7 @@ impl BeaconStateTile {
             timely,
         });
 
-        // Block-included attester slashings: mark the slashed validators
-        // equivocating (spec `on_attester_slashing`), removing any live LMD
-        // weight on the next recompute.
-        for &idx in &votes.slashed {
+        for &idx in &votes.equivocators {
             self.fork_choice.mark_equivocating(idx as usize);
         }
         self.stf_scratch.votes.recycle(votes);
