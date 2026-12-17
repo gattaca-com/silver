@@ -29,15 +29,12 @@ fn saved_peers_reach_admission_in_one_pass_without_discovery_probes() {
     stack.controller.loop_body(&mut stack.controller_adapter);
     stack.network.loop_body(&mut stack.network_adapter);
 
-    let mut restored = Vec::new();
+    let mut expected = saved.into_iter();
     stack.injector_adapter.consume(|event: PeerEvent, _| {
         if let PeerEvent::DiscNodeFound { enr, dial_addr } = event {
+            assert_eq!(Some(enr), expected.next());
             assert_eq!(dial_addr, enr.quic4_socket());
-            restored.push(enr);
         }
     });
-    assert_eq!(restored.len(), saved.len());
-    for (actual, expected) in restored.iter().zip(saved) {
-        assert_eq!(*actual, expected);
-    }
+    assert!(expected.next().is_none());
 }

@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     io::{BufRead, BufWriter, Write},
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -1006,7 +1006,7 @@ impl DiscV5 {
             SocketAddr::V4(_) => self.local_enr.ip4().map(IpAddr::V4),
             SocketAddr::V6(_) => self.local_enr.ip6().map(IpAddr::V6),
         }
-        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
     }
 
     fn queue_enr(&mut self, enr: &Enr, source: Option<IpAddr>, bootstrap: bool, now: Instant) {
