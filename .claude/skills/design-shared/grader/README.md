@@ -7,20 +7,25 @@ Later it will also grade the system view, the layer views and a component's impl
 | --- | --- |
 | `goals.md` | the grader's rules for goals |
 | `evals/reader-<N>.goals.md` | one reader's scores for goals from design pull requests |
-| `score.py` | compares a grader run, or a second reader, with a reader |
+| `evals.py` | runs one eval: grades the goals, compares with the reader, rewrites each goal and grades it again |
+| `tests/` | tests of `evals.py`, with a stand-in for the agents |
 
 No file names a person. The scores measure the text.
 
-## Where it runs
-
-- **Evals.** `python3 score.py evals/reader-1.goals.md <grader run>.goals.md` shows whether a change to `goals.md` helped.
-
 ## How a rule change is tested
 
-1. A reader scores the goals of real pull requests (`evals/`).
-2. The grader grades the same goals. `score.py` shows how close it is to the reader, so the grader stands in for a reviewer.
-3. The writer rewrites each goal by its rules ([rules.md](../../design-diff/rules.md), `GOAL/*`), from the design and the code.
-4. The grader grades the rewritten goals. The change from step 2 is what the writer's rules gained.
+Run from the repository root, after editing `goals.md` or the `GOAL/*` rules in [rules.md](../../design-diff/rules.md):
+
+```
+python3 .claude/skills/design-shared/grader/evals.py .claude/skills/design-shared/grader/evals/reader-1.goals.md
+```
+
+1. The Grader, a fresh `claude -p`, grades the original goals. The first report shows how close it is to the reader.
+2. A fresh Writer per goal rewrites it by the `GOAL/*` rules, from its pull request. It reads the pull request with `gh`.
+3. The Grader grades the rewrites. The second report gives the change per goal.
+
+Fix the Grader first when the first report misses the targets below; `--grader-only` stops there. Keep a writing rule only when no goal gets worse.
+Each run keeps its files in a new temporary folder, or in `--out`.
 
 At the time of writing, the grader was within 2 points of reader 1 on 14 of 18 goals, with no unclear goal called clear. The rewritten goals averaged 7.5 against 6.2 for the originals. One grader run can differ from another by a point. Three of the 18 goals have a reader's ideal wording quoted as a model in the rules, so part of that gain is tuned on its own cases.
 
