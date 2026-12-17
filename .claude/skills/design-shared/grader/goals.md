@@ -27,16 +27,20 @@ Each side gets a grade from 1 to 10.
 What to retell:
 
 - Problem: who or what acts, what goes wrong, and why that matters.
-- Decision, in three parts:
-  - what is added or changed, and where it sits next to what exists today;
-  - the one rule it applies;
-  - how that removes the problem, in the problem's own words.
+- Decision:
+  - the one rule the change applies: what is limited, added, moved or checked;
+  - where a new part sits next to what exists today, when the change adds a part;
+  - what the node gains, after "so", said as a general effect and not as the problem turned round.
 
-A decision that reads well gives the idea and no detail:
+Two decisions that read well. Each gives the idea and no detail:
 
 > `Controller` adds a separate queue for each gossip type, in front of the shared queue. It limits how many messages of one type can sit in the shared queue unchecked, so an attestation spike no longer holds back blocks.
 
-Limits, settings and internal names are detail. They belong to a layer of the design, not to the goal.
+> `Controller` limits how many messages of one type a single peer can have in a queue, so the queue keeps room for other peers even when one peer sends spam.
+
+Limits, settings, internal names and the order of internal steps are detail. They belong to a layer of the design, not to the goal.
+
+Grade a decision by its own words. When it is hard to follow only because its problem is unclear, put the finding on the problem.
 
 Grade what the text states, not what you can work out. You know more than the reader. Each step you supplied from your own knowledge is a guess for the reader, and lowers the grade.
 

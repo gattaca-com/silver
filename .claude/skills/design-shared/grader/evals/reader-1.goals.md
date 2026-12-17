@@ -35,6 +35,10 @@ Reader:
 Reader:
 
 > clear problem, unclear decision
+>
+> An ideal decision, written by the reader later:
+>
+> `Controller` limit how many messages per type from a peer can be in a queue, so capacity of the queue have room for multiple peers even with spam from a single one
 
 ### 643-3 · topic filtering
 
@@ -62,6 +66,12 @@ Reader:
 > unclear
 >
 > I just didnt understand what not clear for me there lots of networking terms which I don't have mental model of
+>
+> A rewritten decision the reader found clear:
+>
+> `Controller` and `Beacon State` each limit how much gossip they read in one pass. At the limit, each tile stops reading gossip and does its other work, so peer actions, slot ticks and validator requests no longer wait.
+>
+> The reader on it: "it is clear for me, probably the issue in the problem description which I understand not well and good score also rely on quality of the problem"
 
 ## PR #639
 
