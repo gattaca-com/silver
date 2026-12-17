@@ -14,10 +14,10 @@ use silver_beacon_state_data::{
 use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, EngineNewPayloadEnvelopeReq, EngineReq,
     ExecutionBlockHeader, GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure,
-    MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus, PeerEvent, Pending, SyncNeed,
-    TCacheRead, compute_subnet_for_attestation, hex32,
+    MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus, PeerConnectionId, PeerEvent,
+    Pending, SyncNeed, TCacheRead, compute_subnet_for_attestation, hex32,
     metrics::timed,
-    routes::{BeaconState, BlockPin, ControlSlot, EnvelopePin, PayloadCaches, PersistCaches},
+    routes::{BeaconState, BlockPin, ControlGossip, EnvelopePin, PayloadCaches, PersistCaches},
     ssz_view::{
         AttestationDataView, AttesterSlashingView, BuilderExitRequestView,
         ExecutionPayloadEnvelopeView as Envelope, ExecutionPayloadView,
@@ -59,6 +59,49 @@ use crate::{
     },
     validate,
 };
+
+/// Network messages on a topic arrive in ControlProcessing sequence order.
+/// Keep the first rejected sequence so a cheap failure late in a batch
+/// cannot retroactively disqualify an earlier signature awaiting verification.
+#[derive(Default)]
+pub(super) struct GossipBans {
+    slot: u64,
+    rejected: rustc_hash::FxHashMap<(GossipTopic, PeerConnectionId), u64>,
+}
+
+impl GossipBans {
+    pub(super) fn advance(&mut self, slot: u64) {
+        if self.slot != slot {
+            self.slot = slot;
+            self.rejected.clear();
+        }
+    }
+
+    pub(super) fn contains(&self, msg: &NewGossipMsg) -> bool {
+        msg.stream_id != LOCAL_GOSSIP_STREAM_ID &&
+            self.rejected.contains_key(&(msg.topic, msg.gossip_peer))
+    }
+
+    fn blocked_in_batch(&self, msg: &NewGossipMsg) -> bool {
+        msg.stream_id != LOCAL_GOSSIP_STREAM_ID &&
+            self.rejected
+                .get(&(msg.topic, msg.gossip_peer))
+                .is_some_and(|&first| msg.ssz.seq() >= first)
+    }
+
+    fn reject(&mut self, msg: &NewGossipMsg) -> bool {
+        match self.rejected.entry((msg.topic, msg.gossip_peer)) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(msg.ssz.seq());
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                *entry.get_mut() = (*entry.get()).min(msg.ssz.seq());
+                false
+            }
+        }
+    }
+}
 
 pub(super) const VOTE_BATCH_CAP: usize = 1024;
 /// Three signatures each, so a full batch stays within `SigBatch`'s
@@ -227,9 +270,26 @@ pub(super) enum EnvelopeCheck {
     Reject,
 }
 
+pub(super) type RelayPin = Pin<ControlGossip, BeaconState>;
+
+// Both descriptors leave the independently scheduled validation queues on
+// peer_events. Control reads the frame and Beacon API reads the SSZ.
+#[derive(Clone, Copy)]
+pub(super) struct Relay<'a> {
+    ssz: &'a BlockPin,
+    protobuf: &'a RelayPin,
+}
+
 pub(super) struct BatchedVote {
     pub vote: NewGossipMsg,
     pub pin: Pin<PersistCaches, BeaconState>,
+    relay: Option<RelayPin>,
+}
+
+impl BatchedVote {
+    fn relay(&self) -> Option<Relay<'_>> {
+        Some(Relay { ssz: &self.pin, protobuf: self.relay.as_ref()? })
+    }
 }
 
 impl BeaconStateTile {
@@ -521,7 +581,8 @@ impl BeaconStateTile {
 
     pub(super) fn defer_vote(&mut self, vote: NewGossipMsg, producers: &mut Producers) {
         let pin = self.reader.acquire_in::<PersistCaches>(vote.ssz);
-        self.votes.batch.push(BatchedVote { vote, pin });
+        let relay = self.pin_relay(&vote);
+        self.votes.batch.push(BatchedVote { vote, pin, relay });
         if self.votes.batch.len() >= VOTE_BATCH_CAP {
             self.flush_votes(producers);
         }
@@ -552,7 +613,11 @@ impl BeaconStateTile {
         let mut accepted = false;
         let mut committed_ptc = false;
         self.votes.pending.reverse();
-        while let Some((m, p, sig)) = self.votes.pending.pop() {
+        while let Some((batched, p, sig)) = self.votes.pending.pop() {
+            let m = batched.vote;
+            if self.gossip_bans.blocked_in_batch(&m) {
+                continue;
+            }
             if let PreparedVote::Attestation(p) = &p &&
                 let Some(offence) = self.local_conflict(&m, &p.buf)
             {
@@ -582,7 +647,7 @@ impl BeaconStateTile {
             }
             match feedback {
                 Feedback::Accept => {
-                    Self::relay_gossip(&m, None, producers);
+                    Self::relay_gossip(&m, batched.relay(), None, producers);
                     accepted = true;
                 }
                 feedback => {
@@ -617,7 +682,11 @@ impl BeaconStateTile {
         );
 
         let mut batch = std::mem::take(&mut self.votes.batch);
-        for BatchedVote { vote, pin } in batch.drain(..) {
+        for batched in batch.drain(..) {
+            let BatchedVote { vote, ref pin, .. } = batched;
+            if self.gossip_bans.blocked_in_batch(&vote) {
+                continue;
+            }
             let Some(data) = pin.buffer().ok().map(|(d, _)| d) else {
                 Self::local_verdict(&vote, Feedback::Ignore, producers);
                 continue;
@@ -635,7 +704,7 @@ impl BeaconStateTile {
                 _ => continue,
             };
             match prepared {
-                Ok(p) => self.votes.prepared.push((BatchedVote { vote, pin }, p)),
+                Ok(p) => self.votes.prepared.push((batched, p)),
                 Err(Feedback::Reject { reason, .. }) => {
                     self.reject_gossip(&vote, data, reason, producers)
                 }
@@ -659,7 +728,11 @@ impl BeaconStateTile {
         self.votes
             .checker
             .check_all(prepared.iter().map(|(_, p)| p.signature()), |s| checked.push(s));
-        for ((BatchedVote { vote, pin }, p), sig) in prepared.drain(..).zip(checked.drain(..)) {
+        for ((batched, p), sig) in prepared.drain(..).zip(checked.drain(..)) {
+            let BatchedVote { vote, ref pin, .. } = batched;
+            if self.gossip_bans.blocked_in_batch(&vote) {
+                continue;
+            }
             let Some(sig) = sig else {
                 let data = pin.buffer().ok().map_or(&[][..], |(d, _)| d);
                 self.reject_gossip(&vote, data, p.signature_malformed(), producers);
@@ -678,13 +751,13 @@ impl BeaconStateTile {
                 .votes
                 .pending
                 .iter()
-                .any(|(m, q, _)| !m.is_api_verified() && q.dedup_key() == key) ||
+                .any(|(m, q, _)| !m.vote.is_api_verified() && q.dedup_key() == key) ||
                 matches!(p, PreparedVote::SyncMessage(_)) &&
                     self.sig_batch.contains(pk, sig, root);
             if !paired && !vote.is_api_verified() {
                 self.sig_batch.push_parsed(pk, sig, *root);
             }
-            self.votes.pending.push((vote, p, sig));
+            self.votes.pending.push((batched, p, sig));
         }
         self.votes.prepared = prepared;
         self.votes.checked = checked;
@@ -1343,12 +1416,16 @@ impl BeaconStateTile {
 
     pub(super) fn defer_aggregate(&mut self, aggregate: NewGossipMsg, producers: &mut Producers) {
         let pin = self.reader.acquire_in::<PersistCaches>(aggregate.ssz);
-        self.batch_aggregate(BatchedVote { vote: aggregate, pin }, producers);
+        let relay = self.pin_relay(&aggregate);
+        self.batch_aggregate(BatchedVote { vote: aggregate, pin, relay }, producers);
     }
 
     pub(super) fn retry_pending_aggregates(&mut self, root: &B256, producers: &mut Producers) {
         let Some(messages) = self.pending_aggregates.take(root) else { return };
         for vote in messages {
+            if self.gossip_bans.contains(&vote) {
+                continue;
+            }
             let Some(pin) = self.reader.reacquire_in::<PersistCaches>(vote.ssz) else { continue };
             let Ok((data, _)) = pin.buffer() else { continue };
             // The bytes passed the SSZ and time checks on receipt. A slot
@@ -1356,7 +1433,8 @@ impl BeaconStateTile {
             if !self.attestation_slot_is_open(SignedAggregateAndProofView::agg_slot(data)) {
                 continue;
             }
-            self.batch_aggregate(BatchedVote { vote, pin }, producers);
+            let relay = self.retry_relay(&vote);
+            self.batch_aggregate(BatchedVote { vote, pin, relay }, producers);
         }
         self.flush_aggregates(producers);
     }
@@ -1391,7 +1469,10 @@ impl BeaconStateTile {
         }
         let mut accepted = false;
         for (index, signature) in pending.drain(..) {
-            let BatchedVote { vote, pin } = &batch[index];
+            let BatchedVote { vote, pin, .. } = &batch[index];
+            if self.gossip_bans.blocked_in_batch(vote) {
+                continue;
+            }
             let data = pin.buffer().map(|(d, _)| d).expect("read in the first pass");
             let local = vote.stream_id == LOCAL_GOSSIP_STREAM_ID;
             let feedback = if batch_ok {
@@ -1400,7 +1481,7 @@ impl BeaconStateTile {
                 self.handle_aggregate_and_proof(data, local)
             };
             accepted |= feedback == Feedback::Accept;
-            self.gossip_verdict(vote, data, feedback, producers);
+            self.gossip_verdict(&batch[index], data, feedback, producers);
         }
         if accepted {
             self.publish_status(producers);
@@ -1420,7 +1501,10 @@ impl BeaconStateTile {
         producers: &mut Producers,
     ) {
         self.sig_batch.clear();
-        for (index, BatchedVote { vote, pin }) in batch.iter().enumerate() {
+        for (index, BatchedVote { vote, pin, .. }) in batch.iter().enumerate() {
+            if self.gossip_bans.blocked_in_batch(vote) {
+                continue;
+            }
             let Some(data) = pin.buffer().ok().map(|(d, _)| d) else {
                 Self::local_verdict(vote, Feedback::Ignore, producers);
                 continue;
@@ -1432,7 +1516,7 @@ impl BeaconStateTile {
             let checked = match self.check_aggregate(&parsed, Some(vote)) {
                 Ok(checked) => checked,
                 Err(feedback) => {
-                    self.gossip_verdict(vote, data, feedback, producers);
+                    self.gossip_verdict(&batch[index], data, feedback, producers);
                     continue;
                 }
             };
@@ -1440,7 +1524,7 @@ impl BeaconStateTile {
                 Some(signature) => pending.push((index, signature)),
                 None => {
                     let feedback = checked.attested.committee_reject("aggregate bad signature");
-                    self.gossip_verdict(vote, data, feedback, producers);
+                    self.gossip_verdict(&batch[index], data, feedback, producers);
                 }
             }
         }
@@ -1460,15 +1544,16 @@ impl BeaconStateTile {
     }
 
     fn gossip_verdict(
-        &self,
-        m: &NewGossipMsg,
+        &mut self,
+        batched: &BatchedVote,
         data: &[u8],
         feedback: Feedback,
         producers: &mut Producers,
     ) {
+        let m = &batched.vote;
         match feedback {
             Feedback::Reject { reason, .. } => self.reject_gossip(m, data, reason, producers),
-            Feedback::Accept => Self::relay_gossip(m, None, producers),
+            Feedback::Accept => Self::relay_gossip(m, batched.relay(), None, producers),
             Feedback::Request(need) => {
                 producers.produce(need);
                 Self::local_verdict(m, feedback, producers);
@@ -2348,6 +2433,23 @@ impl BeaconStateTile {
         Feedback::Accept
     }
 
+    pub(super) fn discard_gossip(&mut self, m: &NewGossipMsg) {
+        self.reader.discard(m.ssz);
+        if let Some(frame) = m.protobuf {
+            self.reader.discard(frame);
+        }
+    }
+
+    fn pin_relay(&mut self, m: &NewGossipMsg) -> Option<RelayPin> {
+        self.reader.acquire_if_live_in(m.protobuf?)
+    }
+
+    /// Orphans and unknown-root aggregates keep the descriptor, not an
+    /// unbounded pin on the relay ring. Never replay the original stamp.
+    pub(super) fn retry_relay(&mut self, m: &NewGossipMsg) -> Option<RelayPin> {
+        self.reader.reacquire_in(m.protobuf?)
+    }
+
     /// False when the ring lapped `read` before it could be handled.
     pub(super) fn handle_gossip(
         &mut self,
@@ -2356,23 +2458,26 @@ impl BeaconStateTile {
         pre_verified: bool,
         producers: &mut Producers,
     ) -> bool {
-        if read.id() == silver_common::TCacheId::ControlSlot {
-            // Retained sidecars only need to advance our strict consumer.
-            return self.reader.acquire_if_live_in::<ControlSlot>(read).is_some();
+        if matches!(m.topic, GossipTopic::DataColumnSidecar(_)) {
+            self.discard_gossip(&m);
+            return true;
         }
         let acquired = self.reader.acquire_in::<PersistCaches>(read);
-        self.handle_pinned_gossip(acquired, m, pre_verified, producers)
+        let relay = self.pin_relay(&m);
+        self.handle_pinned_gossip(acquired, m, relay.as_ref(), pre_verified, producers)
     }
 
     pub(super) fn handle_pinned_gossip(
         &mut self,
         acquired: BlockPin,
         m: NewGossipMsg,
+        relay: Option<&RelayPin>,
         pre_verified: bool,
         producers: &mut Producers,
     ) -> bool {
         let Some(data) = acquired.buffer().ok().map(|(d, _)| d) else { return false };
         let pre_verified = pre_verified || m.is_api_verified();
+        let relay = relay.map(|protobuf| Relay { ssz: &acquired, protobuf });
 
         let source = if m.stream_id == LOCAL_GOSSIP_STREAM_ID {
             BlockSource::LocalGossip
@@ -2382,7 +2487,7 @@ impl BeaconStateTile {
         let feedback = match m.topic {
             GossipTopic::BeaconBlock if self.sync_target.is_syncing() => {
                 match self.admit_block(data, source, pre_verified) {
-                    Ok(parsed) => Self::relay_gossip(&m, Some(parsed.block_root), producers),
+                    Ok(parsed) => Self::relay_gossip(&m, relay, Some(parsed.block_root), producers),
                     Err(err) => match self.block_gossip_verdict(&m, err.feedback()) {
                         Feedback::Reject { reason, .. } => {
                             self.reject_gossip(&m, data, reason, producers)
@@ -2403,13 +2508,13 @@ impl BeaconStateTile {
                     producers,
                     |block_root, p| {
                         if relay_once_parsed {
-                            Self::relay_gossip(&m, Some(block_root), p);
+                            Self::relay_gossip(&m, relay, Some(block_root), p);
                             relayed = true;
                         }
                     },
                 );
                 if !relayed && m.stream_id == LOCAL_GOSSIP_STREAM_ID {
-                    self.relay_once_applied(&m, data, feedback, producers);
+                    self.relay_once_applied(&m, relay, data, feedback, producers);
                 }
                 self.block_gossip_verdict(&m, feedback)
             }
@@ -2440,7 +2545,7 @@ impl BeaconStateTile {
         match feedback {
             Feedback::Reject { reason, .. } => self.reject_gossip(&m, data, reason, producers),
             Feedback::Accept => {
-                Self::relay_gossip(&m, None, producers);
+                Self::relay_gossip(&m, relay, None, producers);
                 self.publish_status(producers);
             }
             Feedback::RequestParent { .. } | Feedback::AwaitParentPayload { .. } => self
@@ -2471,6 +2576,7 @@ impl BeaconStateTile {
     pub(super) fn relay_once_applied(
         &self,
         m: &NewGossipMsg,
+        relay: Option<Relay<'_>>,
         data: &[u8],
         feedback: Feedback,
         producers: &mut Producers,
@@ -2493,7 +2599,7 @@ impl BeaconStateTile {
             });
             return;
         }
-        Self::relay_gossip(m, Some(block_root), producers);
+        Self::relay_gossip(m, relay, Some(block_root), producers);
     }
 
     /// Another imported or held block from the same proposer for the same slot.
@@ -2514,8 +2620,16 @@ impl BeaconStateTile {
         })
     }
 
-    fn relay_gossip(m: &NewGossipMsg, block_root: Option<B256>, producers: &mut Producers) {
-        if let Some(protobuf) = m.protobuf {
+    fn relay_gossip(
+        m: &NewGossipMsg,
+        relay: Option<Relay<'_>>,
+        block_root: Option<B256>,
+        producers: &mut Producers,
+    ) {
+        if let Some(Relay { ssz, protobuf }) = relay &&
+            ssz.is_live() &&
+            protobuf.is_live()
+        {
             producers.produce(PeerEvent::SendGossip {
                 originator_stream_id: m.stream_id,
                 topic: m.topic,
@@ -2523,8 +2637,8 @@ impl BeaconStateTile {
                 ssz_cache: m.ssz_cache,
                 msg_hash: m.msg_hash,
                 recv_ts: m.recv_ts,
-                protobuf,
-                ssz: m.ssz,
+                protobuf: protobuf.to_read().into_untyped(),
+                ssz: ssz.to_read().into_untyped(),
             });
         }
         if m.stream_id == LOCAL_GOSSIP_STREAM_ID {
@@ -2553,7 +2667,7 @@ impl BeaconStateTile {
     }
 
     fn reject_gossip(
-        &self,
+        &mut self,
         m: &NewGossipMsg,
         data: &[u8],
         reason: &'static str,
@@ -2561,6 +2675,11 @@ impl BeaconStateTile {
     ) {
         if m.stream_id == LOCAL_GOSSIP_STREAM_ID {
             return Self::local_verdict(m, Feedback::reject(reason), producers);
+        }
+        let slot = self.ticker.current_slot();
+        self.gossip_bans.advance(slot);
+        if !self.gossip_bans.reject(m) {
+            return;
         }
         silver_log::warn!(
             p2p_peer = ?m.stream_id.peer(),
@@ -2575,6 +2694,7 @@ impl BeaconStateTile {
             "gossip rejected"
         );
         producers.produce(PeerEvent::P2pGossipInvalidMsg {
+            rejection: Some(silver_common::GossipRejection { peer: m.gossip_peer, slot }),
             p2p_peer: m.stream_id.peer(),
             topic: m.topic,
             hash: m.msg_hash,

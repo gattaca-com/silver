@@ -699,7 +699,7 @@ fn validation_handoff_precedes_partial_ingress_in_the_next_frame() {
         )
         .unwrap();
     tile.crank();
-    tile.observer.subscribe_broadcast::<NewGossipMsg>();
+    tile.observer.subscribe_broadcast::<silver_common::GossipVoluntaryExit>();
     tile.observer.subscribe_broadcast::<CellStoreEvent>();
 
     let stream = P2pStreamId::new(PEER_1, 2, StreamProtocol::GossipSubV13, true);
@@ -708,8 +708,8 @@ fn validation_handoff_precedes_partial_ingress_in_the_next_frame() {
     tile.crank();
 
     let mut publication = None;
-    tile.observer.consume_internal_message::<NewGossipMsg, _>(|msg, _| {
-        assert_eq!(msg.data().msg_hash, built.msg_id);
+    tile.observer.consume_internal_message::<silver_common::GossipVoluntaryExit, _>(|msg, _| {
+        assert_eq!(msg.data().0.msg_hash, built.msg_id);
         assert!(publication.replace(msg.publish_t_internal()).is_none());
     });
     let mut partial = None;
@@ -722,5 +722,7 @@ fn validation_handoff_precedes_partial_ingress_in_the_next_frame() {
     });
     // Both stamps are taken by the same Control tile at their respective queue
     // writes.
-    assert!(publication.expect("publication on new_gossip") < partial.expect("partial validation"));
+    assert!(
+        publication.expect("voluntary exit publication") < partial.expect("partial validation")
+    );
 }

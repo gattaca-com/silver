@@ -1,83 +1,131 @@
 use std::sync::atomic::Ordering;
 
-use super::{PRODUCER_EMITTER, TCacheCounters, TCacheRef};
+use super::{PRODUCER_EMITTER, TCacheCounters, TCacheRead, TCacheRef};
 
 const NONE: u64 = u64::MAX;
 const UNRESOLVED: u8 = u8::MAX;
 
-/// One party whose reads this consumer receives: the cache's producer, or a
-/// forwarding consumer named at `declare`.
-struct Emitter {
-    name: &'static str,
-    slot: u8,
-    // Nothing this emitter still holds or will emit lies below it. NONE: no
-    // bound, the emitter has not opened or has closed.
+/// A logical emitter. A stamp orders reads only within its own spine queue.
+#[derive(Clone, Copy)]
+struct Floor {
     bound: u64,
-    // Snapshot of the emitter's published tail, applied once every queue this
-    // consumer reads has drained since it was taken.
+    // A snapshot can only be applied once this queue has subsequently run empty.
     pending: u64,
-    // A read stamped by this emitter arrived since the last pass, so its
-    // in-band floor is at least as new as any snapshot would be.
     heard: bool,
 }
 
-/// The emitter bounds of one consumer. The tail never passes the lowest one.
+impl Floor {
+    fn new(bound: u64) -> Self {
+        Self { bound, pending: NONE, heard: false }
+    }
+
+    fn advance(&mut self, floor: u64) {
+        self.bound = if self.bound == NONE { floor } else { self.bound.max(floor) };
+    }
+
+    fn pass(&mut self, drained: bool, snapshot: impl FnOnce() -> u64) {
+        if drained && self.pending != NONE {
+            self.advance(self.pending);
+            self.pending = NONE;
+        }
+        if self.pending == NONE && !self.heard {
+            let tail = snapshot();
+            if tail == NONE {
+                self.bound = NONE;
+            } else if self.bound == NONE || tail > self.bound {
+                self.pending = tail;
+            }
+        }
+        self.heard = false;
+    }
+}
+
+/// A physical emitter (producer or forwarding consumer). Queue zero is the
+/// ordinary, jointly drained input. Independently scheduled queues opt in at
+/// open, before *any* input can advance the tail.
+struct Emitter {
+    name: &'static str,
+    slot: u8,
+    default: Floor,
+    mask: u64,
+    queues: Box<[Floor]>,
+}
+
+impl Emitter {
+    fn new(name: &'static str, slot: u8, bound: u64) -> Self {
+        Self { name, slot, default: Floor::new(bound), mask: 0, queues: Box::default() }
+    }
+}
+
+/// The tail never passes the lowest bound. Fold the additional queues into
+/// one conservative limit once per pass, not at every acquisition.
 pub(super) struct Bounds {
     own: u8,
     emitters: Vec<Emitter>,
     claims_seen: u64,
+    queued_limit: u64,
 }
 
 impl Bounds {
     pub(super) fn new(own: usize, tail: u64) -> Self {
-        let producer =
-            Emitter { name: "", slot: PRODUCER_EMITTER, bound: tail, pending: NONE, heard: false };
-        Self { own: own as u8, emitters: vec![producer], claims_seen: 0 }
+        let producer = Emitter::new("", PRODUCER_EMITTER, tail);
+        Self { own: own as u8, emitters: vec![producer], claims_seen: 0, queued_limit: NONE }
     }
 
-    pub(super) fn declare(&mut self, cache: TCacheRef, name: &'static str) {
+    pub(super) fn declare(&mut self, cache: TCacheRef, name: &'static str, tail: u64) {
         let slot = cache.consumer_index(name).map_or(UNRESOLVED, |slot| slot as u8);
-        self.emitters.push(Emitter { name, slot, bound: NONE, pending: NONE, heard: false });
+        self.emitters.push(Emitter::new(name, slot, if slot == UNRESOLVED { NONE } else { tail }));
         self.claims_seen = cache.head().claims.load(Ordering::Acquire);
     }
 
-    /// In-band floor from a received read. The highest seen holds: a
-    /// re-acquired old read carries its old floor, and every emitter's floor
-    /// is monotone while its slot lives. A reopened slot is caught by the
-    /// claim counter in `pass`. False when `emitter` was not declared; it is
-    /// then bounded on a spare entry so production keeps running.
-    pub(super) fn note(&mut self, cache: TCacheRef, emitter: u8, floor: u64) -> bool {
-        if emitter == self.own {
-            return true;
-        }
-        if !self.emitters.iter().any(|e| e.slot == emitter) {
-            // A declared name may have opened since the last pass.
-            self.resolve(cache);
-        }
-        match self.emitters.iter_mut().find(|e| e.slot == emitter) {
-            Some(e) => {
-                e.bound = if e.bound == NONE { floor } else { e.bound.max(floor) };
-                e.heard = true;
-                true
-            }
-            None => {
-                TCacheCounters::UndeclaredEmitter.inc();
-                self.emitters.push(Emitter {
-                    name: "",
-                    slot: emitter,
-                    bound: floor,
-                    pending: NONE,
-                    heard: true,
-                });
-                false
-            }
-        }
+    pub(super) fn split(&mut self, name: &'static str, mask: u64, tail: u64) {
+        assert!(mask != 0 && mask & 1 == 0);
+        let e = self.emitters.iter_mut().find(|e| e.name == name).expect("undeclared source");
+        assert_eq!(e.mask, 0);
+        e.mask = mask;
+        let initial = if e.slot == UNRESOLVED { NONE } else { tail };
+        e.queues =
+            vec![Floor::new(initial); (64 - mask.leading_zeros()) as usize].into_boxed_slice();
+        self.queued_limit = self.queued_limit.min(initial);
     }
 
-    /// Re-resolves declared names after a slot claim. A name may have moved,
-    /// or been reopened on the same slot with a lower tail, so its bound is
-    /// dropped until its next snapshot.
-    fn resolve(&mut self, cache: TCacheRef) {
+    /// Re-acquisitions can carry older stamps. Only raise the bound within
+    /// the corresponding (physical emitter, queue) pair.
+    pub(super) fn note(&mut self, cache: TCacheRef, read: TCacheRead, tail: u64) -> bool {
+        if read.emitter == self.own {
+            return true;
+        }
+        // A forwarder can close and reclaim the very same slot between
+        // passes. Check its generation before trusting even a known slot.
+        // Producer stamps (the high-volume path) need no claims load.
+        if read.emitter != PRODUCER_EMITTER {
+            self.resolve(cache, tail);
+        }
+        let Some(e) = self.emitters.iter_mut().find(|e| e.slot == read.emitter) else {
+            TCacheCounters::UndeclaredEmitter.inc();
+            let mut spare = Emitter::new("", read.emitter, read.floor);
+            spare.default.heard = true;
+            self.emitters.push(spare);
+            return false;
+        };
+        let floor = if read.queue == 0 || (e.name.is_empty() && e.slot != PRODUCER_EMITTER) {
+            &mut e.default
+        } else {
+            assert_ne!(e.mask & (1 << read.queue), 0, "undeclared TCache queue");
+            let floor = &mut e.queues[read.queue as usize];
+            if floor.bound == NONE {
+                self.queued_limit = self.queued_limit.min(read.floor);
+            }
+            floor
+        };
+        floor.advance(read.floor);
+        floor.heard = true;
+        true
+    }
+
+    /// A named forwarder can reopen on a new slot or with a lower tail.
+    /// Restart all of its queue bounds conservatively at the reader's tail.
+    fn resolve(&mut self, cache: TCacheRef, tail: u64) {
         let claims = cache.head().claims.load(Ordering::Acquire);
         if claims == self.claims_seen {
             return;
@@ -85,40 +133,45 @@ impl Bounds {
         self.claims_seen = claims;
         for e in self.emitters.iter_mut().filter(|e| !e.name.is_empty()) {
             e.slot = cache.consumer_index(e.name).map_or(UNRESOLVED, |slot| slot as u8);
-            e.bound = NONE;
-            e.pending = NONE;
+            e.default = Floor::new(if e.slot == UNRESOLVED { NONE } else { tail });
+            if e.mask != 0 {
+                e.queues.fill(e.default);
+                self.queued_limit = self.queued_limit.min(e.default.bound);
+            }
         }
     }
 
     pub(super) fn limit(&self) -> u64 {
-        self.emitters.iter().map(|e| e.bound).min().unwrap_or(NONE)
+        self.emitters.iter().fold(self.queued_limit, |limit, e| limit.min(e.default.bound))
     }
 
-    /// End of a pass over this consumer's queues. `drained`: every one of
-    /// them ran empty at least once since the last pass, which licenses the
-    /// pending snapshots. Then take a snapshot of every emitter not heard
-    /// from, unless one is already waiting: waiting only makes it older,
-    /// and older is only more conservative.
-    pub(super) fn pass(&mut self, cache: TCacheRef, drained: bool) {
-        self.resolve(cache);
+    pub(super) fn pass(&mut self, cache: TCacheRef, undrained: u64, tail: u64) {
+        self.resolve(cache, tail);
+        self.queued_limit = NONE;
         for e in &mut self.emitters {
-            if drained && e.pending != NONE {
-                e.bound = if e.bound == NONE { e.pending } else { e.bound.max(e.pending) };
-                e.pending = NONE;
+            if e.slot == UNRESOLVED {
+                continue;
             }
-            if e.pending == NONE && !e.heard && e.slot != UNRESOLVED {
-                let tail = if e.slot == PRODUCER_EMITTER {
-                    cache.producer_floor()
-                } else {
-                    cache.tail_of(e.slot as usize)
-                };
-                if tail == NONE {
-                    e.bound = NONE;
-                } else if e.bound == NONE || tail > e.bound {
-                    e.pending = tail;
-                }
+            // One acquire load serves all idle queues of this physical source.
+            let mut sample = None;
+            let mut snapshot = || {
+                *sample.get_or_insert_with(|| {
+                    if e.slot == PRODUCER_EMITTER {
+                        cache.producer_floor()
+                    } else {
+                        cache.tail_of(e.slot as usize)
+                    }
+                })
+            };
+            e.default.pass(undrained & 1 == 0, &mut snapshot);
+            let mut mask = e.mask;
+            while mask != 0 {
+                let i = mask.trailing_zeros();
+                let floor = &mut e.queues[i as usize];
+                floor.pass(undrained & (1 << i) == 0, &mut snapshot);
+                self.queued_limit = self.queued_limit.min(floor.bound);
+                mask &= mask - 1;
             }
-            e.heard = false;
         }
     }
 }

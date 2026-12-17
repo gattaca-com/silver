@@ -26,7 +26,7 @@ struct ProductionRig {
     proposal: Proposal,
     bid: ExecutionPayloadBid,
     signature: [u8; 96],
-    gossip: TProducer,
+    gossip: GossipProducer,
     adapter: SpineAdapter<SilverSpine>,
     sink: SpineAdapter<SilverSpine>,
     _spine: TestSpine,

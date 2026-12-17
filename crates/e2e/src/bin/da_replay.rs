@@ -170,7 +170,8 @@ impl Node {
         let ssz = tcache_write(&mut self.gossip_p, ssz_bytes);
         let mut id = [0u8; 20];
         id.copy_from_slice(&ssz_bytes[..20]);
-        self.inj.produce(NewGossipMsg {
+        self.inj.producers.produce_gossip(NewGossipMsg {
+            gossip_peer: PeerConnectionId::new(1, 1),
             stream_id: P2pStreamId::new(
                 PeerConnectionId::new(1, 1),
                 0,
@@ -183,9 +184,7 @@ impl Node {
             msg_hash: MessageId { id },
             recv_ts: Nanos::now(),
             ssz,
-            // Relay republishes this; the replay has no peers, so the
-            // decompressed bytes stand in for the wire form.
-            protobuf: Some(ssz),
+            protobuf: None,
             validation: silver_common::BroadcastValidation::Gossip,
         });
     }

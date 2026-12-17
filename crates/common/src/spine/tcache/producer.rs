@@ -393,6 +393,7 @@ impl Reservation {
         TCacheRead {
             id: self.cache.id(),
             emitter: PRODUCER_EMITTER,
+            queue: 0,
             seq: self.seq,
             floor: self.floor,
         }

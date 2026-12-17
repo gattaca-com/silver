@@ -40,7 +40,7 @@ use std::{
 use flux::{tile::Tile, timing::Nanos};
 use rand::RngCore;
 use silver_common::{
-    GossipTopic, NewGossipMsg, PeerConnectionId, PeerControl, PeerEvent, PeerId,
+    GossipBlock, GossipTopic, NewGossipMsg, PeerConnectionId, PeerControl, PeerEvent, PeerId,
     test_util::{ShmemDir, TestReader},
 };
 use silver_e2e::{
@@ -229,8 +229,7 @@ fn compression_thread(
 fn drain_compression_stats(c: &mut EchoCompressionHalf) {
     let stats = &mut c.stats;
     let consumer = &mut c.ssz_consumer;
-    c.stats_adapter.consume::<NewGossipMsg, _>(|new_msg, _p| {
-        c.completions.consumed(new_msg.topic);
+    c.stats_adapter.consume(|GossipBlock(new_msg), _p| {
         let _ = stats.receive_ns.record(new_msg.recv_ts.elapsed_saturating().0);
         let now_wall = Instant::now();
         stats.gossip_received += 1;
@@ -239,7 +238,6 @@ fn drain_compression_stats(c: &mut EchoCompressionHalf) {
         record_latency(consumer, &new_msg, stats);
     });
     consumer.free();
-    c.completions.report(Instant::now(), &mut c.stats_adapter);
     c.stats_adapter.consume::<PeerEvent, _>(|event, _p| {
         if let PeerEvent::P2pGossipInvalidMsg { .. } = event {
             stats.invalid_msgs += 1;

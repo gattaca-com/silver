@@ -65,14 +65,10 @@ impl PendingColumns {
         }
 
         let siblings = siblings.len();
-        let gossip_keys = || {
-            self.waiting
-                .iter()
-                .filter(|(_, held)| held[0].meta.source.gossip_subnet.is_some())
-                .count()
-        };
+        let gossip_keys =
+            || self.waiting.iter().filter(|(_, held)| held[0].meta.source.gossip.is_some()).count();
         if siblings >= NUMBER_OF_COLUMNS ||
-            (siblings == 0 && source.gossip_subnet.is_some() && gossip_keys() >= MAX_GOSSIP_KEYS)
+            (siblings == 0 && source.gossip.is_some() && gossip_keys() >= MAX_GOSSIP_KEYS)
         {
             return false;
         }

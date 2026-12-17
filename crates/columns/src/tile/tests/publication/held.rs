@@ -57,7 +57,30 @@ fn fulu_sidecar_with_a_forged_header_signature_is_rejected_not_held() {
     rig.gossip_sidecar(3, &blob.fulu_sidecar(3, &block));
 
     assert!(rig.tile.pending_columns.is_empty());
-    assert_eq!(rig.drain().misbehaviours, 1);
+    let mut rejections = 0;
+    rig.inj.consume(|event: PeerEvent, _| match event {
+        PeerEvent::P2pGossipInvalidMsg { p2p_peer, topic, rejection: Some(rejection), .. } => {
+            assert_eq!(p2p_peer, PEER_A);
+            assert_eq!(topic, GossipTopic::DataColumnSidecar(3));
+            assert_eq!(rejection.peer, PEER_A);
+            assert_eq!(rejection.slot, rig.tile.ban_slot);
+            rejections += 1;
+        }
+        PeerEvent::RpcMisbehaviour { .. } => panic!("gossip rejection used the RPC penalty"),
+        _ => {}
+    });
+    assert_eq!(rejections, 1);
+
+    block[SIGNATURE_AT] ^= 1;
+    rig.gossip_sidecar(3, &blob.fulu_sidecar(3, &block));
+    assert!(rig.tile.pending_columns.is_empty());
+    rig.gossip_sidecar(7, &blob.fulu_sidecar(7, &block));
+    assert_eq!(rig.tile.pending_columns.len_of(&UNSEEN_PARENT), 1);
+    rig.tile.ban_slot = rig.tile.ban_slot.wrapping_sub(1);
+    rig.tile.advance_bans();
+    rig.gossip_sidecar(3, &blob.fulu_sidecar(3, &block));
+    assert_eq!(rig.tile.pending_columns.len_of(&UNSEEN_PARENT), 2);
+    assert_eq!(rig.drain().misbehaviours, 0);
 }
 
 /// The head's registry may not yet hold a proposer another branch has.

@@ -16,7 +16,6 @@ use crate::{
     StreamProtocol, TCacheProducer, TCacheRead, TProducer,
     block_contents::BLOCK_CONTENTS_FIXED,
     column_util::columns_of,
-    gossip::{GossipKind, GossipOwner},
     routes::{
         BlockRead, Cells, Columns, ControlProcessing, ControlRpc, ControlSlot, NetworkProcessing,
         PayloadRead, Persist, ProposedColumns, RpcColumns, StorageDelivery, StoredColumns,
@@ -417,13 +416,23 @@ pub enum LocalGossipFailure {
     Internal,
 }
 
-/// New decoded gossip message, either received from the network or injected
-/// locally. Consumed by the beacon state tile. The `protobuf` message can be
-/// broadcast by producing `PeerEvent::SendGossip` with details from this
-/// message.
+/// Wall-clock rejection window. The peer key follows same-slot reconnects.
+#[derive(Clone, Copy, Debug, TypeHash)]
+#[repr(C)]
+pub struct GossipRejection {
+    pub peer: PeerConnectionId,
+    pub slot: u64,
+}
+
+/// Decoded network or local message for Beacon State or Columns. Each
+/// topic queue carries independent SSZ and relay reclamation floors.
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub struct NewGossipMsg {
+    /// Stable admission key across this peer's connections for the slot.
+    /// Always route replies using `stream_id`, which names the actual
+    /// connection.
+    pub gossip_peer: PeerConnectionId,
     pub stream_id: P2pStreamId,
     pub topic: GossipTopic,
     /// Originating fork domain: fixed at receipt, never rewritten.
@@ -438,7 +447,7 @@ pub struct NewGossipMsg {
     pub ssz: TCacheRead,
     /// Protobuf-wrapped Snappy payload, either retained from network ingress
     /// or constructed for a local message.
-    /// Use this cache ref in `PeerEvent::SendGossip` and `GossipMsgOut`.
+    /// The validator pins this frame and forwards a fresh read on approval.
     /// `None` when the relay cache was full at receipt: the message is still
     /// processed here, but not relayed.
     pub protobuf: Option<TCacheRead>,
@@ -774,6 +783,8 @@ pub enum PeerEvent {
     },
     P2pGossipInvalidMsg {
         p2p_peer: PeerConnectionId,
+        /// Validation rejection (peer key, wall slot). Wire errors only score.
+        rejection: Option<GossipRejection>,
         topic: GossipTopic,
         hash: MessageId,
     },
@@ -877,10 +888,6 @@ pub enum PeerEvent {
     },
     /// The earliest slot we can serve history from, for our own `Status`.
     EarliestSlot(u64),
-    GossipFinished {
-        owner: GossipOwner,
-        finished: [u32; GossipKind::COUNT],
-    },
 }
 
 pub const PREFILL_SLOTS: u64 = 32;

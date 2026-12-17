@@ -25,11 +25,9 @@ use crate::{
     },
 };
 
-mod completions;
 mod hash;
 mod traffic;
 
-pub use completions::{GossipCompletions, GossipOwner};
 pub use hash::{
     MESSAGE_ID_LEN, MessageId, MessageIdHashState, msg_id_invalid_snappy, msg_id_valid_snappy,
 };
@@ -102,8 +100,7 @@ pub enum GossipTopic {
     ProposerPreferences,
 }
 
-/// One queue per kind across all subnets and fork digests. The discriminants
-/// also index the completion totals shared by Control and the validating tiles.
+/// One queue per kind across all subnets and fork digests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GossipKind {
     BeaconBlock,

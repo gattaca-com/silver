@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1180" height="934" viewBox="0 0 1180 934" role="img" aria-labelledby="title desc">
   <title id="title">GossipHandler decoding, deduplication and cache writes</title>
-  <desc id="desc">GossipHandler reads a protobuf RPC from NetworkIngress. For each admitted publication it checks the compressed bytes for duplicates, decompresses into ControlProcessing or ControlSlot, and checks the canonical message ID. A duplicate stops processing. For a new ID it tries to write the original compressed payload into a relay frame in ControlGossip. Validators receive the SSZ handle and optional relay handle on new_gossip. When Control receives SendGossip after validation, its mcache indexes the relay frame by message ID.</desc>
+  <desc id="desc">GossipHandler reads a protobuf RPC from NetworkIngress. For each admitted publication it checks the compressed bytes for duplicates, decompresses into ControlProcessing or ControlSlot, and checks the canonical message ID. A duplicate stops processing. For a new ID it tries to write the original compressed payload into a relay frame in ControlGossip. Validators receive the SSZ handle and optional relay handle on the queue for that message kind. When Control receives SendGossip after validation, its mcache indexes the relay frame by message ID.</desc>
   <defs>
     <marker id="blue-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#2264a5"/></marker>
     <marker id="green-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#157157"/></marker>
@@ -94,7 +94,7 @@
   <text x="740" y="742" class="body">relay handle produces PeerEvent::SendGossip.</text>
   <path d="M310 645V669" class="flow"/>
   <path d="M569 719H718" class="flow"/>
-  <text x="644" y="709" class="edge">new_gossip</text>
+  <text x="644" y="709" class="edge">Kind queue</text>
 
   <path d="M922 752V810" class="accepted"/>
   <text x="813" y="787" class="edge">SendGossip to Control</text>

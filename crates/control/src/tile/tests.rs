@@ -2,12 +2,11 @@ use std::{io::Write, sync::Arc, time::Duration};
 
 use silver_chain_spec::SpecConfig;
 use silver_common::{
-    BeaconApiResponse, BroadcastValidation, ColumnOrigin, ForkName, GossipKind, GossipMsgIn,
-    GossipMsgOut, GossipOwner, GossipTraffic, GossipTrafficBytes, HeadChange, IpBytes, Keypair,
-    LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, NewGossipMsg, P2pStreamId, PayloadResolution,
-    PeerConnectionId, PeerId, RpcOffence, RpcSeverity, SlashingKind, SszCache, StreamProtocol,
-    TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer, TReadMode, TileId,
-    routes,
+    BeaconApiResponse, BroadcastValidation, ColumnOrigin, ForkName, GossipBlock, GossipKind,
+    GossipMsgIn, GossipMsgOut, GossipTraffic, GossipTrafficBytes, HeadChange, IpBytes, Keypair,
+    LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, P2pStreamId, PayloadResolution, PeerConnectionId,
+    PeerId, RpcOffence, RpcSeverity, SlashingKind, SszCache, StreamProtocol, TCache, TCacheId,
+    TCacheProducer, TCacheRead, TCacheTable, TProducer, TReadMode, TileId, routes,
     ssz_view::{
         PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_SLASHING_SIZE, SIGNED_PROPOSER_PREFERENCES_SIZE,
     },
@@ -252,13 +251,14 @@ fn first_connection_receives_the_full_subscription_frame() {
 }
 
 #[test]
-fn block_reports_release_waiting_messages_without_new_input() {
+fn blocks_publish_inline_with_peer_limits_and_rejection_feedback() {
     let topic = GossipTopic::BeaconBlock;
     let mut sender = GossipPublications::attach(topic, &[]);
     let mut capture = GossipPublications::new(topic, &[]);
-    capture.observer.subscribe_broadcast::<NewGossipMsg>();
+    capture.controller.gossip_handler.set_slot(10);
+    GossipKind::BeaconBlock.subscribe(&mut capture.observer);
     let stream = P2pStreamId::new(PEER_1, 0, StreamProtocol::GossipSub, true);
-    let mut send = |capture: &mut GossipPublications, i| {
+    let mut build = |i| {
         let bytes = vec![i; topic.min_uncompressed_size()];
         let built = sender
             .controller
@@ -270,35 +270,60 @@ fn block_reports_release_waiting_messages_without_new_input() {
         let (_, offset) = silver_common::decode_varint(encoded, 0).unwrap();
         let mut packet = stream.as_ref().to_vec();
         packet.extend_from_slice(&encoded[offset..]);
-        let tcache = write_bytes(&mut capture.incoming, &packet);
+        (built.msg_id, packet)
+    };
+    let send = |capture: &mut GossipPublications, packet: &[u8]| {
+        let tcache = write_bytes(&mut capture.incoming, packet);
         capture.observer.produce(GossipMsgIn { p2p_id: stream, tcache });
-        built.msg_id
     };
-    let mut hashes = Vec::new();
-    for i in 0..8 {
-        hashes.push(send(&mut capture, i));
-        capture.crank();
-    }
-    let mut released = Vec::new();
-    capture.observer.consume(|m: NewGossipMsg, _| released.push(m.msg_hash));
-    assert_eq!(released, hashes[..4]);
+    let hashes = [1, 2, 3].map(|i| {
+        let (hash, packet) = build(i);
+        send(&mut capture, &packet);
+        hash
+    });
+    let (fourth, packet) = build(4);
+    capture.crank();
+    // Recompute cached scores after the admission and validation penalties.
+    let now = Instant::now();
+    let rescore = |capture: &mut GossipPublications| {
+        let manager = &mut capture.controller.peer_manager;
+        manager.tick(now);
+        manager.sweep(now, &mut |_| {});
+        manager.score(PEER_1)
+    };
+    let before = rescore(&mut capture).unwrap();
+    send(&mut capture, &packet);
+    send(&mut capture, &packet);
+    capture.crank();
+    // Allow for a small amount of time-in-mesh credit.
+    assert!((rescore(&mut capture).unwrap() - (before - 1.0)).abs() < 0.01);
+    let mut published = Vec::new();
+    capture.observer.consume(|GossipBlock(m), _| published.push(m.msg_hash));
+    assert_eq!(published, hashes);
 
-    let report = |capture: &mut GossipPublications, owner, count| {
-        let mut finished = [0; GossipKind::COUNT];
-        finished[GossipKind::BeaconBlock as usize] = count;
-        capture.observer.produce(PeerEvent::GossipFinished { owner, finished });
-        capture.crank();
-        let mut batch = Vec::new();
-        capture.observer.consume(|m: NewGossipMsg, _| batch.push(m.msg_hash));
-        batch
+    // A rejected block bans this sender immediately, even with new
+    // publications waiting on the independent ingress queue.
+    capture.controller.gossip_handler.set_slot(11);
+    let rejected = PeerEvent::P2pGossipInvalidMsg {
+        p2p_peer: PEER_1,
+        topic,
+        hash: hashes[0],
+        rejection: Some(silver_common::GossipRejection { peer: PEER_1, slot: 11 }),
     };
-    assert!(report(&mut capture, GossipOwner::DataColumns, 4).is_empty());
-    // The eighth block hit the peer limit. The ninth arrives in the same
-    // pass as a completion, so there is room for it behind the older blocks.
-    let ninth = send(&mut capture, 8);
-    assert_eq!(report(&mut capture, GossipOwner::BeaconState, 1), hashes[4..5]);
-    assert!(report(&mut capture, GossipOwner::BeaconState, 1).is_empty());
-    assert_eq!(report(&mut capture, GossipOwner::BeaconState, 4), [hashes[5], hashes[6], ninth],);
+    capture.observer.produce(rejected);
+    send(&mut capture, &packet);
+    capture.crank();
+    capture.observer.consume(|_: GossipBlock, _| panic!("publication from banned peer"));
+    // An invalid block can cross the disconnect threshold.
+    assert!(rescore(&mut capture).is_none_or(|score| score < before - 1.0));
+
+    // Neither kind of admission drop may seed the dedup cache, and a
+    // delayed rejection from slot 11 must not block slot 12.
+    capture.controller.gossip_handler.set_slot(12);
+    capture.observer.produce(rejected);
+    send(&mut capture, &packet);
+    capture.crank();
+    assert!(capture.observer.consume_one(|GossipBlock(m), _| assert_eq!(m.msg_hash, fourth)));
 }
 
 #[test]
@@ -319,7 +344,7 @@ fn local_gloas_messages_reach_beacon_state_and_wait_for_its_verdict() {
                 .controller
                 .gossip_handler
                 .set_domains(GossipDomain::new([0; 4], ForkName::Gloas), None);
-            capture.observer.consume(|_: NewGossipMsg, _| {});
+            topic.kind().unwrap().subscribe(&mut capture.observer);
             capture.observer.consume(|_: BeaconApiResponse, _| {});
             let ssz = write_bytes(&mut capture.boundary, &vec![0; len]);
             capture.observer.produce(BeaconApiRequest::LocalGossip {
@@ -330,7 +355,7 @@ fn local_gloas_messages_reach_beacon_state_and_wait_for_its_verdict() {
             });
             capture.crank();
             let mut messages = Vec::new();
-            capture.observer.consume(|msg: NewGossipMsg, _| messages.push(msg));
+            topic.kind().unwrap().consume(&mut capture.observer, 8, |msg, _| messages.push(msg));
             if len == size {
                 let [msg] = messages[..] else { panic!("one local gossip message") };
                 assert_eq!(msg.topic, topic);
@@ -644,6 +669,11 @@ fn relay_requests_preserve_routing_and_iwant_service() {
     for topic in [GossipTopic::BeaconBlock, GossipTopic::DataColumnSidecar(5)] {
         let mut capture = GossipPublications::new(topic, bytes);
         let ssz = write_bytes(&mut capture.rpc, b"decompressed object");
+        let mut validator = TestReader::new(*capture.outbound.table());
+        let tile =
+            if topic == GossipTopic::BeaconBlock { TileId::BeaconState } else { TileId::Columns };
+        validator.open_forwarder(tile, TCacheId::ControlGossip, TReadMode::Sliding).unwrap();
+        let approved = validator.acquire(capture.payload).to_read();
         capture.observer.produce(PeerEvent::SendGossip {
             originator_stream_id: P2pStreamId::new(PEER_1, 0, StreamProtocol::GossipSub, true),
             topic,
@@ -651,7 +681,7 @@ fn relay_requests_preserve_routing_and_iwant_service() {
             ssz_cache: silver_common::SszCache::Gossip,
             msg_hash: hash,
             recv_ts: Nanos::now(),
-            protobuf: capture.payload,
+            protobuf: approved,
             ssz,
         });
         capture.crank();
@@ -781,14 +811,17 @@ fn assert_no_syncing_publication(origin: ColumnOrigin) {
 fn originated_message_is_copied_into_gossip_and_waits_for_validation() {
     let kind = SlashingKind::Proposer;
     let mut capture = GossipPublications::new(kind.topic(), b"unrelated frame");
-    capture.observer.consume(|_: NewGossipMsg, _| {});
+    kind.topic().kind().unwrap().subscribe(&mut capture.observer);
     let ssz = write_bytes(&mut capture.state, &[0x5a; PROPOSER_SLASHING_SIZE]);
 
     capture.observer.produce(BeaconStateEvent::PublishSlashing { kind, ssz });
     capture.crank();
 
     let mut messages = Vec::new();
-    capture.observer.consume(|message: NewGossipMsg, _| messages.push(message));
+    kind.topic()
+        .kind()
+        .unwrap()
+        .consume(&mut capture.observer, 8, |message, _| messages.push(message));
     let [message] = messages[..] else { panic!("one message enters validation") };
     assert_eq!(message.stream_id, LOCAL_GOSSIP_STREAM_ID);
     assert_eq!(message.topic, GossipTopic::ProposerSlashing);
@@ -801,7 +834,7 @@ fn originated_message_is_retried_until_gossip_is_ready() {
     let kind = SlashingKind::Proposer;
     let mut capture = GossipPublications::attach_on(kind.topic(), &[], None);
     capture.crank();
-    capture.observer.consume(|_: NewGossipMsg, _| {});
+    kind.topic().kind().unwrap().subscribe(&mut capture.observer);
     let ssz = write_bytes(&mut capture.state, &[0x5a; PROPOSER_SLASHING_SIZE]);
 
     capture.observer.produce(BeaconStateEvent::PublishSlashing { kind, ssz });
@@ -811,7 +844,7 @@ fn originated_message_is_retried_until_gossip_is_ready() {
             capture.controller.gossip_handler.set_domains(test_domain(), None);
         }
         capture.crank();
-        capture.observer.consume(|_: NewGossipMsg, _| injected += 1);
+        kind.topic().kind().unwrap().consume(&mut capture.observer, 8, |_, _| injected += 1);
     }
 
     assert_eq!(injected, 1, "injected once gossip is ready, then forgotten");
@@ -823,7 +856,7 @@ fn local_execution_envelope_is_copied_into_gossip_and_waits_for_validation() {
     let mut capture = GossipPublications::attach(topic, &[]);
     capture.crank();
     capture.controller.gossip_handler.set_domains(GossipDomain::new([0; 4], ForkName::Gloas), None);
-    capture.observer.consume(|_: NewGossipMsg, _| {});
+    topic.kind().unwrap().subscribe(&mut capture.observer);
     capture.observer.consume(|_: BeaconApiResponse, _| {});
     let bytes = empty_signed_envelope(1, [3; 32]);
     let ssz = write_bytes(&mut capture.boundary, &bytes);
@@ -835,7 +868,7 @@ fn local_execution_envelope_is_copied_into_gossip_and_waits_for_validation() {
     });
     capture.crank();
     let mut messages = Vec::new();
-    capture.observer.consume(|message: NewGossipMsg, _| messages.push(message));
+    topic.kind().unwrap().consume(&mut capture.observer, 8, |message, _| messages.push(message));
     let [message] = messages[..] else { panic!("one envelope") };
     assert_eq!(message.topic, topic);
     assert_eq!(message.stream_id, LOCAL_GOSSIP_STREAM_ID);

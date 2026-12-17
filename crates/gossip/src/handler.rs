@@ -8,16 +8,17 @@ use std::{
 use buffa::MessageView;
 use flux::{spine::SpineAdapter, timing::Instant as NetworkInstant};
 use silver_common::{
-    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipKind, GossipMsgIn,
-    GossipOwner, GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
-    MAX_ROUTABLE_GOSSIP_DOMAINS, MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId,
-    PeerEvent, PeerId, RpcOffence, RpcSeverity, SelfBuiltGossip, SilverSpine, SilverSpineProducers,
-    StreamProtocol, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer,
-    cell_store::PartialColumnsMode, msg_id_valid_snappy, routes, typed,
+    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn, GossipTopic,
+    GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID, MAX_ROUTABLE_GOSSIP_DOMAINS,
+    MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId, PeerEvent, PeerId, RpcOffence,
+    RpcSeverity, SelfBuiltGossip, SilverSpine, SilverSpineProducers, StreamProtocol, TCacheError,
+    TCacheProducer, TCacheRead, TCacheTable, TProducer, cell_store::PartialColumnsMode,
+    msg_id_valid_snappy, routes, typed,
 };
 
 use crate::{
     ColumnIngress, GossipHandlerEvent, GossipTx, PartialInbound, PartialMetadataReceived,
+    admission::GossipAdmission,
     control::{
         copy_ihaves_to_protobuf_output, handle_grafts, handle_idontwants, handle_ihaves,
         handle_iwants, handle_prunes, handle_subscriptions, idontwant_entries_len,
@@ -29,7 +30,6 @@ use crate::{
     mcache::MessageCache,
     message::{copy_compressed_to_protobuf_output, handle_incoming},
     publish_budget::{Admission, PublishBudget},
-    queues::GossipQueues,
     topic_preview,
 };
 
@@ -48,7 +48,7 @@ pub struct GossipHandler {
     incoming_gossip_publish: TProducer,
     domains: ActiveDomains,
     dedup_cache: DedupCache,
-    queues: GossipQueues,
+    admission: GossipAdmission,
 
     pub tx: GossipTx,
     mcache: MessageCache,
@@ -70,6 +70,7 @@ pub struct GossipHandler {
 
 pub enum SpinEvent<'a> {
     Event(&'a GossipHandlerEvent),
+    RateLimited(PeerConnectionId),
     Partial(PartialInbound<'a>),
     /// Offer the unseen IDs for an immediate IWANT.
     IHave {
@@ -102,12 +103,6 @@ where
     pub(crate) fn emit(&mut self, event: GossipHandlerEvent) {
         self.dispatch(SpinEvent::Event(&event));
     }
-
-    fn release(&mut self, queues: &mut GossipQueues) {
-        while let Some(message) = queues.release() {
-            self.emit(GossipHandlerEvent::NewGossip(message));
-        }
-    }
 }
 
 impl GossipHandler {
@@ -125,7 +120,7 @@ impl GossipHandler {
             incoming_gossip_publish: ssz_gossip_publish,
             domains: ActiveDomains::new(domain),
             dedup_cache: DedupCache::default(),
-            queues: GossipQueues::new(validator_count),
+            admission: GossipAdmission::new(validator_count),
             tx: GossipTx::new(protobuf_gossip_publish),
             mcache,
             extensions: ExtensionTracker::default(),
@@ -138,8 +133,16 @@ impl GossipHandler {
         })
     }
 
+    pub fn set_slot(&mut self, slot: u64) {
+        self.admission.peers.set_slot(slot);
+    }
+
+    pub fn reject(&mut self, peer: PeerConnectionId, topic: GossipTopic, slot: u64) {
+        self.admission.peers.reject(peer, topic, slot);
+    }
+
     pub fn on_connect(&mut self, connection: PeerConnectionId, id: PeerId) {
-        self.queues.connected(connection, id);
+        self.admission.peers.connected(connection, id);
     }
 
     /// Network stamps both queues in order, with the disconnect after the
@@ -238,20 +241,35 @@ impl GossipHandler {
             copy_compressed_to_protobuf_output(&mut self.tx.writer, &self.snap_scratch[..n], &wire)
                 .inspect_err(|e| silver_log::error!(?e, ?topic, "publish protobuf write failed"))
                 .ok()?;
-        self.mcache.insert(msg_id, topic, domain, read, &mut self.reader);
+        self.mcache.insert(msg_id, topic, domain, read, &mut self.reader)?;
         Some(SelfBuiltGossip { msg_id, domain, protobuf: read })
     }
 
-    /// Inject a locally-originated, not-yet-validated SSZ message at the same
-    /// boundary as decoded inbound gossip. Return the committed TCache
-    /// references for the caller to publish to Beacon State. An accepted
-    /// `PeerEvent::SendGossip` inserts the message into the mcache.
-    ///
-    /// Local submissions deliberately bypass inbound deduplication so every
-    /// API request receives a Beacon State validation outcome. Each returned
-    /// message already counts as one outstanding publication. `Ok(None)`
-    /// means the fork digest is not available yet.
-    pub fn inject_local(
+    /// Bypass inbound dedup for API submissions. Check capacity before
+    /// inserting the ID, then protect the request through its validation
+    /// deadline.
+    pub fn publish_local(
+        &mut self,
+        topic: GossipTopic,
+        ssz: &[u8],
+        ssz_read: Option<TCacheRead>,
+        validation: BroadcastValidation,
+        deadline: Option<Instant>,
+        producers: &SilverSpineProducers,
+    ) -> Result<Option<MessageId>, Error> {
+        let kind = topic.kind().ok_or(Error::TopicNotInFork)?;
+        if !self.admission.has_room(kind, true, |kind| producers.gossip_writable(kind)) {
+            return Err(Error::BufferTooSmall);
+        }
+        let Some(msg) = self.inject_local(topic, ssz, ssz_read, validation, Nanos::now())? else {
+            return Ok(None);
+        };
+        producers.produce_gossip(msg);
+        self.admission.published(kind, deadline);
+        Ok(Some(msg.msg_hash))
+    }
+
+    fn inject_local(
         &mut self,
         topic: GossipTopic,
         ssz: &[u8],
@@ -310,10 +328,8 @@ impl GossipHandler {
             return Err(error.into());
         }
 
-        if let Some(kind) = topic.kind() {
-            self.queues.charge(kind, Some(protobuf));
-        }
         Ok(Some(NewGossipMsg {
+            gossip_peer: LOCAL_GOSSIP_STREAM_ID.peer(),
             stream_id: LOCAL_GOSSIP_STREAM_ID,
             topic,
             domain,
@@ -350,13 +366,9 @@ impl GossipHandler {
     }
 
     pub fn loop_start(&mut self) {
-        self.queues.retain(&mut self.incoming_gossip_publish, &mut self.tx.writer);
+        self.admission.loop_start();
         self.incoming_gossip_publish.loop_start();
         self.tx.writer.loop_start();
-    }
-
-    pub fn gossip_finished(&mut self, owner: GossipOwner, finished: &[u32; GossipKind::COUNT]) {
-        self.queues.finished(owner, finished);
     }
 
     pub fn current_domain(&self) -> Option<GossipDomain> {
@@ -369,8 +381,8 @@ impl GossipHandler {
         topic: GossipTopic,
         domain: GossipDomain,
         protobuf: TCacheRead,
-    ) {
-        self.mcache.insert(id, topic, domain, protobuf, &mut self.reader);
+    ) -> Option<TCacheRead> {
+        self.mcache.insert(id, topic, domain, protobuf, &mut self.reader)
     }
 
     pub fn set_partial_columns_mode(&mut self, mode: PartialColumnsMode) {
@@ -400,12 +412,10 @@ impl GossipHandler {
                 Dispatch::new(&mut self.tx, data_columns.as_deref_mut(), |event, tx, columns| {
                     emit(event, tx, columns, &mut adapter.producers)
                 });
-            // Spend returned capacity before testing new arrivals against a
-            // full queue or peer share, including passes with no new frames.
-            out.release(&mut self.queues);
             Self::generate_ihave_messages(&mut self.mcache, &self.domains, now, &mut out);
         }
 
+        let outputs = adapter.producers;
         let mut consumed = 0;
         adapter.consume_n(MAX_FRAMES_PER_PASS, |msg: GossipMsgIn, producers| {
             consumed += 1;
@@ -567,7 +577,8 @@ impl GossipHandler {
                             stream_id,
                             recv_ts,
                             &mut self.dedup_cache,
-                            &mut self.queues,
+                            &mut self.admission,
+                            |kind| outputs.gossip_writable(kind),
                             &mut self.incoming_gossip_publish,
                             &mut out,
                         ) {
@@ -581,7 +592,6 @@ impl GossipHandler {
                         }
                     }
                 }
-                out.release(&mut self.queues);
             }
             GossipTrafficBytes::Recv.add(GossipTraffic::CONTROL, buffer.len() - counted);
         });
@@ -594,7 +604,7 @@ impl GossipHandler {
                 break;
             }
             self.disconnected.pop_front();
-            self.queues.disconnected(peer);
+            self.admission.peers.disconnected(peer);
             self.extensions.streams.remove(&peer);
             self.publish_budget.remove(peer);
         }
@@ -1007,42 +1017,5 @@ mod tests {
 
         handler.mcache_insert(msg_id, topic, message.domain, protobuf);
         assert!(handler.mcache.has(&msg_id));
-    }
-
-    #[test]
-    fn local_duplicates_bypass_the_network_limit_and_each_charge_once() {
-        let mut handler = GossipHandler::new(
-            TCacheTable::default(),
-            TCache::producer(TCacheId::ControlProcessing, 1 << 16),
-            TCache::producer(TCacheId::ControlGossip, 1 << 16),
-            Some(GossipDomain::new([1; 4], ForkName::Fulu)),
-            Duration::from_secs(12),
-            128,
-        )
-        .unwrap();
-        let mut inject = || {
-            handler
-                .inject_local(
-                    GossipTopic::BeaconBlock,
-                    &[1],
-                    None,
-                    BroadcastValidation::Gossip,
-                    Nanos::now(),
-                )
-                .unwrap()
-                .unwrap()
-        };
-        for _ in 0..4 {
-            inject();
-        }
-        let mut block = inject();
-        block.stream_id = v13_stream(PEER, 1);
-        handler.queues.push(GossipKind::BeaconBlock, block);
-        let mut finished = [0; GossipKind::COUNT];
-        for count in 0..=2 {
-            finished[GossipKind::BeaconBlock as usize] = count;
-            handler.gossip_finished(GossipOwner::BeaconState, &finished);
-            assert_eq!(handler.queues.release().is_some(), count == 2);
-        }
     }
 }

@@ -15,9 +15,9 @@ use flux::{spine::SpineAdapter, tile::Tile};
 use quinn_proto::Endpoint;
 use silver_beacon_state_data::SpecConfig;
 use silver_common::{
-    Enr, GossipCompletions, GossipOwner, GossipTopic, Identify, Keypair, NewGossipMsg, PeerId,
-    ProtoIdentify, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheTable, TConsumer,
-    TProducer, TReadMode, routes, ssz_view::METADATA_SIZE, test_util::TestReader, typed,
+    Enr, GossipBlock, GossipTopic, Identify, Keypair, PeerId, ProtoIdentify, SilverSpine, TCache,
+    TCacheId, TCacheProducer, TCacheTable, TConsumer, TProducer, TReadMode, routes,
+    ssz_view::METADATA_SIZE, test_util::TestReader, typed,
 };
 use silver_config::{DiscoveryConfig, ScoreParams, SyncingConfig};
 use silver_control::{Controller, sync_engine::SyncEngine};
@@ -93,11 +93,10 @@ pub struct EchoStack {
     /// variant B, where the libp2p peer only publishes to silver after
     /// observing silver's SUBSCRIBE for the topic.
     pub injector_adapter: SpineAdapter<SilverSpine>,
-    /// Adapter whose consumers cover `new_gossip` (Gossip) and `peer_events`
+    /// Adapter whose consumers cover `gossip_blocks` (Gossip) and `peer_events`
     /// (PeerEvent); ticked by the harness after each compression cycle to
     /// drain into `stats`.
     pub stats_adapter: SpineAdapter<SilverSpine>,
-    pub(crate) completions: GossipCompletions,
     pub received: AtomicUsize,
     pub stats: Stats,
     _keep_alive: StackKeepAlive,
@@ -124,10 +123,9 @@ pub struct EchoNetworkHalf {
 /// Compression-side half of a split `EchoStack`: gossip handler + ssz
 /// consumer + stats. The network half writes raw bytes to the gossip-in
 /// TCache; this half reads them, decodes/decompresses, emits
-/// `NewGossipMsg` onto the spine.
+/// `GossipBlock` onto the spine.
 pub struct EchoCompressionHalf {
     pub stats_adapter: SpineAdapter<SilverSpine>,
-    pub completions: GossipCompletions,
     pub ssz_consumer: TestReader,
     pub stats: Stats,
 }
@@ -151,7 +149,6 @@ impl EchoStack {
             },
             EchoCompressionHalf {
                 stats_adapter: self.stats_adapter,
-                completions: self.completions,
                 ssz_consumer: self.ssz_consumer,
                 stats: self.stats,
             },
@@ -545,7 +542,7 @@ impl EchoStack {
         let injector_adapter = SpineAdapter::connect_tile(&injector_tile, &mut spine);
         let stats_tile = StatsSink;
         let mut stats_adapter = SpineAdapter::connect_tile(&stats_tile, &mut spine);
-        stats_adapter.subscribe_broadcast::<NewGossipMsg>();
+        stats_adapter.subscribe_broadcast::<GossipBlock>();
 
         Ok(Self {
             addr,
@@ -558,7 +555,6 @@ impl EchoStack {
             controller_adapter,
             injector_adapter,
             stats_adapter,
-            completions: GossipCompletions::new(GossipOwner::BeaconState),
             stats: Stats::default(),
             received: AtomicUsize::default(),
             _keep_alive: StackKeepAlive {

@@ -278,6 +278,29 @@ impl<R> Reader<R> {
         self.inner.free_undrained();
     }
 
+    /// Track a separate floor for each set bit (1..=63) of this source.
+    /// Call once at open. None selects the producer, Some selects a declared
+    /// forwarder.
+    pub fn split_queues<C: Cache>(&mut self, via: Option<super::TileId>, mask: u64)
+    where
+        R: Accepts<C, Producer>,
+    {
+        let name = via.map_or("", |tile| tile.emitter(C::ID));
+        self.inner.consumer(C::ID).split_queues(name, mask);
+    }
+
+    /// Account for a descriptor discarded without acquiring its bytes.
+    #[inline]
+    pub fn discard(&mut self, read: TCacheRead) {
+        self.inner.consumer(read.id()).note(read);
+    }
+
+    /// Publish after a bounded sweep. Set the bit of each queue that did
+    /// not run empty. Bit zero covers the ordinary, unlabelled inputs.
+    pub fn free_except(&mut self, undrained: u64) {
+        self.inner.free_except(undrained);
+    }
+
     /// Fixtures may deliberately construct partial tables.
     #[cfg(any(test, feature = "test-util"))]
     pub fn dynamic(&mut self) -> &mut crate::test_util::TestReader {

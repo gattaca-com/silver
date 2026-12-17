@@ -246,7 +246,12 @@ impl CellHandler {
     }
 
     pub(super) fn open_tcaches(&mut self) -> Result<(), TCacheError> {
-        self.reader.open()
+        self.reader.open()?;
+        self.reader.split_queues::<routes::ControlSlot>(
+            None,
+            silver_common::GossipKind::DataColumnSidecar.queue_bit(),
+        );
+        Ok(())
     }
 
     pub(super) fn grow_custody(&mut self, from_slot: u64, columns: u128) {
@@ -284,11 +289,6 @@ impl CellHandler {
         self.store.expire_through(event.expired_slot);
         self.pending.retain_from(event.retain_from);
         self.headers.retain_from(event.retain_from);
-    }
-
-    #[inline]
-    pub(super) fn free(&mut self) {
-        self.reader.free();
     }
 
     pub(super) fn reject(&mut self, block_root: BlockRoot, producers: &SilverSpineProducers) {

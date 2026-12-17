@@ -4,6 +4,7 @@ use crate::tile::pending_aggregates::{MAX_BLOCKS, MAX_PER_BLOCK};
 const TOPIC: GossipTopic = GossipTopic::BeaconAggregateAndProof;
 
 fn from_peer(mut msg: NewGossipMsg, peer: usize, stream: u64) -> NewGossipMsg {
+    msg.gossip_peer = PeerConnectionId::new(peer, 0);
     msg.stream_id =
         P2pStreamId::new(PeerConnectionId::new(peer, 0), stream, StreamProtocol::GossipSub, true);
     msg
@@ -75,6 +76,29 @@ fn defer_before_signatures_then_revalidate_each_on_import() {
 }
 
 #[test]
+fn expired_relay_copy_does_not_prevent_validation_on_import() {
+    let (mut tile, mut gossip, _, _spine, mut adapter) = tile_with_producers(31);
+    seed_tile_with_keys(&mut tile, 128, 0);
+    let root = [0x42; 32];
+    let valid = build_agg_for_vi0_voting(&tile, root);
+    let slot = SignedAggregateAndProofView::agg_slot(&valid);
+    let msg = gossip_msg(&mut gossip, &valid, TOPIC);
+    adapter.consume(|_: PeerEvent, _| {});
+    tile.on_gossip(msg, &mut adapter.producers);
+    tile.flush_aggregates(&mut adapter.producers);
+    for _ in 0..20 {
+        let next = tcache_write(&mut gossip.frames, &[0; 1 << 16]);
+        drop(tile.reader.acquire_in::<routes::ControlGossip>(next));
+        tile.reader.free();
+    }
+    tile.fork_choice.on_block(BlockImport { slot, ..anchor_child(root, tile.last_applied) });
+    tile.retry_pending_aggregates(&root, &mut adapter.producers);
+    adapter.consume(|_: PeerEvent, _| panic!("expired relay copy produced a verdict"));
+    assert!(tile.seen_aggregators.contains(slot / SLOTS_PER_EPOCH, 0));
+    assert_eq!(voted_weight(&mut tile, root), MAX_EFFECTIVE_BALANCE);
+}
+
+#[test]
 fn time_spent_waiting_for_the_block_does_not_penalise_the_sender() {
     let (mut tile, mut gossip, _, _spine, mut adapter) = tile_with_producers(31);
     seed_tile_with_keys(&mut tile, 128, 0);
@@ -120,7 +144,7 @@ fn queued_reads_do_not_pin_the_cache_and_expired_reads_are_skipped() {
 
 #[test]
 fn use_vacancies_then_evict_the_oldest_uncorroborated_root() {
-    let mut gossip = TCache::producer(TCacheId::ControlProcessing, TEST_RING_BYTES);
+    let mut gossip = GossipProducer::new();
     let mut pending = PendingAggregates::new();
     let msg = gossip_msg(&mut gossip, b"aggregate", TOPIC);
     let root = |i| root_with(i as u64, 0xaa);
@@ -143,7 +167,7 @@ fn use_vacancies_then_evict_the_oldest_uncorroborated_root() {
 
 #[test]
 fn when_every_root_is_corroborated_evict_the_first_to_arrive() {
-    let mut gossip = TCache::producer(TCacheId::ControlProcessing, TEST_RING_BYTES);
+    let mut gossip = GossipProducer::new();
     let mut pending = PendingAggregates::new();
     let msg = gossip_msg(&mut gossip, b"aggregate", TOPIC);
     let root = |i| root_with(i as u64, 0xaa);
@@ -164,7 +188,7 @@ fn when_every_root_is_corroborated_evict_the_first_to_arrive() {
 
 #[test]
 fn per_block_bound_and_slot_expiry_are_independent_of_later_reports() {
-    let mut gossip = TCache::producer(TCacheId::ControlProcessing, TEST_RING_BYTES);
+    let mut gossip = GossipProducer::new();
     let mut pending = PendingAggregates::new();
     let msg = gossip_msg(&mut gossip, b"aggregate", TOPIC);
     let old = [0xaa; 32];

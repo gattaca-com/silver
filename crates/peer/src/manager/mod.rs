@@ -465,7 +465,7 @@ impl PeerManager {
             PeerEvent::P2pGossipDontWant { p2p_peer, hash } => {
                 self.on_idontwant_received(p2p_peer, hash);
             }
-            PeerEvent::P2pGossipInvalidMsg { p2p_peer, topic, hash: _ } => {
+            PeerEvent::P2pGossipInvalidMsg { p2p_peer, topic, .. } => {
                 crate::PeerCounters::GossipInvalidMsg.inc();
                 GossipFlowCounters::rejected(topic);
                 self.add_invalid_delivery(p2p_peer, topic);
@@ -491,7 +491,7 @@ impl PeerManager {
             PeerEvent::DiscNodeReload { enr } => {
                 emit(PeerControl::VerifySavedEnr { enr });
             }
-            PeerEvent::LocalEnr { .. } | PeerEvent::GossipFinished { .. } => {}
+            PeerEvent::LocalEnr { .. } => {}
             PeerEvent::DiscExternalAddress { address: _, seq } => {
                 // update metadata seq number so that it matches ENR
                 let seq = seq.max(MetadataView::seq_number(&self.metadata));

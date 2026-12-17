@@ -26,7 +26,7 @@ fn publisher_echo_one_way() {
     let mut rng = rand::thread_rng();
     let mut payload = vec![0u8; 512];
     for i in 0..N {
-        // Keep this lossless delivery test within a single peer's waiting share.
+        // Pace the synthetic publisher so the echo tile keeps up with its block queue.
         assert!(
             harness.spin_until(
                 |h| i < h.echo.stats.gossip_received as usize + 3,

@@ -58,8 +58,9 @@ impl MessageCache {
         domain: GossipDomain,
         tcache: TCacheRead,
         consumer: &mut Reader<Gossip>,
-    ) {
-        let acquired = consumer.acquire_in::<ControlGossip>(tcache);
+    ) -> Option<TCacheRead> {
+        let acquired = consumer.acquire_if_live_in::<ControlGossip>(tcache)?;
+        let forwarded = acquired.to_read().into_untyped();
         let bucket = &mut self.buckets[self.current_bucket];
 
         // TODO could have a preallocated ring of max ihaves per gossip topic.
@@ -67,6 +68,7 @@ impl MessageCache {
         bucket.tcache_min_seq = bucket.tcache_min_seq.min(acquired.seq());
         bucket.messages.insert(id, (acquired, GossipTraffic::of(topic)));
         self.history.insert(id, Instant::now());
+        Some(forwarded)
     }
 
     pub(crate) fn has(&self, id: &MessageId) -> bool {
@@ -76,7 +78,7 @@ impl MessageCache {
     pub(crate) fn get(&self, id: &MessageId) -> Option<(TCacheRead, GossipTraffic)> {
         self.buckets
             .iter()
-            .find_map(|b| b.messages.get(id))
+            .find_map(|b| b.messages.get(id).filter(|(pin, _)| pin.is_live()))
             .map(|(read, traffic)| (read.to_read().into_untyped(), *traffic))
     }
 
@@ -207,6 +209,72 @@ mod tests {
         let mut reservation = producer.reserve(64, true).unwrap();
         reservation.write_all(&[0u8; 64]).unwrap();
         reservation.read()
+    }
+
+    #[test]
+    fn delayed_approval_then_fanout_and_iwant_use_successive_owners() {
+        use silver_common::{TCacheTable, TileId, routes, test_util::TestReader};
+
+        let mut relay = TCache::producer(TCacheId::ControlGossip, 1 << 18);
+        let ingress = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
+        let table = TCacheTable::from_iter([ingress.cache_ref(), relay.cache_ref()]);
+        let mut state = Reader::<routes::BeaconState>::new(table);
+        state
+            .dynamic()
+            .open_forwarder(TileId::BeaconState, TCacheId::ControlGossip, TReadMode::Sliding)
+            .unwrap();
+        let mut control = Reader::<Gossip>::new(table);
+        control.open().unwrap();
+        let mut network =
+            TestReader::single(relay.cache_ref(), "network", TReadMode::Strict).unwrap();
+        network.declare(TCacheId::ControlGossip, &[TileId::Control]);
+        let mut cache = MessageCache::new();
+        let id = MessageId { id: [1; 20] };
+        let copy = relay.write_with(40_000, |buf| buf.fill(42)).unwrap();
+        let pin = state.acquire_if_live_in::<ControlGossip>(copy).unwrap();
+        for _ in 0..4 {
+            let next = relay.write_with(40_000, |_| {}).unwrap();
+            relay.loop_start();
+            drop(state.acquire_in::<ControlGossip>(next));
+            state.free();
+            control.free();
+            network.free();
+        }
+        let approved = pin.to_read().into_untyped();
+        drop(pin);
+        // State releases its pin before Control consumes the queued approval.
+        for _ in 0..3 {
+            state.free();
+            control.free_undrained();
+            network.free();
+        }
+        let fanout = cache
+            .insert(id, GossipTopic::BeaconBlock, TEST_DOMAIN, approved, &mut control)
+            .unwrap();
+        for _ in 0..3 {
+            control.free();
+            network.free_undrained();
+        }
+        assert_eq!(network.acquire_strict(fanout).unwrap().buffer().unwrap().0[0], 42);
+        network.free();
+        let (iwant, _) = cache.get(&id).unwrap();
+        assert_eq!(network.acquire_strict(iwant).unwrap().buffer().unwrap().0[0], 42);
+        assert!(relay.reserve(1 << 16, false).is_none());
+        for _ in 0..BUCKETS {
+            force_rotate(&mut cache);
+        }
+        for _ in 0..5 {
+            control.free();
+            network.free();
+        }
+        assert!(relay.reserve(1 << 16, false).is_some());
+        assert!(
+            cache
+                .insert(id, GossipTopic::BeaconBlock, TEST_DOMAIN, approved, &mut control)
+                .is_none()
+        );
+        assert!(!cache.has(&id));
+        assert_eq!(cache.get_ihaves(GossipTopic::BeaconBlock, TEST_DOMAIN).len(), 0);
     }
 
     #[test]

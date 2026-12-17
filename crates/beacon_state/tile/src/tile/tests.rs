@@ -12,7 +12,7 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconApiResponse, BidPolicy, BlockStage, EngineFcuResp, EngineGetPayloadResp,
-    EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipKind, GossipTopic, HeadChange,
+    EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipTopic, HeadChange,
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult, MessageId, NodeId, P2pStreamId,
     PayloadResolution, PayloadValidationStatus, PeerConnectionId, PeerEvent, Pending, PoolChange,
     ProduceBlockFailure, ProposerPreparation, StreamProtocol, SyncNeed, TCache, TCacheId,
@@ -138,17 +138,17 @@ fn make_tile_at_wall_slot_ws(wall_slot: u64, verify_weak_subjectivity: bool) -> 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let genesis = now.saturating_sub(wall_slot * secs_per_slot + 1);
     let ticker = SlotTicker::new(genesis, &SpecConfig::mainnet(), Duration::from_secs(4));
-    let gossip_p = TCache::producer(TCacheId::ControlProcessing, 1 << 20);
+    let gossip_p = GossipProducer::new();
     let event_p = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
     let engine_p = TCache::producer(TCacheId::BoundaryProcessing, 1 << 20);
     let delivery_p = TCache::producer(TCacheId::StorageDelivery, 1 << 20);
-    let columns_p = TCache::producer(TCacheId::ControlSlot, 1 << 16);
     let mut tile = BeaconStateTile::new(
         ticker,
         Arc::new(SpecConfig::mainnet()),
         &SyncingConfig::default(),
         TCacheTable::from_iter(
-            [&gossip_p, &event_p, &engine_p, &delivery_p, &columns_p].map(|p| p.cache_ref()),
+            [&gossip_p.ssz, &event_p, &engine_p, &delivery_p, &gossip_p.frames]
+                .map(|p| p.cache_ref()),
         ),
         TCache::producer(TCacheId::BeaconStateHandoff, 1 << 20),
         verify_weak_subjectivity,
@@ -162,12 +162,39 @@ fn make_tile_at_wall_slot_ws(wall_slot: u64, verify_weak_subjectivity: bool) -> 
     tile
 }
 
+struct GossipProducer {
+    ssz: TProducer,
+    frames: TProducer,
+}
+
+impl GossipProducer {
+    fn new() -> Self {
+        Self {
+            ssz: TCache::producer(TCacheId::ControlProcessing, 1 << 20),
+            frames: TCache::producer(TCacheId::ControlGossip, 1 << 20),
+        }
+    }
+}
+
+impl std::ops::Deref for GossipProducer {
+    type Target = TProducer;
+    fn deref(&self) -> &Self::Target {
+        &self.ssz
+    }
+}
+
+impl std::ops::DerefMut for GossipProducer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.ssz
+    }
+}
+
 /// Like `make_tile_at_wall_slot` but returns the gossip producer so tests
 /// can write real block buffers the tile's consumer can read back.
 fn make_tile_with_gossip(
     wall_slot: u64,
     state: BeaconState,
-) -> (BeaconStateTile, TProducer, TProducer) {
+) -> (BeaconStateTile, GossipProducer, TProducer) {
     let (tile, gossip, rpc, _replay) =
         make_tile_with_producers(wall_slot, state, SpecConfig::mainnet());
     (tile, gossip, rpc)
@@ -178,7 +205,7 @@ fn make_tile_with_producers(
     wall_slot: u64,
     state: BeaconState,
     spec: SpecConfig,
-) -> (BeaconStateTile, TProducer, TProducer, TProducer) {
+) -> (BeaconStateTile, GossipProducer, TProducer, TProducer) {
     let (tile, gossip, rpc, replay, _) = make_tile_and_caches(wall_slot, state, spec);
     (tile, gossip, rpc, replay)
 }
@@ -187,7 +214,7 @@ fn tile_for_production(
     wall_slot: u64,
     state: BeaconState,
     spec: SpecConfig,
-) -> (BeaconStateTile, TProducer, TProducer, TestSpine, SpineAdapter<SilverSpine>) {
+) -> (BeaconStateTile, TProducer, GossipProducer, TestSpine, SpineAdapter<SilverSpine>) {
     let (tile, gossip, _, _, boundary) = make_tile_and_caches(wall_slot, state, spec);
     let (spine, adapter) = spine_adapter(&tile);
     (tile, boundary, gossip, spine, adapter)
@@ -197,22 +224,22 @@ fn make_tile_and_caches(
     wall_slot: u64,
     state: BeaconState,
     spec: SpecConfig,
-) -> (BeaconStateTile, TProducer, TProducer, TProducer, TProducer) {
+) -> (BeaconStateTile, GossipProducer, TProducer, TProducer, TProducer) {
     let secs_per_slot = 12u64;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let genesis = now.saturating_sub(wall_slot * secs_per_slot + 1);
     let ticker = SlotTicker::new(genesis, &spec, Duration::from_secs(4));
-    let gossip_p = TCache::producer(TCacheId::ControlProcessing, 1 << 20);
+    let gossip_p = GossipProducer::new();
     let event_p = TCache::producer(TCacheId::NetworkProcessing, TEST_RING_BYTES);
     let engine_p = TCache::producer(TCacheId::BoundaryProcessing, 1 << 20);
     let delivery_p = TCache::producer(TCacheId::StorageDelivery, 1 << 20);
-    let columns_p = TCache::producer(TCacheId::ControlSlot, 1 << 16);
     let mut tile = BeaconStateTile::new(
         ticker,
         Arc::new(spec),
         &SyncingConfig::default(),
         TCacheTable::from_iter(
-            [&gossip_p, &event_p, &engine_p, &delivery_p, &columns_p].map(|p| p.cache_ref()),
+            [&gossip_p.ssz, &event_p, &engine_p, &delivery_p, &gossip_p.frames]
+                .map(|p| p.cache_ref()),
         ),
         TCache::producer(TCacheId::BeaconStateHandoff, 1 << 20),
         true,
@@ -244,6 +271,7 @@ fn gossip_pending(
     producer.loop_start();
     let pin = tile.reader.acquire_in::<routes::PersistCaches>(read);
     let arrival = BlockArrival::Gossip(NewGossipMsg {
+        gossip_peer: TEST_STREAM_ID.peer(),
         stream_id: TEST_STREAM_ID,
         topic: GossipTopic::BeaconBlock,
         domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
@@ -251,7 +279,7 @@ fn gossip_pending(
         msg_hash: MessageId { id: [0u8; 20] },
         recv_ts: Nanos(0),
         ssz: read,
-        protobuf: Some(read),
+        protobuf: None,
         validation: silver_common::BroadcastValidation::Gossip,
     });
     Pending { read: pin, meta: arrival }
@@ -941,7 +969,7 @@ struct HeadRig {
     adapter: SpineAdapter<SilverSpine>,
     tile: BeaconStateTile,
     anchor: StateId,
-    gossip: TProducer,
+    gossip: GossipProducer,
     _rpc: TProducer,
     _spine: TestSpine,
 }
@@ -1724,7 +1752,9 @@ fn api_block_reaches_storage_through_control_and_beacon_state() {
     let mut boundary = TCache::producer(TCacheId::BoundaryProcessing, TEST_RING_BYTES);
     let proposed = TCache::producer(TCacheId::ProposedColumns, TEST_RING_BYTES);
     let rpc_columns = TCache::producer(TCacheId::RpcColumns, TEST_RING_BYTES);
+    let columns = TCache::producer(TCacheId::ControlSlot, TEST_RING_BYTES);
     let mut table = *tile.reader.table();
+    table.set(columns.cache_ref());
     table.set(boundary.cache_ref());
     table.set(proposed.cache_ref());
     table.set(rpc_columns.cache_ref());
@@ -2373,7 +2403,7 @@ struct TestSpine {
 /// returned to keep it alive for the adapter.
 fn tile_with_producers(
     wall_slot: u64,
-) -> (BeaconStateTile, TProducer, TProducer, TestSpine, SpineAdapter<SilverSpine>) {
+) -> (BeaconStateTile, GossipProducer, TProducer, TestSpine, SpineAdapter<SilverSpine>) {
     tile_with_producers_on(wall_slot, BeaconState::empty_test(0), SpecConfig::mainnet())
 }
 
@@ -2381,7 +2411,7 @@ fn tile_with_producers_on(
     wall_slot: u64,
     state: BeaconState,
     spec: SpecConfig,
-) -> (BeaconStateTile, TProducer, TProducer, TestSpine, SpineAdapter<SilverSpine>) {
+) -> (BeaconStateTile, GossipProducer, TProducer, TestSpine, SpineAdapter<SilverSpine>) {
     let (tile, gp, rp, _replay) = make_tile_with_producers(wall_slot, state, spec);
     let (spine, adapter) = spine_adapter(&tile);
     (tile, gp, rp, spine, adapter)
@@ -3976,10 +4006,11 @@ fn gossip_verification_resolves_shufflings_after_multiple_empty_epochs() {
 /// Distinct payloads expose relays that substitute the protobuf handle for SSZ.
 /// The protobuf bytes are a placeholder; beacon-state forwards them without
 /// decoding.
-fn gossip_msg(producer: &mut TProducer, bytes: &[u8], topic: GossipTopic) -> NewGossipMsg {
+fn gossip_msg(producer: &mut GossipProducer, bytes: &[u8], topic: GossipTopic) -> NewGossipMsg {
     let ssz = tcache_write(producer, bytes);
-    let protobuf = tcache_write(producer, b"encoded frame");
+    let protobuf = tcache_write(&mut producer.frames, b"encoded frame");
     NewGossipMsg {
+        gossip_peer: TEST_STREAM_ID.peer(),
         stream_id: TEST_STREAM_ID,
         topic,
         domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
@@ -4002,26 +4033,11 @@ fn tcache_write(producer: &mut TProducer, bytes: &[u8]) -> TCacheRead {
 }
 
 fn gossip_att_msg(
-    producer: &mut TProducer,
+    producer: &mut GossipProducer,
     att: &[u8; SINGLE_ATT_SIZE],
     subnet: u64,
 ) -> NewGossipMsg {
-    let mut r = producer.reserve(att.len(), true).expect("reserve");
-    r.buffer().unwrap()[..att.len()].copy_from_slice(att);
-    r.increment_offset(att.len());
-    let read = r.read();
-    producer.loop_start();
-    NewGossipMsg {
-        stream_id: TEST_STREAM_ID,
-        topic: GossipTopic::BeaconAttestation(subnet),
-        domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
-        ssz_cache: silver_common::SszCache::Gossip,
-        msg_hash: MessageId { id: [0u8; 20] },
-        recv_ts: Nanos(0),
-        ssz: read,
-        protobuf: Some(read),
-        validation: silver_common::BroadcastValidation::Gossip,
-    }
+    gossip_msg(producer, att, GossipTopic::BeaconAttestation(subnet))
 }
 
 /// Build a signed single attestation for `validator` voting the anchor,
@@ -4112,6 +4128,54 @@ fn local_attestation_skips_the_batch_verify() {
 }
 
 #[test]
+fn rejection_blocks_later_votes_from_the_same_peer_and_subnet_until_the_next_slot() {
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(31);
+    seed_tile_with_keys(&mut tile, 128, 0);
+    adapter.consume(|_: PeerEvent, _| {});
+    let bbr = tile.head_block_root();
+    let (forged, subnet) = batched_att(&tile, 1, 0);
+    let (valid, _) = batched_att(&tile, 0, 0);
+    let bad = gossip_att_msg(&mut gp, &forged, subnet);
+    let good = gossip_att_msg(&mut gp, &valid, subnet);
+    tile.on_gossip(bad, &mut adapter.producers);
+    tile.on_gossip(good, &mut adapter.producers);
+    tile.flush_votes(&mut adapter.producers);
+    assert_eq!(voted_weight(&mut tile, bbr), 0);
+    let mut rejections = 0;
+    adapter.consume(|event: PeerEvent, _| {
+        if let PeerEvent::P2pGossipInvalidMsg { rejection: Some(rejection), .. } = event {
+            assert_eq!(rejection.peer, bad.gossip_peer);
+            assert_eq!(rejection.slot, tile.ticker.current_slot());
+            rejections += 1;
+        }
+    });
+    assert_eq!(rejections, 1);
+    tile.on_gossip(good, &mut adapter.producers);
+    assert!(tile.votes.batch.is_empty());
+    let other = NewGossipMsg { topic: GossipTopic::BeaconAttestation(subnet ^ 1), ..good };
+    assert!(!tile.gossip_bans.contains(&other));
+    let local = NewGossipMsg { stream_id: LOCAL_GOSSIP_STREAM_ID, ..good };
+    assert!(!tile.gossip_bans.contains(&local));
+    tile.ticker.set_current_slot(tile.ticker.current_slot() + 1);
+    tile.loop_body(&mut adapter);
+    assert!(!tile.gossip_bans.contains(&good));
+}
+
+#[test]
+fn a_late_cheap_rejection_does_not_cancel_an_earlier_valid_vote() {
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(31);
+    seed_tile_with_keys(&mut tile, 128, 0);
+    let bbr = tile.head_block_root();
+    let (valid, subnet) = batched_att(&tile, 0, 0);
+    tile.on_gossip(gossip_att_msg(&mut gp, &valid, subnet), &mut adapter.producers);
+    let bad = gossip_msg(&mut gp, &[1], GossipTopic::BeaconAttestation(subnet));
+    tile.on_gossip(bad, &mut adapter.producers);
+    tile.flush_votes(&mut adapter.producers);
+    assert!(tile.gossip_bans.contains(&bad));
+    assert_eq!(voted_weight(&mut tile, bbr), MAX_EFFECTIVE_BALANCE);
+}
+
+#[test]
 fn invalid_vote_does_not_deduplicate_later_valid_vote() {
     let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(31);
     seed_tile_with_keys(&mut tile, 128, 0);
@@ -4123,7 +4187,10 @@ fn invalid_vote_does_not_deduplicate_later_valid_vote() {
     let (valid, valid_subnet) = batched_att(&tile, 0, 0);
     assert_eq!(subnet, valid_subnet);
     tile.defer_vote(gossip_att_msg(&mut gp, &forged, subnet), &mut adapter.producers);
-    tile.defer_vote(gossip_att_msg(&mut gp, &valid, subnet), &mut adapter.producers);
+    let mut other = gossip_att_msg(&mut gp, &valid, subnet);
+    other.gossip_peer = PeerConnectionId::new(18, 1);
+    other.stream_id = P2pStreamId::new(other.gossip_peer, 1, StreamProtocol::GossipSub, true);
+    tile.defer_vote(other, &mut adapter.producers);
 
     tile.flush_votes(&mut adapter.producers);
     assert_eq!(voted_weight(&mut tile, bbr), MAX_EFFECTIVE_BALANCE);
@@ -4142,7 +4209,10 @@ fn malformed_signature_does_not_deduplicate_later_valid_vote() {
     // Without the compression flag, no G2 decoder accepts the bytes.
     malformed[signature_start] &= 0x7f;
     tile.defer_vote(gossip_att_msg(&mut gp, &malformed, subnet), &mut adapter.producers);
-    tile.defer_vote(gossip_att_msg(&mut gp, &valid, subnet), &mut adapter.producers);
+    let mut other = gossip_att_msg(&mut gp, &valid, subnet);
+    other.gossip_peer = PeerConnectionId::new(18, 1);
+    other.stream_id = P2pStreamId::new(other.gossip_peer, 1, StreamProtocol::GossipSub, true);
+    tile.defer_vote(other, &mut adapter.producers);
 
     tile.flush_votes(&mut adapter.producers);
     assert_eq!(voted_weight(&mut tile, bbr), MAX_EFFECTIVE_BALANCE);
@@ -6621,7 +6691,7 @@ fn non_block_relays(adapter: &mut SpineAdapter<SilverSpine>) -> Vec<GossipTopic>
 
 fn assert_non_block_relay(
     tile: &mut BeaconStateTile,
-    gossip: &mut TProducer,
+    gossip: &mut GossipProducer,
     bytes: &[u8],
     topic: GossipTopic,
 ) {
@@ -6655,7 +6725,7 @@ fn relayed(adapter: &mut SpineAdapter<SilverSpine>) -> Vec<(GossipTopic, u64)> {
 /// by `vi_b`'s single.
 struct AggBatchRig {
     tile: BeaconStateTile,
-    gossip: TProducer,
+    gossip: GossipProducer,
     imm: Immutable,
     epoch: Epoch,
     vi_a: u32,
@@ -6913,14 +6983,17 @@ fn following_services_ticks_and_duties_between_full_gossip_passes() {
     tile.on_attach(&mut adapter);
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     sink.subscribe_broadcast::<BeaconApiResponse>();
-    sink.subscribe_broadcast::<PeerEvent>();
+    sink.subscribe_broadcast::<BeaconStateEvent>();
 
-    let count = 2 * MAX_GOSSIP_PER_PASS + 1;
+    let count = 2 * gossip::VOTE_BATCH_CAP + 1;
     for _ in 0..count {
-        sink.produce(gossip_msg(&mut gp, &[0; 32], GossipTopic::BeaconAttestation(0)));
+        let mut msg = gossip_msg(&mut gp, &[0; 32], GossipTopic::BeaconAttestation(0));
+        msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
+        sink.producers.produce_gossip(msg);
     }
 
-    for (slot, expected) in [(10, MAX_GOSSIP_PER_PASS), (11, count - 1), (12, count)] {
+    let mut completed = 0;
+    for (slot, expected) in [(10, gossip::VOTE_BATCH_CAP), (11, count - 1), (12, count)] {
         tile.ticker.set_current_slot(slot);
         sink.produce(BeaconApiRequest::AggregateAttestation {
             request_id: slot,
@@ -6933,15 +7006,12 @@ fn following_services_ticks_and_duties_between_full_gossip_passes() {
         assert!(sink.consume_one(|r: BeaconApiResponse, _| assert_eq!(r.request_id(), slot)));
         assert!(tile.votes.batch.is_empty());
 
-        let due = tile.gossip_completions.deadline();
-        tile.gossip_completions.report(due, &mut adapter);
-        let mut completed = None;
-        sink.consume(|event: PeerEvent, _| {
-            if let PeerEvent::GossipFinished { finished, .. } = event {
-                completed = Some(finished[GossipKind::BeaconAttestation as usize] as usize);
+        sink.consume(|event: BeaconStateEvent, _| {
+            if matches!(event, BeaconStateEvent::LocalGossipVerdict { .. }) {
+                completed += 1;
             }
         });
-        assert_eq!(completed, Some(expected));
+        assert_eq!(completed, expected);
     }
 }
 
@@ -6953,11 +7023,15 @@ fn syncing_preserves_unread_gossip_until_following() {
     tile.on_attach(&mut adapter);
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     sink.subscribe_broadcast::<PeerEvent>();
-    for _ in 0..2 * MAX_GOSSIP_PER_PASS {
-        sink.produce(gossip_msg(&mut gp, &[0; 32], GossipTopic::BeaconBlock));
+    for _ in 0..2 * gossip::VOTE_BATCH_CAP {
+        sink.producers.produce_gossip(gossip_msg(
+            &mut gp,
+            &[0; 32],
+            GossipTopic::BeaconAttestation(0),
+        ));
     }
     let (attestation, subnet) = batched_att(&tile, 1, 1);
-    sink.produce(gossip_att_msg(&mut gp, &attestation, subnet));
+    sink.producers.produce_gossip(gossip_att_msg(&mut gp, &attestation, subnet));
     // Advance the published floor beyond the unread vote. The syncing passes
     // skip SSZ reads, so only the undrained queue keeps this vote live.
     gp.write_with(TEST_RING_BYTES / 8, |bytes| bytes.fill(0)).unwrap();
@@ -6972,7 +7046,7 @@ fn syncing_preserves_unread_gossip_until_following() {
 }
 
 #[test]
-fn following_reports_completions_after_both_signature_batches() {
+fn following_flushes_both_signature_batches_in_one_pass() {
     let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(31);
     seed_tile_with_keys(&mut tile, 128, 0);
     tile.on_attach(&mut adapter);
@@ -6981,57 +7055,57 @@ fn following_reports_completions_after_both_signature_batches() {
     let (attestation, subnet) = batched_att(&tile, 1, 1);
     let vote = GossipTopic::BeaconAttestation(subnet);
     let aggregate = GossipTopic::BeaconAggregateAndProof;
-    sink.produce(gossip_msg(&mut gp, &attestation, vote));
-    sink.produce(gossip_msg(&mut gp, &build_agg_for_vi0(&tile), aggregate));
+    sink.producers.produce_gossip(gossip_msg(&mut gp, &attestation, vote));
+    sink.producers.produce_gossip(gossip_msg(&mut gp, &build_agg_for_vi0(&tile), aggregate));
     tile.loop_body(&mut adapter);
 
+    let mut api =
+        TestReader::single(gp.cache_ref(), "relay_ssz_observer", silver_common::TReadMode::Sliding)
+            .unwrap();
+    api.declare(TCacheId::ControlProcessing, &[silver_common::TileId::BeaconState]);
     let mut relayed = Vec::new();
-    let mut reports = Vec::new();
-    sink.consume(|event: PeerEvent, _| match event {
-        PeerEvent::SendGossip { topic, .. } => relayed.push(topic),
-        PeerEvent::GossipFinished { finished, .. } => {
-            assert!(relayed.contains(&vote) && relayed.contains(&aggregate));
-            reports.push(finished);
+    sink.consume(|event: PeerEvent, _| {
+        if let PeerEvent::SendGossip { topic, ssz, .. } = event {
+            // The unsplit API consumer can only accept a new Beacon State stamp.
+            let bytes = api.acquire(ssz);
+            assert!(bytes.buffer().is_ok());
+            relayed.push(topic);
         }
-        _ => {}
     });
-    let mut expected = [0; GossipKind::COUNT];
-    expected[GossipKind::BeaconAttestation as usize] = 1;
-    expected[GossipKind::BeaconAggregateAndProof as usize] = 1;
-    assert_eq!(reports, [expected]);
+    assert_eq!(relayed.len(), 2);
+    assert!(relayed.contains(&vote) && relayed.contains(&aggregate));
 }
 
 #[test]
-fn early_gossip_counts_once_while_syncing_and_idle_reports_repeat() {
+fn early_gossip_runs_one_round_per_pass_across_queues() {
     let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(10);
-    seed_tile(&mut tile, 4, 10);
-    tile.sync_target = SyncUpdate::default();
-    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
-    sink.subscribe_broadcast::<PeerEvent>();
+    let sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     for topic in [
         GossipTopic::BeaconBlock,
-        GossipTopic::DataColumnSidecar(0),
+        GossipTopic::BeaconBlock,
         GossipTopic::BeaconAttestation(4),
+        GossipTopic::BeaconAttestation(5),
+        GossipTopic::ExecutionPayload,
     ] {
-        sink.produce(gossip_msg(&mut gp, &[0; 32], topic));
+        sink.producers.produce_gossip(gossip_msg(&mut gp, &[0; 32], topic));
     }
     tile.on_attach(&mut adapter);
-    tile.loop_body(&mut adapter);
-    let due = tile.gossip_completions.deadline();
-    assert_eq!(tile.wait_sources(&mut Vec::new()), Some(due));
-    tile.gossip_completions.report(due - Duration::from_nanos(1), &mut adapter);
-    tile.gossip_completions.report(due, &mut adapter);
-    let mut reports = Vec::new();
-    sink.consume(|event: PeerEvent, _| {
-        if let PeerEvent::GossipFinished { owner, finished } = event {
-            assert_eq!(owner, GossipOwner::BeaconState);
-            reports.push(finished);
-        }
-    });
-    let mut expected = [0; GossipKind::COUNT];
-    expected[GossipKind::BeaconBlock as usize] = 1;
-    expected[GossipKind::BeaconAttestation as usize] = 1;
-    assert_eq!(reports, [expected, expected]);
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let mut pass = Vec::new();
+        tile.consume_gossip(&mut adapter, |tile, m, _| {
+            tile.discard_gossip(&m);
+            pass.push(m.topic);
+        });
+        seen.push(pass);
+    }
+    assert_eq!(seen[0], [
+        GossipTopic::BeaconBlock,
+        GossipTopic::ExecutionPayload,
+        GossipTopic::BeaconAttestation(4),
+        GossipTopic::BeaconAttestation(5)
+    ]);
+    assert_eq!(seen[1], [GossipTopic::BeaconBlock]);
 }
 
 #[test]

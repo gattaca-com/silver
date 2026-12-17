@@ -6,12 +6,12 @@ mod field_budget;
 #[rustfmt::skip]
 #[allow(clippy::all)]
 mod generated;
+mod admission;
 mod handler;
 mod mcache;
 mod message;
 mod partial;
 mod publish_budget;
-mod queues;
 mod tx;
 
 pub use control::{

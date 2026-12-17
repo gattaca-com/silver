@@ -10,18 +10,29 @@ use crate::{
 };
 
 /// Descriptor of one TCache msg. `emitter` and `floor` carry the stamping
-/// party's promise: no later read from `emitter` has `seq < floor`.
+/// party's promise: no later read on the same queue from this emitter has
+/// `seq < floor`. Forwarding starts a fresh stamp on the outgoing queue.
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub struct TCacheRead {
     pub(super) id: TCacheId,
     // Consumer slot, or PRODUCER_EMITTER.
     pub(super) emitter: u8,
+    pub(super) queue: u8,
     pub(super) seq: u64,
     pub(super) floor: u64,
 }
 
 impl TCacheRead {
+    /// Select the independently scheduled input declared by the receiving
+    /// reader. Queue zero is reserved for the normal, unsplit route.
+    #[inline]
+    pub fn on_queue(mut self, queue: u8) -> Self {
+        assert!((1..64).contains(&queue));
+        self.queue = queue;
+        self
+    }
+
     #[inline]
     pub fn id(&self) -> TCacheId {
         self.id
@@ -141,7 +152,18 @@ impl RandomAccessConsumer {
     /// Lookup key for a seq this consumer already protects (frame segments,
     /// sub-reservation entries); not a promise to anyone.
     pub(super) fn descriptor(&self, seq: u64) -> TCacheRead {
-        TCacheRead { id: self.id(), emitter: self.index as u8, seq, floor: self.active.tail_seq }
+        TCacheRead {
+            id: self.id(),
+            emitter: self.index as u8,
+            queue: 0,
+            seq,
+            floor: self.active.tail_seq,
+        }
+    }
+
+    pub(super) fn split_queues(&mut self, name: &'static str, mask: u64) {
+        self.bounds.split(name, mask, self.active.tail_seq);
+        self.active.set_limit(self.bounds.limit());
     }
 
     pub fn is_strict(&self) -> bool {
@@ -149,20 +171,24 @@ impl RandomAccessConsumer {
     }
 
     pub(super) fn declare(&mut self, emitter: &'static str) {
-        self.bounds.declare(self.cache, emitter);
+        self.bounds.declare(self.cache, emitter, self.active.tail_seq);
         self.active.set_limit(self.bounds.limit());
     }
 
     /// End of the owner's pass over its queues; see `Bounds::pass`.
     pub(super) fn pass(&mut self, drained: bool) {
-        self.bounds.pass(self.cache, drained);
+        self.pass_except(if drained { 0 } else { u64::MAX });
+    }
+
+    pub(super) fn pass_except(&mut self, undrained: u64) {
+        self.bounds.pass(self.cache, undrained, self.active.tail_seq);
         self.active.set_limit(self.bounds.limit());
         self.free();
     }
 
     #[inline]
-    fn note(&mut self, read: TCacheRead) {
-        if !self.bounds.note(self.cache, read.emitter, read.floor) {
+    pub(super) fn note(&mut self, read: TCacheRead) {
+        if !self.bounds.note(self.cache, read, self.active.tail_seq) {
             silver_log::warn!(
                 tcache = self.cache.name(),
                 consumer = self.name,
@@ -378,6 +404,7 @@ impl AcquiredRead {
         TCacheRead {
             id: self.read.id,
             emitter: consumer.index as u8,
+            queue: 0,
             seq: self.read.seq,
             floor: consumer.active.tail_seq,
         }

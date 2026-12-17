@@ -157,8 +157,10 @@ fn finalized_state_loads() {
     let engine_resp_p = TCache::producer(TCacheId::BoundaryProcessing, 1 << 24);
     let delivery_p = TCache::producer(TCacheId::StorageDelivery, 1 << 20);
     let columns_p = TCache::producer(TCacheId::ControlSlot, 1 << 16);
+    let frames = TCache::producer(TCacheId::ControlGossip, 1 << 16);
     let tcaches = TCacheTable::from_iter(
-        [&gossip_p, &rpc_p, &engine_resp_p, &delivery_p, &columns_p].map(|p| p.cache_ref()),
+        [&gossip_p, &rpc_p, &engine_resp_p, &delivery_p, &columns_p, &frames]
+            .map(|p| p.cache_ref()),
     );
 
     let mut tile = BeaconStateTile::new(
@@ -310,8 +312,10 @@ fn tile_apply_block_ef_fixture() {
     let engine_resp_p = TCache::producer(TCacheId::BoundaryProcessing, 1 << 24);
     let delivery_p = TCache::producer(TCacheId::StorageDelivery, 1 << 20);
     let columns_p = TCache::producer(TCacheId::ControlSlot, 1 << 16);
+    let frames = TCache::producer(TCacheId::ControlGossip, 1 << 16);
     let tcaches = TCacheTable::from_iter(
-        [&gossip_p, &rpc_p, &engine_resp_p, &delivery_p, &columns_p].map(|p| p.cache_ref()),
+        [&gossip_p, &rpc_p, &engine_resp_p, &delivery_p, &columns_p, &frames]
+            .map(|p| p.cache_ref()),
     );
 
     let mut tile = BeaconStateTile::new(

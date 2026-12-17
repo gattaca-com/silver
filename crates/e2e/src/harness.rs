@@ -7,7 +7,7 @@ use std::{
 
 use flux::{tile::Tile, timing::Nanos};
 use silver_common::{
-    GossipMsgOut, GossipTopic, GossipTraffic, NewGossipMsg, P2pSend, PeerConnectionId, PeerEvent,
+    GossipBlock, GossipMsgOut, GossipTopic, GossipTraffic, P2pSend, PeerConnectionId, PeerEvent,
     test_util::ShmemDir,
 };
 
@@ -120,8 +120,7 @@ impl TwoStackHarness {
         // ≥8 bytes we interpret the first 8 bytes as a
         // `flux::timing::Instant::now().0` stamp from the publisher and
         // record the one-way latency in the histogram.
-        self.echo.stats_adapter.consume::<NewGossipMsg, _>(|new_msg, _p| {
-            self.echo.completions.consumed(new_msg.topic);
+        self.echo.stats_adapter.consume(|GossipBlock(new_msg), _p| {
             // Saturating subtract guards against garbage/unstamped
             // timestamps: a `recv_ts` that somehow ends up in the future
             // yields 0 ns rather than panicking.
@@ -147,7 +146,6 @@ impl TwoStackHarness {
             }
         });
         self.echo.ssz_consumer.free();
-        self.echo.completions.report(Instant::now(), &mut self.echo.stats_adapter);
 
         self.echo.stats_adapter.consume::<PeerEvent, _>(|event, _p| {
             if let PeerEvent::P2pGossipInvalidMsg { .. } = event {
