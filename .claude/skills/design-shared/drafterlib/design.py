@@ -72,9 +72,7 @@ VIEW_SCHEMA = {
     # A diff doc's view carries its decisions (`LEVEL/DECISION`); a current-design doc's view says what it shows (`CURRENT/LINES`).
     # A drift doc's view adds what differs from the agreed design (`DRIFT/*`), and the decisions that touch it (`IMPL/DECISIONS`).
     # `parts` is the list under the picture: what a box is for (`DOC/PARTS`).
-    # A diff cut from a design file gives each Problem's `net`, and `below` names each Problem homed deeper with its view and net.
-    "lines": ({"problem?": str, "decision?": str, "net?": str, "pairs?": [{"problem": str, "decision": str, "net?": str}], "expected?": str, "goals": [int],
-               "parts?": [PART], "below?": [str]},
+    "lines": ({"problem?": str, "decision?": str, "pairs?": [{"problem": str, "decision": str}], "expected": str, "goals": [int], "parts?": [PART]},
               {"shows": str, "drift?": str, "parts?": [PART], "closed?": [{"reason": str, "names": [str]}],
                "decisions?": [{"id": str, "decided": str, "why": str, "instead": str, "at": str}]}),
     "picture": dict, "code?": str,
@@ -271,14 +269,9 @@ class Inventory:
         return max(numbers, default=1)
 
     def agreed_hash(self):
-        """`IMPL/FROZEN`: every part and interface key with its status, plus each PR's budget once a `Size` cell holds `net`.
-
-        Roles, cargo, sources and the Lifecycle are left out. With no budget the digest is the one locks already hold.
-        """
+        """`IMPL/FROZEN`: every part and interface key with its status. Roles, cargo, sources and the Lifecycle are left out."""
         parts = sorted([*part_key(part), part.get("Status", "")] for part in self.parts)
         links = sorted([*key, row.get("Status", "")] for row in self.interfaces for key in interface_keys(row))
-        if any("net" in row.get("Size", "") for row in self.prs):
-            return digest(parts, links, sorted([row.get("PR", ""), row.get("Size", "")] for row in self.prs))
         return digest(parts, links)
 
     def part_status(self, name):

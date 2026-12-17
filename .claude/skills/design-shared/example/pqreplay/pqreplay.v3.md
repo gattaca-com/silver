@@ -11,8 +11,10 @@
 <details open>
 <summary><strong>L0 · SYSTEM · pq_replay binary</strong></summary>
 
-**Problem:** on a node the beacon-state tile gets votes from the controller tile and aggregate reads from the HTTP API tile. Running those two needs live peers, a sync engine and a validator client.  
-**Decision:** one new tile, `MockedPqTile`, sends the beacon-state tile what those two tiles would, so the node's own code runs unchanged.  
+| Problem | Decision |
+| --- | --- |
+| on a node the beacon-state tile gets votes from the controller tile and aggregate reads from the HTTP API tile. Running those two needs live peers, a sync engine and a validator client. | one new tile, `MockedPqTile`, sends the beacon-state tile what those two tiles would, so the node's own code runs unchanged. |
+
 **Expected:** every beacon-state step per vote is measured on one machine, with no peers, HTTP or sync to set up. *(Goal 1, Goal 3)*  
 
 ![L0](pqreplay.v3.L0.svg)

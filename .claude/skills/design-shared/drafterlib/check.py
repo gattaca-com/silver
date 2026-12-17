@@ -739,7 +739,7 @@ def check_doc(report, design, specs, pictures):
         if not re.match(r"L\d · .+ · .+", spec["caption"]):
             report.fail(f"LEVEL/CAPTION {view}: the caption is `level · node · parent`, got {spec['caption']!r}")
         single = "problem" in lines or "decision" in lines
-        if (single == ("pairs" in lines) and not (lines.get("below") and not single)) or (single and not ("problem" in lines and "decision" in lines)):
+        if single == ("pairs" in lines) or (single and not ("problem" in lines and "decision" in lines)):
             report.fail(f"LEVEL/DECISION {view}: write one decision as problem/decision strings, or two to four as pairs")
         for key in ("problem", "decision", "expected"):
             if key not in lines:
@@ -788,6 +788,14 @@ def check_bump(report, design):
                     f"run `design-drafter bump {design.name}`")
 
 
+def check_layers(report, design):
+    """`DESIGN/LAYER`: a `layers` key names a drawn view, so text left by a Problem that moved home is not lost silently."""
+    layers = (yaml.safe_load(design.design_path.read_text()) or {}).get("layers") or {}
+    for view in layers:
+        if view not in design.doc.get("views", []):
+            report.fail(f"DESIGN/LAYER layers.{view} names no drawn view; move its text to a drawn view, or delete it")
+
+
 def design_file_errors(dfile):
     """`DESIGN/CLAIM`, `DESIGN/SHARE`, `DESIGN/GOAL`, `DESIGN/ONCE` on a merged design file: what it must hold before anything is drawn."""
     errors, claims, facts = [], defaultdict(list), dfile.facts
@@ -803,7 +811,7 @@ def design_file_errors(dfile):
             if goal not in dfile.goals:
                 errors.append(f"DESIGN/GOAL {problem.get('id')} cites {goal}; the goals are {', '.join(dfile.goals) or 'none'}")
     named = {key(item): name for name, item in reversed(list(dfile.items.items())) if item is not None}
-    errors += [f"DESIGN/CLAIM {name} is claimed by no Problem; claim it, or move it to `decisions` if it costs nothing" for k, name in named.items() if k not in claims]
+    errors += [f"DESIGN/CLAIM {name} is claimed by no Problem; claim it, or drop it" for k, name in named.items() if k not in claims]
     for found in claims.values():
         if len(found) > 1 and not all(isinstance(change, dict) and change.get("what") for _, _, change in found):
             errors.append(f"DESIGN/SHARE {found[0][1]} is claimed by {', '.join(p for p, _, _ in found)}; write each claim as {{id, what}}, saying what it changes there")
@@ -820,11 +828,9 @@ def design_file_errors(dfile):
 
 
 def agree_errors(dfile):
-    """`DESIGN/COST`, `DESIGN/SIG`: at `agree`, each Problem has its price and each new link between components its signature."""
-    errors = [f"DESIGN/COST {p.get('id')} has no {field}; price it, or the user agrees a number nobody counted"
-              for p in dfile.problems for field in ("net", "counted_from", "cheaper") if (p.get("cost") or {}).get(field) in (None, "")]
-    return errors + [f"DESIGN/SIG {dfile.name(entry)} joins two components with no `signature`; write the exact message, command or format"
-                     for entry, edge in dfile.links if edge["kind"] != "next" and dfile.components(edge) and not entry.get("signature")]
+    """`DESIGN/SIG`: at `agree`, each new link between components has its signature."""
+    return [f"DESIGN/SIG {dfile.name(entry)} joins two components with no `signature`; write the exact message, command or format"
+            for entry, edge in dfile.links if edge["kind"] != "next" and dfile.components(edge) and not entry.get("signature")]
 
 
 def check_overview(report, design, specs, pictures, prose):
@@ -1230,6 +1236,8 @@ def check_design(report, design, png=True):
                     report.fail(f"TEXT/ONCE {run.text!r} is drawn in {seen[run.text]} and in {view}; explain it once")
                 seen.setdefault(run.text, view)
     check_doc(report, design, specs, pictures)
+    if design.design_path.exists():
+        check_layers(report, design)
     if design.inventory and is_current(design.doc) and not is_drift(design.doc):
         check_levels(report, design, specs, pictures, zoom)
     if design.inventory:

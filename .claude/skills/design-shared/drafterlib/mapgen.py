@@ -1094,11 +1094,6 @@ class DiffDesign(CurrentDesign):
         """Explicit on every drawn item, so no line takes orange from the box it leaves."""
         return {"status": "proposed" if self.proposed(*items) else "existing"}
 
-    @staticmethod
-    def net(problem):
-        net = (problem.get("cost") or {}).get("net", "")
-        return f"{net_lines(net):+d}" if re.fullmatch(r"\s*[+\-−]?\s*\d+\s*", str(net)) else str(net)
-
     def item_home(self, item):
         """A part's home is its owner; a link's, the home of its deeper end, or both ends' lowest common owner."""
         if isinstance(item, str):
@@ -1136,11 +1131,11 @@ class DiffDesign(CurrentDesign):
             own = [p for p in self.d.problems if at[p["id"]] == view]
             ancestors = lambda p: {self.view_of(homes[p["id"]][:k]) for k in range(len(homes[p["id"]]))}
             below = [p for p in self.d.problems if at[p["id"]] != view and view in ancestors(p) and at[p["id"]] in views]
+            layer = self.d.layers.get(view) or {}
             lines = {key: value for key, value in self.specs[view]["lines"].items() if key == "parts"}
-            pairs = [{"problem": p.get("problem", ""), "decision": p.get("decision", ""), "net": self.net(p)} for p in own]
+            pairs = [{"problem": p.get("problem", ""), "decision": p.get("decision", "")} for p in own] or list(layer.get("pairs") or [])
             lines.update(pairs[0] if len(pairs) == 1 else {"pairs": pairs} if pairs else {})
-            if below:
-                lines["below"] = [f"{p['id']} · {view_label(self.specs[at[p['id']]]).split(' · ')[1]} · {self.net(p)}" for p in below]
+            lines["expected"] = layer.get("expected") or ""
             lines["goals"] = self.goal_numbers(own + below)
             self.specs[view]["lines"] = lines
         return views
@@ -1150,7 +1145,7 @@ class DiffDesign(CurrentDesign):
         for view in views:
             path = self.prefix.parent / f"{self.name}.{view}.view.yaml"
             path.write_text(yaml.safe_dump(self.specs[view], sort_keys=False, allow_unicode=True, width=200))
-        goals = [{key: goal[key] for key in ("title", "source", "problem", "decision") if key in goal} for goal in self.d.goals.values()]
+        goals = [{key: goal[key] for key in ("title", "source", "problem", "decision", "gain") if key in goal} for goal in self.d.goals.values()]
         doc = {"title": self.d.data.get("title") or "", "goals": goals, "views": views}
         (self.prefix.parent / f"{self.name}.doc.yaml").write_text(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True, width=200))
         (self.prefix.parent / f"{self.name}.design.md").write_text(self.inventory(views))
@@ -1162,25 +1157,15 @@ class DiffDesign(CurrentDesign):
     def record_tail(self):
         cell = lambda text: str(text).replace("|", "\\|").replace("\n", " ")
         claims = lambda p: ", ".join(c["id"] if isinstance(c, dict) else str(c) for c in p.get("changes") or [])
-        rows = [f"| {p['id']} | {self.homes[p['id']][1]} | {', '.join(p.get('goal') or [])} | {cell(claims(p))} | {cell(self.net(p))} |"
-                f" {cell((p.get('cost') or {}).get('counted_from', ''))} | {cell((p.get('cost') or {}).get('cheaper', ''))} |" for p in self.d.problems]
-        by_id = {p["id"]: p for p in self.d.problems}
+        rows = [f"| {p['id']} | {self.homes[p['id']][1]} | {', '.join(p.get('goal') or [])} | {cell(claims(p))} |" for p in self.d.problems]
         prs = []
         for pr in self.d.data.get("prs") or []:
-            nets = [net_lines((by_id.get(id, {}).get("cost") or {}).get("net")) for id in pr.get("problems") or []]
             shown = ", ".join(dict.fromkeys(self.homes[id][1] for id in pr.get("problems") or [] if id in self.homes))
-            prs.append(f"| {pr.get('id')} | {cell(pr.get('purpose', ''))} | {shown} | net {sum(nets):+d} |")
+            prs.append(f"| {pr.get('id')} | {cell(pr.get('purpose', ''))} | {shown} |")
         listed = lambda title, items: f"## {title}\n" + "".join(f"- {cell(item)}\n" for item in items) + "\n" if items else ""
         versions = [f"| {v.get('v')} | — | {cell(v.get('why', ''))} |" for v in self.d.data.get("versions") or [{"v": 1, "why": ""}]]
-        return ("## Problems\n| Problem | Home | Goal | Changes | Net | Counted from | Cheaper |\n| --- | --- | --- | --- | --- | --- | --- |\n" + "\n".join(rows) + "\n\n"
-                + "## PRs\n| PR | Purpose (one line) | Views | Size |\n| --- | --- | --- | --- |\n" + "\n".join(prs) + "\n\n"
+        return ("## Problems\n| Problem | Home | Goal | Changes |\n| --- | --- | --- | --- |\n" + "\n".join(rows) + "\n\n"
+                + "## PRs\n| PR | Purpose (one line) | Views |\n| --- | --- | --- |\n" + "\n".join(prs) + "\n\n"
                 + listed("Decisions", self.d.data.get("decisions")) + listed("Open questions", self.d.data.get("open"))
                 + "## Versions\n| v | Change | Why |\n| --- | --- | --- |\n" + "\n".join(versions) + "\n")
 
-
-def net_lines(net):
-    """`+40` or `−330` as an int; anything else counts 0."""
-    found = re.match(r"\s*([+\-−]?)\s*(\d+)", str(net or ""))
-    if not found:
-        return 0
-    return -int(found.group(2)) if found.group(1) in ("-", "−") else int(found.group(2))

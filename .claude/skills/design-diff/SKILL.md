@@ -43,10 +43,10 @@ The files sit beside design-current's files of one design, with the same `<desig
 
 | File | Role | Written by | Read by |
 | --- | --- | --- | --- |
-| `<design>.design.yaml` | the design file: the delta, Problems with their cost, PRs, decisions, open questions, versions, goals | you | `design-drafter` |
+| `<design>.design.yaml` | the design file: the delta, Problems, layer lines, PRs, decisions, open questions, versions, goals | you | `design-drafter` |
 | `<design>.design.md` | the inventory: a record of the merged facts, with Problems, PRs, decisions and versions | `design-drafter build`, you | `design-drafter`, the user |
 | `<design>.doc.yaml` | title, goals, view order | `design-drafter build`, you | `design-drafter` |
-| `<design>.<view>.view.yaml` | one view: caption, problem/decision (or pairs), Net, Expected, picture | `design-drafter build`, you | `design-drafter` |
+| `<design>.<view>.view.yaml` | one view: caption, problem/decision (or pairs), Expected, picture | `design-drafter build`, you | `design-drafter` |
 | `base.*` | the current design of what exists, the baseline | `design-drafter draw-from-code` | `design-drafter` |
 | `built.*` | the current design of the built tree, with the baseline's wording | `design-drafter drift` | `design-drafter` |
 | `<design>.drafter.lock` | four receipts: the read, the agreed design, the brief and the drift | `design-drafter explained`, `design-drafter agree`, `design-drafter brief`, `design-drafter drift` | `design-drafter` |
@@ -72,7 +72,7 @@ The files sit beside design-current's files of one design, with the same `<desig
 | --- | --- |
 | `design-drafter template <design>` | writes an empty `<design>.design.yaml`, with the owner paths and kinds its delta may use |
 | `design-drafter bump <design>` | copies the sources to `<design>-history/v<N>/` and adds a `versions` entry, or a `Versions` row stub for silver |
-| `design-drafter agree <design>` | at Brief, after a recorded read: records the agreed design (`IMPL/FROZEN`, `FLOW/STATE`); refuses a Problem without cost and a link between components without its signature |
+| `design-drafter agree <design>` | at Brief, after a recorded read: records the agreed design (`IMPL/FROZEN`, `FLOW/STATE`); refuses a link between components without its signature |
 | `design-drafter brief <design>` | the allowed surface for an implementer: changed Parts, proposed Interfaces, L2 signatures, the signed links; refuses a design that is not agreed, or that changed since |
 | `design-drafter drift <design> <folder> [--with <folder>]` | draws the current design of a built skill folder into `built` with the baseline's wording, lists where it differs from the agreed inventory and the decisions that cover it, and draws the drift doc |
 | `design-drafter drift <design> --git <repo> <base>..<head>` | the diff's added `pub` items, fields, spine variants and files that the inventory never names. On silver, also each uncovered tile edge to a spine queue or tcache |

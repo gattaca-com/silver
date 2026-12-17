@@ -110,7 +110,7 @@ def cut(design):
         print(f"  {id} home: {'/'.join(drawn.node(x)['name'] for x in chain) or 'system'} → {view}")
     for line in drawn.folds:
         print(f"  FOLD {line}")
-    missing = dfile.ask(dfile.notes)
+    missing = dfile.ask(dfile.notes, views, {view for _, view in drawn.homes.values()})
     if missing:
         dfile.write()
     for line in dict.fromkeys(missing):

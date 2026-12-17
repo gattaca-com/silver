@@ -27,19 +27,10 @@ def cell(text):
 
 
 def problem_decision_md(lines):
-    """`LEVEL/DECISION`: one decision is two labelled lines; several are table rows, each decision beside its problem.
-
-    A diff cut from a design file adds each Problem's net, and one line naming each Problem homed deeper.
-    """
-    below = f"**From below:** {escape_md('; '.join(lines['below']))}  \n" if lines.get("below") else ""
-    if "pairs" not in lines:
-        net = f"**Net:** {escape_md(lines['net'])}  \n" if lines.get("net") else ""
-        said = f"**Problem:** {escape_md(lines['problem'])}  \n**Decision:** {escape_md(lines['decision'])}  \n" if "problem" in lines else ""
-        return said + net + below
-    netted = any(pair.get("net") for pair in lines["pairs"])
-    rows = "\n".join(f"| {cell(pair['problem'])} | {cell(pair['decision'])} |" + (f" {cell(pair.get('net', ''))} |" if netted else "") for pair in lines["pairs"])
-    head = "| Problem | Decision | Net |\n| --- | --- | --- |" if netted else "| Problem | Decision |\n| --- | --- |"
-    return f"{head}\n{rows}\n\n" + below
+    """`LEVEL/DECISION`: a table, each decision beside its problem; one decision is one row."""
+    pairs = lines.get("pairs") or ([{"problem": lines["problem"], "decision": lines["decision"]}] if "problem" in lines else [])
+    rows = "".join(f"| {cell(pair['problem'])} | {cell(pair['decision'])} |\n" for pair in pairs)
+    return f"| Problem | Decision |\n| --- | --- |\n{rows}\n" if pairs else ""
 
 
 def inside_md(spec, zoom):

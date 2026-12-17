@@ -14,7 +14,7 @@ Start at **Baseline** when the design's folder is empty, and at **Change** when 
    - For a skill design, run `design-drafter template <design>` the first time. It writes the empty file and lists the owner paths and kinds the delta may use.
    - Fill the delta first. A part with a system kind goes under `system`; any other part under its owner's path, such as `Agent/implement`, at any depth (`DESIGN/KIND`, `DESIGN/OWNER`).
      A part lives once, and a link once, at its deepest ends. Never repeat a link a deeper one lifts to (`DESIGN/ONCE`). A `change` entry names only the fields it changes (`DESIGN/PRECISE`).
-   - Then write each Problem: its goals, problem, decision, the changes it pays for, and its `cost` (`net`, `counted_from`, `cheaper`).
+   - Then write each Problem: its goals, problem, decision, and the changes it pays for.
      Every added, changed or removed item is claimed by a Problem (`DESIGN/CLAIM`). Two Problems that claim one item each say what they change there, as `{id, what}` (`DESIGN/SHARE`). Each goal has a Problem (`DESIGN/GOAL`).
    - Then fill each word the build lists as `MISSING`, in its format. A role is verb first, at most six plain words (`SHAPE/ROLE`); a cargo at most three (`LINK/CARRIES`).
      A call's reply is its link's `answer`. A new link between two components carries its exact `signature`.
@@ -22,13 +22,13 @@ Start at **Baseline** when the design's folder is empty, and at **Change** when 
    - Apply a rename with `design-drafter rename OLD NEW <design> --dry-run`: read the counts, then run it without `--dry-run`. Never rename by hand.
    - Update every part the edits touch: the far side of each changed link, every consumer of a changed event, and the goals when the change touches what the design is for.
      Add a variant rather than change what an existing event means.
-   - Only the user changes a Problem's `net`. A PR's size is the sum of its Problems' nets.
    - An accepted call from a review is one such edit: add its delta, and move its entry from `<design>.decisions.yaml` to `decisions`.
    - For silver, until its cut exists, write the inventory `<design>.design.md` and the view specs by hand, from `base.design.md`, as [inventory.md](inventory.md) says.
 3. **Judge.** On a change only, judge the edited parts against `/design-review`'s [rules.md](../design-review/rules.md) (`STATE`, `FIELDS`, `PARAMS`, `ISOLATION`, `COMPACT`, `INVARIANT`, `PERF`), and against code facts. For every wait, ask what happens when its release event comes before the waiter parks: it must be remembered and checked at park, or the waiter hangs. Report a broken rule as a finding with its ID and a fix; never apply the fix silently. A change the code can't support, or one that reopens an earlier decision, goes back to the user before anything is drawn (`FLOW/JUDGE`).
 4. **Cut.** Run `design-drafter build <design>`. You write nothing: it merges the design file over `base.facts.yaml` and `base.notes.yaml`, and draws from the result.
    - Each Problem sits at its home, the lowest owner of all its changes. A view is drawn for each home, and L0 for a new link between two components.
-   - A box with a change inside gets an orange outline, "changed inside". A view above a Problem's home names it under "From below".
+   - A box with a change inside gets an orange outline, "changed inside".
+   - Each drawn view gets a `layers` slot. Write its `expected`. A view with no homed Problem also gets one to four `pairs`, in that view's terms (`DESIGN/LAYER`).
    - A crowded picture is drawn anyway and says "not drawn: N"; the inventory lists what it left out. A fit warning never asks you to change the design.
    - It refuses a design file that breaks a `DESIGN/*` rule, and lists each empty word as `MISSING`. Fix the design file, then build again.
    - For silver, write `<design>.doc.yaml` and one `<design>.<view>.view.yaml` per view, starting from the matching spec in [example/](../design-shared/example/bprime.v4.md): `system` from [bprime.L0.view.yaml](../design-shared/example/bprime.L0.view.yaml), wait chains from [bprime.L1-BS.view.yaml](../design-shared/example/bprime.L1-BS.view.yaml), a grid from [bprime.L1-DC.view.yaml](../design-shared/example/bprime.L1-DC.view.yaml), a `type` from [bprime.L2.view.yaml](../design-shared/example/bprime.L2.view.yaml).

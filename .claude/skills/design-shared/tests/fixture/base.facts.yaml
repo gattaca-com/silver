@@ -1,0 +1,8 @@
+system: tiny tool
+source: tool/README.md:1
+nodes:
+- {id: external:User, kind: external, name: User, source: tool/README.md:3, seen: 4b033504eb33}
+- {id: process:Tool, kind: process, name: Tool, source: tool/README.md:5, seen: b1e501539efe, form: agent}
+edges: []
+flow: []
+problems: []
