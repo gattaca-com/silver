@@ -465,7 +465,7 @@ impl PeerManager {
             PeerEvent::P2pGossipDontWant { p2p_peer, hash } => {
                 self.on_idontwant_received(p2p_peer, hash);
             }
-            PeerEvent::P2pGossipInvalidMsg { p2p_peer, topic, hash: _ } => {
+            PeerEvent::P2pGossipInvalidMsg { p2p_peer, topic, .. } => {
                 crate::PeerCounters::GossipInvalidMsg.inc();
                 GossipFlowCounters::rejected(topic);
                 self.add_invalid_delivery(p2p_peer, topic);

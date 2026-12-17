@@ -158,18 +158,18 @@ impl TCacheReader {
     /// empty at least once since the previous call. Publishes the tails and
     /// lets emitter snapshots taken before the drain take effect.
     pub fn free(&mut self) {
-        self.pass(true);
+        self.free_except(0);
     }
 
     /// A publish after a pass that left a queue undrained; snapshots stay
     /// pending. Also for extra publishes inside a pass.
     pub fn free_undrained(&mut self) {
-        self.pass(false);
+        self.free_except(u64::MAX);
     }
 
-    fn pass(&mut self, drained: bool) {
+    pub(super) fn free_except(&mut self, undrained: u64) {
         for consumer in self.consumers.iter_mut().flatten() {
-            consumer.pass(drained);
+            consumer.pass_except(undrained);
         }
     }
 }
@@ -287,6 +287,115 @@ mod tests {
         let followed = cache.tail_of(slot(&receiver));
         assert!(followed > 0, "receiver did not follow");
         assert!(followed <= cache.tail_of(slot(&forwarder)).min(cache.producer_floor()));
+    }
+
+    #[test]
+    fn one_backlogged_queue_survives_newer_reads_and_idle_snapshots() {
+        const SLOW: u64 = 1 << 1;
+        const FAST: u64 = 1 << 2;
+        let id = TCacheId::ControlProcessing;
+        let mut producer = TCache::producer(id, 1 << 18);
+        let cache = producer.cache_ref();
+        let mut reader = TCacheReader::single(cache, "sink", ReadMode::Sliding).unwrap();
+        reader.consumer(id).split_queues("", SLOW | FAST);
+        let slot = reader.consumer(id).index;
+        let old = write(&mut producer, b"old").on_queue(1);
+        let big = [7; 1 << 15];
+        for _ in 0..6 {
+            let next = write(&mut producer, &big).on_queue(2);
+            drop(reader.acquire(next));
+            reader.free_except(SLOW | FAST);
+        }
+        // Only the fast queue has run empty. The old descriptor has never
+        // been acquired, so no pin would save it from an incorrect floor.
+        reader.free_except(SLOW);
+        reader.free_except(SLOW);
+        assert_eq!(cache.tail_of(slot), 0);
+        assert!(producer.reserve(2 << 15, false).is_none());
+        let pin = reader.acquire(old);
+        assert_eq!(pin.buffer().unwrap().0, b"old");
+        assert_eq!(pin.to_read().queue, 0);
+        reader.free();
+        assert_eq!(cache.tail_of(slot), 0);
+        drop(pin);
+        reader.free();
+        assert!(cache.tail_of(slot) > 0);
+        // The slow queue stays busy, discarding messages. The other queue
+        // follows idle snapshots independently as the ring wraps repeatedly.
+        for _ in 0..30 {
+            let read = write(&mut producer, &big).on_queue(1);
+            reader.consumer(id).note(read);
+            reader.free_except(SLOW);
+        }
+        assert!(cache.tail_of(slot) > 1 << 19);
+    }
+
+    #[test]
+    fn split_forwarder_protects_unread_queue_after_original_pin_is_gone() {
+        let id = TCacheId::ControlProcessing;
+        let mut producer = TCache::producer(id, 1 << 18);
+        let cache = producer.cache_ref();
+        let mut reader = TCacheReader::single(cache, "sink", ReadMode::Sliding).unwrap();
+        reader.declare_names(id, &["source"]);
+        reader.consumer(id).split_queues("source", 0b110);
+        let mut source = TCacheReader::single(cache, "source", ReadMode::Sliding).unwrap();
+        let old = source.acquire(write(&mut producer, b"old")).to_read().on_queue(1);
+        for _ in 0..6 {
+            let pin = source.acquire(write(&mut producer, &[8; 1 << 15]));
+            let new = pin.to_read().on_queue(2);
+            drop(pin);
+            source.free();
+            drop(reader.acquire(new));
+            reader.free_except(0b10);
+        }
+        let slot = reader.consumer(id).index;
+        assert_eq!(cache.tail_of(slot), 0);
+        assert_eq!(reader.acquire(old).buffer().unwrap().0, b"old");
+        reader.free();
+        reader.free();
+        assert!(cache.tail_of(slot) > 0);
+    }
+
+    #[test]
+    fn split_forwarder_reopening_on_the_same_slot_restarts_both_floors() {
+        use crate::{routes, typed::Reader};
+        for observed_close in [false, true] {
+            let id = TCacheId::BoundaryProcessing;
+            let mut producer = TCache::producer(id, 1 << 18);
+            let cache = producer.cache_ref();
+            let mut sink = Reader::<routes::BeaconState>::new(TCacheTable::from_iter([cache]));
+            sink.dynamic().open(id, "sink", ReadMode::Strict).unwrap();
+            sink.dynamic().declare(id, &[TileId::Control]);
+            sink.split_queues::<routes::BoundaryProcessing>(Some(TileId::Control), 0b110);
+            let mut source = TCacheReader::new(*sink.table());
+            let data = write(&mut producer, b"old");
+            let guard = sink.acquire_in::<routes::BoundaryProcessing>(data);
+            let name = TileId::Control.emitter(id);
+            source.open(id, name, ReadMode::Sliding).unwrap();
+            let slot = source.consumer(id).index;
+            for _ in 0..5 {
+                let read = write(&mut producer, &[1; 1 << 15]);
+                sink.discard(read);
+                drop(source.acquire(read));
+                source.free();
+                sink.free();
+            }
+            assert!(cache.tail_of(slot) > 0);
+            source.close(id);
+            if observed_close {
+                sink.free();
+                sink.free();
+            }
+            source.open(id, name, ReadMode::Sliding).unwrap();
+            assert_eq!(source.consumer(id).index, slot);
+            let forwarded = source.acquire(data).to_read();
+            sink.discard(forwarded.on_queue(1));
+            drop(guard);
+            let pin = sink
+                .acquire_strict_in::<routes::BoundaryProcessing>(forwarded.on_queue(2))
+                .unwrap();
+            assert_eq!(pin.buffer().unwrap().0, b"old");
+        }
     }
 
     #[test]

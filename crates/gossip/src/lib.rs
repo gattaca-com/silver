@@ -6,6 +6,7 @@ mod field_budget;
 #[rustfmt::skip]
 #[allow(clippy::all)]
 mod generated;
+mod admission;
 mod handler;
 mod mcache;
 mod message;

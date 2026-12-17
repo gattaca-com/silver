@@ -314,12 +314,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     p2p_context.assert_ingress_capacity();
     let network_tile = NetworkTile::new(discv5_addr, discv5, p2p_addr, p2p_endpoint, p2p_context)?;
 
+    let checkpoint = boot_checkpoint.decompose(&chain_config.spec);
+    let validator_count = checkpoint.state().validators.finalized().validator_count();
+    let spine_config = silver_common::SilverSpineConfig::for_validators(validator_count);
     let gossip_handler = GossipHandler::new(
         tcaches,
         control_processing_producer,
         control_gossip_producer,
         Some(silver_common::GossipDomain::new(fork_digest, spec.fork_at_slot(boot_wall_slot))),
         Duration::from_millis(spec.slot_duration_ms()),
+        validator_count,
     )?;
 
     let mut control_tile = Controller::new(
@@ -365,7 +369,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
         .map_err(|error| format!("cell store construction: {error:?}"))?;
 
-    let checkpoint = boot_checkpoint.decompose(&chain_config.spec);
     control_tile
         .set_gossip_clock(ticker.clone(), &checkpoint.state().immutable.genesis_validators_root);
     let beacon_state_tile = BeaconStateTile::new(
@@ -444,7 +447,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         storage: storage_tile,
         api: application_boundary_tile,
     };
-    SilverSpine::new(None).start(None, None, |spine| {
+    SilverSpine::new_with_config(None, spine_config).start(None, None, |spine| {
         tiles.attach(tile_cores, spine);
         // `start` pinned this thread to the CPU set's last core. Moved only
         // now: tile threads inherit its scheduling policy.

@@ -26,12 +26,18 @@ fn publisher_echo_one_way() {
     let mut rng = rand::thread_rng();
     let mut payload = vec![0u8; 512];
     for i in 0..N {
+        // Pace the synthetic publisher so the echo tile keeps up with its block queue.
+        assert!(
+            harness.spin_until(
+                |h| i < h.echo.stats.gossip_received as usize + 3,
+                Duration::from_secs(5),
+            )
+        );
         rng.fill_bytes(&mut payload);
         harness
             .publish_synthetic(GossipTopic::BeaconBlock, &payload)
             .unwrap_or_else(|e| panic!("publish_synthetic #{i}: {e}"));
         silver_log::debug!("published: {i}");
-        // Tick in between to keep the send queue flowing.
         harness.spin_once();
     }
 

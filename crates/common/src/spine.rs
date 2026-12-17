@@ -2,6 +2,7 @@
 
 pub use cluster_admin::*;
 use flux::{communication::ShmemData, spine::SpineQueue, spine_derive::from_spine, tile::TileInfo};
+pub use gossip_queues::*;
 pub use messages::*;
 pub use stream_id::{LOCAL_GOSSIP_STREAM_ID, P2pStreamId};
 pub use stream_protocol::{
@@ -12,6 +13,7 @@ pub use tcache::*;
 use crate::cell_store::{CellStoreEvent, RetentionEvent};
 
 mod cluster_admin;
+mod gossip_queues;
 mod messages;
 mod stream_id;
 mod stream_protocol;
@@ -25,9 +27,35 @@ pub struct SilverSpine {
     /// New incoming network gossip messages
     #[queue(size(2usize.pow(19)))]
     pub gossip_in: SpineQueue<GossipMsgIn>,
-    /// New incoming gossip messages
-    #[queue(size(2usize.pow(18)))]
-    pub new_gossip: SpineQueue<NewGossipMsg>,
+    /// Decoded gossip. Attestation capacity is set from the checkpoint at boot.
+    #[queue(size(32))]
+    pub gossip_blocks: SpineQueue<GossipBlock>,
+    #[queue(size(32))]
+    pub gossip_payloads: SpineQueue<GossipPayload>,
+    #[queue(size(1024))]
+    pub gossip_sidecars: SpineQueue<GossipSidecar>,
+    #[queue(size(8192))]
+    pub gossip_aggregates: SpineQueue<GossipAggregate>,
+    #[queue(size(512))]
+    pub gossip_sync_contributions: SpineQueue<GossipSyncContribution>,
+    #[queue(size(256))]
+    pub gossip_payload_bids: SpineQueue<GossipPayloadBid>,
+    #[queue(size(256))]
+    pub gossip_proposer_preferences: SpineQueue<GossipProposerPreferences>,
+    #[queue(size(1024))]
+    pub gossip_voluntary_exits: SpineQueue<GossipVoluntaryExit>,
+    #[queue(size(1024))]
+    pub gossip_proposer_slashings: SpineQueue<GossipProposerSlashing>,
+    #[queue(size(1024))]
+    pub gossip_attester_slashings: SpineQueue<GossipAttesterSlashing>,
+    #[queue(size(1024))]
+    pub gossip_bls_changes: SpineQueue<GossipBlsChange>,
+    #[queue(size(131072))]
+    pub gossip_attestations: SpineQueue<GossipAttestation>,
+    #[queue(size(4096))]
+    pub gossip_payload_votes: SpineQueue<GossipPayloadVote>,
+    #[queue(size(4096))]
+    pub gossip_sync_messages: SpineQueue<GossipSyncMessage>,
     /// P2p send messages.
     #[queue(size(2usize.pow(19)))]
     pub p2p_send: SpineQueue<P2pSend>,

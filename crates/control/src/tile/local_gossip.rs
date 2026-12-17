@@ -1,10 +1,9 @@
 use std::time::{Duration, Instant};
 
-use flux::spine::SpineProducers;
 use fxhash::FxHashMap;
 use silver_common::{
-    BeaconApiResponse, BroadcastValidation, GossipTopic, IngestionTime, LocalGossipFailure,
-    LocalGossipResult, MessageId, Nanos, NewGossipMsg, SilverSpineProducers, TCacheRead,
+    BeaconApiResponse, BroadcastValidation, GossipTopic, LocalGossipFailure, LocalGossipResult,
+    MessageId, SilverSpineProducers, TCacheRead,
 };
 use silver_gossip::GossipHandler;
 
@@ -37,16 +36,16 @@ impl LocalGossipHandler {
         producers: &mut SilverSpineProducers,
     ) {
         let request_id = message.request_id;
-        let Some(msg) = Self::inject(message, gossip_handler) else {
+        let deadline = now + VALIDATION_TIMEOUT;
+        let Some(id) = Self::inject(message, gossip_handler, Some(deadline), producers) else {
             produce_response(producers, request_id, Err(LocalGossipFailure::Internal));
             return;
         };
-        let request = PendingValidationRequest { request_id, deadline: now + VALIDATION_TIMEOUT };
+        let request = PendingValidationRequest { request_id, deadline };
         self.next_deadline = Some(
             self.next_deadline.map_or(request.deadline, |deadline| deadline.min(request.deadline)),
         );
-        self.pending.entry(msg.msg_hash).or_default().push(request);
-        producers.produce_with_ingestion(msg, IngestionTime::now());
+        self.pending.entry(id).or_default().push(request);
     }
 
     pub(super) fn publish_unawaited(
@@ -60,17 +59,17 @@ impl LocalGossipHandler {
             topic = ?message.topic,
             "publishing a message whose lock committed after its request was answered"
         );
-        if let Some(msg) = Self::inject(message, gossip_handler) {
-            producers.produce_with_ingestion(msg, IngestionTime::now());
-        }
+        Self::inject(message, gossip_handler, None, producers);
     }
 
     fn inject(
         message: LocalMessage<'_>,
         gossip_handler: &mut GossipHandler,
-    ) -> Option<NewGossipMsg> {
+        deadline: Option<Instant>,
+        producers: &SilverSpineProducers,
+    ) -> Option<MessageId> {
         let LocalMessage { request_id, topic, ssz, ssz_read, slot, validation } = message;
-        match gossip_handler.inject_local(topic, ssz, ssz_read, validation, Nanos::now()) {
+        match gossip_handler.publish_local(topic, ssz, ssz_read, validation, deadline, producers) {
             Ok(Some(message)) => Some(message),
             Ok(None) => {
                 silver_log::warn!(
@@ -197,7 +196,9 @@ pub(super) mod tests {
             let mut adapter = SpineAdapter::connect_tile(&TestTile, &mut spine);
             // The consumer attaches at the current head on its first read.
             adapter.consume(|_: BeaconApiResponse, _| panic!("unexpected initial response"));
-            adapter.subscribe_broadcast::<NewGossipMsg>();
+            for kind in silver_common::GossipKind::ALL {
+                kind.subscribe(&mut adapter);
+            }
             let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 12);
             let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 12);
             let mut gossip = GossipHandler::new(
@@ -206,6 +207,7 @@ pub(super) mod tests {
                 protobuf,
                 Some(silver_common::GossipDomain::new([1, 2, 3, 4], silver_common::ForkName::Fulu)),
                 Duration::from_secs(12),
+                128,
             )
             .unwrap();
             gossip.open_tcaches().unwrap();
@@ -223,7 +225,12 @@ pub(super) mod tests {
         }
         pub(in crate::tile) fn try_pop_gossip(&mut self) -> Option<NewGossipMsg> {
             let mut msg = None;
-            self.adapter.consume_n(1, |m, _| msg = Some(m));
+            for kind in silver_common::GossipKind::ALL {
+                kind.consume(&mut self.adapter, 1, |m, _| msg = Some(m));
+                if msg.is_some() {
+                    break;
+                }
+            }
             msg
         }
 
@@ -245,6 +252,35 @@ pub(super) mod tests {
         pub(in crate::tile) fn complete(&mut self, msg_id: MessageId, response: LocalGossipResult) {
             self.local_gossip.complete(msg_id, response, None, &mut self.adapter.producers);
         }
+    }
+
+    #[test]
+    fn a_full_block_queue_refuses_local_work_until_the_next_drain() {
+        let mut h = Harness::new();
+        let block = silver_common::GossipKind::BeaconBlock;
+        let publish = |h: &mut Harness| {
+            h.gossip.publish_local(
+                GossipTopic::BeaconBlock,
+                &[42],
+                None,
+                BroadcastValidation::Gossip,
+                Some(Instant::now() + VALIDATION_TIMEOUT),
+                &h.adapter.producers,
+            )
+        };
+        let capacity = h.adapter.producers.gossip_writable(block);
+        assert_eq!(capacity, 32);
+        for _ in 0..capacity {
+            assert!(publish(&mut h).unwrap().is_some());
+        }
+        assert!(matches!(publish(&mut h), Err(silver_common::Error::BufferTooSmall)));
+        for _ in 0..capacity {
+            assert_eq!(h.pop_gossip().topic, GossipTopic::BeaconBlock);
+        }
+        assert!(h.try_pop_gossip().is_none());
+        h.gossip.loop_start();
+        assert!(publish(&mut h).unwrap().is_some());
+        assert_eq!(h.pop_gossip().topic, GossipTopic::BeaconBlock);
     }
 
     fn submit_aggregate(harness: &mut Harness, request_id: u64) {

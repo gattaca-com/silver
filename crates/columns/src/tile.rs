@@ -1,6 +1,5 @@
 use std::{
     iter,
-    os::fd::RawFd,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,10 +14,10 @@ use silver_beacon_state_data::{B256, BeaconStateReader, SLOTS_PER_EPOCH, SpecCon
 use silver_common::TCacheRead;
 use silver_common::{
     BeaconStateEvent, BlockStage, ColumnOrigin, DataColumnsEvent, DataKind, EngineResp, ForkName,
-    GossipTopic, LockedProposal, Nanos, NewGossipMsg, Origin, P2pStreamId, PeerEvent, Pending,
-    RequestId, RpcInbound, RpcOffence, RpcSeverity, SilverSpine, SilverSpineProducers, SszCache,
-    SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheTable, TILE_IDLE_WAIT, TProducer,
-    Unblocked, block_root,
+    GossipKind, GossipTopic, LockedProposal, Nanos, NewGossipMsg, Origin, P2pStreamId, PeerEvent,
+    Pending, RequestId, RpcInbound, RpcOffence, RpcSeverity, SilverSpine, SilverSpineProducers,
+    SszCache, SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheTable, TProducer, Unblocked,
+    block_root,
     cell_store::{
         CellStoreConfig, CellStoreEvent, CellValidationOutcome, CommitmentContext, ContextData,
         RetentionEvent, StoreError,
@@ -36,7 +35,9 @@ use crate::{
     batch::{self, GossipSidecarFrame, KzgBatch, PendingKzg},
     el_blobs::ElBlobFetcher,
     sync::SyncStatus,
-    validate::{ColumnOutcome, ColumnSource, ColumnValidator, PendingColumn, Sidecar},
+    validate::{
+        ColumnOutcome, ColumnSource, ColumnValidator, GossipSource, PendingColumn, Sidecar,
+    },
 };
 
 pub(crate) mod cell_handler;
@@ -65,6 +66,8 @@ pub struct DataColumnsTile {
     spec: Arc<SpecConfig>,
 
     validator: ColumnValidator,
+    ban_slot: u64,
+    banned: fxhash::FxHashSet<(u64, silver_common::PeerConnectionId)>,
     // Sidecars past every per-sidecar check, KZG-verified together at the
     // end of the pass.
     kzg_batch: KzgBatch,
@@ -101,6 +104,8 @@ impl DataColumnsTile {
         let epoch_duration =
             Duration::from_millis(spec.slot_duration_ms()) * SLOTS_PER_EPOCH as u32;
         Self {
+            ban_slot: ticker.current_slot(),
+            banned: Default::default(),
             validator: ColumnValidator::new(beacon_state, spec.clone(), epoch_duration, ticker),
             spec,
             kzg_batch: KzgBatch::new(),
@@ -137,6 +142,14 @@ impl DataColumnsTile {
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
         self.reader.open()?;
+        let blocks = GossipKind::BeaconBlock.queue_bit();
+        let sidecars = GossipKind::DataColumnSidecar.queue_bit();
+        self.reader.split_queues::<routes::ControlProcessing>(None, blocks | sidecars);
+        self.reader.split_queues::<routes::ControlGossip>(None, sidecars);
+        self.reader.split_queues::<routes::BoundaryProcessing>(
+            Some(silver_common::TileId::Control),
+            blocks,
+        );
         self.persist_reader.open()?;
         if let Some(cells) = &mut self.cells {
             cells.open_tcaches()?;
@@ -324,6 +337,7 @@ impl DataColumnsTile {
                     domain: column.source.domain.or_else(|| self.validator.domain_at(slot)),
                     context_eligible: relay_eligible,
                     stream_id: column.source.stream_id,
+                    gossip: column.source.gossip,
                     recv_ts: column.source.recv_ts,
                     block_root,
                     column_index,
@@ -513,20 +527,24 @@ impl DataColumnsTile {
         producers: &mut SilverSpineProducers,
     ) {
         silver_log::debug!(custody_group, "data column sidecar over gossip");
-        // No frame when the relay cache was full: verified, but not relayed.
-        let frame = gossip.protobuf.map(|protobuf| GossipSidecarFrame {
-            domain: gossip.domain,
-            msg_hash: gossip.msg_hash,
-            protobuf: self.reader.acquire_in::<routes::ControlGossip>(protobuf),
-        });
+        if self.banned.contains(&(custody_group, gossip.gossip_peer)) {
+            self.discard_sidecar(gossip);
+            return;
+        }
+        // An absent or expired relay copy still permits validation.
+        let frame = gossip.protobuf.and_then(|read| self.reader.acquire_if_live_in(read));
         let sidecar = match gossip.ssz_cache {
             SszCache::DataColumns => {
                 let Some(cells) = self.cells.as_mut() else { return };
-                let Some(read) = cells.acquire(gossip.ssz) else { return };
+                if gossip.ssz.id() != silver_common::TCacheId::ControlSlot {
+                    return;
+                }
+                let Some(read) = cells.reader.acquire_if_live_in(gossip.ssz) else { return };
                 Sidecar::Retained(read)
             }
             SszCache::Gossip => {
-                Sidecar::Gossip(self.reader.acquire(typed::Read::produced(gossip.ssz)))
+                let Some(read) = self.reader.acquire_if_live_in(gossip.ssz) else { return };
+                Sidecar::Gossip(read)
             }
             _ => return,
         };
@@ -536,7 +554,11 @@ impl DataColumnsTile {
                 source: ColumnSource {
                     stream_id: gossip.stream_id,
                     domain: Some(gossip.domain),
-                    gossip_subnet: Some(custody_group),
+                    gossip: Some(GossipSource {
+                        subnet: custody_group,
+                        peer: gossip.gossip_peer,
+                        hash: gossip.msg_hash,
+                    }),
                     recv_ts: gossip.recv_ts.into(),
                 },
             },
@@ -552,18 +574,69 @@ impl DataColumnsTile {
         frame: Option<GossipSidecarFrame>,
         producers: &mut SilverSpineProducers,
     ) {
-        let stream_id = column.source.stream_id;
+        let source = column.source;
         let disposition = self.data_columns(column, frame, producers);
 
         if let ColumnDisposition::Rejected { block_root, slot, column } = disposition {
-            producers.produce(PeerEvent::RpcMisbehaviour {
-                p2p_peer: stream_id.peer(),
-                severity: RpcSeverity::Fatal,
-                offence: RpcOffence::InvalidColumn,
-            });
+            self.reject_column(
+                source.stream_id,
+                source.gossip,
+                RpcOffence::InvalidColumn,
+                producers,
+            );
             if let Some(column) = column {
                 producers.produce(SyncNeed::missing_column(block_root, slot, column));
             }
+        }
+    }
+
+    fn discard_sidecar(&mut self, gossip: NewGossipMsg) {
+        if gossip.ssz_cache == SszCache::DataColumns {
+            if let Some(cells) = &mut self.cells {
+                cells.reader.discard(gossip.ssz);
+            }
+        } else {
+            self.reader.discard(gossip.ssz);
+        }
+        if let Some(frame) = gossip.protobuf {
+            self.reader.discard(frame);
+        }
+    }
+
+    fn advance_bans(&mut self) {
+        let slot = self.validator.current_slot();
+        if self.ban_slot != slot {
+            self.ban_slot = slot;
+            self.banned.clear();
+        }
+    }
+
+    fn reject_column(
+        &mut self,
+        stream: P2pStreamId,
+        gossip: Option<GossipSource>,
+        offence: RpcOffence,
+        producers: &SilverSpineProducers,
+    ) {
+        let Some(source) = gossip else {
+            producers.produce(PeerEvent::RpcMisbehaviour {
+                p2p_peer: stream.peer(),
+                severity: RpcSeverity::Fatal,
+                offence,
+            });
+            return;
+        };
+        self.advance_bans();
+        if self.banned.insert((source.subnet, source.peer)) {
+            producers.produce(PeerEvent::P2pGossipInvalidMsg {
+                p2p_peer: stream.peer(),
+                topic: GossipTopic::DataColumnSidecar(source.subnet),
+                hash: source.hash,
+                rejection: Some(silver_common::GossipRejection {
+                    peer: source.peer,
+                    slot: self.ban_slot,
+                }),
+            });
         }
     }
 
@@ -646,7 +719,9 @@ impl DataColumnsTile {
     }
 
     fn resolve_validated(&mut self, mut p: PendingKzg, producers: &mut SilverSpineProducers) {
-        if let Some(GossipSidecarFrame { domain, msg_hash, protobuf }) = p.frame.take() {
+        if let (Some(protobuf), Some(domain), Some(gossip)) = (p.frame.take(), p.domain, p.gossip) &&
+            protobuf.is_live()
+        {
             producers.produce(PeerEvent::from(&p));
             producers.produce(PeerEvent::SendGossip {
                 originator_stream_id: p.stream_id,
@@ -657,7 +732,7 @@ impl DataColumnsTile {
                 } else {
                     SszCache::Gossip
                 },
-                msg_hash,
+                msg_hash: gossip.hash,
                 recv_ts: p.recv_ts.into(),
                 protobuf: protobuf.to_read().into_untyped(),
                 ssz: p.sidecar.descriptor(),
@@ -673,11 +748,7 @@ impl DataColumnsTile {
         silver_log::warn!(stream_id = ?p.stream_id, "failed to verify sidecar kzg proof");
         DataColumnCounters::KzgBatchRejects.inc();
         self.tracker.forget(p.block_root, p.column_index);
-        producers.produce(PeerEvent::RpcMisbehaviour {
-            p2p_peer: p.stream_id.peer(),
-            severity: RpcSeverity::Fatal,
-            offence: RpcOffence::KzgProof,
-        });
+        self.reject_column(p.stream_id, p.gossip, RpcOffence::KzgProof, producers);
         producers.produce(SyncNeed::missing_column(p.block_root, p.slot, p.column_index));
     }
 }
@@ -743,7 +814,11 @@ impl DataColumnsTile {
                     true,
                 ),
                 domain: None,
-                gossip_subnet: Some(subnet),
+                gossip: Some(GossipSource {
+                    subnet,
+                    peer: PeerConnectionId::new(1, 0),
+                    hash: silver_common::MessageId { id: [0; 20] },
+                }),
                 recv_ts: IngestionTime::now(),
             },
         };
@@ -860,12 +935,11 @@ impl DataColumnsTile {
 
 impl Tile<SilverSpine> for DataColumnsTile {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
+        // Control can publish before this tile's thread attaches.
+        GossipKind::BeaconBlock.subscribe(adapter);
+        GossipKind::DataColumnSidecar.subscribe(adapter);
         adapter.subscribe_broadcast::<SyncUpdate>();
         adapter.subscribe_broadcast::<BeaconStateEvent>();
-    }
-
-    fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
-        Some(Instant::now() + TILE_IDLE_WAIT)
     }
 
     fn try_init(&mut self, _adapter: &mut SpineAdapter<SilverSpine>) -> bool {
@@ -874,8 +948,8 @@ impl Tile<SilverSpine> for DataColumnsTile {
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
+        self.advance_bans();
         self.proposed.producer.loop_start();
-        self.reader.free();
         self.persist_reader.free();
 
         adapter.consume(|sync_update: SyncUpdate, _| {
@@ -890,7 +964,6 @@ impl Tile<SilverSpine> for DataColumnsTile {
                     self.tracker.forget(meta.block_root, meta.column_index)
                 });
             });
-            cells.free();
         }
 
         adapter.consume(|event: CellStoreEvent, producers| {
@@ -910,17 +983,22 @@ impl Tile<SilverSpine> for DataColumnsTile {
             self.hold_proposal_columns(contents, producers);
         });
 
-        adapter.consume(|gossip: NewGossipMsg, producers| match gossip.topic {
-            silver_common::GossipTopic::BeaconBlock if self.sync_state.is_synced() => {
-                let t_read = self.reader.acquire_in::<routes::PersistCaches>(gossip.ssz);
-                self.handle_beacon_block(t_read, gossip.stream_id, producers);
+        let blocks = GossipKind::BeaconBlock.consume(adapter, 1, |gossip, producers| {
+            if !self.sync_state.is_synced() {
+                self.reader.discard(gossip.ssz);
+                return;
             }
-            silver_common::GossipTopic::DataColumnSidecar(custody_group)
-                if self.sync_state.is_synced() =>
-            {
-                self.gossip_sidecar(custody_group, gossip, producers);
+            if let Some(block) = self.reader.acquire_if_live_in(gossip.ssz) {
+                self.handle_beacon_block(block, gossip.stream_id, producers);
             }
-            _ => {}
+        });
+        let sidecars = GossipKind::DataColumnSidecar.consume(adapter, 64, |gossip, producers| {
+            let GossipTopic::DataColumnSidecar(group) = gossip.topic else { unreachable!() };
+            if self.sync_state.is_synced() {
+                self.gossip_sidecar(group, gossip, producers);
+            } else {
+                self.discard_sidecar(gossip);
+            }
         });
 
         adapter.consume(|rpc: RpcInbound, producers| match rpc {
@@ -1014,6 +1092,10 @@ impl Tile<SilverSpine> for DataColumnsTile {
         }
         self.tracker.report_waiting(!self.sync_state.is_synced(), &mut adapter.producers);
         self.el_fetcher.rotate(now);
+        self.reader.free_except(blocks | sidecars);
+        if let Some(cells) = &mut self.cells {
+            cells.reader.free_except(sidecars);
+        }
     }
 }
 
@@ -1024,9 +1106,9 @@ mod tests {
     use silver_beacon_state_data::{BeaconState, BeaconStateOwner, BlobParameters, ForkName};
     use silver_common::{
         BlockSource, BlockStage, EngineGetBlobsResp, EngineReq, HeadChange, IngestionTime,
-        LOCAL_GOSSIP_STREAM_ID, MESSAGE_ID_LEN, MessageId, Nanos, P2pStreamId, PayloadResolution,
-        PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheRead, TProducer,
-        TReadMode, TileId, block_root_fulu,
+        LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, P2pStreamId, PayloadResolution, PeerConnectionId,
+        StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheRead, TProducer, TReadMode, TileId,
+        block_root_fulu,
         column_util::SidecarIdentity,
         ssz_view::{
             BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_PROOF, DATA_COLUMN_SIDECAR_MIN,
@@ -1171,6 +1253,7 @@ mod tests {
             let mut id = [0u8; 20];
             id.copy_from_slice(&bytes[..20]);
             let gossip = NewGossipMsg {
+                gossip_peer: PEER_A,
                 stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSub, true),
                 topic: GossipTopic::DataColumnSidecar(index),
                 domain: self
@@ -1286,7 +1369,7 @@ mod tests {
                         };
                         (ColumnOrigin::Gossip, topic, domain, read)
                     }
-                    PeerEvent::RpcMisbehaviour { .. } => {
+                    PeerEvent::P2pGossipInvalidMsg { .. } | PeerEvent::RpcMisbehaviour { .. } => {
                         out.misbehaviours += 1;
                         return;
                     }
@@ -1682,11 +1765,7 @@ mod tests {
                 },
                 PendingColumn { sidecar: read, source: ColumnSource::rpc(stream_id) },
                 false,
-                Some(GossipSidecarFrame {
-                    domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
-                    msg_hash: MessageId { id: [0; MESSAGE_ID_LEN] },
-                    protobuf: frame,
-                }),
+                Some(frame),
                 &mut rig.conn.producers,
             );
 
@@ -1896,7 +1975,7 @@ mod tests {
                     source: ColumnSource {
                         stream_id: P2pStreamId::new(PEER_B, 2, protocol, true),
                         domain: None,
-                        gossip_subnet: None,
+                        gossip: None,
                         recv_ts: IngestionTime::now(),
                     },
                 },

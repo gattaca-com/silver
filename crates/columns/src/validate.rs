@@ -7,7 +7,8 @@ use flux_profiler::timed;
 use fxhash::FxHashMap;
 use silver_beacon_state_data::{BeaconStateReader, Checkpoint, SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
-    GossipDomain, IngestionTime, P2pStreamId, TRead, ValidatedColumn, column_util as util,
+    GossipDomain, IngestionTime, MessageId, P2pStreamId, PeerConnectionId, TRead, ValidatedColumn,
+    column_util as util,
     routes::{Cells, Columns, ControlProcessing, ControlSlot, RpcColumns},
     ssz_view::{
         BYTES_PER_CELL, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF,
@@ -69,17 +70,25 @@ pub(crate) struct PendingColumn {
     pub(crate) source: ColumnSource,
 }
 
+/// Kept even when no relay bytes were available or validation was deferred.
+#[derive(Clone, Copy)]
+pub(crate) struct GossipSource {
+    pub(crate) subnet: u64,
+    pub(crate) peer: PeerConnectionId,
+    pub(crate) hash: MessageId,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ColumnSource {
     pub(crate) stream_id: P2pStreamId,
     pub(crate) domain: Option<GossipDomain>,
-    pub(crate) gossip_subnet: Option<u64>,
+    pub(crate) gossip: Option<GossipSource>,
     pub(crate) recv_ts: IngestionTime,
 }
 
 impl ColumnSource {
     pub(crate) fn rpc(stream_id: P2pStreamId) -> Self {
-        Self { stream_id, domain: None, gossip_subnet: None, recv_ts: IngestionTime::now() }
+        Self { stream_id, domain: None, gossip: None, recv_ts: IngestionTime::now() }
     }
 }
 
@@ -197,6 +206,10 @@ impl ColumnValidator {
         self.spec.blob_params_at(slot / SLOTS_PER_EPOCH).max_blobs_per_block as usize
     }
 
+    pub fn current_slot(&self) -> u64 {
+        self.ticker.current_slot()
+    }
+
     pub fn note_validated(&mut self, block_root: BlockRoot, slot: u64) {
         if self.retains(slot, &block_root) {
             self.validated_block_roots.entry(block_root).or_insert(slot);
@@ -309,7 +322,8 @@ impl ColumnValidator {
         tracker: &mut ColumnTracker,
         verify_held: bool,
     ) -> ColumnOutcome {
-        let ColumnSource { stream_id, gossip_subnet, recv_ts, .. } = column.source;
+        let ColumnSource { stream_id, gossip, recv_ts, .. } = column.source;
+        let gossip_subnet = gossip.map(|g| g.subnet);
         let parent_root = DataColumnSidecarFuluView::parent_root(buffer);
         let slot = DataColumnSidecarFuluView::slot(buffer);
 
@@ -500,7 +514,8 @@ impl ColumnValidator {
         tracker: &ColumnTracker,
         verify_held: bool,
     ) -> ColumnOutcome {
-        let ColumnSource { stream_id, gossip_subnet, .. } = column.source;
+        let ColumnSource { stream_id, gossip, .. } = column.source;
+        let gossip_subnet = gossip.map(|g| g.subnet);
         let slot = DataColumnSidecarGloasView::slot(buffer);
         let block_root = *DataColumnSidecarGloasView::beacon_block_root(buffer);
 

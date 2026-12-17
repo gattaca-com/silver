@@ -19,11 +19,11 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
-    DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange, HeadRoots, NewGossipMsg,
-    Origin, PayloadResolution, PayloadValidationStatus, PtcObservation, ReplayBlock, RequestId,
-    RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine, SyncNeed,
-    SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
-    hex32, routes,
+    DataColumnsEvent, DataKind, EngineResp, GossipKind, GossipTopic, HeadChange, HeadRoots,
+    NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus, PtcObservation, ReplayBlock,
+    RequestId, RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine,
+    SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer, hex32,
+    routes,
     ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
     typed,
@@ -196,7 +196,7 @@ struct Votes {
     prepared: Vec<(BatchedVote, gossip::PreparedVote)>,
     checker: SignatureChecker,
     checked: Vec<Option<CheckedSignature>>,
-    pending: Vec<(NewGossipMsg, gossip::PreparedVote, CheckedSignature)>,
+    pending: Vec<(BatchedVote, gossip::PreparedVote, CheckedSignature)>,
 }
 
 impl Votes {
@@ -237,6 +237,7 @@ pub struct BeaconStateTile {
     fork_choice: ForkChoice,
     shuffling_cache: Box<ShufflingCache>,
     events_producer: TProducer,
+    gossip_bans: gossip::GossipBans,
     seen_attesters: SeenValidators,
     seen_aggregators: SeenValidators,
     seen_aggregates: SeenAggregates,
@@ -320,6 +321,20 @@ pub struct BeaconStateTile {
 
 type Producers = <SilverSpine as FluxSpine>::Producers;
 
+// A full sweep visits every subscribed queue before returning to ticks and
+// duties.
+fn gossip_budget(kind: GossipKind) -> usize {
+    match kind {
+        GossipKind::BeaconAttestation => gossip::VOTE_BATCH_CAP,
+        GossipKind::BeaconAggregateAndProof |
+        GossipKind::PayloadAttestationMessage |
+        GossipKind::SyncCommittee => 16,
+        GossipKind::SyncCommitteeContributionAndProof => 4,
+        GossipKind::DataColumnSidecar => 0,
+        _ => 1,
+    }
+}
+
 impl BeaconStateTile {
     /// Builds the tile owning the checkpoint `state` (from
     /// [`BeaconState::from_checkpoint`]), seeds the anchor + fork choice, and
@@ -365,6 +380,7 @@ impl BeaconStateTile {
             fork_choice: ForkChoice::default(),
             shuffling_cache: ShufflingCache::with_capacity(val_cap),
             events_producer,
+            gossip_bans: gossip::GossipBans::default(),
             seen_attesters: SeenValidators::new(val_cap),
             seen_aggregators: SeenValidators::new(val_cap),
             seen_aggregates: SeenAggregates::new(),
@@ -425,7 +441,25 @@ impl BeaconStateTile {
     }
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
-        self.reader.open()
+        self.reader.open()?;
+        let mut queues = 0;
+        for kind in GossipKind::ALL {
+            if gossip_budget(kind) != 0 {
+                queues |= kind.queue_bit();
+            }
+        }
+        self.reader.split_queues::<routes::ControlProcessing>(None, queues);
+        self.reader.split_queues::<routes::ControlGossip>(None, queues);
+        // Submitted attestations and payloads are copied to ControlProcessing.
+        let boundary = queues &
+            !(GossipKind::BeaconAttestation.queue_bit() |
+                GossipKind::ExecutionPayload.queue_bit() |
+                GossipKind::ExecutionPayloadBid.queue_bit());
+        self.reader.split_queues::<routes::BoundaryProcessing>(
+            Some(silver_common::TileId::Control),
+            boundary,
+        );
+        Ok(())
     }
 
     /// A read handle on the owned state, for wiring other tiles (lock-free
@@ -1031,17 +1065,17 @@ impl BeaconStateTile {
     fn syncing_loop(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         self.consume_shared(adapter);
 
-        adapter.consume(|m: NewGossipMsg, producers| {
+        self.consume_gossip(adapter, |tile, m, producers| {
             silver_log::trace!(
                 topic = ?m.topic,
                 p2p_peer = ?m.stream_id.peer(),
-                staged_len = self.pending_blocks.staged_len(),
-                head_slot = self.head_state_slot(),
+                staged_len = tile.pending_blocks.staged_len(),
+                head_slot = tile.head_state_slot(),
                 "gossip dropped: BeaconState in Syncing mode"
             );
+            tile.discard_gossip(&m);
             Self::local_verdict(&m, Feedback::Ignore, producers);
         });
-        self.reader.free();
     }
 
     fn following_loop(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
@@ -1140,11 +1174,8 @@ impl BeaconStateTile {
             _ => {}
         });
 
-        adapter.consume(|m: NewGossipMsg, producers| self.on_gossip(m, producers));
-        self.flush_votes(&mut adapter.producers);
-        self.flush_aggregates(&mut adapter.producers);
+        self.consume_gossip(adapter, Self::on_gossip);
         self.publish_slashings(&mut adapter.producers);
-        self.reader.free();
 
         self.post_shufflings(|event| adapter.producers.produce(event));
 
@@ -1155,13 +1186,31 @@ impl BeaconStateTile {
         }
     }
 
-    /// Per-validator votes (attestations, sync committee messages, PTC
-    /// attestations) and gossip aggregates are deferred into a batch each.
-    /// The two batches may pass each other: their effects do not depend on
-    /// order. Anything else flushes them first, so the queue order is
-    /// restored here. Sync contributions pass pending aggregates: they share
-    /// no state.
+    fn consume_gossip(
+        &mut self,
+        adapter: &mut SpineAdapter<SilverSpine>,
+        mut handle: impl FnMut(&mut Self, NewGossipMsg, &mut Producers),
+    ) {
+        let mut undrained = 0;
+        for kind in GossipKind::ALL {
+            let budget = gossip_budget(kind);
+            if budget != 0 {
+                undrained |=
+                    kind.consume(adapter, budget, |m, producers| handle(self, m, producers));
+            }
+        }
+        self.flush_votes(&mut adapter.producers);
+        self.flush_aggregates(&mut adapter.producers);
+        self.reader.free_except(undrained);
+    }
+
+    /// Votes and aggregates may be verified independently. Flush before a
+    /// later operation can observe their effects.
     fn on_gossip(&mut self, m: NewGossipMsg, producers: &mut Producers) {
+        if self.gossip_bans.contains(&m) {
+            self.discard_gossip(&m);
+            return;
+        }
         match m.topic {
             GossipTopic::BeaconAttestation(_) |
             GossipTopic::SyncCommittee(_) |
@@ -1485,6 +1534,12 @@ impl BeaconStateTile {
 
 impl Tile<SilverSpine> for BeaconStateTile {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
+        // Control can publish before this tile's thread attaches.
+        for kind in GossipKind::ALL {
+            if gossip_budget(kind) != 0 {
+                kind.subscribe(adapter);
+            }
+        }
         adapter.subscribe_broadcast::<SyncUpdate>();
         adapter.subscribe_broadcast::<ReplayBlock>();
         // Read only once Following; requests made while syncing must wait.
@@ -1492,14 +1547,8 @@ impl Tile<SilverSpine> for BeaconStateTile {
     }
 
     fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
-        let idle = Instant::now() + TILE_IDLE_WAIT;
-        // Only `following_loop` ticks the ticker; while syncing its next tick
-        // stays in the past.
-        if self.sync_target.is_syncing() {
-            Some(idle)
-        } else {
-            Some(idle.min(self.ticker.next_tick_at()))
-        }
+        // Only following_loop advances the ticker.
+        (!self.sync_target.is_syncing()).then(|| self.ticker.next_tick_at())
     }
 
     fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {
@@ -1511,6 +1560,7 @@ impl Tile<SilverSpine> for BeaconStateTile {
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
+        self.gossip_bans.advance(self.ticker.current_slot());
         self.events_producer.loop_start();
         if !self.initial_status_emitted {
             silver_log::info!("producing initial status");

@@ -12,10 +12,10 @@ use flux::{
 use silver_chain_spec::SpecConfig;
 use silver_common::{
     BeaconApiRequest, BeaconStateEvent, BroadcastValidation, DataColumnsEvent, Error, GossipDomain,
-    GossipTopic, IngestionTime, LocalGossipFailure, Nanos, P2pSend, PeerControl, PeerEvent,
-    PeerStats, RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound, RpcResponse,
-    RpcResponseInbound, SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers, SlotSubnets, SyncNeed,
-    SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
+    GossipTopic, IngestionTime, LocalGossipFailure, P2pSend, PeerControl, PeerEvent, PeerStats,
+    RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound, RpcResponse, RpcResponseInbound,
+    SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers, SlotSubnets, SyncNeed, SyncUpdate,
+    TCacheError, TCacheProducer, TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
     cell_store::{CellStoreConfig, CellStoreEvent, PartialColumnsMode, StoreError},
     routes,
     ssz_view::{
@@ -72,8 +72,7 @@ pub struct Controller {
     last_ping: Instant,
     last_status: Instant,
     last_peer_persist: Instant,
-    /// The peer manager's subscriptions generation the gossip handler's
-    /// frame was encoded from.
+    /// Generation used by both the inbound filter and the subscription frame.
     announced_subscriptions: Option<u64>,
 
     /// When false, the 17000ms heartbeat skips the per-peer Ping fan-out.
@@ -199,6 +198,10 @@ impl Controller {
             );
             return produce_response(producers, request_id, Err(LocalGossipFailure::Internal));
         };
+        // Restamp API bytes at the forwarder. Each downstream queue can
+        // advance independently of the original API input.
+        let forwarded =
+            acquired.try_to_read::<routes::BoundaryProcessing>().map(|read| read.into_untyped());
         // `slot` only labels the logs.
         let (ssz_read, slot) = match topic {
             GossipTopic::ExecutionPayload => {
@@ -247,10 +250,10 @@ impl Controller {
                         Err(LocalGossipFailure::Internal),
                     );
                 };
-                (Some(ssz_read), SyncCommitteeView::slot(message))
+                (forwarded, SyncCommitteeView::slot(message))
             }
             GossipTopic::BeaconAggregateAndProof => {
-                (Some(ssz_read), SignedAggregateAndProofView::agg_slot(ssz))
+                (forwarded, SignedAggregateAndProofView::agg_slot(ssz))
             }
             GossipTopic::SyncCommitteeContributionAndProof => {
                 let Ok(proof) = ssz.try_into() else {
@@ -265,7 +268,7 @@ impl Controller {
                         Err(LocalGossipFailure::Internal),
                     );
                 };
-                (Some(ssz_read), SignedSyncCommitteeProofView::slot(proof))
+                (forwarded, SignedSyncCommitteeProofView::slot(proof))
             }
             GossipTopic::PayloadAttestationMessage => {
                 let Ok(message) = ssz.try_into() else {
@@ -281,7 +284,7 @@ impl Controller {
                     );
                 };
                 let data = PayloadAttestationMessageView::data(message);
-                (Some(ssz_read), PayloadAttestationDataView::slot(data))
+                (forwarded, PayloadAttestationDataView::slot(data))
             }
             GossipTopic::ProposerPreferences => {
                 let Ok(signed) = ssz.try_into() else {
@@ -297,12 +300,12 @@ impl Controller {
                     );
                 };
                 let preferences = SignedProposerPreferencesView::message(signed);
-                (Some(ssz_read), ProposerPreferencesView::proposal_slot(preferences))
+                (forwarded, ProposerPreferencesView::proposal_slot(preferences))
             }
             GossipTopic::VoluntaryExit |
             GossipTopic::BlsToExecutionChange |
             GossipTopic::ProposerSlashing |
-            GossipTopic::AttesterSlashing => (Some(ssz_read), 0),
+            GossipTopic::AttesterSlashing => (forwarded, 0),
             topic => {
                 silver_log::error!(request_id, ?topic, "no local submission path for the topic");
                 return produce_response(producers, request_id, Err(LocalGossipFailure::Internal));
@@ -325,11 +328,8 @@ impl Controller {
                 return false;
             };
             let validation = BroadcastValidation::Gossip;
-            match self.gossip_handler.inject_local(topic, ssz, None, validation, Nanos::now()) {
-                Ok(Some(msg)) => {
-                    producers.produce_with_ingestion(msg, IngestionTime::now());
-                    false
-                }
+            match self.gossip_handler.publish_local(topic, ssz, None, validation, None, producers) {
+                Ok(Some(_)) => false,
                 Ok(None) | Err(Error::BufferTooSmall) => true,
                 Err(error) => {
                     silver_log::warn!(?error, ?topic, "failed to inject originated message");
@@ -434,8 +434,6 @@ impl Controller {
         self.gossip_schedule = Some(schedule);
     }
 
-    /// A change after this point reaches connections made before the next
-    /// refresh through the sweep's per-peer subscription changes.
     fn refresh_announced_subscriptions(&mut self) {
         let generation = self.peer_manager.subscriptions_generation();
         if self.announced_subscriptions == Some(generation) {
@@ -451,6 +449,9 @@ impl Controller {
             adapter,
             self.cell_ingress.as_mut(),
             &mut |event, tx, ingress, producers| match event {
+                // Charge once per topic per slot. Excess traffic has no
+                // validation verdict and does not count as an invalid delivery.
+                SpinEvent::RateLimited(peer) => peer_manager.set_application_score(peer, -1.0),
                 SpinEvent::IHave { peer, received, wanted } => {
                     peer_manager.on_ihave(peer, received, wanted, now, |ids| {
                         let Some(iwant) = tx.encode_iwant(peer, ids) else { return false };
@@ -497,7 +498,7 @@ impl Controller {
                     });
                 }
                 SpinEvent::Event(GossipHandlerEvent::NewGossip(message)) => {
-                    producers.produce_with_ingestion(*message, IngestionTime::now())
+                    producers.produce_gossip(*message)
                 }
             },
         );
@@ -704,6 +705,7 @@ impl Tile<SilverSpine> for Controller {
 
         let now = Instant::now();
         self.advance_gossip_domains(now, &mut adapter.producers);
+        // A first-pass connection can request the full frame before the sweep.
         self.refresh_announced_subscriptions();
         self.reader.free();
 
@@ -781,6 +783,7 @@ impl Tile<SilverSpine> for Controller {
             self.gossip_schedule.as_ref().map(|schedule| schedule.ticker.current_slot());
         if let Some(wall_slot) = wall_slot {
             self.sync_engine.set_clock_slot(wall_slot);
+            self.gossip_handler.set_slot(wall_slot);
         }
         if let Some(slot) =
             wall_slot.or_else(|| latest_status_event.as_ref().map(|status| status.2))
@@ -863,14 +866,28 @@ impl Tile<SilverSpine> for Controller {
             );
         });
 
-        adapter.consume(|event: PeerEvent, producers| {
+        adapter.consume(|mut event: PeerEvent, producers| {
+            if let PeerEvent::P2pGossipInvalidMsg { topic, rejection: Some(rejection), .. } = event
+            {
+                self.gossip_handler.reject(rejection.peer, topic, rejection.slot);
+            }
+            if let PeerEvent::P2pNewConnection { p2p_peer_id, peer_id_full, .. } = event {
+                self.gossip_handler.on_connect(p2p_peer_id, peer_id_full);
+            }
             if let PeerEvent::P2pDisconnect { p2p_peer, .. } = event {
-                self.gossip_handler.on_disconnect(p2p_peer);
+                self.gossip_handler
+                    .on_disconnect(p2p_peer, producers.timestamp().ingestion_t().internal());
             }
             self.sync_engine.on_peer_event(event, self.peer_manager.our_fork_digest());
 
-            if let PeerEvent::SendGossip { topic, domain, msg_hash, protobuf, .. } = &event {
-                self.gossip_handler.mcache_insert(*msg_hash, *topic, *domain, *protobuf);
+            if let PeerEvent::SendGossip { topic, domain, msg_hash, protobuf, .. } = &mut event {
+                // Both immediate fanout and IWANT now carry the cache owner's stamp.
+                let Some(frame) =
+                    self.gossip_handler.mcache_insert(*msg_hash, *topic, *domain, *protobuf)
+                else {
+                    return;
+                };
+                *protobuf = frame;
             }
 
             if let Some(exchange) = &mut self.partial_exchange {
@@ -1032,6 +1049,8 @@ impl Tile<SilverSpine> for Controller {
             self.peer_manager.schedule_status();
         }
 
+        // Duty updates in this pass can also change the inbound filter.
+        self.refresh_announced_subscriptions();
         let Self { peer_manager, gossip_handler, rpc_producer, .. } = self;
         peer_manager.sweep(now, &mut |output| match output {
             SweepOutput::Control(evt) => handle_peer_control(

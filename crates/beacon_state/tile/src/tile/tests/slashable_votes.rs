@@ -16,7 +16,7 @@ struct Duty {
 
 struct Votes {
     tile: BeaconStateTile,
-    gossip: TProducer,
+    gossip: GossipProducer,
     handoff: TestReader,
     adapter: SpineAdapter<SilverSpine>,
     sink: SpineAdapter<SilverSpine>,
@@ -142,7 +142,7 @@ impl Votes {
         if local {
             message.stream_id = LOCAL_GOSSIP_STREAM_ID;
         }
-        self.sink.produce(message);
+        self.sink.producers.produce_gossip(message);
     }
 
     fn step(&mut self) -> GossipPublications {

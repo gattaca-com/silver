@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1180" height="772" viewBox="0 0 1180 772" role="img" aria-labelledby="title desc">
   <title id="title">P2P networking and gossip in Silver</title>
-  <desc id="desc">Remote peers use discv5 for discovery and QUIC for peer streams. The Network tile passes received gossip frames to the Control tile's GossipHandler. Beacon State and Data Columns consume the new_gossip broadcast and validate their topics. On acceptance, SendGossip returns to Control. Its PeerManager selects recipients and Network sends the frame. Dashed arrows carry peer and mesh management messages.</desc>
+  <desc id="desc">Remote peers use discv5 for discovery and QUIC for peer streams. The Network tile passes received gossip frames to the Control tile's GossipHandler. Beacon State and Data Columns consume separate gossip queues and validate their topics. On acceptance, SendGossip returns to Control. Its PeerManager selects recipients and Network sends the frame. Dashed arrows carry peer and mesh management messages.</desc>
   <defs>
     <marker id="in-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#2264a5"/></marker>
     <marker id="out-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#157157"/></marker>
@@ -60,8 +60,8 @@
   <path d="M282 463V673H402" class="in" marker-end="url(#in-arrow)"/>
   <path d="M282 586H402" class="in" marker-end="url(#in-arrow)"/>
   <circle cx="282" cy="586" r="4" fill="#2264a5"/>
-  <text x="297" y="515" class="queue in-label">new_gossip</text>
-  <text x="297" y="537" class="small">Both tiles read the broadcast</text>
+  <text x="297" y="515" class="queue in-label">Per-kind queues</text>
+  <text x="297" y="537" class="small">Only blocks go to both tiles</text>
 
   <rect x="404" y="555" width="372" height="63" rx="6" fill="#f8fafc" stroke="#a1aebe"/>
   <text x="425" y="581" class="component">Beacon State tile</text>

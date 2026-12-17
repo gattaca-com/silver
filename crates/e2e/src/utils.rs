@@ -141,8 +141,10 @@ impl PmBsHarness {
         let engine_resp_p = TCache::producer(TCacheId::BoundaryProcessing, 1 << 24);
         let delivery_p = TCache::producer(TCacheId::StorageDelivery, 1 << 20);
         let columns_p = TCache::producer(TCacheId::ControlSlot, 1 << 16);
+        let frames = TCache::producer(TCacheId::ControlGossip, 1 << 16);
         let bs_tcaches = TCacheTable::from_iter(
-            [&gossip_p, &rpc_p, &engine_resp_p, &delivery_p, &columns_p].map(|p| p.cache_ref()),
+            [&gossip_p, &rpc_p, &engine_resp_p, &delivery_p, &columns_p, &frames]
+                .map(|p| p.cache_ref()),
         );
 
         let handoff = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 25);
@@ -181,13 +183,13 @@ impl PmBsHarness {
         );
 
         let dummy_gossip_in = TCache::producer(TCacheId::NetworkIngress, 32);
-        let dummy_protobuf = TCache::producer(TCacheId::ControlGossip, 32);
         let gossip_handler = GossipHandler::new(
-            TCacheTable::from_iter([dummy_gossip_in.cache_ref(), dummy_protobuf.cache_ref()]),
+            TCacheTable::from_iter([dummy_gossip_in.cache_ref(), frames.cache_ref()]),
             TCache::producer(TCacheId::ControlProcessing, 32),
-            dummy_protobuf,
+            frames,
             None,
             Duration::from_secs(12),
+            128,
         )
         .unwrap();
         let cluster_in = TCache::producer(TCacheId::ClusterInbound, 1 << 12);

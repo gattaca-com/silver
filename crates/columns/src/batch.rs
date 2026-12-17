@@ -1,5 +1,5 @@
 use silver_common::{
-    GossipDomain, IngestionTime, MessageId, P2pStreamId, PeerEvent, SubValidation,
+    GossipDomain, IngestionTime, P2pStreamId, PeerEvent, SubValidation,
     cell_store::CellValidationRequest,
     column_util::KzgBatchEntry,
     routes,
@@ -36,11 +36,7 @@ pub(crate) type PreparedCells = [Option<PendingCellKzg>; 128];
 /// The gossip frame a sidecar arrived in, pinned until KZG passes so the mesh
 /// receives that exact frame, on the fork domain it came from, and never an
 /// unverified one.
-pub(crate) struct GossipSidecarFrame {
-    pub domain: GossipDomain,
-    pub msg_hash: MessageId,
-    pub protobuf: typed::Pin<routes::ControlGossip, routes::Columns>,
-}
+pub(crate) type GossipSidecarFrame = typed::Pin<routes::ControlGossip, routes::Columns>;
 
 /// A sidecar that passed every per-sidecar check and awaits the end-of-pass
 /// KZG batch. Holds its `TRead` so the buffer stays acquired until flush.
@@ -54,6 +50,7 @@ pub(crate) struct PendingKzg {
     pub column_index: u64,
     pub slot: u64,
     pub is_gloas: bool,
+    pub gossip: Option<crate::validate::GossipSource>,
     pub frame: Option<GossipSidecarFrame>,
 }
 

@@ -184,22 +184,29 @@ impl Rig {
     }
 
     fn cached_gossip(&mut self, read: TCacheRead, column: u64, domain: GossipDomain) {
+        let gossip = self.cached_message(read, column, domain);
+        self.tile.gossip_sidecar(column, gossip, &mut self.conn.producers);
+    }
+
+    fn cached_message(
+        &mut self,
+        read: TCacheRead,
+        column: u64,
+        domain: GossipDomain,
+    ) -> NewGossipMsg {
         let protobuf = tcache_write(&mut self.frame_p, b"encoded frame");
-        self.tile.gossip_sidecar(
-            column,
-            NewGossipMsg {
-                stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSub, true),
-                topic: GossipTopic::DataColumnSidecar(column),
-                domain,
-                ssz_cache: SszCache::DataColumns,
-                msg_hash: MessageId { id: [0; 20] },
-                recv_ts: Nanos::now(),
-                ssz: read,
-                protobuf: Some(protobuf),
-                validation: silver_common::BroadcastValidation::Gossip,
-            },
-            &mut self.conn.producers,
-        );
+        NewGossipMsg {
+            gossip_peer: PEER_A,
+            stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSub, true),
+            topic: GossipTopic::DataColumnSidecar(column),
+            domain,
+            ssz_cache: SszCache::DataColumns,
+            msg_hash: MessageId { id: [0; 20] },
+            recv_ts: Nanos::now(),
+            ssz: read,
+            protobuf: Some(protobuf),
+            validation: silver_common::BroadcastValidation::Gossip,
+        }
     }
 
     fn allocate_cells(&mut self, allocator: &mut CellAllocator) {
@@ -251,6 +258,8 @@ fn rpc_first_requires_validation_of_the_exact_gossip_backing() {
     rig.cached_gossip(bad, 3, domain);
     rig.turn();
     let out = rig.drain();
+    assert_eq!(out.misbehaviours, 1);
+    assert!(rig.tile.banned.contains(&(3, PEER_A)));
     assert_eq!(out.validated, 0);
     assert!(out.receipts.is_empty());
     assert!(out.publications.is_empty());
@@ -259,7 +268,12 @@ fn rpc_first_requires_validation_of_the_exact_gossip_backing() {
     );
 
     let good = tcache_write(allocator.producer_mut(), &blob.gloas_sidecar(3, SLOT, &root));
-    rig.cached_gossip(good, 3, domain);
+    // The peer that supplied the bad proof is banned on this subnet.
+    // A different peer can still supply a valid backing in this slot.
+    let mut replacement = rig.cached_message(good, 3, domain);
+    replacement.gossip_peer = PEER_B;
+    replacement.stream_id = P2pStreamId::new(PEER_B, 0, StreamProtocol::GossipSub, true);
+    rig.tile.gossip_sidecar(3, replacement, &mut rig.conn.producers);
     rig.turn();
     let out = rig.drain();
     assert_eq!(out.validated, 0, "revalidating a backing does not repeat the column event");
@@ -618,7 +632,7 @@ fn verified_assemblies_complete_da_persist_and_publish_once_in_both_forks() {
 }
 
 #[test]
-fn strict_ingress_rejects_below_tail_and_expiry_releases_parked_columns() {
+fn expired_sidecar_releases_parked_columns_and_is_ignored_on_arrival() {
     const SLOT: u64 = 7;
     let blob = BlockBlob::counting();
     let mut rig = Rig::gloas(CUSTODY_COLUMNS);
@@ -626,7 +640,11 @@ fn strict_ingress_rejects_below_tail_and_expiry_releases_parked_columns() {
     let domain = rig.tile.validator.domain_at(SLOT).unwrap();
     let root = [9; 32];
     let read = tcache_write(allocator.producer_mut(), &blob.gloas_sidecar(3, SLOT, &root));
-    rig.cached_gossip(read, 3, domain);
+    rig.follow([0xaa; 32]);
+    let sidecar = rig.cached_message(read, 3, domain);
+    rig.inj.producers.produce_gossip(sidecar);
+    rig.tile.on_attach(&mut rig.conn);
+    rig.turn();
     assert!(rig.tile.pending_columns.contains(&root));
     tcache_write(allocator.producer_mut(), &[0; 32 * 1024]);
     rig.turn();
@@ -644,10 +662,55 @@ fn strict_ingress_rejects_below_tail_and_expiry_releases_parked_columns() {
     for _ in 0..3 {
         rig.turn();
     }
-    rig.cached_gossip(read, 3, domain);
+    let expired = rig.cached_message(read, 3, domain);
+    rig.tile.sync_state.set_sync_target(SyncUpdate::default());
+    rig.inj.producers.produce_gossip(expired);
+    rig.turn(); // Ignored while syncing.
+    rig.follow([0xaa; 32]);
+    rig.inj.producers.produce_gossip(expired);
+    rig.turn(); // Ignored on acquisition.
     assert!(rig.tile.pending_columns.is_empty());
     assert!(rig.tile.kzg_batch.is_empty());
     assert!(rig.drain().receipts.is_empty());
+}
+
+#[test]
+fn expired_relay_copy_still_allows_gossip_validation() {
+    const SLOT: u64 = 40;
+    let blob = BlockBlob::counting();
+    let block = SynthBlock::gloas(SLOT, SynthBid::new(&blob.commitment)).into_bytes();
+    let root = block_root(&block, BodyFork::Gloas);
+    let mut rig = Rig::gloas(CUSTODY_COLUMNS);
+    rig.follow([0xAA; 32]);
+    rig.block(&block);
+    rig.persist(&block);
+    rig.drain();
+
+    let protobuf = tcache_write(&mut rig.frame_p, b"expired");
+    tcache_write(&mut rig.frame_p, &[0; 32 * 1024]);
+    rig.frame_p.retain_from(rig.frame_p.next_seq());
+    rig.frame_p.loop_start();
+    for _ in 0..3 {
+        rig.turn();
+    }
+    let ssz = tcache_write(&mut rig.gossip_p, &blob.gloas_sidecar(3, SLOT, &root));
+    rig.inj.producers.produce_gossip(NewGossipMsg {
+        gossip_peer: PEER_A,
+        stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSub, true),
+        topic: GossipTopic::DataColumnSidecar(3),
+        domain: rig.tile.validator.domain_at(SLOT).unwrap(),
+        ssz_cache: SszCache::Gossip,
+        msg_hash: MessageId { id: [0; 20] },
+        recv_ts: Nanos::now(),
+        ssz,
+        protobuf: Some(protobuf),
+        validation: silver_common::BroadcastValidation::Gossip,
+    });
+    rig.turn();
+    let out = rig.drain();
+    assert!(out.persisted(root, 3));
+    assert!(out.publications.is_empty());
+    assert_eq!(out.misbehaviours, 0);
 }
 
 #[test]

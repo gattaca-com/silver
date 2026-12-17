@@ -241,6 +241,17 @@ impl<R> Reader<R> {
         self.inner.acquire_strict(read).map(|pin| Pin(pin, PhantomData))
     }
 
+    /// First delivery of a descriptor whose backing bytes can expire in
+    /// transit. Record the emitter's floor even on a miss.
+    #[inline]
+    pub fn acquire_if_live_in<C: CacheSet>(&mut self, read: TCacheRead) -> Option<Pin<C, R>>
+    where
+        R: Accepts<C, Producer>,
+    {
+        assert!(C::contains(read.id()), "unexpected cache {:?}", read.id());
+        self.inner.consumer(read.id()).acquire_checked(read, false).map(|pin| Pin(pin, PhantomData))
+    }
+
     /// Best-effort retry of a producer read previously acquired by this reader.
     #[inline]
     pub fn reacquire_in<C: CacheSet>(&mut self, read: TCacheRead) -> Option<Pin<C, R>>
@@ -265,6 +276,29 @@ impl<R> Reader<R> {
 
     pub fn free_undrained(&mut self) {
         self.inner.free_undrained();
+    }
+
+    /// Track a separate floor for each set bit (1..=63) of this source.
+    /// Call once at open. None selects the producer, Some selects a declared
+    /// forwarder.
+    pub fn split_queues<C: Cache>(&mut self, via: Option<super::TileId>, mask: u64)
+    where
+        R: Accepts<C, Producer>,
+    {
+        let name = via.map_or("", |tile| tile.emitter(C::ID));
+        self.inner.consumer(C::ID).split_queues(name, mask);
+    }
+
+    /// Account for a descriptor discarded without acquiring its bytes.
+    #[inline]
+    pub fn discard(&mut self, read: TCacheRead) {
+        self.inner.consumer(read.id()).note(read);
+    }
+
+    /// Publish after a bounded sweep. Set the bit of each queue that did
+    /// not run empty. Bit zero covers the ordinary, unlabelled inputs.
+    pub fn free_except(&mut self, undrained: u64) {
+        self.inner.free_except(undrained);
     }
 
     /// Fixtures may deliberately construct partial tables.

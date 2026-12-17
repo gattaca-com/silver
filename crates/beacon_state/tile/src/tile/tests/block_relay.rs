@@ -82,7 +82,7 @@ fn sanity_fixture(name: &str) -> (Vec<u8>, Vec<u8>) {
 struct BlockPublications {
     tile: BeaconStateTile,
     handoff: TestReader,
-    gossip: TProducer,
+    gossip: GossipProducer,
     rpc: TProducer,
     replay: TProducer,
     adapter: SpineAdapter<SilverSpine>,
@@ -116,6 +116,13 @@ impl BlockPublications {
 
     fn on_gossip(&mut self, block_ssz: &[u8]) {
         let m = gossip_msg(&mut self.gossip, block_ssz, GossipTopic::BeaconBlock);
+        self.tile.on_gossip(m, &mut self.adapter.producers);
+    }
+
+    fn on_gossip_from(&mut self, peer: usize, block_ssz: &[u8]) {
+        let mut m = gossip_msg(&mut self.gossip, block_ssz, GossipTopic::BeaconBlock);
+        m.gossip_peer = PeerConnectionId::new(peer, 1);
+        m.stream_id = P2pStreamId::new(m.gossip_peer, 1, StreamProtocol::GossipSub, true);
         self.tile.on_gossip(m, &mut self.adapter.producers);
     }
 
@@ -317,6 +324,27 @@ fn parked_blocks_keep_their_source_and_relay_when_admitted() {
 }
 
 #[test]
+fn parked_block_imports_after_its_relay_copy_expires() {
+    let (pre_ssz, first) = sanity_fixture("attestation");
+    let second = sanity_file("attestation", "blocks_1.ssz_snappy");
+    let mut rig = BlockPublications::new(&pre_ssz, &second, SyncUpdate::Following);
+    rig.on_gossip(&second);
+    let parked = rig.drain();
+    let child = parked.receipts()[0].block_root;
+    for _ in 0..20 {
+        let read = tcache_write(&mut rig.gossip.frames, &[0; 1 << 16]);
+        rig.tile.reader.discard(read);
+        rig.tile.reader.free();
+    }
+    rig.on_gossip(&first);
+    let released = rig.drain();
+    assert_eq!(released.relays(), [fulu_relayed(&first)]);
+    assert!(
+        released.receipts().iter().any(|r| r.block_root == child && r.stage == BlockStage::Applied)
+    );
+}
+
+#[test]
 fn a_relay_request_does_not_imply_successful_import() {
     let pre_ssz = sanity_file("invalid_incorrect_state_root", "pre.ssz_snappy");
     let block_ssz = sanity_file("invalid_incorrect_state_root", "blocks_0.ssz_snappy");
@@ -512,13 +540,13 @@ fn equivocation_check_refuses_another_root_from_the_same_proposer_and_slot() {
         ..gossip_msg(&mut rig.gossip, &block_ssz, GossipTopic::BeaconBlock)
     };
     let applied = Feedback::BlockImported([7; 32]);
-    rig.tile.relay_once_applied(&m, &block_ssz, applied, &mut rig.adapter.producers);
+    rig.tile.relay_once_applied(&m, None, &block_ssz, applied, &mut rig.adapter.producers);
     let published = rig.drain();
     assert!(published.relays().is_empty());
     assert_eq!(published.verdicts(), [Err(LocalGossipFailure::ConflictingProposal)]);
 
     let m = NewGossipMsg { validation: BroadcastValidation::Consensus, ..m };
-    rig.tile.relay_once_applied(&m, &block_ssz, applied, &mut rig.adapter.producers);
+    rig.tile.relay_once_applied(&m, None, &block_ssz, applied, &mut rig.adapter.producers);
     assert_eq!(rig.drain().verdicts(), [Ok(())], "plain consensus does not check equivocation");
 }
 
@@ -570,7 +598,11 @@ fn verified_sources_reserve_and_public_pairs_round_trip() {
         let equivocation = rig.equivocation_of(&block_ssz);
         let third = rig.signed_by(nth_sibling_of(&block_ssz, 1), proposer);
         if matches!(first, Path::Gossip | Path::Rpc) {
-            rig.on_block(first, &sibling_of(&block_ssz));
+            if matches!(first, Path::Gossip) {
+                rig.on_gossip_from(1, &sibling_of(&block_ssz));
+            } else {
+                rig.on_rpc_block(&sibling_of(&block_ssz));
+            }
             let invalid = rig.drain();
             assert!(invalid.receipts().is_empty() && invalid.relays().is_empty());
         }
@@ -584,7 +616,7 @@ fn verified_sources_reserve_and_public_pairs_round_trip() {
         if matches!(first, Path::Rpc | Path::Replay) || target.is_following() {
             assert_eq!(rig.tile.head_state_slot(), SignedBeaconBlockView::slot(&block_ssz));
         }
-        rig.on_gossip(&sibling_of(&block_ssz));
+        rig.on_gossip_from(2, &sibling_of(&block_ssz));
         assert_eq!(rig.drain().invalid_msgs, 1);
         rig.on_gossip(&equivocation);
         rig.on_gossip(&third);
@@ -641,7 +673,7 @@ fn closed_gossip_keys_skip_hashing_but_reject_malformed_blocks() {
             let closed = !matches!(cause, "free" | "open");
             let mut malformed = block.clone();
             malformed[BODY + 200..BODY + 204].fill(0xff);
-            rig.on_gossip(&malformed);
+            rig.on_gossip_from(1, &malformed);
             let result = rig.drain();
             assert_eq!(result.invalid_msgs, 1, "{cause}: {target:?}: malformed at any key");
             assert!(result.relays().is_empty() && result.originated.is_empty());
@@ -676,7 +708,7 @@ fn block_beyond_the_lookahead_takes_the_place() {
     let equivocation = rig.equivocation_of(&unrelayable);
 
     rig.on_gossip(&unrelayable);
-    rig.on_gossip(&equivocation);
+    rig.on_gossip_from(1, &equivocation);
 
     let published = rig.drain();
     assert!(published.relays().is_empty());

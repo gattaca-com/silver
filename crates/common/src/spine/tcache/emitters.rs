@@ -17,6 +17,7 @@ impl TileId {
     /// declares it back would freeze both at their open tails.
     pub fn emitter(self, cache: TCacheId) -> &'static str {
         match (self, cache) {
+            (Self::BeaconState, TCacheId::ControlGossip) => "bs_control_gossip",
             (Self::BeaconState, TCacheId::ControlProcessing) => "bs_control_processing",
             (Self::BeaconState, TCacheId::NetworkProcessing) => "bs_network_processing",
             (Self::BeaconState, TCacheId::BoundaryProcessing) => "bs_boundary_processing",

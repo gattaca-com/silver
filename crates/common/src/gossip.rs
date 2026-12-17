@@ -100,6 +100,45 @@ pub enum GossipTopic {
     ProposerPreferences,
 }
 
+/// One queue per kind across all subnets and fork digests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GossipKind {
+    BeaconBlock,
+    ExecutionPayload,
+    DataColumnSidecar,
+    BeaconAggregateAndProof,
+    SyncCommitteeContributionAndProof,
+    ExecutionPayloadBid,
+    ProposerPreferences,
+    VoluntaryExit,
+    ProposerSlashing,
+    AttesterSlashing,
+    BlsToExecutionChange,
+    BeaconAttestation,
+    PayloadAttestationMessage,
+    SyncCommittee,
+}
+
+impl GossipKind {
+    pub const COUNT: usize = Self::SyncCommittee as usize + 1;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::BeaconBlock,
+        Self::ExecutionPayload,
+        Self::DataColumnSidecar,
+        Self::BeaconAggregateAndProof,
+        Self::SyncCommitteeContributionAndProof,
+        Self::ExecutionPayloadBid,
+        Self::ProposerPreferences,
+        Self::VoluntaryExit,
+        Self::ProposerSlashing,
+        Self::AttesterSlashing,
+        Self::BlsToExecutionChange,
+        Self::BeaconAttestation,
+        Self::PayloadAttestationMessage,
+        Self::SyncCommittee,
+    ];
+}
+
 impl fmt::Display for GossipTopic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -132,6 +171,28 @@ impl From<GossipTopic> for String {
 }
 
 impl GossipTopic {
+    pub fn kind(self) -> Option<GossipKind> {
+        Some(match self {
+            Self::BeaconBlock => GossipKind::BeaconBlock,
+            Self::ExecutionPayload => GossipKind::ExecutionPayload,
+            Self::DataColumnSidecar(_) => GossipKind::DataColumnSidecar,
+            Self::BeaconAggregateAndProof => GossipKind::BeaconAggregateAndProof,
+            Self::SyncCommitteeContributionAndProof => {
+                GossipKind::SyncCommitteeContributionAndProof
+            }
+            Self::ExecutionPayloadBid => GossipKind::ExecutionPayloadBid,
+            Self::ProposerPreferences => GossipKind::ProposerPreferences,
+            Self::VoluntaryExit => GossipKind::VoluntaryExit,
+            Self::ProposerSlashing => GossipKind::ProposerSlashing,
+            Self::AttesterSlashing => GossipKind::AttesterSlashing,
+            Self::BlsToExecutionChange => GossipKind::BlsToExecutionChange,
+            Self::BeaconAttestation(_) => GossipKind::BeaconAttestation,
+            Self::PayloadAttestationMessage => GossipKind::PayloadAttestationMessage,
+            Self::SyncCommittee(_) => GossipKind::SyncCommittee,
+            Self::LightClientFinalityUpdate | Self::LightClientOptimisticUpdate => return None,
+        })
+    }
+
     pub const fn is_gloas_only(self) -> bool {
         matches!(
             self,
@@ -534,6 +595,26 @@ mod tests {
             GossipTopic::from_wire("/eth2/deadbeef/beacon_block/ssz_snappy", fd).is_err(),
             "fork digest mismatch must fail"
         );
+    }
+
+    #[test]
+    fn queue_indices_cover_all_supported_topics() {
+        let mut seen = [false; GossipKind::COUNT];
+        for slot in 0..GOSSIP_TOPIC_COUNTER_SLOTS {
+            let topic = gossip_topic_for_counter_slot(slot).unwrap();
+            match topic.kind() {
+                Some(kind) => {
+                    assert_eq!(GossipKind::ALL[kind as usize], kind);
+                    seen[kind as usize] = true;
+                }
+                None => assert!(matches!(
+                    topic,
+                    GossipTopic::LightClientFinalityUpdate |
+                        GossipTopic::LightClientOptimisticUpdate
+                )),
+            }
+        }
+        assert!(seen.into_iter().all(|s| s));
     }
 
     #[test]
