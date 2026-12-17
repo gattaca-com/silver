@@ -174,26 +174,28 @@ impl PeerManager {
 
         let mut connected = self.peers.len() + self.dialing.len();
         let mut dialled = self.dialled_peer_count() + self.dialing.len();
-        let deficit_cap = self.params.max_priority_peers + self.params.max_priority_peers / 10;
+        let priority_cap = self.params.max_priority_peers;
+        let deficit_cap = priority_cap + priority_cap / 10;
+        // A restart can restore thousands of records. Stop as soon as no
+        // remaining peer could qualify under the current subscriptions.
+        let mut scan_cap = self.params.target_peers.min(deficit_cap);
+        if self.has_subnet_deficit() || self.deficit_columns != 0 {
+            scan_cap = deficit_cap;
+        } else if self.required_attnets != [0; 8] ||
+            self.required_syncnets != 0 ||
+            self.custody_columns != 0
+        {
+            scan_cap = scan_cap.max(priority_cap);
+        }
         let dialled_deficit_cap = self.params.max_connections();
         let target_dialled = self.params.target_dialled_peers;
-        if connected >= deficit_cap &&
-            (dialled >= target_dialled || connected >= dialled_deficit_cap)
+        if connected >= scan_cap && (dialled >= target_dialled || connected >= dialled_deficit_cap)
         {
             return;
         }
         let mut dialled_in_prefix = self.dialled_per_public_prefix();
         for record in self.database.redial_candidates(now) {
-            let (Some((peer_id, addr)), Some(enr)) = (self.dial_target(record), &record.enr) else {
-                continue;
-            };
-            let prefix = IpPrefix::of_public(addr.ip());
-            if prefix
-                .and_then(|prefix| dialled_in_prefix.get(&prefix))
-                .is_some_and(|&dialled| dialled >= MAX_DIALLED_PER_PREFIX)
-            {
-                continue;
-            }
+            let Some(enr) = &record.enr else { continue };
             if self.our_fork_digest.is_some() &&
                 enr.eth2().is_none_or(|e| !self.is_our_fork_digest(&e[..4]))
             {
@@ -221,12 +223,20 @@ impl PeerManager {
                 self.required_syncnets,
                 self.custody_columns,
             ) {
-                self.params.max_priority_peers
+                priority_cap
             } else {
                 self.params.target_peers
             };
             let cap = if dialled < target_dialled { cap.max(dialled_deficit_cap) } else { cap };
             if connected >= cap {
+                continue;
+            }
+            let Some((peer_id, addr)) = self.dial_target(record) else { continue };
+            let prefix = IpPrefix::of_public(addr.ip());
+            if prefix
+                .and_then(|prefix| dialled_in_prefix.get(&prefix))
+                .is_some_and(|&dialled| dialled >= MAX_DIALLED_PER_PREFIX)
+            {
                 continue;
             }
             silver_log::debug!(?peer_id, "redialing known peer");
@@ -237,7 +247,7 @@ impl PeerManager {
             }
             connected += 1;
             dialled += 1;
-            if connected >= deficit_cap && dialled >= target_dialled {
+            if connected >= scan_cap && dialled >= target_dialled {
                 break;
             }
         }
@@ -2007,6 +2017,36 @@ mod tests {
             })
             .collect();
         assert_eq!(dialled, vec![peer_id(77)], "only the deficit-covering peer clears the cap");
+    }
+
+    #[test]
+    fn custody_deficit_keeps_redial_open_above_the_priority_cap() {
+        let now = Instant::now();
+        let mut params = ScoreParams::default();
+        params.target_peers = 9;
+        params.max_priority_peers = 10;
+        params.target_dialled_peers = 0;
+        let (mut mgr, mut cap) = fixture(vec![], params);
+        mgr.custody_columns = 1;
+        for seed in 1..=9 {
+            mgr.dialing.insert(peer_id(seed), now);
+        }
+        for seed in [10, 11] {
+            let key = Keypair::from_secret(&[seed; 32]).unwrap();
+            let enr = Enr::builder()
+                .ip4([10, 0, 0, seed].into())
+                .quic4(9000)
+                .eth2([0; 16])
+                .cgc(128)
+                .build(key.secret_key())
+                .unwrap();
+            mgr.database.add_enr(enr);
+        }
+        mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
+        assert_eq!(dials(&cap), 1);
+        mgr.deficit_columns = 1;
+        mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
+        assert_eq!(dials(&cap), 2);
     }
 
     #[test]
