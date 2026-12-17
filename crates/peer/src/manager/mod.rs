@@ -9,7 +9,7 @@ use std::{
 
 use flux_profiler::timed;
 use fxhash::FxHashMap;
-use pending_announcements::PendingAnnouncements;
+use pending_announcements::{Announcement, PendingAnnouncements};
 use silver_common::{
     AgentString, ForkName, GossipDomain, GossipTopic, GossipTraffic, MAX_ROUTABLE_GOSSIP_DOMAINS,
     P2pSend, PeerConnectionId, PeerControl, PeerEvent, PeerId, RpcOutbound, RpcSeverity,
@@ -334,17 +334,14 @@ impl PeerManager {
         partial_serving: bool,
         emit: &mut impl FnMut(PeerControl),
     ) {
-        if let Some(conn) = PendingAnnouncements::connection_of(&event) &&
-            !self.peers.contains_key(&conn)
-        {
-            self.pending_announcements.hold(conn, event);
-            return;
-        }
         match event {
             PeerEvent::P2pNewConnection { p2p_peer_id, peer_id_full, ip, port, local_dial } => {
                 self.on_connected(p2p_peer_id, peer_id_full, ip, port, now, emit, local_dial);
-                for held in self.pending_announcements.take(p2p_peer_id) {
-                    self.handle_event_with_partial(held, now, partial_serving, emit);
+                let held = self.pending_announcements.take(p2p_peer_id);
+                if self.peers.contains_key(&p2p_peer_id) {
+                    for announcement in held {
+                        self.on_announcement(p2p_peer_id, announcement, now, emit);
+                    }
                 }
             }
             PeerEvent::P2pDisconnect { p2p_peer, peer_id } => {
@@ -435,15 +432,28 @@ impl PeerManager {
                 }
             }
             PeerEvent::P2pGossipTopicSubscribe { p2p_peer, topic, digest } => {
-                self.on_subscribe(p2p_peer, topic, digest, now, emit);
+                self.on_announcement(
+                    p2p_peer,
+                    Announcement::Subscribe { topic, digest },
+                    now,
+                    emit,
+                );
             }
             PeerEvent::P2pGossipTopicUnsubscribe { p2p_peer, topic, digest } => {
-                self.on_unsubscribe(p2p_peer, topic, digest, now, emit);
+                self.on_announcement(
+                    p2p_peer,
+                    Announcement::Unsubscribe { topic, digest },
+                    now,
+                    emit,
+                );
             }
             PeerEvent::P2pGossipExtensions { p2p_peer, partial_messages } => {
-                if let Some(peer) = self.peers.get_mut(&p2p_peer) {
-                    peer.partial_extensions = partial_messages;
-                }
+                self.on_announcement(
+                    p2p_peer,
+                    Announcement::Extensions(partial_messages),
+                    now,
+                    emit,
+                );
             }
             PeerEvent::P2pGossipPartialCaps {
                 p2p_peer,
@@ -452,16 +462,16 @@ impl PeerManager {
                 requests,
                 supports_sending,
             } => {
-                if let Some(peer) = self.peers.get_mut(&p2p_peer) &&
-                    let Some(caps) = peer
-                        .subscriptions
-                        .get_mut(&(digest, GossipTopic::DataColumnSidecar(subnet)))
-                {
-                    *caps = PartialCapabilities {
-                        requests,
-                        supports_sending: requests || supports_sending,
-                    };
-                }
+                let caps = PartialCapabilities {
+                    requests,
+                    supports_sending: requests || supports_sending,
+                };
+                self.on_announcement(
+                    p2p_peer,
+                    Announcement::PartialCaps { subnet, digest, caps },
+                    now,
+                    emit,
+                );
             }
             PeerEvent::P2pGossipTopicGraft { p2p_peer, topic, digest } => {
                 self.on_remote_graft(p2p_peer, topic, digest, now, emit);

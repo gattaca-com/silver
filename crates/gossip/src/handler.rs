@@ -7,6 +7,7 @@ use std::{
 
 use buffa::MessageView;
 use flux::{spine::SpineAdapter, timing::Instant as NetworkInstant};
+use fxhash::FxHashSet;
 use silver_common::{
     BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn, GossipOffer,
     GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
@@ -62,7 +63,8 @@ pub struct GossipHandler {
 
     extensions: ExtensionTracker,
     publish_budget: PublishBudget,
-    disconnected: VecDeque<(PeerConnectionId, NetworkInstant)>,
+    disconnected: FxHashSet<PeerConnectionId>,
+    disconnect_order: VecDeque<(PeerConnectionId, NetworkInstant)>,
     processed_through: Instant,
 
     // Last: the mcache's acquired reads point into it.
@@ -130,7 +132,8 @@ impl GossipHandler {
             mcache,
             extensions: ExtensionTracker::default(),
             publish_budget: PublishBudget::new(slot_duration),
-            disconnected: VecDeque::new(),
+            disconnected: FxHashSet::default(),
+            disconnect_order: VecDeque::new(),
             processed_through: Instant::now(),
             iwant_buffer: Vec::with_capacity(256),
             snap_encoder: snap::raw::Encoder::new(),
@@ -154,7 +157,9 @@ impl GossipHandler {
     /// Network stamps both queues in order, with the disconnect after the
     /// connection's last frame.
     pub fn on_disconnect(&mut self, peer: PeerConnectionId, at: NetworkInstant) {
-        self.disconnected.push_back((peer, at));
+        if self.disconnected.insert(peer) {
+            self.disconnect_order.push_back((peer, at));
+        }
     }
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
@@ -466,26 +471,31 @@ impl GossipHandler {
                 }
             };
             if let Some(gossip_proto) = gossip_proto {
-                let announced = || {
-                    gossip_proto
-                        .control
-                        .as_option()
-                        .and_then(|control| control.extensions.as_option())
-                        .and_then(|extensions| extensions.partial_messages)
-                        .unwrap_or(false)
-                };
-                if let Some(partial_messages) = self.extensions.first_rpc(stream_id, announced) {
-                    out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipExtensions {
-                        p2p_peer: stream_id.peer(),
-                        partial_messages,
-                    }));
+                // A final frame can outlive the connection. Keep its publications,
+                // but don't recreate announcements that would wait for another open.
+                if self.disconnected.is_empty() || !self.disconnected.contains(&stream_id.peer()) {
+                    let announced = || {
+                        gossip_proto
+                            .control
+                            .as_option()
+                            .and_then(|control| control.extensions.as_option())
+                            .and_then(|extensions| extensions.partial_messages)
+                            .unwrap_or(false)
+                    };
+                    if let Some(partial_messages) = self.extensions.first_rpc(stream_id, announced)
+                    {
+                        out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipExtensions {
+                            p2p_peer: stream_id.peer(),
+                            partial_messages,
+                        }));
+                    }
+                    handle_subscriptions(
+                        stream_id,
+                        gossip_proto.subscriptions,
+                        &self.domains,
+                        &mut |e| out.emit(e),
+                    );
                 }
-                handle_subscriptions(
-                    stream_id,
-                    gossip_proto.subscriptions,
-                    &self.domains,
-                    &mut |e| out.emit(e),
-                );
 
                 if let Some(partial) = gossip_proto.partial.as_option() &&
                     let Some(message) = partial.partial_message &&
@@ -618,11 +628,12 @@ impl GossipHandler {
         } else if let Some(at) = now.checked_sub(last_frame.elapsed().into()) {
             self.processed_through = self.processed_through.max(at);
         }
-        while let Some(&(peer, at)) = self.disconnected.front() {
+        while let Some(&(peer, at)) = self.disconnect_order.front() {
             if !drained && last_frame <= at {
                 break;
             }
-            self.disconnected.pop_front();
+            self.disconnect_order.pop_front();
+            self.disconnected.remove(&peer);
             self.admission.peers.disconnected(peer);
             self.extensions.streams.remove(&peer);
             self.publish_budget.remove(peer);
@@ -783,12 +794,13 @@ mod tests {
         handler.loop_start();
         assert!(handler.tx.writer.reserve(1, false).is_none());
 
-        // The last frame from each connection lands in the next pass.
+        // Each closed connection's final frame follows a pass of live traffic.
+        let live = PeerConnectionId::new(2, 1);
         let next = PeerConnectionId::new(PEER.index(), PEER.generation() + 1);
         for (peer, count) in [(PEER, MAX_FRAMES_PER_PASS + 1), (next, MAX_FRAMES_PER_PASS)] {
             adapter.set_ingestion_time(IngestionTime::now());
             for i in 1..=count {
-                let stream = v13_stream(peer, i as u64);
+                let stream = v13_stream(if i == count { peer } else { live }, i as u64);
                 let tcache = incoming
                     .write_with(size_of::<P2pStreamId>(), |buf| {
                         buf.copy_from_slice(stream.as_ref())
@@ -796,6 +808,7 @@ mod tests {
                     .unwrap();
                 adapter.produce(GossipMsgIn { p2p_id: stream, tcache });
             }
+            handler.on_disconnect(peer, NetworkInstant::now());
             handler.on_disconnect(peer, NetworkInstant::now());
         }
         incoming.loop_start();
@@ -817,14 +830,23 @@ mod tests {
         let before_spin = Instant::now();
         assert_eq!(spin(&mut handler), MAX_FRAMES_PER_PASS);
         assert!(handler.processed_through() <= before_spin);
-        assert!(handler.extensions.streams.contains_key(&PEER));
-        assert_eq!(spin(&mut handler), MAX_FRAMES_PER_PASS);
-        assert!(!handler.extensions.streams.contains_key(&PEER));
-        assert!(handler.extensions.streams.contains_key(&next));
+        assert_eq!(handler.disconnect_order.len(), 2);
+        assert!(handler.disconnected.contains(&PEER));
+        assert_eq!(spin(&mut handler), MAX_FRAMES_PER_PASS - 1);
+        assert!(!handler.disconnected.contains(&PEER));
+        assert!(handler.disconnected.contains(&next));
         assert!(handler.tx.writer.reserve(1, false).is_some());
         let before_drain = Instant::now();
-        assert_eq!(spin(&mut handler), 1);
+        assert_eq!(spin(&mut handler), 0);
         assert!(handler.processed_through() >= before_drain);
+        assert!(handler.disconnected.is_empty());
+        assert_eq!(handler.extensions.streams.len(), 1);
+        assert!(handler.extensions.streams.contains_key(&live));
+
+        handler.on_disconnect(live, NetworkInstant::now());
+        assert_eq!(spin(&mut handler), 0);
+        assert!(handler.disconnected.is_empty());
+        assert!(handler.disconnect_order.is_empty());
         assert!(handler.extensions.streams.is_empty());
     }
 
