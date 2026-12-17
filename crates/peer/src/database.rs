@@ -13,6 +13,16 @@ use silver_common::{
 use silver_config::{DialAddress, TrustedPeer};
 use slab::Slab;
 
+use crate::state::IpPrefix;
+
+/// Every connection, plus a deep pool of redial candidates.
+const MAX_RECORDS: usize = 4096;
+
+/// One host or subnet cannot fill the pool of redial candidates.
+const MAX_RECORDS_PER_PREFIX: usize = 16;
+
+pub(crate) type PendingDials = FxHashMap<PeerId, Instant>;
+
 pub struct PeerDatabase {
     peers: Slab<PeerRecord>,
     by_peer_id: FxHashMap<PeerId, usize>,
@@ -22,6 +32,8 @@ pub struct PeerDatabase {
     trusted: Vec<usize>,
     /// Opened by the first configured dial address.
     resolver: Option<Resolver>,
+    /// Stamps `PeerRecord::last_touched`.
+    touches: u64,
 }
 
 impl Default for PeerDatabase {
@@ -34,6 +46,7 @@ impl Default for PeerDatabase {
             by_protocol: Default::default(),
             trusted: Vec::new(),
             resolver: None,
+            touches: 0,
         }
     }
 }
@@ -41,11 +54,72 @@ impl Default for PeerDatabase {
 impl PeerDatabase {
     #[cfg(test)]
     pub fn add_enr(&mut self, enr: Enr) -> bool {
-        self.add_verified_enr(enr, enr.quic4_socket().or_else(|| enr.quic6_socket()))
+        self.add_verified_enr(
+            enr,
+            enr.quic4_socket().or_else(|| enr.quic6_socket()),
+            &PendingDials::default(),
+        )
     }
 
-    pub fn add_verified_enr(&mut self, enr: Enr, dial_addr: Option<SocketAddr>) -> bool {
+    pub fn add_verified_enr(
+        &mut self,
+        enr: Enr,
+        dial_addr: Option<SocketAddr>,
+        dialing: &PendingDials,
+    ) -> bool {
+        let known = self.by_node_id.get(&enr.node_id()).map(|&index| &self.peers[index]);
+        let is_new = known.is_none();
+        let prefix = dial_addr.and_then(|addr| IpPrefix::of_public(addr.ip()));
+        let enters_prefix =
+            prefix.is_some() && known.is_none_or(|record| record.enr_public_prefix() != prefix);
+
+        // Linear scans, at most once per record that is new or has moved.
+        let prefix_is_full = enters_prefix &&
+            self.peers.iter().filter(|(_, record)| record.enr_public_prefix() == prefix).count() >=
+                MAX_RECORDS_PER_PREFIX;
+        if prefix_is_full ||
+            (is_new && self.peers.len() >= MAX_RECORDS && !self.evict_stalest_idle(dialing))
+        {
+            return false;
+        }
         self.upsert_enr(enr, dial_addr, false).1
+    }
+
+    /// A record that cannot be dialled goes before one that can.
+    fn evict_stalest_idle(&mut self, dialing: &PendingDials) -> bool {
+        let mut stalest = None;
+        for (index, record) in &self.peers {
+            if record.is_trusted || record.live_connections != 0 {
+                continue;
+            }
+            // Only probe the dial map when the record would otherwise be evicted.
+            let key = (record.dial_addr().is_some(), record.last_touched);
+            if stalest.is_none_or(|(_, best)| key < best) &&
+                record.peer_id.as_ref().is_none_or(|id| !dialing.contains_key(id))
+            {
+                stalest = Some((index, key));
+            }
+        }
+        let Some((index, _)) = stalest else {
+            return false;
+        };
+
+        let record = self.peers.remove(index);
+        if let Some(peer_id) = record.peer_id {
+            self.by_peer_id.remove(&peer_id);
+        }
+        if let Some(node_id) = record.node_id {
+            self.by_node_id.remove(&node_id);
+        }
+        for supporting in self.by_protocol.values_mut() {
+            supporting.remove(&index);
+        }
+        true
+    }
+
+    fn touch(&mut self, index: usize) {
+        self.touches += 1;
+        self.peers[index].last_touched = self.touches;
     }
 
     pub fn add_trusted_peer(&mut self, peer: TrustedPeer) {
@@ -106,6 +180,7 @@ impl PeerDatabase {
                 record.peer_id.replace(peer_id);
                 record.enr.replace(enr);
                 record.refresh_custody();
+                self.touch(index);
                 (index, false)
             }
             None => {
@@ -125,6 +200,7 @@ impl PeerDatabase {
                 if trusted {
                     self.trusted.push(index);
                 }
+                self.touch(index);
 
                 (index, true)
             }
@@ -173,12 +249,20 @@ impl PeerDatabase {
         }
     }
 
-    pub fn add_peer_id(&mut self, peer_id: PeerId, p2p_id: PeerConnectionId) -> bool {
+    pub fn add_peer_id(
+        &mut self,
+        peer_id: PeerId,
+        p2p_id: PeerConnectionId,
+        dialing: &PendingDials,
+    ) -> bool {
         let node_id = (&peer_id).try_into().unwrap();
         let (index, new_record) =
             match self.by_peer_id.get(&peer_id).or(self.by_node_id.get(&node_id)) {
                 Some(index) => (*index, false),
                 None => {
+                    if self.peers.len() >= MAX_RECORDS {
+                        self.evict_stalest_idle(dialing);
+                    }
                     let index = self.peers.insert(PeerRecord::default());
                     (index, true)
                 }
@@ -226,6 +310,7 @@ impl PeerDatabase {
     pub fn peer_disconnected(&mut self, p2p_id: PeerConnectionId) -> Option<&PeerRecord> {
         let index = self.by_p2p_id.remove(&p2p_id)?;
         self.release_connection(index);
+        self.touch(index);
         self.peers.get(index)
     }
 
@@ -384,6 +469,9 @@ pub struct PeerRecord {
     /// Connections in `by_p2p_id` naming this record; more than one while a
     /// duplicate connection is open.
     pub(crate) live_connections: u32,
+    /// Larger is more recent: set when the record's ENR is stored and when
+    /// it disconnects.
+    last_touched: u64,
     /// Hashed out of the node id, so derived once per `custody_inputs`.
     custody_groups: u128,
     custody_inputs: Option<(NodeId, u8)>,
@@ -395,6 +483,10 @@ impl PeerRecord {
             self.dial_addr().is_some() &&
             self.live_connections == 0 &&
             self.dial_backoff_until.is_none_or(|until| until <= now)
+    }
+
+    fn enr_public_prefix(&self) -> Option<IpPrefix> {
+        self.enr_dial_addr.and_then(|addr| IpPrefix::of_public(addr.ip()))
     }
 
     pub(crate) fn dial_addr(&self) -> Option<SocketAddr> {
@@ -424,9 +516,12 @@ impl PeerRecord {
 
 #[cfg(test)]
 mod tests {
-    use silver_common::{Enr, Keypair};
+    use std::time::Duration;
+
+    use silver_common::{Enr, Keypair, PeerControl, PeerEvent};
 
     use super::*;
+    use crate::manager::fixture::{connect, connection_id, fixture};
 
     #[test]
     fn newer_verified_discovery_record_keeps_its_dial_address() {
@@ -440,12 +535,117 @@ mod tests {
         let mut current = old;
         current.set_eth2([0; 16], kp.secret_key()).unwrap();
         let addr = current.quic4_socket();
-        database.add_verified_enr(current, addr);
-        database.add_verified_enr(old, old.quic4_socket());
-        database.add_verified_enr(current, None);
+        let dialing = PendingDials::default();
+        database.add_verified_enr(current, addr, &dialing);
+        database.add_verified_enr(old, old.quic4_socket(), &dialing);
+        database.add_verified_enr(current, None, &dialing);
         let record = database.by_peer_id(&kp.peer_id()).unwrap();
         assert_eq!(record.enr, Some(current));
         assert_eq!(record.dial_addr(), addr);
+    }
+
+    fn keypair(seed: u16) -> Keypair {
+        let mut secret = [1u8; 32];
+        secret[..2].copy_from_slice(&seed.to_be_bytes());
+        Keypair::from_secret(&secret).unwrap()
+    }
+
+    fn enr_at(seed: u16, ip: std::net::Ipv4Addr) -> Enr {
+        Enr::builder().ip4(ip).quic4(9000).build(keypair(seed).secret_key()).unwrap()
+    }
+
+    fn local_enr(seed: u16) -> Enr {
+        enr_at(seed, [10, (seed >> 8) as u8, seed as u8, 1].into())
+    }
+
+    #[test]
+    fn one_public_prefix_holds_a_bounded_share_of_records() {
+        let mut database = PeerDatabase::default();
+        for seed in 0..MAX_RECORDS_PER_PREFIX as u16 {
+            assert!(database.add_enr(enr_at(seed, [8, 8, 8, seed as u8].into())));
+        }
+        assert!(!database.add_enr(enr_at(100, [8, 8, 8, 100].into())), "the /24 is full");
+        assert!(database.add_enr(enr_at(101, [8, 8, 9, 1].into())));
+
+        // A record an inbound connection made is held to the limit too.
+        database.add_peer_id(
+            keypair(200).peer_id(),
+            PeerConnectionId::new(1, 1),
+            &PendingDials::default(),
+        );
+        assert!(!database.add_enr(enr_at(200, [8, 8, 8, 200].into())));
+        assert_eq!(database.by_peer_id(&keypair(200).peer_id()).unwrap().dial_addr(), None);
+
+        // A known record still takes updates.
+        let mut updated = enr_at(0, [8, 8, 8, 0].into());
+        updated.set_eth2([0; 16], keypair(0).secret_key()).unwrap();
+        database.add_enr(updated);
+        assert_eq!(database.by_peer_id(&keypair(0).peer_id()).unwrap().enr, Some(updated));
+    }
+
+    #[test]
+    fn full_database_evicts_the_stalest_idle_record() {
+        let mut database = PeerDatabase::default();
+        let (connected, reconnected, stalest) = (keypair(0), keypair(1), keypair(2));
+        for seed in 0..MAX_RECORDS as u16 {
+            database.add_enr(local_enr(seed));
+        }
+        let dialing = PendingDials::default();
+        database.add_peer_id(connected.peer_id(), PeerConnectionId::new(1, 1), &dialing);
+        database.add_peer_id(reconnected.peer_id(), PeerConnectionId::new(2, 1), &dialing);
+        database.peer_disconnected(PeerConnectionId::new(2, 1));
+
+        assert!(database.add_enr(local_enr(MAX_RECORDS as u16)));
+        assert_eq!(database.peers.len(), MAX_RECORDS);
+        assert!(database.by_peer_id(&stalest.peer_id()).is_none());
+        assert!(database.by_peer_id(&connected.peer_id()).is_some(), "a live record stays");
+        assert!(database.by_peer_id(&reconnected.peer_id()).is_some(), "a disconnect is fresh");
+    }
+
+    #[test]
+    fn discovery_and_inbound_connections_cannot_evict_a_pending_dial() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], Default::default());
+        let discovered = |seed| {
+            let mut enr = local_enr(seed);
+            enr.set_eth2([0; 16], keypair(seed).secret_key()).unwrap();
+            PeerEvent::DiscNodeFound { enr, dial_addr: enr.quic4_socket() }
+        };
+        let pending = keypair(0).peer_id();
+        mgr.handle_event(discovered(0), now, &mut |_| {});
+        mgr.redial_known_peers(now, &mut |event| cap.0.push(event));
+        assert!(matches!(&cap.0[..], [PeerControl::P2pDial { p2p, .. }] if *p2p == pending));
+        for seed in 1..MAX_RECORDS as u16 {
+            assert!(mgr.database.add_enr(local_enr(seed)));
+        }
+
+        mgr.handle_event(discovered(MAX_RECORDS as u16), now, &mut |_| {});
+        assert!(mgr.database.by_peer_id(&pending).is_some());
+        assert!(mgr.database.by_peer_id(&keypair(1).peer_id()).is_none());
+        connect(&mut mgr, &mut cap, connection_id(1), 3, now);
+        assert!(mgr.database.by_peer_id(&pending).is_some());
+        assert!(mgr.database.by_peer_id(&keypair(2).peer_id()).is_none());
+        assert_eq!(mgr.database.peers.len(), MAX_RECORDS);
+
+        let later = now + Duration::from_secs(16);
+        mgr.run_tick(later, &mut |_| {});
+        mgr.handle_event(discovered(MAX_RECORDS as u16 + 1), later, &mut |_| {});
+        assert!(mgr.database.by_peer_id(&pending).is_none(), "the dial timed out");
+    }
+
+    #[test]
+    fn evicted_record_does_not_pass_its_protocols_to_the_reused_slot() {
+        let mut database = PeerDatabase::default();
+        let (evicted, newcomer) = (PeerConnectionId::new(1, 1), PeerConnectionId::new(2, 1));
+        let dialing = PendingDials::default();
+        database.add_peer_id(keypair(0).peer_id(), evicted, &dialing);
+        database.add_p2p_identify(evicted, Identify { protocols: 1, ..Default::default() });
+        database.peer_disconnected(evicted);
+
+        assert!(database.evict_stalest_idle(&dialing));
+        database.add_peer_id(keypair(1).peer_id(), newcomer, &dialing);
+        assert_eq!(database.live_peers_supporting(ALL_PROTOCOLS[0]).count(), 0);
+        assert!(!database.evict_stalest_idle(&dialing), "the only record is live");
     }
 
     /// The cached mask tracks the larger of the ENR and MetaData counts.
@@ -457,7 +657,7 @@ mod tests {
         let node_id = enr.node_id();
         database.add_enr(enr);
         let conn = PeerConnectionId::new(1, 1);
-        database.add_peer_id(keypair.peer_id(), conn);
+        database.add_peer_id(keypair.peer_id(), conn, &PendingDials::default());
         let custody = |database: &PeerDatabase| {
             database.data_column_custody_groups_intersection(conn, u128::MAX)
         };

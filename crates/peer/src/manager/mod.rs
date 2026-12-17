@@ -20,7 +20,7 @@ use silver_config::{ScoreParams, SyncingConfig, TrustedPeer};
 
 use crate::{
     counters::GossipFlowCounters,
-    database::PeerDatabase,
+    database::{PeerDatabase, PendingDials},
     state::{ArchivedState, IpPrefix, MsgIdMap, PartialCapabilities},
 };
 
@@ -86,7 +86,7 @@ pub struct PeerManager {
     peers_by_id: FxHashMap<PeerId, PeerConnectionId>,
 
     /// In-progress dials, mapping PeerId to when the dial was initiated.
-    dialing: FxHashMap<PeerId, Instant>,
+    dialing: PendingDials,
 
     /// Counters persisted across reconnect by PeerId. GC'd on tick.
     archived: FxHashMap<PeerId, ArchivedState>,
@@ -265,7 +265,7 @@ impl PeerManager {
             peers: peer_slots::PeerSlots::new(2 * params.max_connections()),
             subscribers: subscribers::TopicSubscribers::default(),
             peers_by_id: FxHashMap::with_capacity_and_hasher(PEERS_CAP, Default::default()),
-            dialing: FxHashMap::with_capacity_and_hasher(64, Default::default()),
+            dialing: PendingDials::with_capacity_and_hasher(64, Default::default()),
             archived: FxHashMap::with_capacity_and_hasher(ARCHIVE_CAP, Default::default()),
             ip_colocations: FxHashMap::with_capacity_and_hasher(IP_COLOC_CAP, Default::default()),
             local_peer_id,
