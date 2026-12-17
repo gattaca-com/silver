@@ -120,7 +120,7 @@ impl PeerManager {
 
         silver_log::debug!(id=?enr.node_id(), ?enr, "new node");
 
-        self.database.add_verified_enr(enr, dial_addr);
+        self.database.add_verified_enr(enr, dial_addr, &self.dialing);
     }
 
     /// Live peer state follows too, so an already connected member is
@@ -749,9 +749,9 @@ mod tests {
         let candidates = |mgr: &PeerManager| mgr.database.redial_candidates(now).count();
         assert_eq!(candidates(&mgr), 1);
 
-        mgr.database.add_peer_id(peer_id(5), connection_id(1));
-        mgr.database.add_peer_id(peer_id(5), connection_id(1));
-        mgr.database.add_peer_id(peer_id(5), connection_id(2));
+        mgr.database.add_peer_id(peer_id(5), connection_id(1), &mgr.dialing);
+        mgr.database.add_peer_id(peer_id(5), connection_id(1), &mgr.dialing);
+        mgr.database.add_peer_id(peer_id(5), connection_id(2), &mgr.dialing);
         mgr.database.peer_disconnected(connection_id(1));
         assert_eq!(candidates(&mgr), 0, "connection 2 is still open");
         mgr.database.peer_disconnected(connection_id(2));

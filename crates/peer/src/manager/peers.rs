@@ -206,7 +206,7 @@ impl PeerManager {
                 state.try_admit_outbound(conn, StreamProtocol::Metadata, 1, now, true);
 
         self.peers_by_id.insert(peer_id, conn);
-        self.database.add_peer_id(peer_id, conn);
+        self.database.add_peer_id(peer_id, conn, &self.dialing);
 
         emit(PeerControl::P2pSend(P2pSend::Identify(conn)));
         if let Some(status) = initial_status {
