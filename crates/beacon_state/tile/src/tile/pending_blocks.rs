@@ -108,6 +108,13 @@ pub(super) enum StagedVerdict {
     Rejected(BlockSource),
 }
 
+/// A displaced orphan can itself be the parent of another parked block.
+#[derive(Default)]
+pub(super) struct Evicted {
+    pub(super) parent: Option<B256>,
+    pub(super) roots: Vec<B256>,
+}
+
 /// Blocks parked on a parent, keyed by its root.
 struct Orphans {
     waiting: Waiting<B256, BlockMeta, BlockPin>,
@@ -131,7 +138,7 @@ impl Orphans {
         &mut self,
         parent: B256,
         mut pending: Pending<BlockMeta, BlockPin>,
-        evicted: impl FnOnce(B256),
+        evicted: &mut Evicted,
     ) -> bool {
         let root = pending.meta.root;
         let siblings = self.waiting.waiting_on_mut(&parent);
@@ -148,7 +155,7 @@ impl Orphans {
             pending.meta.rank = pending.meta.rank.max(waiting);
         }
         let parked = if at_parent_cap {
-            self.replace_sibling_below(&parent, pending)
+            self.replace_sibling_below(&parent, pending, evicted)
         } else {
             (!at_pool_cap || self.evict_parent_below(pending.meta.rank, evicted)) &&
                 self.waiting.park(parent, pending)
@@ -166,23 +173,30 @@ impl Orphans {
         false
     }
 
-    /// `expired` is called once per parent left with no children, with a
-    /// dropped child's slot.
-    fn expire(&mut self, wall_slot: Slot, mut expired: impl FnMut(B256, Slot)) {
+    fn expire(
+        &mut self,
+        wall_slot: Slot,
+        dropped: &mut Vec<B256>,
+        mut changed: impl FnMut(B256, Slot),
+    ) {
         self.waiting.trim(|parent, children| {
             let Some(first) = children.iter().find(|p| p.meta.expired(wall_slot)) else { return };
             let slot = first.meta.slot;
             let before = children.len();
-            children.retain(|p| !p.meta.expired(wall_slot));
+            children.retain(|p| {
+                if p.meta.expired(wall_slot) {
+                    dropped.push(p.meta.root);
+                    return false;
+                }
+                true
+            });
             silver_log::warn!(
                 parent = hex32(parent),
                 dropped = before - children.len(),
                 wall_slot,
                 "orphans expired: parent still missing"
             );
-            if children.is_empty() {
-                expired(*parent, slot);
-            }
+            changed(*parent, slot);
         });
     }
 
@@ -198,6 +212,7 @@ impl Orphans {
         &mut self,
         parent: &B256,
         pending: Pending<BlockMeta, BlockPin>,
+        evicted: &mut Evicted,
     ) -> bool {
         let rank = pending.meta.rank;
         let Some(lowest) = self
@@ -215,12 +230,13 @@ impl Orphans {
             slot = lowest.meta.slot,
             "orphan evicted for a higher-ranked sibling"
         );
+        evicted.roots.push(lowest.meta.root);
         *lowest = pending;
         true
     }
 
     /// Evicts the parent whose best orphan ranks lowest.
-    fn evict_parent_below(&mut self, rank: Rank, evicted: impl FnOnce(B256)) -> bool {
+    fn evict_parent_below(&mut self, rank: Rank, evicted: &mut Evicted) -> bool {
         let Some((victim, victim_rank)) = self
             .waiting
             .iter()
@@ -232,8 +248,9 @@ impl Orphans {
         else {
             return false;
         };
+        evicted.parent = Some(victim);
+        evicted.roots.extend(self.waiting.waiting_on(&victim).iter().map(|p| p.meta.root));
         self.waiting.discard(&victim);
-        evicted(victim);
         silver_log::debug!(
             parent = hex32(&victim),
             scheduled = victim_rank.scheduled,
@@ -294,7 +311,7 @@ impl PendingBlocks {
         &mut self,
         blocker: BlockBlocker,
         pending: Pending<BlockMeta, BlockPin>,
-        evicted: impl FnOnce(B256),
+        evicted: &mut Evicted,
     ) -> bool {
         self.orphans_of(blocker).park(blocker.parent(), pending, evicted)
     }
@@ -311,14 +328,19 @@ impl PendingBlocks {
         self.orphans_of(blocker).waiting.recycle(released);
     }
 
-    /// Drops orphans parked longer than `ORPHAN_TIMEOUT_SLOTS`; `expired` is
-    /// called once per blocker left with no children, with a dropped child's
-    /// slot, so the dependency can be requested again.
-    pub(super) fn expire(&mut self, wall_slot: Slot, mut expired: impl FnMut(BlockBlocker, Slot)) {
-        self.orphans
-            .expire(wall_slot, |parent, slot| expired(BlockBlocker::ParentImported(parent), slot));
-        self.payload_orphans.expire(wall_slot, |parent, slot| {
-            expired(BlockBlocker::ParentPayloadVerified(parent), slot)
+    /// Report each changed wait with one expired child's slot. The caller
+    /// rechecks remaining children after both pools have been trimmed.
+    pub(super) fn expire(
+        &mut self,
+        wall_slot: Slot,
+        dropped: &mut Vec<B256>,
+        mut changed: impl FnMut(BlockBlocker, Slot),
+    ) {
+        self.orphans.expire(wall_slot, dropped, |parent, slot| {
+            changed(BlockBlocker::ParentImported(parent), slot)
+        });
+        self.payload_orphans.expire(wall_slot, dropped, |parent, slot| {
+            changed(BlockBlocker::ParentPayloadVerified(parent), slot)
         });
     }
 
@@ -326,12 +348,21 @@ impl PendingBlocks {
         self.orphans.waiting.len()
     }
 
-    pub(super) fn len_of(&self, blocker: BlockBlocker) -> usize {
+    fn children(&self, blocker: BlockBlocker) -> &[Pending<BlockMeta, BlockPin>] {
         let orphans = match blocker {
             BlockBlocker::ParentImported(_) => &self.orphans,
             BlockBlocker::ParentPayloadVerified(_) => &self.payload_orphans,
         };
-        orphans.waiting.waiting_on(&blocker.parent()).len()
+        orphans.waiting.waiting_on(&blocker.parent())
+    }
+
+    pub(super) fn waiting_slot(&self, blocker: BlockBlocker) -> Option<Slot> {
+        self.children(blocker).iter().map(|child| child.meta.slot).max()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len_of(&self, blocker: BlockBlocker) -> usize {
+        self.children(blocker).len()
     }
 
     pub(super) fn staged_len(&self) -> usize {

@@ -161,17 +161,13 @@ impl BlockAcquisition {
         }
         self.recovering = true;
         ControlCounters::PartialFullFallbacks.inc();
-        // Fulu can start from a signed header alone. Gloas commitments
-        // come from a validated block.
-        Some(if self.domain.format().since_gloas() {
-            SyncNeed::missing_columns(root, self.slot, self.columns)
-        } else {
-            SyncNeed::Lookup {
-                root,
-                slot: self.slot,
-                kind: DataKind::Columns,
-                columns: self.columns,
-            }
+        // A queued completion may already have overtaken this mask.
+        // Only Data Columns can confirm a durable custody gap.
+        Some(SyncNeed::Lookup {
+            root,
+            slot: self.slot,
+            kind: DataKind::Columns,
+            columns: self.columns,
         })
     }
 }

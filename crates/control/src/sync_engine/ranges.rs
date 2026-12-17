@@ -166,6 +166,14 @@ impl Ranges {
 
     pub(super) fn inflight_span(&self, kind: DataKind) -> Option<(Slot, Slot)> {
         match self.ranges[kind.index()] {
+            // A refused column range has a retry timer but no peer to
+            // deliver the columns. It cannot suppress a by-root request.
+            RangeState::WithPeers(r)
+                if kind == DataKind::Columns &&
+                    matches!(r.placement, Placement::AwaitingPeer { .. }) =>
+            {
+                None
+            }
             RangeState::WithPeers(r) => Some((r.range.start, r.range.end())),
             RangeState::Idle | RangeState::Settling(_) => None,
         }

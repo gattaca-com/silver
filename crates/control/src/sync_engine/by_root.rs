@@ -82,7 +82,7 @@ impl Need {
                     hint.columns |= columns;
                 }
             }
-            Reason::Dependency => self.dependency = self.dependency.max(slot),
+            Reason::Dependency => self.dependency = slot,
             Reason::Target => self.target = slot,
             Reason::Missing(_) => {
                 self.repair = self.repair.max(slot);
@@ -92,8 +92,13 @@ impl Need {
     }
 
     fn wanted_at(&self) -> Slot {
-        let retained = self.repair.max(self.dependency).max(self.target);
-        if retained != 0 { retained } else { self.lookup.as_ref().map_or(0, |hint| hint.slot) }
+        // A child's slot is only an upper bound on the missing parent.
+        match (self.repair, self.target) {
+            (0, 0) if self.dependency != 0 => self.dependency,
+            (0, 0) => self.lookup.as_ref().map_or(0, |hint| hint.slot),
+            (a, 0) | (0, a) => a,
+            (a, b) => a.min(b),
+        }
     }
 
     fn columns(&self) -> u128 {
@@ -188,10 +193,7 @@ impl ByRootRequests {
         }
     }
 
-    fn make_room(&mut self, reason: Reason, now: Instant) -> bool {
-        if self.ordinary == self.cap {
-            self.expire(now);
-        }
+    fn make_room(&mut self, reason: Reason) -> bool {
         if self.ordinary < self.cap {
             return true;
         }
@@ -219,6 +221,7 @@ impl ByRootRequests {
         now: Instant,
     ) {
         debug_assert!(kind != DataKind::Columns || columns != 0);
+        self.expire(now);
         let origin = match reason {
             Reason::Missing(origin) => origin,
             _ => Origin::Live,
@@ -227,7 +230,7 @@ impl ByRootRequests {
         let ordinary = origin == Origin::Live &&
             !matches!(reason, Reason::Target) &&
             !self.needs.get(&key).is_some_and(Need::ordinary);
-        if ordinary && !self.make_room(reason, now) {
+        if ordinary && !self.make_room(reason) {
             ControlCounters::RootNeedsRefused.inc();
             silver_log::warn!(
                 root = hex32(&root),
@@ -236,9 +239,6 @@ impl ByRootRequests {
                 cap = self.cap,
                 "by-root chases are full; not chasing this root"
             );
-            return;
-        }
-        if self.needs.len() >= self.cap.saturating_add(2) && !self.needs.contains_key(&key) {
             return;
         }
         self.ordinary += usize::from(ordinary);
@@ -753,22 +753,41 @@ mod tests {
         }
     }
 
-    /// `pending_blocks` keys children by parent root, so several blocks at
-    /// different slots want one root. Taking the last declaration would let
-    /// finalization drop the need while a later child still waits on it.
     #[test]
-    fn later_wanter_outlives_an_earlier_declaration() {
+    fn latest_bucket_snapshot_replaces_the_expired_child_slot() {
         let now = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP, LOOKUP_TTL), 0);
+        let mut needs = ByRootRequests::new(1, LOOKUP_TTL);
         needs.want(ROOT, DataKind::Block, 0, Reason::Dependency, 200, now);
         needs.want(ROOT, DataKind::Block, 0, Reason::Dependency, 100, now);
-
         needs.prune_settled(150, 0);
-        assert_eq!(
-            drive(&mut needs, &mut next_id, now, true).len(),
-            1,
-            "the slot-200 child still needs this parent"
-        );
+        assert_eq!(needs.outstanding().0, 0);
+    }
+
+    #[test]
+    fn an_expired_hint_cannot_swallow_a_fresh_vote_before_drive() {
+        let now = Instant::now();
+        let mut needs = ByRootRequests::new(1, LOOKUP_TTL);
+        needs.want(ROOT, DataKind::Block, 0, Reason::Lookup, 10, now);
+        let later = now + LOOKUP_TTL;
+        needs.want(ROOT, DataKind::Block, 0, Reason::Lookup, 13, later);
+        assert_eq!(needs.outstanding().1.unwrap().wanted_at, 13);
+        assert_eq!(drive(&mut needs, &mut 0, later, true).len(), 1);
+    }
+
+    #[test]
+    fn known_target_slot_wins_until_only_its_child_remains() {
+        for first in [true, false] {
+            let now = Instant::now();
+            let mut needs = ByRootRequests::new(1, LOOKUP_TTL);
+            if first {
+                needs.want_target(ROOT, 65, now);
+            }
+            needs.want(ROOT, DataKind::Block, 0, Reason::Dependency, 100, now);
+            needs.want_target(ROOT, 65, now);
+            assert_eq!(needs.outstanding().1.unwrap().wanted_at, 65);
+            needs.retire_target(ROOT);
+            assert_eq!(needs.outstanding().1.unwrap().wanted_at, 100);
+        }
     }
 
     /// The leak this closes: beacon state drops a parked block at finalization

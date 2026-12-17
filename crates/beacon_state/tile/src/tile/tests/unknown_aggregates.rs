@@ -32,12 +32,7 @@ fn request_only_on_third_distinct_sender() {
         tile.flush_aggregates(&mut adapter.producers);
         let requests = sync_needs(&mut adapter);
         if i == 5 {
-            assert_eq!(requests, [SyncNeed::Lookup {
-                root,
-                slot,
-                kind: DataKind::Block,
-                columns: 0
-            }]);
+            assert_eq!(requests, [SyncNeed::lookup_block(root, slot)]);
         } else {
             assert!(requests.is_empty(), "unexpected request at {i}");
         }

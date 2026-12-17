@@ -265,13 +265,13 @@ impl ColumnValidator {
     }
 
     pub fn block_in_future(&self, slot: u64) -> bool {
-        slot > self.ticker.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY)
+        self.ticker.is_future_slot(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY)
     }
 
     /// Spec `is_future_slot` for a synced node; during sync every sidecar is
     /// behind the wall clock and the gate must stay out of the way.
     fn is_future(&self, slot: u64, sync_state: &SyncStatus) -> bool {
-        sync_state.is_synced() && self.ticker.is_future_slot(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY)
+        sync_state.is_synced() && self.block_in_future(slot)
     }
 
     #[cfg(any(test, feature = "ef_tests"))]

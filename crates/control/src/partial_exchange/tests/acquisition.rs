@@ -215,12 +215,12 @@ fn sparse_columns_include_the_highest_bit_and_cancel_all_requests_on_fallback() 
         assert!(requests.contains(&(PEER_1, 0, 0, 15)));
         assert!(requests.contains(&(PEER_1, 127, 0, 15)));
         rig.now += Duration::from_millis(750);
-        let expected = if format.since_gloas() {
-            SyncNeed::missing_columns(ROOT, 0, columns)
-        } else {
-            SyncNeed::Lookup { root: ROOT, slot: 0, kind: DataKind::Columns, columns }
-        };
-        assert_eq!(rig.acquire(), [expected]);
+        assert_eq!(rig.acquire(), [SyncNeed::Lookup {
+            root: ROOT,
+            slot: 0,
+            kind: DataKind::Columns,
+            columns
+        }]);
         let requests = rig.requests();
         assert!(requests.contains(&(PEER_1, 0, 0, 0)));
         assert!(requests.contains(&(PEER_1, 127, 0, 0)));
@@ -252,7 +252,7 @@ fn timeout_changes_peer_then_hands_remaining_columns_to_full_recovery_once() {
     rig.now += Duration::from_millis(250);
     let recovery = rig.acquire();
     assert_eq!(recovery.len(), 1);
-    assert!(matches!(recovery[0], SyncNeed::Missing {
+    assert!(matches!(recovery[0], SyncNeed::Lookup {
         root: ROOT,
         kind: DataKind::Columns,
         columns: 2,

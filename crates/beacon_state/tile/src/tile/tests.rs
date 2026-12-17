@@ -2663,7 +2663,10 @@ fn parked_orphan_pins_its_bytes_until_replay() {
     let (_, ssz) = publish_block_bytes(&mut rp, &child);
     tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
     let blocker = BlockBlocker::ParentImported(A_ROOT);
-    assert_eq!(sync_needs(&mut sink), [blocker.dependency(Some(11))]);
+    assert_eq!(sync_needs(&mut sink), [
+        SyncNeed::block_arrived(block_root_fulu(&child), 11),
+        blocker.dependency(Some(11))
+    ]);
     assert!(matches!(Published::drain(&mut sink).0.as_slice(), [
         BeaconStateEvent::BlockReceived {
             stage: BlockStage::AwaitParent,
@@ -2690,7 +2693,10 @@ fn parked_orphan_pins_its_bytes_until_replay() {
     // The parent is still unknown here, so the intact child parks again and
     // chases it; a lapped child would have had to ask for itself.
     tile.replay_blocked(BlockBlocker::ParentImported(A_ROOT), &mut adapter.producers);
-    assert_eq!(sync_needs(&mut sink), [blocker.dependency(None), blocker.dependency(Some(11))]);
+    assert_eq!(sync_needs(&mut sink), [
+        SyncNeed::block_arrived(block_root_fulu(&child), 11),
+        blocker.dependency(Some(11))
+    ]);
     assert_eq!(tile.pending_blocks.orphan_parents(), 1);
 }
 
@@ -2715,10 +2721,7 @@ fn lapped_orphan_is_requested_at_its_parents_import() {
     sync_needs(&mut sink);
     tile.replay_blocked(BlockBlocker::ParentImported(parent_root), &mut adapter.producers);
     let child_root = silver_common::block_root_fulu(&child);
-    assert_eq!(sync_needs(&mut sink), [
-        SyncNeed::Dependency { root: parent_root, slot: None, kind: DataKind::Block },
-        SyncNeed::missing_block(child_root, 11),
-    ]);
+    assert_eq!(sync_needs(&mut sink), [SyncNeed::missing_block(child_root, 11),]);
     assert_eq!(tile.pending_blocks.orphan_parents(), 0);
 }
 
@@ -2749,7 +2752,10 @@ fn fetched_copy_replaces_a_lapped_orphan() {
     sync_needs(&mut sink);
 
     tile.replay_blocked(blocker, &mut adapter.producers);
-    assert_eq!(sync_needs(&mut sink), [blocker.dependency(None), blocker.dependency(Some(11))]);
+    assert_eq!(sync_needs(&mut sink), [
+        SyncNeed::block_arrived(child_root, 11),
+        blocker.dependency(Some(11))
+    ]);
 }
 
 #[test]
@@ -2765,11 +2771,10 @@ fn child_requests_parent_after_columns_arrive_and_retries_once_on_expiry() {
     assert!(!tile.pending_blocks.holds(&parent));
     let msg = gossip_pending(&mut tile, &mut gp, slot);
     tile.buffer_orphan(parent, block_root, msg, unscheduled(slot, 0), &mut adapter.producers);
-    assert_eq!(sync_needs(&mut sink), [SyncNeed::Dependency {
-        root: parent,
-        slot: Some(slot),
-        kind: DataKind::Block
-    },]);
+    assert_eq!(sync_needs(&mut sink), [
+        SyncNeed::block_arrived(block_root, slot),
+        SyncNeed::Dependency { root: parent, slot: Some(slot), kind: DataKind::Block },
+    ]);
     let parked_at = tile.ticker.current_slot();
 
     tile.expire_orphans(parked_at + ORPHAN_TIMEOUT_SLOTS, &mut adapter.producers);
@@ -2779,8 +2784,8 @@ fn child_requests_parent_after_columns_arrive_and_retries_once_on_expiry() {
     tile.expire_orphans(parked_at + ORPHAN_TIMEOUT_SLOTS + 1, &mut adapter.producers);
     assert_eq!(tile.pending_blocks.orphan_parents(), 0, "dropped after the timeout");
     assert_eq!(sync_needs(&mut sink), [
+        SyncNeed::lookup_block(parent, slot),
         SyncNeed::Dependency { root: parent, slot: None, kind: DataKind::Block },
-        SyncNeed::Lookup { root: parent, slot, kind: DataKind::Block, columns: 0 },
     ]);
     assert!(tile.pending_blocks.is_available(&parent));
 }
@@ -2798,17 +2803,71 @@ fn a_parent_parked_on_its_own_parent_already_answers_the_child() {
     tile.ticker.set_current_slot(20);
     let (_, ssz) = publish_block_bytes(&mut rp, &child);
     tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
-    assert_eq!(sync_needs(&mut sink), [blocker.dependency(Some(12))]);
+    assert_eq!(sync_needs(&mut sink), [
+        SyncNeed::block_arrived(block_root_fulu(&child), 12),
+        blocker.dependency(Some(12))
+    ]);
     tile.ticker.set_current_slot(21);
     let (_, ssz) = publish_block_bytes(&mut rp, &parent);
     tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
     assert_eq!(sync_needs(&mut sink), [
+        SyncNeed::block_arrived(root, 11),
         BlockBlocker::ParentImported(A_ROOT).dependency(Some(11)),
-        blocker.dependency(None),
     ]);
     tile.expire_orphans(21 + ORPHAN_TIMEOUT_SLOTS, &mut adapter.producers);
     assert!(tile.pending_blocks.holds(&root));
     assert_eq!(sync_needs(&mut sink), [blocker.dependency(None)]);
+}
+
+#[test]
+fn retained_child_requests_its_parent_again_when_the_parent_expires() {
+    let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(20);
+    seed_tile(&mut tile, 4, 10);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    sink.consume(|_: SyncNeed, _| {});
+    let parent = [0xBB; 32];
+    for (slot, root, missing) in [(20, parent, A_ROOT), (21, [0xCC; 32], parent)] {
+        tile.ticker.set_current_slot(slot);
+        let msg = gossip_pending(&mut tile, &mut gp, slot);
+        assert!(tile.buffer_orphan(
+            missing,
+            root,
+            msg,
+            unscheduled(slot, 0),
+            &mut adapter.producers
+        ));
+    }
+    let wait = BlockBlocker::ParentImported(parent).dependency(Some(21));
+    assert!(!sync_needs(&mut sink).contains(&wait), "the parent is still held");
+    tile.expire_orphans(21 + ORPHAN_TIMEOUT_SLOTS, &mut adapter.producers);
+    assert_eq!(sync_needs(&mut sink), [
+        SyncNeed::lookup_block(A_ROOT, 20),
+        BlockBlocker::ParentImported(A_ROOT).dependency(None),
+        wait,
+    ]);
+}
+
+#[test]
+fn a_lost_checkpoint_envelope_is_requested_by_its_live_child() {
+    let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(33);
+    seed_tile(&mut tile, 4, 32);
+    let root = [0xAA; 32];
+    tile.fork_choice.set_finalized_checkpoint(Checkpoint { epoch: 1, root });
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    sink.consume(|_: SyncNeed, _| {});
+    let msg = gossip_pending(&mut tile, &mut gp, 33);
+    assert!(tile.buffer_awaiting_payload(
+        root,
+        [0xCC; 32],
+        msg,
+        unscheduled(33, 0),
+        &mut adapter.producers
+    ));
+    sync_needs(&mut sink);
+    tile.request_envelope(root, 31, &mut adapter.producers);
+    assert_eq!(sync_needs(&mut sink), [
+        BlockBlocker::ParentPayloadVerified(root).dependency(Some(33))
+    ]);
 }
 
 #[test]
@@ -2819,8 +2878,8 @@ fn last_child_releases_the_parents_envelope() {
     sink.consume(|_: SyncNeed, _| {});
     let root = [0xAA; 32];
     let kind = DataKind::Envelope;
-    for slot in [20, 21] {
-        tile.ticker.set_current_slot(slot);
+    for (clock, slot) in [(20, 21), (21, 20)] {
+        tile.ticker.set_current_slot(clock);
         let msg = gossip_pending(&mut tile, &mut gp, slot);
         assert!(tile.buffer_awaiting_payload(
             root,
@@ -2829,14 +2888,21 @@ fn last_child_releases_the_parents_envelope() {
             unscheduled(slot, 0),
             &mut adapter.producers
         ));
-        assert_eq!(sync_needs(&mut sink), [SyncNeed::Dependency { root, slot: Some(slot), kind }]);
+        assert_eq!(sync_needs(&mut sink), [
+            SyncNeed::block_arrived([slot as u8; 32], slot),
+            SyncNeed::Dependency { root, slot: Some(21), kind }
+        ]);
     }
     tile.expire_orphans(21 + ORPHAN_TIMEOUT_SLOTS, &mut adapter.producers);
-    assert!(sync_needs(&mut sink).is_empty(), "one sibling remains");
+    assert_eq!(
+        sync_needs(&mut sink),
+        [SyncNeed::Dependency { root, slot: Some(20), kind }],
+        "one sibling remains"
+    );
     tile.expire_orphans(22 + ORPHAN_TIMEOUT_SLOTS, &mut adapter.producers);
     assert_eq!(sync_needs(&mut sink), [
+        SyncNeed::Lookup { root, slot: 20, kind, columns: 0 },
         SyncNeed::Dependency { root, slot: None, kind },
-        SyncNeed::Lookup { root, slot: 21, kind, columns: 0 },
     ]);
 }
 
@@ -2870,7 +2936,7 @@ fn old_orphans_make_room_for_fresh_ones() {
         gossip(&mut tile, &empty_block_at(slot, proposer_index, root_with(idx, 0xAB)));
     }
     assert_eq!(tile.pending_blocks.orphan_parents() as u64, cap);
-    assert_eq!(sync_needs(&mut sink).len() as u64, cap);
+    assert_eq!(sync_needs(&mut sink).len() as u64, 2 * cap);
 
     let child_slot = 81;
     let expected = lookahead_proposer(&tile.state.read_view(tile.last_applied), child_slot)
@@ -2880,8 +2946,11 @@ fn old_orphans_make_room_for_fresh_ones() {
         gossip(&mut tile, &child);
         assert!(tile.pending_blocks.holds(&block_root_fulu(&child)), "proposer {proposer_index}");
         let needs = sync_needs(&mut sink);
-        let [SyncNeed::Dependency { root: evicted, slot: None, kind: DataKind::Block }, added] =
-            needs[..]
+        let [
+            SyncNeed::Arrived { kind: DataKind::Block, .. },
+            SyncNeed::Dependency { root: evicted, slot: None, kind: DataKind::Block },
+            added,
+        ] = needs[..]
         else {
             panic!("expected the eviction before the new request, got {needs:?}");
         };
@@ -5319,12 +5388,7 @@ fn single_att_requests_unknown_block_even_when_columns_arrived_first() {
     );
     assert_eq!(
         tile.handle_attestation(&buf, subnet),
-        Feedback::Request(SyncNeed::Lookup {
-            root: unknown,
-            slot,
-            kind: DataKind::Block,
-            columns: 0
-        })
+        Feedback::Request(SyncNeed::lookup_block(unknown, slot))
     );
 }
 
@@ -5360,12 +5424,7 @@ fn unknown_block_requested_once_per_vote_data() {
 
     assert_eq!(
         tile.handle_attestation(&first, subnet),
-        Feedback::Request(SyncNeed::Lookup {
-            root: unknown,
-            slot,
-            kind: DataKind::Block,
-            columns: 0
-        })
+        Feedback::Request(SyncNeed::lookup_block(unknown, slot))
     );
     assert_eq!(tile.handle_attestation(&second, subnet), Feedback::Ignore);
 }
@@ -5794,7 +5853,7 @@ fn unknown_root_vote_reaches_pool_and_fork_choice_once_its_block_imports() {
 
     assert_eq!(
         tile.handle_attestation(&vote, subnet),
-        Feedback::Request(SyncNeed::Lookup { root: late, slot, kind: DataKind::Block, columns: 0 })
+        Feedback::Request(SyncNeed::lookup_block(late, slot))
     );
     assert_eq!(tile.attestation_pool.aggregate_ssz(slot, ci as u64, data_root), None);
 
