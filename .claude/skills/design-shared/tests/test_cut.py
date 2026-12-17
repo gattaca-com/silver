@@ -82,6 +82,34 @@ class Cut(unittest.TestCase):
         self.assertEqual(yaml.safe_load((folder / "tiny.doc.yaml").read_text())["goals"][0]["gain"], "effect")
         self.assertNotIn("GOAL/GAIN", run.stdout)
 
+    def test_store_written_by_a_person_builds(self):
+        def store(data):
+            data["system"] = {"add": [{"id": "jobs", "kind": "store", "form": "file", "path": "jobs/<name>.md", "role": "holds the user's jobs", "purpose": "One job per file."}],
+                              "links": [{"from": "User", "to": "jobs", "signature": "jobs/<name>.md"}]}
+            data["inside"]["Tool/run"]["links"].append({"from": "Read", "to": "jobs", "kind": "read", "signature": "jobs/<name>.md"})
+            data["problems"][0]["changes"] += ["jobs", "User > jobs", "Read > jobs"]
+        run, _ = self.build(store)
+        self.assertNotIn("KeyError", run.stderr)
+
+    def test_deterministic_step_without_a_command(self):
+        def bare(data):
+            data["inside"]["Tool/run"]["add"][1]["guard"] = "deterministic"
+        run, _ = self.build(bare)
+        self.assertNotIn("GUARD/KIND", run.stdout)
+
+    def test_a_system_from_an_empty_base_is_proposed(self):
+        def new_system(data):
+            data["system"] = {"add": [{"id": "User", "kind": "external", "role": "sends jobs", "purpose": "The person who asks for each run."},
+                                      {"id": "Tool", "kind": "process", "form": "agent", "role": "does the runs", "purpose": "Runs each job it is sent."}]}
+            data["problems"][0]["changes"] += ["User", "Tool"]
+        folder = self.copy(new_system)
+        base = folder / "base.facts.yaml"
+        base.write_text(base.read_text().split("nodes:")[0] + "nodes: []\nedges: []\nflow: []\nproblems: []\n")
+        run = subprocess.run([sys.executable, str(DRAFTER), "build", str(folder / "tiny"), "--no-png"], capture_output=True, text=True)
+        self.assertNotIn("Traceback", run.stderr)
+        self.assertNotIn("INV/SOURCE", run.stdout)
+        self.assertIn("`tiny tool` | system | proposed |", (folder / "tiny.design.md").read_text())
+
 
 class Pipeline(unittest.TestCase):
     """A program's mode is drawn as a pipeline; the fixture's `Batch/run` has five steps."""

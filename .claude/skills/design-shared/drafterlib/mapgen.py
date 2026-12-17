@@ -288,7 +288,7 @@ class CurrentDesign:
         f, left = self.f, []
         for box in self.store_boxes:
             edges = [e for e in f.edges if e["kind"] in ("write", "read") and e["to"] in box.stores]
-            if not self.proposed(*[f.nodes[s] for s in box.stores], *edges):
+            if not self.proposed(*[f.nodes[s] for s in box.stores], *edges) or box.writer not in processes:
                 continue
             for reader in (r for r in box.readers if r in processes and r != box.writer):
                 flow = {"from": f.name(box.writer), "to": f.name(reader), "label": box.name, "status": "proposed"}
@@ -1032,7 +1032,7 @@ class CurrentDesign:
             return "—"
         gate = ", ".join(f"design-drafter {command}" for command in node["gate"])
         if node["guard"] == "deterministic":
-            return f"deterministic · {gate}"
+            return " · ".join(part for part in ("deterministic", gate) if part)
         parts = [node["guard"], gate, ", ".join(node["cites"]), ", ".join(node["checkers"])]
         return " · ".join(part for part in parts if part)
 
@@ -1058,7 +1058,8 @@ class CurrentDesign:
         rows = []
         if self.specs["L0"]["picture"].get("tile") == f.system:        # the who-view's canvas is the system itself
             source = f.nodes[self.ids()[self.specs["L0"]["picture"]["areas"][0]["name"]]]["source"]
-            rows.append(f"| {f.system} | {self.role_of_system() or '—'} | `{f.system}` | system | existing | — | {source} |{guarded('—')} — |")
+            status = "proposed" if all(self.proposed(n) for n in f.nodes.values() if n["kind"] in ("process", "external")) else "existing"
+            rows.append(f"| {f.system} | {self.role_of_system() or '—'} | `{f.system}` | system | {status} | — | {source} |{guarded('—')} — |")
         for n in sorted([*f.nodes.values(), *self.gone.values()], key=lambda n: n["id"]):
             if n["kind"] == "channel":
                 continue
