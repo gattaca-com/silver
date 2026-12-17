@@ -35,3 +35,10 @@ decisions: []
 open: []
 versions:
 - {v: 1, why: the user asked for a checked run}
+layers:
+  L0:
+    expected: A bad file never leaves the Tool.
+    pairs:
+    - {problem: The User has no way to hand the Tool a job., decision: The User sends each job to the Tool.}
+  L1-TOOL: {expected: The Tool takes each job in a run of its own.}
+  L2-RUN: {expected: A bad file stops at Check.}

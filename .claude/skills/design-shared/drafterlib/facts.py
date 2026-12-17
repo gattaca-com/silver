@@ -182,9 +182,8 @@ class DesignFile:
         "problem": "what goes wrong today, one or two sentences (`LEVEL/DECISION`)",
         "decision": "what changes and who gains, one sentence (`LEVEL/DECISION`)",
         "goal": "the goal ids this Problem serves, such as [G1] (`DESIGN/GOAL`)",
-        "net": "net production lines, such as +40 (`DESIGN/COST`)",
-        "counted_from": "the comparable code the net is counted from (`DESIGN/COST`)",
-        "cheaper": "the cheapest alternative and its net (`DESIGN/COST`)",
+        "expected": "what improves at this view, one sentence (`DESIGN/LAYER`)",
+        "pairs": "one to four {problem, decision} in this view's terms, as no Problem is homed here (`DESIGN/LAYER`)",
         "signature": "the exact message, command or file format this link carries (`DESIGN/SIG`)",
         "purpose": Notes.FORMATS["roles", "purpose", ""],
         "role": Notes.FORMATS["roles", "text", ""],
@@ -211,6 +210,10 @@ class DesignFile:
     def problems(self):
         return self.data.get("problems") or []
 
+    @property
+    def layers(self):
+        return self.data.get("layers") or {}
+
     def sections(self):
         """(owner path or None, delta), `system` first, then owner paths from the shallowest."""
         inside = sorted((self.data.get("inside") or {}).items(), key=lambda item: item[0].count("/"))
@@ -228,7 +231,7 @@ class DesignFile:
         body = {"title": "", "base": f"base.facts.yaml @ {digest_of_base}",
                 "goals": {"G1": {"title": "", "source": "", "problem": "", "decision": ""}},
                 "system": {"add": [], "change": [], "remove": [], "links": []}, "inside": {},
-                "problems": [{"id": "P1", "goal": ["G1"], "problem": "", "decision": "", "changes": [], "cost": {"net": "", "counted_from": "", "cheaper": ""}}],
+                "problems": [{"id": "P1", "goal": ["G1"], "problem": "", "decision": "", "changes": []}],
                 "prs": [{"id": 1, "problems": ["P1"], "purpose": ""}], "decisions": [], "open": [], "versions": [{"v": 1, "why": ""}]}
         return "\n".join(head) + "\n" + yaml.safe_dump(body, sort_keys=False, allow_unicode=True, width=200)
 
@@ -410,7 +413,7 @@ class DesignFile:
         self.removed += [dict(e, status="removed") for e in gone]
         self.items.setdefault(name, self.removed[-1] if gone else None)
 
-    def ask(self, notes):
+    def ask(self, notes, views, homed):
         """After the cut: each word the notes asked for that belongs to the delta, and each empty field of the file, becomes a slot."""
         for section in ("roles", "cargo"):
             for key, value in notes.data[section].items():
@@ -435,10 +438,13 @@ class DesignFile:
             for field in ("goal", "problem", "decision"):
                 if not problem.get(field):
                     self.slot(problem, field, f"problem {problem.get('id')}")
-            cost = problem.setdefault("cost", {})
-            for field in ("net", "counted_from", "cheaper"):
-                if cost.get(field) in (None, ""):
-                    self.slot(cost, field, f"problem {problem.get('id')} cost")
+        layers = self.data["layers"] = self.layers
+        for view in views:
+            layer = layers[view] = layers.get(view) or {}
+            if not layer.get("expected"):
+                self.slot(layer, "expected", f"layers.{view}")
+            if view not in homed and not layer.get("pairs"):
+                self.slot(layer, "pairs", f"layers.{view}")
         return self.missing
 
     @staticmethod

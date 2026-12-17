@@ -4,8 +4,8 @@ Turn an agreed design into code, show the user where the code left the design, t
 Each agent here replies only to you, and you bring every result to the user. The user decides what to redo.
 
 1. **Brief.** Run `design-drafter agree <design>`, then `design-drafter brief <design>`. The user's "build it", given after seeing the doc, is their agreement (`IMPL/FROZEN`).
-   - `design-drafter agree` records the agreed design: its parts, interfaces, statuses and budgets.
-   - It refuses a Problem without its cost, and a link between two components without its signature (`DESIGN/COST`, `DESIGN/SIG`). Fill them in [diff.md](diff.md) **Change**, then run it again.
+   - `design-drafter agree` records the agreed design: its parts, interfaces and statuses.
+   - It refuses a link between two components without its signature (`DESIGN/SIG`). Fill it in [diff.md](diff.md) **Change**, then run it again.
    - The output of `design-drafter brief` is the whole brief: the surface, the paths, the log entry format and the report lines (`IMPL/CONTRACT`).
    - It lists the allowed surface: add or widen only what it lists. Each signed link prints its exact signature.
    - It tells the implementer never to stop to ask, to log each open call, and to make one commit per `PRs` unit.
@@ -22,7 +22,7 @@ Each agent here replies only to you, and you bring every result to the user. The
      It also extracts L0 at both ends of the diff. It lists each edge between a tile and a spine queue or tcache that the Interfaces rows do not cover. Neither check is a review.
    - Each finding carries the decision that covers it, or `UNLOGGED`. A finding that no decision covers is a miss. Both kinds go to the user in step 5.
    - A `MISSING` line names a built part with no wording. Word it in `built.notes.yaml`, then run the command again.
-   - With `--git` it also prints production and test lines. It fails when production net exceeds the budgets by more than 15%.
+   - With `--git` it also prints the measured production and test lines.
    - **Gate:** `design-drafter drift` refuses a design that changed since it was agreed.
 4. **Audit.** Start one reviewer agent for shape, and a second, independent reviewer agent for the Lifecycle. Each gets the diff, the inventory and the doc (`IMPL/AUDIT`).
    - The shape reviewer runs `/design-review`. Its brief holds the step 3 output and asks for an interface audit: each added item mapped to a design row, and who should own it.
@@ -34,7 +34,7 @@ Each agent here replies only to you, and you bring every result to the user. The
    - The first line is the drift result: the count per kind and the number of decisions, or "no drift, no decisions".
    - Then list each decision, grouped by the view it touches: what was decided, why, the alternative, and its `file:line`.
    - With drift or decisions, link `<design>-drift.v1.md` by its absolute path. It draws them on the views they touch.
-   - Then give the `UNLOGGED` lines, the review findings with their file paths, the budget line, and the checks not run.
+   - Then give the `UNLOGGED` lines, the review findings with their file paths, the size line, and the checks not run.
    - The user accepts each decision, and picks what to redo. An accepted one goes into the agreed design through [diff.md](diff.md), under `Decisions`, and is drawn. Then it leaves the log.
    - A redo is a new brief: start again at step 1, only for what the user sent back.
 6. **Send.** On the user's go, run `design-drafter pr <design>` (`IMPL/PR`).

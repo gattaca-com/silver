@@ -159,11 +159,6 @@ def size(repo, revisions):
     return totals
 
 
-def budget(design):
-    """Production net lines the `PRs` table allows: each `Size` cell's `net +N`."""
-    return sum(int(m.group(1)) for row in design.inventory.prs if (m := re.search(r"net \+?(-?\d+)", row.get("Size", ""))))
-
-
 def norm(name):
     return " ".join(plain(name).replace("->", "→").split())
 
@@ -478,18 +473,14 @@ def conform(design, repo, revisions):
         by_file.setdefault(where.rsplit(":", 1)[0], []).append(name)
     for path, names in sorted(by_file.items()):
         print(f"  module-internal {path}: {', '.join(names)}")
-    lines, planned = size(repo, revisions), budget(design)
+    lines = size(repo, revisions)
     (added, removed), (test_added, test_removed) = lines["prod"], lines["test"]
     print(f"size: production +{added} -{removed} (net {added - removed:+d}), tests +{test_added} -{test_removed} (net {test_added - test_removed:+d})")
-    net = added - removed
-    over = planned and net > planned * 1.15
-    if planned:
-        print(f"  {'OVER BUDGET' if over else 'budget'}: production net {net:+d} against {planned:+d} in the PRs table (15% slack)")
     placed = {d.id: d.views for d in decisions}
     print("\n".join(decision_lines(decisions, log, placed) + [f"decisions: none in {log.name}"] * (not decisions)))
     print(f"conform: {len(unlogged)} unlogged finding{'' if len(unlogged) == 1 else 's'}, {len(decisions)} logged decision{'' if len(decisions) == 1 else 's'}")
     design.record({DRIFT_RECEIPT: {"agreed": design.inventory.agreed_hash(), "unlogged": len(unlogged), "decisions": len(decisions)}})
-    return 1 if unlogged or over else 0
+    return 1 if unlogged else 0
 
 
 def pr_gate(design):

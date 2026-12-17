@@ -8,7 +8,7 @@ The inventory `<design>.design.md` is then a generated record. Never edit it.
 `design-drafter template <design>` writes an empty one, with the owner paths and kinds its delta may use.
 
 ```yaml
-title: "design-current + design-diff: a priced design · layered design"
+title: "design-current + design-diff: a planned design · layered design"
 base: base.facts.yaml
 goals:                       # GOAL/*; one row each in the doc's goals table
   G1: {title: size, source: "pq-silver#93", problem: "What the reviewer saw. What it costs.", decision: "What the design does. The gain, with a number."}
@@ -35,7 +35,9 @@ problems:
     problem: "What goes wrong today, at this Problem's home."
     decision: "What changes and who gains."
     changes: [Planner, work plan, Planner > work plan, {id: Code, what: "starts one implementer per piece"}]
-    cost: {net: +15, counted_from: "the comparable code", cheaper: "the cheapest alternative: +0"}
+layers:                      # keyed by view id; the build adds a MISSING slot for each drawn view
+  L0: {expected: "What improves at this view."}
+  # a view with no homed Problem also takes one to four pairs: [{problem: "…", decision: "…"}]
 prs:
   - {id: 1, problems: [P1], purpose: "one line"}
 decisions: ["An answer the user gave, with what it replaced."]
@@ -51,10 +53,9 @@ versions:
 | `guard` | a step's Guard cell: a kind, then the commands, rule IDs and checkers, joined by ` · ` |
 | `links` | `kind` is `send`, `read`, `write` or `call`; a `via` makes it a send, a command `via` a call |
 | `changes` | each item the Problem pays for: a part's `id`, a link as `A > B`, or `{id, what}` when two Problems share it |
-| `cost` | `net` production lines, the comparable code `counted_from`, and the `cheaper` alternative with its net |
+| `layers` | per drawn view, its `expected` line, and one to four `pairs` when no Problem is homed there |
 
 A word left empty is a `MISSING` slot. The build lists each with its format.
-A PR's size is the sum of its Problems' nets; the record prints it as `net +N`.
 A silver diff still has no cut. Write its inventory and view specs by hand, as below.
 
 ## Design file rules
@@ -69,14 +70,14 @@ A silver diff still has no cut. Write its inventory and view specs by hand, as b
 - **[C] DESIGN/SHARE.** Two Problems that claim one item each say what they change there, as `{id, what}`.
 - **[C] DESIGN/GOAL.** Every goal id a Problem names exists, and every goal has a Problem.
 - **[C] DESIGN/BUMP.** A design whose parts or links differ from those last read has a new version. The build prints each one removed since.
-- **[C] DESIGN/COST.** `design-drafter agree` refuses a Problem without `net`, `counted_from` and `cheaper`.
+- **[C] DESIGN/LAYER.** Every drawn view has an `expected` in `layers`. A view with no homed Problem also has `pairs`. A `layers` key names a drawn view.
 - **[C] DESIGN/SIG.** `design-drafter agree` refuses a link between two components without its `signature`.
 
 ## How the cut reads it
 
 - A Problem's home is the lowest owner of all its changes. Its view is that owner's: `L2-<MODE>`, `L1-<PROCESS>`, or L0 for the system.
 - The doc draws one view per home, and L0 too when a link between components changes.
-- A view above a home names the Problem under "From below", with its net.
+- A view shows the pair of each Problem homed there, or else its own `layers` pairs, then its `expected`.
 - An owner with a change inside, drawn as a box, gets an orange dashed outline, "changed inside".
 
 ## Hand inventory, for silver
@@ -159,19 +160,18 @@ The doc spec has no key for an explanation paragraph or a glossary (`DOC/PR`). A
 
 ## View lines
 
-A diff view's `lines` hold the layer's pairs and its Expected line (`LEVEL/DECISION`):
+A diff view's `lines` hold the layer's pairs and its Expected line (`LEVEL/DECISION`). Both forms render as a `Problem | Decision` table:
 
 ```yaml
 lines:                      # LEVEL/DECISION
   problem: "..."              # one decision: one problem and one decision, plain strings
   decision: "..."
-  # or two to four decisions, rendered as a Problem | Decision table:
+  # or two to four decisions:
   # pairs:
   #   - problem: "One sentence."
   #     decision: "One sentence."
-  expected: "..."            # optional when goals are given
+  expected: "..."
   goals: [3, 1]
-  # written by the cut: net on a line or a pair, and below: ["P2 · `diff` · +60"] for the From below list
   # optional, DOC/PARTS: a list under the picture, one row per box that needs one
   # parts:
   #   - {name: PendingBlocks, purpose: "One sentence of at most 20 words: what the box is for."}
