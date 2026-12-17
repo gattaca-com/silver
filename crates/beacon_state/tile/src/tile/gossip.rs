@@ -12,8 +12,8 @@ use silver_beacon_state_data::{
     bls::{self, CheckedSignature, PublicKey, Signature, VerifiedSingleAttestation},
 };
 use silver_common::{
-    BeaconStateEvent, BlockSource, BroadcastValidation, DataKind, EngineNewPayloadEnvelopeReq, EngineReq,
-    ExecutionBlockHeader, GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure,
+    BeaconStateEvent, BlockSource, BroadcastValidation, DataKind, EngineNewPayloadEnvelopeReq,
+    EngineReq, ExecutionBlockHeader, GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure,
     MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus, PeerConnectionId, PeerEvent,
     Pending, SyncNeed, TCacheRead, compute_subnet_for_attestation, hex32,
     metrics::timed,
