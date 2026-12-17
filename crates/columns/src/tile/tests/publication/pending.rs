@@ -175,10 +175,25 @@ fn batched_sidecar_failing_at_flush_is_owed_again() {
 
         rig.tile.flush_kzg_batch(&mut rig.conn.producers);
         let out = rig.drain();
-        assert_eq!(out.missing, [SyncNeed::missing_column(ROOT, SLOT, 3)], "gloas {is_gloas}");
+        assert_eq!(
+            out.missing,
+            [SyncNeed::Lookup { root: ROOT, slot: SLOT, kind: DataKind::Columns, columns: 1 << 3 }],
+            "gloas {is_gloas}"
+        );
         assert_eq!(rig.tile.tracker.not_received(&ROOT, SLOT), CUSTODY_COLUMNS);
         assert_eq!(out.misbehaviours, usize::from(!is_gloas), "only a bad proof is blamed");
     }
+}
+
+#[test]
+fn only_missing_custody_at_the_validated_slot_is_repaired() {
+    let mut rig = Rig::gloas(CUSTODY_COLUMNS);
+    rig.tile.validator.note_validated(ROOT, SLOT);
+    rig.tile.tracker.record(ROOT, SLOT, 1 << 7);
+    for (slot, column) in [(SLOT + 1, 3), (SLOT, 1), (SLOT, 7), (SLOT, 3)] {
+        rig.tile.request_column(ROOT, slot, column, &rig.conn.producers);
+    }
+    assert_eq!(rig.drain().missing, [SyncNeed::missing_column(ROOT, SLOT, 3)]);
 }
 
 /// Gossip's share of keys leaves a full column fetch ceiling, one key per

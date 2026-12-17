@@ -4,7 +4,7 @@ use silver_common::{DataKind, Origin, PREFILL_SLOTS, PeerConnectionId, Prefill};
 
 use super::{
     BACKFILL_BATCH, BACKFILL_SETTLE_TIMEOUT, SyncAction,
-    by_root::ByRootRequests,
+    by_root::{ByRootRequests, Reason},
     peers::PeerView,
     ranges::Ranges,
     sync_window::{BlockState, Coverage, Needs, PayloadState, Slot, SyncWindow},
@@ -40,7 +40,7 @@ impl Backfill {
     pub(super) fn on_prefill(&mut self, prefill: Prefill, root_requests: &mut ByRootRequests) {
         // Storage wants another root once the chased one landed.
         if let Some(root) = self.chased.take_if(|root| *root != prefill.wanted_parent) {
-            root_requests.retire(&root, DataKind::Block);
+            root_requests.retire(&root, DataKind::Block, Origin::Backfill);
         }
         let new_range = self.prefill.is_none_or(|last| last.start != prefill.start);
         self.seed(prefill, new_range);
@@ -132,7 +132,14 @@ impl Backfill {
         // move it only through the block below, reached by root.
         if let Some(prefill) = self.prefill {
             let root = prefill.wanted_parent;
-            root_requests.want(root, DataKind::Block, 0, Origin::Backfill, prefill.start, now);
+            root_requests.want(
+                root,
+                DataKind::Block,
+                0,
+                Reason::Missing(Origin::Backfill),
+                prefill.start,
+                now,
+            );
             self.chased = Some(root);
         }
     }

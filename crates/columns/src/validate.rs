@@ -227,6 +227,10 @@ impl ColumnValidator {
         self.validated_block_roots.contains_key(block_root)
     }
 
+    pub(crate) fn validated_slot(&self, block_root: &BlockRoot) -> Option<u64> {
+        self.validated_block_roots.get(block_root).copied()
+    }
+
     pub fn gloas_commitments(&self, block_root: &BlockRoot) -> Option<&[u8]> {
         if !self.validated_block_roots.contains_key(block_root) {
             return None;
@@ -260,13 +264,17 @@ impl ColumnValidator {
         }
     }
 
+    pub fn block_in_future(&self, slot: u64) -> bool {
+        slot > self.ticker.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY)
+    }
+
     /// Spec `is_future_slot` for a synced node; during sync every sidecar is
     /// behind the wall clock and the gate must stay out of the way.
     fn is_future(&self, slot: u64, sync_state: &SyncStatus) -> bool {
         sync_state.is_synced() && self.ticker.is_future_slot(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY)
     }
 
-    #[cfg(feature = "ef_tests")]
+    #[cfg(any(test, feature = "ef_tests"))]
     pub(crate) fn ef_tick(&mut self, since_genesis_ms: u64) {
         self.ticker.set_since_genesis_ms(since_genesis_ms);
     }

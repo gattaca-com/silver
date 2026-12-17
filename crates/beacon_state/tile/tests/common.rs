@@ -236,8 +236,14 @@ impl OutboundKind {
 
     fn classify_need(need: &SyncNeed) -> Option<Self> {
         match need {
+            SyncNeed::Lookup { kind: DataKind::Block, .. } |
+            SyncNeed::Dependency { kind: DataKind::Block, slot: Some(_), .. } |
             SyncNeed::Missing { kind: DataKind::Block, .. } => Some(Self::RequestBlock),
+            SyncNeed::Lookup { kind: DataKind::Envelope, .. } |
+            SyncNeed::Dependency { kind: DataKind::Envelope, slot: Some(_), .. } |
             SyncNeed::Missing { kind: DataKind::Envelope, .. } => Some(Self::RequestEnvelope),
+            SyncNeed::Lookup { .. } |
+            SyncNeed::Dependency { .. } |
             SyncNeed::Missing { .. } |
             SyncNeed::Arrived { .. } |
             SyncNeed::Waiting { .. } |

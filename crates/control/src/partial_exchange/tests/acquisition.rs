@@ -215,9 +215,12 @@ fn sparse_columns_include_the_highest_bit_and_cancel_all_requests_on_fallback() 
         assert!(requests.contains(&(PEER_1, 0, 0, 15)));
         assert!(requests.contains(&(PEER_1, 127, 0, 15)));
         rig.now += Duration::from_millis(750);
-        assert!(
-            matches!(rig.acquire().as_slice(), [SyncNeed::Missing { columns: missing, .. }] if *missing == columns)
-        );
+        let expected = if format.since_gloas() {
+            SyncNeed::missing_columns(ROOT, 0, columns)
+        } else {
+            SyncNeed::Lookup { root: ROOT, slot: 0, kind: DataKind::Columns, columns }
+        };
+        assert_eq!(rig.acquire(), [expected]);
         let requests = rig.requests();
         assert!(requests.contains(&(PEER_1, 0, 0, 0)));
         assert!(requests.contains(&(PEER_1, 127, 0, 0)));
@@ -305,7 +308,7 @@ fn no_peers_or_no_installed_assembly_recovers_and_rejected_context_does_not() {
         }
         assert!(rig.acquire().is_empty());
         rig.now += Duration::from_millis(750);
-        assert!(matches!(rig.acquire().as_slice(), [SyncNeed::Missing {
+        assert!(matches!(rig.acquire().as_slice(), [SyncNeed::Lookup {
             root: ROOT,
             columns: 3,
             ..
@@ -336,7 +339,7 @@ fn full_layout_requests_and_recovers_only_the_custody_columns() {
     assert!(requested.contains(&0) && requested.contains(&127));
     rig.now += Duration::from_millis(750);
     assert!(
-        matches!(rig.acquire().as_slice(), [SyncNeed::Missing { columns, .. }] if *columns == custody)
+        matches!(rig.acquire().as_slice(), [SyncNeed::Lookup { columns, .. }] if *columns == custody)
     );
 
     let mut rig = Rig::with_layout(ForkName::Fulu, u128::MAX, custody);
@@ -344,7 +347,7 @@ fn full_layout_requests_and_recovers_only_the_custody_columns() {
     rig.demand(u128::MAX);
     rig.now += Duration::from_millis(750);
     assert!(
-        matches!(rig.acquire().as_slice(), [SyncNeed::Missing { columns, .. }] if *columns == custody)
+        matches!(rig.acquire().as_slice(), [SyncNeed::Lookup { columns, .. }] if *columns == custody)
     );
 }
 
