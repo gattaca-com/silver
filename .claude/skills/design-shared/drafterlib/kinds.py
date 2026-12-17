@@ -23,6 +23,7 @@ class RawView:
 
 
 def make_view(spec, design, skeleton=False):
+    from .pipeline import PipelineView
     from .typeview import TypeView
-    kinds = {"system": SystemView, "focus": focus_view, "type": TypeView, "raw": RawView}
+    kinds = {"system": SystemView, "focus": focus_view, "type": TypeView, "raw": RawView, "pipeline": PipelineView}
     return kinds[spec["kind"]](spec, design, skeleton)

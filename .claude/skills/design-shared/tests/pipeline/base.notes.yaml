@@ -1,0 +1,18 @@
+roles:
+  system:
+    text: runs queued jobs
+  external:User:
+    text: queues jobs, reads the summary
+    seen: 4b033504eb33
+    purpose: The person who queues the jobs and starts each batch.
+  process:Batch:
+    text: runs every job in order
+    seen: 24aa8b5150e3
+    purpose: Checks the queued jobs, fixes the failures and prints a summary.
+cargo:
+  channel:batch:
+    text: job folder
+    seen: 822a0da3ad36
+  reply:channel:batch:
+    text: summary
+    seen: 822a0da3ad36

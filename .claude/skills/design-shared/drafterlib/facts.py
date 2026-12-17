@@ -303,6 +303,7 @@ class DesignFile:
                 **({"owner": owner} if owner else {}), **({"form": form} if form else {}), **({"box": name} if kind == "store" else {})}
         if form == "step":
             node.update(parse_guard(entry.get("guard") or "agent-only"), order=self.order(owner, entry.get("after"), id))
+            node.update({key: entry[key] for key in ("passes", "exit") if entry.get(key)})
         elif form == "mode":
             node["order"] = max((n.get("order", -1) for n in self.facts.children(owner) if n.get("form") == "mode"), default=-1) + 1
         self.facts.nodes[id] = node
@@ -340,6 +341,7 @@ class DesignFile:
         node = self.facts.nodes[id]
         node["status"] = "proposed"
         node.update(parse_guard(fields["guard"]) if "guard" in fields else {})
+        node.update({key: fields[key] for key in ("passes", "exit") if fields.get(key)})
         self.claimable(name, owner, id)
         self.word(entry, id)
 
@@ -364,12 +366,14 @@ class DesignFile:
             return
         f, via = self.facts, entry.get("via")
         stores = [f.nodes[x]["kind"] == "store" for x in (a, b)]
-        kind = entry.get("kind") or ("send" if via else "read" if stores[0] else "write")
+        kind = entry.get("kind") or ("send" if via or f.nodes[b]["kind"] == "external" else "read" if stores[0] else "write")
         if kind == "read" and stores[0]:
             a, b = b, a
         key = (a, b, kind, f"channel:{via}" if via else None)
         edge = next((e for e in f.edges if (e["from"], e["to"], e["kind"], e.get("via")) == key), None) or {"from": a, "to": b, "kind": kind, "source": self.path.name}
         edge.update(status="proposed", **({"back": True} if entry.get("back") is not None else {}), **({"signature": entry["signature"]} if "signature" in entry else {}))
+        # A send with no channel, such as a program's printout to the User, keeps its words on the edge.
+        edge.update({key: entry[key] for key in ("copies",) + (() if via else ("carries",)) if entry.get(key)})
         if via:
             command = f.nodes[b].get("form") == "program"
             channel = f.nodes.setdefault(f"channel:{via}", {"id": f"channel:{via}", "kind": "channel", "name": via, "source": self.path.name, "seen": digest(via),

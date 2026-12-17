@@ -168,6 +168,10 @@ class CurrentDesign:
             boxes.setdefault((writer, name), StoreBox(name, writer)).add(id, stores, writers, readers)
         self.store_boxes = list(boxes.values())
 
+    def box_role(self, box):
+        """A box's role in the notes, or the role a design file gave its only file."""
+        return self.notes.worded("roles", box.id) or (self.notes.worded("roles", box.stores[0]) if len(box.stores) == 1 else None)
+
     def own_name(self, component):
         """The owned-state row of a component's private files; a name the notes leave empty gives no row."""
         worded = self.notes.worded("names", f"own:{self.f.name(component)}")
@@ -273,6 +277,12 @@ class CurrentDesign:
                for a, b, both in entries]
         flows = [{"from": name(a), "to": name(b), **({"answered": True} if both else {}), **({"status": "proposed"} if frozenset((a, b)) in orange else {})}
                  for a, b, both in sorted(lines, key=lambda line: (place.get(line[1], (0, 0))[::-1])) if a in processes]
+        handed = [box for box in self.store_boxes if box.writer not in processes and self.proposed(*[f.nodes[s] for s in box.stores])
+                  and any(r in processes for r in box.readers)]      # a new file a person hands in: a box of its own, read by its readers
+        for k, box in enumerate(handed):
+            areas.append({"name": box.name, "label": self.label(f.nodes[box.stores[0]]), "col": len(rest) + k + 1, "row": 2, "status": "proposed",
+                          **({"role": self.box_role(box)} if self.box_role(box) else {})})
+            flows += [{"from": name(r), "to": box.name, "label": "reads", "status": "proposed"} for r in box.readers if r in processes]
         legend = {key: self.vocab["legend"][key] for key in ("send", "answered")}
         picture = {"tile": f.system, "label": "SYSTEM", **({"role": self.role_of_system()} if self.role_of_system() else {}),
                    "areas": areas, "in": ins, "flow": flows, "out": [], "legend": {"message": legend["send"], "answered": legend["answered"]}}
@@ -288,7 +298,7 @@ class CurrentDesign:
         f, left = self.f, []
         for box in self.store_boxes:
             edges = [e for e in f.edges if e["kind"] in ("write", "read") and e["to"] in box.stores]
-            if not self.proposed(*[f.nodes[s] for s in box.stores], *edges):
+            if not self.proposed(*[f.nodes[s] for s in box.stores], *edges) or box.writer not in processes:
                 continue
             for reader in (r for r in box.readers if r in processes and r != box.writer):
                 flow = {"from": f.name(box.writer), "to": f.name(reader), "label": box.name, "status": "proposed"}
@@ -343,8 +353,8 @@ class CurrentDesign:
             nodes[n["name"]] = node
         for box in lanes + outs:
             nodes[box.name] = {"name": box.name, "kind": "tcache", "label": vocab["store"], "cells": False}
-            if self.notes.worded("roles", box.id):
-                nodes[box.name]["role"] = self.notes.worded("roles", box.id)
+            if self.box_role(box):
+                nodes[box.name]["role"] = self.box_role(box)
 
         required, foldable = [], defaultdict(list)      # foldable: a helper with its lines, then each further read, in fold order
         for box in lanes + outs:
@@ -819,6 +829,34 @@ class CurrentDesign:
         self.parts(spec, self.ids() | self.ids(mode))
         return spec, left
 
+    def pipeline_view(self, mode, view):
+        """A program's mode as a pipeline: steps in a row, the files they read and what they print above, whom they ask below."""
+        f, name = self.f, self.f.name
+        owner, steps = f.nodes[mode]["owner"], sorted(f.children(mode), key=lambda n: n["order"])
+        ids, nodes, left = [s["id"] for s in steps], {}, []
+        picture = {"program": name(owner), "mode": name(mode), "label": self.label(f.nodes[owner]), **self.status(f.nodes[mode]),
+                   "steps": [{"name": s["name"], **{k: s[k] for k in ("passes", "exit") if s.get(k)}, **self.status(s)} for s in steps],
+                   "nodes": [], "reads": [], "outs": [], "asks": []}
+        for e in (e for e in f.edges if e["from"] in ids and e["kind"] == "read"):
+            store = self.box_of(e["to"]) if f.nodes[e["to"]].get("writer") else f.nodes[e["to"]].get("box") or name(e["to"])
+            nodes.setdefault(store, {"name": store, "label": self.label(f.nodes[e["to"]]), "role": self.role(e["to"]), **self.status(f.nodes[e["to"]])})
+            picture["reads"].append({"from": store, "to": name(e["from"]), **self.status(e)})
+        for e in (e for e in self.sends if e["from"] in ids):
+            target, cargo = f.nodes[e["to"]], self.cargo(e["via"]) if e.get("via") else e.get("carries")
+            if target["kind"] == "external":
+                picture["outs"].append({"from": name(e["from"]), "carries": cargo or f"→ {target['name']}", **self.status(e)})
+            elif target["kind"] == "process":
+                node = nodes.setdefault(target["name"], {"name": target["name"], "label": self.label(target), **self.status(target)})
+                node.update({"copies": e["copies"]} if e.get("copies") else {})
+                ask = {"from": name(e["from"]), "to": target["name"], "carries": cargo, "answer": self.reply_of(e), **self.status(e)}
+                picture["asks"].append({k: v for k, v in ask.items() if v})
+            else:
+                left.append(f"{quote(name(e['from']))} → {quote(target['name'])}")
+        picture["nodes"] = list(nodes.values())
+        spec = self.spec(view, "pipeline", f"L2 · {quote(name(mode))} · in {name(owner)}", picture)
+        self.parts(spec, self.ids() | self.ids(mode))
+        return spec, left
+
     @staticmethod
     def step_folds(ins, flows, outs, areas):
         """The fold order of a step view (`FLOW/FOLD`): a re-entry into a middle step, a second entry of the first step,
@@ -893,7 +931,8 @@ class CurrentDesign:
                 views.append(view)
             for mode in modes:
                 view = f"L2-{mode['name'].upper()}"
-                self.specs[view], self.left[view] = self.mode_view(mode["id"], view)
+                cut = self.pipeline_view if f.nodes[process].get("form") == "program" else self.mode_view
+                self.specs[view], self.left[view] = cut(mode["id"], view)
                 self.left[view] = list(dict.fromkeys(self.left[view]))
                 views.append(view)
         try:
@@ -1003,7 +1042,7 @@ class CurrentDesign:
             return "—"
         gate = ", ".join(f"design-drafter {command}" for command in node["gate"])
         if node["guard"] == "deterministic":
-            return f"deterministic · {gate}"
+            return " · ".join(part for part in ("deterministic", gate) if part)
         parts = [node["guard"], gate, ", ".join(node["cites"]), ", ".join(node["checkers"])]
         return " · ".join(part for part in parts if part)
 
@@ -1029,7 +1068,8 @@ class CurrentDesign:
         rows = []
         if self.specs["L0"]["picture"].get("tile") == f.system:        # the who-view's canvas is the system itself
             source = f.nodes[self.ids()[self.specs["L0"]["picture"]["areas"][0]["name"]]]["source"]
-            rows.append(f"| {f.system} | {self.role_of_system() or '—'} | `{f.system}` | system | existing | — | {source} |{guarded('—')} — |")
+            status = "proposed" if all(self.proposed(n) for n in f.nodes.values() if n["kind"] in ("process", "external")) else "existing"
+            rows.append(f"| {f.system} | {self.role_of_system() or '—'} | `{f.system}` | system | {status} | — | {source} |{guarded('—')} — |")
         for n in sorted([*f.nodes.values(), *self.gone.values()], key=lambda n: n["id"]):
             if n["kind"] == "channel":
                 continue
@@ -1046,13 +1086,13 @@ class CurrentDesign:
             stores = [f.nodes[s] for s in box.stores]
             if box.name in drawn or self.proposed(*stores):
                 kinds = ", ".join(quote(store["name"]) for store in stores)
-                rows.append(f"| {box.name} | {self.notes.worded('roles', box.id) or '—'} | {kinds} | files | {'proposed' if self.proposed(*stores) else 'existing'} | {f.name(box.writer)} |"
+                rows.append(f"| {box.name} | {self.box_role(box) or '—'} | {kinds} | files | {'proposed' if self.proposed(*stores) else 'existing'} | {f.name(box.writer)} |"
                             f" {stores[0]['source']} |{guarded('—')} {self.purpose(box.id) or '—'} |")
         links = []
         for e in self.sends + [e for e in self.gone_edges if e["kind"] == "send"]:
             via = self.channel_name(e["via"]) if e.get("via") else "message"
             variants = ", ".join(f.nodes[e["via"]].get("variants", [])) if e.get("via") in f.nodes else "—"
-            carries = (self.cargo(e["via"]) or (f"returns {self.reply_of(e)}" if self.reply_of(e) else None)) if e.get("via") else None
+            carries = (self.cargo(e["via"]) or (f"returns {self.reply_of(e)}" if self.reply_of(e) else None)) if e.get("via") else e.get("carries")
             ends = [self.node(e["from"])["name"], self.node(e["to"])["name"]]
             links.append(f"| {ends[0]} | {ends[1]} | `{via}` | {carries or '—'} | {variants or '—'} | {e.get('status', 'existing')} |{guarded(self.link_guard(e))}")
         for box in self.store_boxes:

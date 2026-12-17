@@ -1,0 +1,10 @@
+system: batch tool
+source: batch/README.md:1
+nodes:
+- {id: external:User, kind: external, name: User, source: batch/README.md:3, seen: 4b033504eb33}
+- {id: process:Batch, kind: process, name: Batch, source: batch/batch.py:1, seen: 24aa8b5150e3, form: program}
+- {id: channel:batch, kind: channel, name: batch, source: batch/batch.py:2, seen: 822a0da3ad36, form: command, call: true}
+edges:
+- {from: external:User, to: process:Batch, kind: send, source: batch/batch.py:2, via: channel:batch}
+flow: []
+problems: []

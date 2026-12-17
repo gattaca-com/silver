@@ -65,6 +65,16 @@ SCHEMAS = {
         "status?": DRAWN,
     },
     "raw": {"svg": str},
+    # A program's mode: its steps left to right, each handing on `passes`. A file a step reads sits above it, a printout leaves up,
+    # and a component a step asks sits below. `copies` stacks a component's box; `exit` is a flag that ends the run after a step.
+    "pipeline": {
+        "program": str, "mode": str, "label?": str, "status?": DRAWN,
+        "steps": [{"name": str, "passes?": str, "exit?": str, "status?": DRAWN}],
+        "nodes": [{"name": str, "label?": str, "role?": str, "copies?": str, "status?": DRAWN}],
+        "reads": [{"from": str, "to": str, "status?": DRAWN}],
+        "outs": [{"from": str, "carries": str, "status?": DRAWN}],
+        "asks": [{"from": str, "to": str, "carries?": str, "answer?": str, "status?": DRAWN}],
+    },
 }
 PART = {"name": str, "purpose": str}
 VIEW_SCHEMA = {
@@ -124,7 +134,7 @@ def box_names(spec):
     p = spec["picture"]
     inputs = p["in"] if isinstance(p.get("in"), list) else []
     names = [i["external"] for i in inputs if "external" in i] + [n["name"] for n in p.get("nodes", [])]
-    names += [a["name"] for a in sorted(p.get("areas", []), key=lambda a: (a.get("row", 0), a.get("col", 0)))]
+    names += [a["name"] for a in sorted(p.get("areas", []), key=lambda a: (a.get("row", 0), a.get("col", 0)))] + [s["name"] for s in p.get("steps", [])]
     return list(dict.fromkeys(names + [o["name"] for o in p.get("owners", [])]))
 
 

@@ -27,6 +27,7 @@ HEAD = (f"svg {{ --font-sans: ui-sans-serif, system-ui, sans-serif; --font-mono:
 FEEDBACK = ("fb", "fbP")
 WRITE_JOIN = ("wrJ", "wrJP")      # a second writer's line into a write trunk (`ROUTE/ENDS`); its own rule for the same reason
 ANSWERED = ("duo", "duoP")       # `LINK/ANSWERED`: the answer comes back on the request's line, so it has a head at each end; own rules too
+EXIT = ("exit", "exitP")         # a flag that ends a program's run after a step: a dashed tick with no head; own rules too
 LINES = ("msg", "msgP", "join", "joinP", "wr", "wrP", "ref", "refP", "tr", "trP", "trD", "joinD", "inst")
 RULES = [
     (("tile",), "fill: var(--card); stroke: var(--muted-foreground); stroke-width: 1.4;"),
@@ -87,7 +88,11 @@ RULES = [
     (("dotD",), "fill: var(--destructive);"),
     (("mono",), "font-family: var(--font-mono);"),
     (("end",), "fill: var(--foreground);"),
+    (EXIT, "fill: none; stroke-width: 1.2; stroke-dasharray: 4 3;"),
+    (("exit",), "stroke: var(--muted-foreground);"),
+    (("exitP",), "stroke: var(--warning);"),
 ]
+SWATCH_LINES = LINES + FEEDBACK + ANSWERED + EXIT
 # marker id -> (size, colour token, the line classes that end in it)
 MARKERS = {
     "m": (7, "foreground", ("msg", "fb")), "g": (6, "muted-foreground", ("tr",)), "p": (6, "warning", ("msgP", "wrP", "refP", "trP", "fbP")),
@@ -244,11 +249,12 @@ class Svg:
             "pair": lambda x: (self.rect("st", x, y, 14, 13, 4, layer=layer), self.rect("st", x + 17, y, 14, 13, 4, layer=layer)),
             "wait": lambda x: (self.rect("st", x, y, 22, 13, 5, layer=layer), self.pause(x + 8, mid, layer=layer)),
             "tcache": lambda x: self.rect("ring", x, y, 22, 13, 1.5, layer=layer),
+            "stack": lambda x: (self.rect("tile", x + 6, y + 3, 16, 10, 3, layer=layer), self.rect("tile", x, y, 16, 10, 3, layer=layer)),
             "far": lambda x: self.text("note", x, y + 10.5, FAR_SWATCH, layer=layer, structural=True),
         }
         widths = {"pair": 31, "far": math.ceil(text_width(FAR_SWATCH, "note"))}
         for swatch, label in entries:
-            need = (0 if swatch is None else widths.get(swatch, 26 if swatch in LINES + FEEDBACK + ANSWERED else 22) + 6) + text_width(label, "note")
+            need = (0 if swatch is None else widths.get(swatch, 26 if swatch in SWATCH_LINES else 22) + 6) + text_width(label, "note")
             if x > left and x + need > right:       # an entry that does not fit starts a new row
                 x, y, mid = left, y + LEGEND_ROW, mid + LEGEND_ROW
                 self.legend_extra += LEGEND_ROW
@@ -258,13 +264,13 @@ class Svg:
                 continue
             if swatch in swatches:
                 swatches[swatch](x)
-            elif swatch in LINES + FEEDBACK + ANSWERED:
+            elif swatch in SWATCH_LINES:
                 self.path(swatch, (x, mid), (x + 26, mid), layer=layer)
             else:
                 assert not swatch.endswith("P"), f"a legend swatch is never orange: {swatch}"
                 rx = {"chip": 6.5, "st": 5}.get(swatch.split()[0], 3)
                 self.rect(swatch, x, y, 22, 13, rx, layer=layer)
-            gap = widths.get(swatch, 26 if swatch in LINES + FEEDBACK + ANSWERED else 22) + 6
+            gap = widths.get(swatch, 26 if swatch in SWATCH_LINES else 22) + 6
             self.text("note", x + gap, y + 10.5, label, layer=layer, structural=True)
             x += gap + math.ceil(text_width(label, "note")) + 18
         self.draw_kind_meanings(left, right, y, x, layer)
