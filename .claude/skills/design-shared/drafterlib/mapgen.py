@@ -168,6 +168,10 @@ class CurrentDesign:
             boxes.setdefault((writer, name), StoreBox(name, writer)).add(id, stores, writers, readers)
         self.store_boxes = list(boxes.values())
 
+    def box_role(self, box):
+        """A box's role in the notes, or the role a design file gave its only file."""
+        return self.notes.worded("roles", box.id) or (self.notes.worded("roles", box.stores[0]) if len(box.stores) == 1 else None)
+
     def own_name(self, component):
         """The owned-state row of a component's private files; a name the notes leave empty gives no row."""
         worded = self.notes.worded("names", f"own:{self.f.name(component)}")
@@ -273,6 +277,12 @@ class CurrentDesign:
                for a, b, both in entries]
         flows = [{"from": name(a), "to": name(b), **({"answered": True} if both else {}), **({"status": "proposed"} if frozenset((a, b)) in orange else {})}
                  for a, b, both in sorted(lines, key=lambda line: (place.get(line[1], (0, 0))[::-1])) if a in processes]
+        handed = [box for box in self.store_boxes if box.writer not in processes and self.proposed(*[f.nodes[s] for s in box.stores])
+                  and any(r in processes for r in box.readers)]      # a new file a person hands in: a box of its own, read by its readers
+        for k, box in enumerate(handed):
+            areas.append({"name": box.name, "label": self.label(f.nodes[box.stores[0]]), "col": len(rest) + k + 1, "row": 2, "status": "proposed",
+                          **({"role": self.box_role(box)} if self.box_role(box) else {})})
+            flows += [{"from": name(r), "to": box.name, "label": "reads", "status": "proposed"} for r in box.readers if r in processes]
         legend = {key: self.vocab["legend"][key] for key in ("send", "answered")}
         picture = {"tile": f.system, "label": "SYSTEM", **({"role": self.role_of_system()} if self.role_of_system() else {}),
                    "areas": areas, "in": ins, "flow": flows, "out": [], "legend": {"message": legend["send"], "answered": legend["answered"]}}
@@ -343,8 +353,8 @@ class CurrentDesign:
             nodes[n["name"]] = node
         for box in lanes + outs:
             nodes[box.name] = {"name": box.name, "kind": "tcache", "label": vocab["store"], "cells": False}
-            if self.notes.worded("roles", box.id):
-                nodes[box.name]["role"] = self.notes.worded("roles", box.id)
+            if self.box_role(box):
+                nodes[box.name]["role"] = self.box_role(box)
 
         required, foldable = [], defaultdict(list)      # foldable: a helper with its lines, then each further read, in fold order
         for box in lanes + outs:
@@ -1076,7 +1086,7 @@ class CurrentDesign:
             stores = [f.nodes[s] for s in box.stores]
             if box.name in drawn or self.proposed(*stores):
                 kinds = ", ".join(quote(store["name"]) for store in stores)
-                rows.append(f"| {box.name} | {self.notes.worded('roles', box.id) or '—'} | {kinds} | files | {'proposed' if self.proposed(*stores) else 'existing'} | {f.name(box.writer)} |"
+                rows.append(f"| {box.name} | {self.box_role(box) or '—'} | {kinds} | files | {'proposed' if self.proposed(*stores) else 'existing'} | {f.name(box.writer)} |"
                             f" {stores[0]['source']} |{guarded('—')} {self.purpose(box.id) or '—'} |")
         links = []
         for e in self.sends + [e for e in self.gone_edges if e["kind"] == "send"]:

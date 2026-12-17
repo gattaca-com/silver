@@ -88,8 +88,11 @@ class Cut(unittest.TestCase):
                               "links": [{"from": "User", "to": "jobs", "signature": "jobs/<name>.md"}]}
             data["inside"]["Tool/run"]["links"].append({"from": "Read", "to": "jobs", "kind": "read", "signature": "jobs/<name>.md"})
             data["problems"][0]["changes"] += ["jobs", "User > jobs", "Read > jobs"]
-        run, _ = self.build(store)
+        run, folder = self.build(store)
         self.assertNotIn("KeyError", run.stderr)
+        picture = yaml.safe_load((folder / "tiny.L0.view.yaml").read_text())["picture"]
+        self.assertIn({"name": "jobs", "role": "holds the user's jobs"}, [{k: a[k] for k in ("name", "role") if k in a} for a in picture["areas"]])
+        self.assertIn({"from": "Tool", "to": "jobs", "label": "reads", "status": "proposed"}, picture["flow"])
 
     def test_deterministic_step_without_a_command(self):
         def bare(data):
