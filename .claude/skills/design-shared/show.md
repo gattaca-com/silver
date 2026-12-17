@@ -27,9 +27,10 @@ A step here is a command or a judgment, never both (`GUARD/ONE`).
    > 8. Every place where you guessed, per picture.
    > 9. Anything that looked wrong or contradictory, or that slowed you down.
    > 10. Which view could you skip without losing anything about the change?
-   > 11. Per Problem, of a goal or a layer: retell it step by step, from its cause to what someone sees. Mark every step you guessed.
+   > 11. Per Problem, of a goal or a layer: retell it step by step, from its cause to what someone sees, and say on which side it is seen: our node, the peer, or the user. Mark every step you guessed.
+   > 12. Per goal: name each object the goal talks about, and say in a few words what each one is. Then say in one sentence what the Decision changes.
 
-   - A current design has no goals, nothing proposed and no change. Drop questions 4, 6, 10 and 11 from its brief, and keep the numbers of the others.
+   - A current design has no goals, nothing proposed and no change. Drop questions 4, 6, 10, 11 and 12 from its brief, and keep the numbers of the others.
    - Compare the answer with the inventory:
      - a wrong statement means fix the source: a role, a purpose, a cargo, a line or the structure, in `<design>.notes.yaml` or the specs;
      - a shape that misleads by itself goes into [TODO.md](TODO.md) and to the user; never edit the renderer during show;
@@ -38,9 +39,13 @@ A step here is a command or a judgment, never both (`GUARD/ONE`).
      - a missed fact goes to the picture or the lines if the reader needs it, else it stays in the inventory;
      - a view named under question 10 means a Problem sits too high: move its changes to their owner in the design file;
      - compare each retell under question 11 with the code: a retell the code contradicts is a wrong statement, and a guessed step means the Problem tells a category, not one case (`TEXT/PLAIN`).
+     - a goal's retell under question 11 that stops before anything someone sees has no harm (`GOAL/HARM`): find where the harm was seen, or ask the user;
+     - compare the objects under question 12 with the code and the spec: two objects the reader took for one, or one taken for two, is a wrong statement, and the fix is the term (`GOAL/OBJECTS`). A Decision retold differently from what the code does is a wrong statement too.
    - For a diff, also start a second fresh grader agent. Give it the doc's Goals table and [grader/goals.md](grader/goals.md), and no other context: no pictures, no views, no code.
      - It grades each goal's Problem and Decision from 1 to 10, and marks each finding `improve` or `keep`.
-     - For a side graded below 7, apply its `improve` findings in the design file. Leave every `keep` finding.
+     - A side graded below 7 is rewritten in the design file, from the code and the design, never from the grader's wording. An `improve` finding says what the reader lacked. The grader does not see the design, so it does not say what to write.
+     - The rewritten side keeps every fact the old side had. A fact that no longer fits moves to a layer line. A fact the reader lacked comes from the code, or goes to the user as a question.
+     - Leave every `keep` finding.
      - After a rewrite, repeat step 1 and grade once more. A side still below 7 goes to the user with its findings.
    - Target: 0 wrong statements, and at most 2 guesses per view, not counting domain words. If a statement was wrong, fix it, then repeat step 1, and read again once.
    - Then run `design-drafter explained <design>`. It records the read.

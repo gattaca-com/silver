@@ -2,6 +2,8 @@
 
 The rules the grader follows when it grades the goals of a design diff. [README.md](README.md) says how the grader is tested.
 
+The grader judges how clear a goal is, not whether it is true. Whether the reader's picture matches the code is checked by the newcomer read ([show.md](../show.md), questions 11 and 12).
+
 ## The reader
 
 A general reader of a silver design doc: an engineer on the team, or a reviewer of the pull request.
@@ -50,8 +52,9 @@ A goal written as one paragraph has no separate cells. Grade its problem part an
 
 List each place that made the read harder. Quote the exact words. Give each finding one action:
 
-- `improve`: fixing it raises the grade or removes a guess, and the fix is short. Give the fix: a rewording, a missing step in a few words, or "explain in the terms section".
-  A fix may reword what the text says. When a fact is missing, the fix names the missing fact and does not supply it: you do not see the design, so your fact is a guess.
+- `improve`: fixing it raises the grade or removes a guess, and the fix is short. Say what the reader lacks: a plainer everyday word, a missing step, or a gloss beside a term.
+  Never ask to replace an exact term of the area with a paraphrase. Ask for a short gloss beside it, or for the terms section. The term must stay, so a reader who knows the area keeps the object.
+  When a fact is missing, name the missing fact and do not supply it. You do not see the design, so your fact is a guess, and the writer may copy it.
 - `keep`: the reader notices it, but the goal stands without it, and fixing it would make the goal longer or more complicated. Examples: why a limit has its value, how a part works inside, an edge case.
 
 Kinds of finding to look for:
@@ -66,8 +69,8 @@ Kinds of finding to look for:
 - a verb with a small word after it, such as "pass on", "sent on" or "hand off", which hides who receives;
 - a new part with no word on where it sits next to what exists;
 - a list of limits or settings in the goal, which belongs to a layer;
-- a problem with no consequence, or one that does not say whether our node or the other side suffers;
-- two different things under one word, or one thing under two words, within a goal.
+- a problem that stops at the fault: nothing a person or a test could see, or no word on whether our node or the other side suffers;
+- one thing under two words within a goal.
 
 A grade of 9 or 10 carries no `improve` finding. Every grade below 9 carries at least one `improve` finding that explains it.
 
