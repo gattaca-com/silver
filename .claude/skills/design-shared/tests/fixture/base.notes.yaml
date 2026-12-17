@@ -1,0 +1,11 @@
+roles:
+  system:
+    text: runs a tiny job
+  external:User:
+    text: asks for a run
+    seen: 4b033504eb33
+    purpose: The person who starts each run.
+  process:Tool:
+    text: runs the job
+    seen: b1e501539efe
+    purpose: The agent that does each run.

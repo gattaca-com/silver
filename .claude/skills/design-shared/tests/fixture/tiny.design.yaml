@@ -1,0 +1,37 @@
+title: 'tiny tool: a checked run · layered design'
+base: base.facts.yaml
+goals:
+  G1:
+    title: safety
+    source: '#1'
+    problem: A user saw a bad file go out unchecked. Nothing looked at it first.
+    decision: Each run now checks the file before it writes it. A bad file stops in 1 step.
+inside:
+  Tool:
+    add:
+    - {id: run, kind: part, form: mode, role: does one run, purpose: Runs once per job the user asks for.}
+  Tool/run:
+    add:
+    - {id: Read, kind: part, form: step, guard: agent-only · GOAL/WHY · user, role: reads the job, purpose: Reads the job the user sent.}
+    - {id: Check, kind: part, form: step, after: Read, guard: deterministic · design-drafter check, role: checks the file, purpose: Stops a bad file before it is written.}
+    links:
+    - {from: User, to: Read, via: run, carries: a job, signature: 'run: a job name'}
+problems:
+- id: P1
+  goal: [G1]
+  problem: The Tool has no way to take a job.
+  decision: A run mode reads each job the User sends.
+  changes: [run, Read, User > Read]
+  cost: {net: '+10', counted_from: tool.py, cheaper: 'none: +0'}
+- id: P2
+  goal: [G1]
+  problem: A run writes its file without a look.
+  decision: Check looks at the file before it is written.
+  changes: [Check]
+  cost: {net: '+5', counted_from: tool.py, cheaper: 'none: +0'}
+prs:
+- {id: 1, problems: [P1, P2], purpose: a checked run}
+decisions: []
+open: []
+versions:
+- {v: 1, why: the user asked for a checked run}
