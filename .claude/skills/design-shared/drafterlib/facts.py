@@ -300,6 +300,8 @@ class DesignFile:
                 **({"owner": owner} if owner else {}), **({"form": form} if form else {}), **({"box": name} if kind == "store" else {})}
         if form == "step":
             node.update(parse_guard(entry.get("guard") or "agent-only"), order=self.order(owner, entry.get("after"), id))
+        elif form == "mode":
+            node["order"] = max((n.get("order", -1) for n in self.facts.children(owner) if n.get("form") == "mode"), default=-1) + 1
         self.facts.nodes[id] = node
         self.claimable(name, owner, id)
         self.word(entry, id)

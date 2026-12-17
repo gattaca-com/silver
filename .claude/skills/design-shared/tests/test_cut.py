@@ -38,7 +38,6 @@ class Cut(unittest.TestCase):
     def test_old_cost_key_loads(self):
         self.assertEqual(DesignFile(self.copy() / "tiny.design.yaml").over_base().errors, [])
 
-    @unittest.expectedFailure
     def test_adding_a_mode_builds(self):
         run, folder = self.build()
         self.assertEqual(run.returncode, 0, run.stdout)
