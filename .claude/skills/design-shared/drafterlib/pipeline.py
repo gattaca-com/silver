@@ -13,7 +13,7 @@ STEP_H, BOX_H = 48, 44
 COPY = 6                  # each copy behind a stacked box sits this far down and right
 TITLE_H = 34              # the frame's title row, above the steps
 BAND = 40                 # under the frame, the two lines of an ask's words, above the boxes asked
-LEGEND = {"then": "then, passing", "asks": "asks and waits for the answer", "copies": "one copy per item, run at once", "exit": "exit by flag"}
+LEGEND = {"then": "then, passing", "asks": "asks and waits for the answer", "copies": "one copy per item, several at once", "exit": "exit by flag"}
 
 
 class Box:
@@ -52,7 +52,6 @@ class PipelineView:
         self.by_step = {b.name: b for b in self.steps}
         for step, item in zip(self.steps, p["steps"]):
             step.passes, step.exit = item.get("passes"), item.get("exit")
-            step.under += ["exit"] if step.exit else []
         self.nodes = {n["name"]: Box(n["name"], n.get("copies") or design.role(n), design.proposed(n), n.get("label"), n.get("copies")) for n in p["nodes"]}
         ends = [(r["to"], self.by_step) for r in p["reads"]] + [(r["from"], self.nodes) for r in p["reads"]] + [(o["from"], self.by_step) for o in p["outs"]]
         for name, known in ends + [(a["from"], self.by_step) for a in p["asks"]] + [(a["to"], self.nodes) for a in p["asks"]]:
@@ -66,6 +65,8 @@ class PipelineView:
         for item in p["asks"]:
             self.by_step[item["from"]].under.append(id(item))
             self.askers[item["to"]].append(item)
+        for step in (s for s in self.steps if s.exit):
+            step.under.append("exit")           # rightmost, so its label runs right of every ask line
         files = {r["from"] for r in p["reads"]}
         if files & set(self.askers) or set(self.nodes) - files - set(self.askers):
             raise Refusal("PIPELINE/FIT", "each box is a file a step reads, drawn above, or a component steps ask, drawn below; never both or neither")
