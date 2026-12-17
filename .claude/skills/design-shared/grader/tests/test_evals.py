@@ -100,7 +100,7 @@ class Evals(unittest.TestCase):
                          [["Reader", "1", "0", "1", "0", "1", "5.5"], ["Grader", "0", "2", "0", "0", "0", "5.0"], ["Rewrite", "1", "0", "1", "0", "1", "6.0"]])
         self.assertEqual([line.split()[-3:] for line in out.splitlines() if line.startswith(("✓", "✗", "·"))],
                          [["points", "1", "2+"], ["7+", "0", "0"], ["6-", "0", "0"], ["worse", "0", "0"], ["point", "worse", "1"], ["·", "better", "1"]])
-        self.assertEqual([line.split() for line in out.splitlines() if line.startswith("#1 ")], [["#1", "fairness", "8", "5"], ["#1", "fairness", "5", "4"]])
+        self.assertEqual([line.split() for line in out.splitlines() if line.startswith("  PR #1 ")], [["PR", "#1", "fairness", "8", "5"], ["PR", "#1", "fairness", "5", "4"]])
         saved = json.loads((run / "results.json").read_text())
         self.assertEqual(saved["goals"][0]["reader"], {"problem": 3, "decision": 10, "note": "unclear problem"})
         self.assertEqual(saved["goals"][1]["rewrite"]["notes"], {"problem": "n", "decision": "n"})
@@ -123,7 +123,7 @@ class Evals(unittest.TestCase):
         compact = subprocess.run([sys.executable, str(EVALS), "show", str(run)], capture_output=True, text=True).stdout
         self.assertEqual(compact, out)
         full = subprocess.run([sys.executable, str(EVALS), "show", str(run), "--full"], capture_output=True, text=True).stdout
-        self.assertIn("#1 fairness · reader 8 (8/8) · grader 5 (5/5) · rewrite 4 (4/4)", full)
+        self.assertIn("PR #1 fairness · reader 8 (8/8) · grader 5 (5/5) · rewrite 4 (4/4)", full)
         self.assertIn("  rewrite decision, 4: NEW decision", full)
         self.assertIn("  reader: unclear problem", full)
 

@@ -52,49 +52,47 @@ class Results:
                         + [str(sum(s >= 7 for s in scores)), f"{sum(scores) / len(scores):.1f}" if scores else "-"])
         return grid(rows)
 
-    def checks(self):
-        """One grid, so both check tables line up."""
+    def grader_checks(self, with_goals):
         both = self.scored("reader", "grader")
         n = len(both)
-        rows = [["Grader vs Reader", "goals", "target"],
-                check("within 2 points", sum(abs(self.gap(g)) <= 2 for g in both), math.ceil(n * 8 / 10), at_least=True),
-                check("unclear goals graded 7+", sum(self.score(g, "reader") <= 4 and self.score(g, "grader") >= 7 for g in both), 0),
-                check("clear goals graded 6-", sum(self.score(g, "reader") >= 9 and self.score(g, "grader") <= 6 for g in both), n // 20)]
-        if "rewrite" in self.columns:
-            pairs = self.scored("grader", "rewrite")
-            rows += [["", "", ""], ["Rewrite vs original", "goals", "target"],
-                     check("2+ points worse", sum(self.drop(g) <= -2 for g in pairs), 0),
-                     ["· 1 point worse", str(sum(self.drop(g) == -1 for g in pairs)), ""],
-                     ["· better", str(sum(self.drop(g) > 0 for g in pairs)), ""]]
-        return [""] + grid(rows)
+        lines = [""] + grid([["Grader vs Reader", "goals", "target"],
+                             check("within 2 points", sum(abs(self.gap(g)) <= 2 for g in both), math.ceil(n * 8 / 10), at_least=True),
+                             check("unclear goals graded 7+", sum(self.score(g, "reader") <= 4 and self.score(g, "grader") >= 7 for g in both), 0),
+                             check("clear goals graded 6-", sum(self.score(g, "reader") >= 9 and self.score(g, "grader") <= 6 for g in both), n // 20)])
+        far = sorted((g for g in both if abs(self.gap(g)) > 2), key=lambda g: (-abs(self.gap(g)), g["id"]))
+        return lines + (self.listed("3+ points apart", far, ["reader", "grader"], ["Reader", "Grader"]) if with_goals else [])
 
-    def lists(self):
-        far = sorted((g for g in self.scored("reader", "grader") if abs(self.gap(g)) > 2), key=lambda g: (-abs(self.gap(g)), g["id"]))
-        lines = self.listed("Grader 3+ points from reader", far, ["reader", "grader"], ["Reader", "Grader"])
-        if "rewrite" in self.columns:
-            lower = sorted((g for g in self.scored("grader", "rewrite") if self.drop(g) < 0), key=lambda g: (self.drop(g), g["id"]))
-            lines += self.listed("Rewrite scored lower", lower, ["grader", "rewrite"], ["Original", "Rewrite"])
-        return lines
+    def rewrite_checks(self, with_goals):
+        if "rewrite" not in self.columns:
+            return []
+        pairs = self.scored("grader", "rewrite")
+        lines = [""] + grid([["Rewrite vs original", "goals", "target"],
+                             check("2+ points worse", sum(self.drop(g) <= -2 for g in pairs), 0),
+                             ["· 1 point worse", str(sum(self.drop(g) == -1 for g in pairs)), ""],
+                             ["· better", str(sum(self.drop(g) > 0 for g in pairs)), ""]])
+        lower = sorted((g for g in pairs if self.drop(g) < 0), key=lambda g: (self.drop(g), g["id"]))
+        return lines + (self.listed("scored lower", lower, ["grader", "rewrite"], ["Original", "Rewrite"]) if with_goals else [])
 
     def listed(self, title, goals, columns, names):
+        """The goals behind a check, indented under it: the largest LISTED, and how many there are."""
         if not goals:
             return []
         rows = [[title, f"{min(len(goals), LISTED)} of {len(goals)}"] + names]
-        rows += [[f"#{g['pr']} {g['title']}", ""] + [str(self.score(g, c)) for c in columns] for g in goals[:LISTED]]
-        return [""] + grid(rows)
+        rows += [[f"PR #{g['pr']} {g['title']}", ""] + [str(self.score(g, c)) for c in columns] for g in goals[:LISTED]]
+        return ["  " + line for line in grid(rows)]
 
     def footer(self, folder):
         return ["", f"{self.cost} · every goal: python3 {Path(__file__).with_name('evals.py')} show {folder} --full"]
 
     def compact(self, folder):
-        return self.bands() + self.checks() + self.lists() + self.footer(folder)
+        return self.bands() + self.grader_checks(True) + self.rewrite_checks(True) + self.footer(folder)
 
     def full(self, folder):
         last = self.columns[-1]
-        lines = self.bands() + self.checks()
+        lines = self.bands() + self.grader_checks(False) + self.rewrite_checks(False)
         for g in sorted(self.goals, key=lambda g: (self.score(g, last) or 0, g["id"])):
             scores = " · ".join(f"{c} {self.score(g, c)} ({'/'.join(str(g[c].get(s, '-')) for s in SIDES)})" for c in self.columns if c in g)
-            lines += ["", f"#{g['pr']} {g['title']} · {scores}"]
+            lines += ["", f"PR #{g['pr']} {g['title']} · {scores}"]
             for version, column in (("original", "grader"), ("rewrite", "rewrite")):
                 for side in SIDES if version in g["text"] else ():
                     lines += wrap(f"{version} {side}, {g.get(column, {}).get(side, '-')}: {g['text'][version][side]}", "  ", "    ")
