@@ -233,6 +233,35 @@ fn caught_up_enters_following_and_latches_just_synced() {
 }
 
 #[test]
+fn either_receipt_stops_the_selected_target_before_the_next_drive() {
+    let now = Instant::now();
+    for window_first in [false, true] {
+        let mut e = engine();
+        issue_one(&mut e, 64, 0, now);
+        e.on_local_status(&status_ssz([8; 32], 64, (0, [0; 32])), None, 70);
+        advance(&mut e);
+        assert_eq!(by_root_chases(&mut e, now), [HEAD_ROOT]);
+        let arrived = SyncNeed::block_arrived(HEAD_ROOT, 64);
+        if window_first {
+            e.on_block_received(64, HEAD_ROOT, BlockStage::AwaitData);
+        } else {
+            e.on_sync_need(arrived, now);
+        }
+        let later = now + Duration::from_secs(1);
+        assert!(by_root_chases(&mut e, later).is_empty());
+        if window_first {
+            e.on_sync_need(arrived, later);
+        } else {
+            e.on_sync_need(SyncNeed::missing_block(HEAD_ROOT, 64), later);
+            e.on_block_received(64, HEAD_ROOT, BlockStage::AwaitData);
+            assert_eq!(by_root_chases(&mut e, later), [HEAD_ROOT], "a later loss survives");
+            e.on_sync_need(arrived, later);
+        }
+        assert!(by_root_chases(&mut e, later + Duration::from_secs(1)).is_empty());
+    }
+}
+
+#[test]
 fn head_sync_needs_the_advertised_block_on_the_selected_chain() {
     let now = Instant::now();
     let mut e = engine();

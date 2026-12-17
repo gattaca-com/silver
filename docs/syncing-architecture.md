@@ -163,7 +163,7 @@ A slot hint from a vote or child can be later than the missing block. Control ch
 
 A column availability marker can release a staged block and remains available for a later import. Beacon State suppresses the fetch while the block is staged or held as a readable orphan. If the orphan expires or is evicted, children still waiting on it can request it again.
 
-`BlockReceived` updates the sync window. `Arrived` ends the matching live fetch for a block, columns or envelope. It travels on the same queue as a later loss, so a delayed window update cannot cancel the repair. A buffered envelope can also end the fetch, while buffered columns only update range coverage. Rejection clears live work for all three kinds. In the example above, the vote can expire while the child keeps the request active. The live block can then arrive while Storage still needs the history reply.
+Either block notification stops retries for the selected target. `BlockReceived` updates the sync window. `Arrived` ends the matching live fetch for a block, columns or envelope. It travels on the same queue as a later loss, so a delayed window update cannot cancel the repair. A buffered envelope can also end the fetch, while buffered columns only update range coverage. Rejection clears live work for all three kinds. In the example above, the vote can expire while the child keeps the request active. The live block can then arrive while Storage still needs the history reply.
 
 Beacon State reports the highest slot among children still waiting for each parent or envelope. A child can need the envelope of a finalized checkpoint. If the envelope is lost, the child’s slot keeps its request eligible. When the last child expires, a final temporary lookup keeps the existing retry time.
 

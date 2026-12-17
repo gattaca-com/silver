@@ -441,7 +441,13 @@ impl SyncEngine {
             SyncNeed::Arrived { root, slot, kind } => match kind {
                 DataKind::Columns => self.on_columns_covered(slot, root),
                 DataKind::Envelope => self.on_envelope_covered(slot, root),
-                DataKind::Block => self.ctx.root_requests.retire(&root, kind, Origin::Live),
+                DataKind::Block => {
+                    // The window event may still be queued when we drive.
+                    if let Phase::Syncing(s) = &mut self.phase {
+                        s.note_block(root);
+                    }
+                    self.ctx.root_requests.retire(&root, kind, Origin::Live);
+                }
             },
             // A waiting report has not been verified. A different root cannot
             // satisfy a known block or cancel its by-root request.
@@ -632,11 +638,14 @@ impl SyncEngine {
         if accepted {
             self.window.block_received(slot, block_root, applied);
         }
-        if let Phase::Syncing(s) = &mut self.phase {
-            s.note_block(block_root);
+        // Either queue can report the target first. Only Arrived can
+        // settle other reasons, because it is ordered with later losses.
+        if let Phase::Syncing(s) = &mut self.phase &&
+            s.note_block(block_root)
+        {
+            self.ctx.root_requests.retire_target(block_root);
         }
         self.phase.note_report(DataKind::Block, slot);
-        // Arrived retires the request in the same queue as later losses.
         accepted
     }
 

@@ -58,8 +58,13 @@ impl Syncing {
         self.target_seen = false;
     }
 
-    pub(super) fn note_block(&mut self, root: [u8; 32]) {
-        self.target_seen |= root == self.chain_root();
+    /// True on the first receipt of this target.
+    pub(super) fn note_block(&mut self, root: [u8; 32]) -> bool {
+        if self.target_seen || root != self.chain_root() {
+            return false;
+        }
+        self.target_seen = true;
+        true
     }
 
     pub(super) fn retry_requests(
