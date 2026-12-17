@@ -28,15 +28,22 @@ Each side gets a grade from 1 to 10.
 
 What to retell:
 
-- Problem: who or what acts, what goes wrong, what follows from it, and on which side: our node, the peer, or the user.
+- Problem: why someone wanted this change before any fix was known, what today costs, and who pays: a user, our node, a peer, or the engineer who next changes this code.
 - Decision:
   - the one rule the change applies: what is limited, added, moved or checked;
   - where a new part sits next to what exists today, when the change adds a part;
   - what the node gains, after "so", said as a general effect and not as the problem turned round.
 
-A problem that reads well. It gives one fault, then who gets what later, less or wrong:
+Two tests for a problem, both made on the text alone:
+
+- **Mirror.** Cover the decision. A problem that only says the code did not yet do what the decision does is the decision turned round. It gives no reason, however clear its words are.
+- **Weigh.** Could you argue that the change is not worth making? A problem that leaves nothing to argue with states no cost.
+
+Any real cost is a reason. These two problems read well, and their costs are of different kinds:
 
 > `Control` read all waiting gossip frames before it sent any decoded message to validation. So validation of the first message waited for the last frame, and end-to-end processing took more wall time.
+
+> Today PQ aggregation is tested only on a devnet, where load is low. Mainnet-size committees of about 1,400 votes are never tried.
 
 Two decisions that read well. Each gives the idea and no detail:
 
@@ -73,7 +80,7 @@ Kinds of finding to look for:
 - a verb with a small word after it, such as "pass on", "sent on" or "hand off", which hides who receives;
 - a new part with no word on where it sits next to what exists;
 - a list of limits or settings in the goal, which belongs to a layer;
-- a problem that stops at the fault: nothing a person or a test could see, or no word on whether our node or the other side suffers;
+- a problem that fails the mirror test or the weigh test;
 - one thing under two words within a goal.
 
 A grade of 9 or 10 carries no `improve` finding. Every grade below 9 carries at least one `improve` finding that explains it.
