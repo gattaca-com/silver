@@ -185,6 +185,80 @@ fn vote_consistency_follows_validate_on_attestation() {
 }
 
 #[test]
+fn current_slot_block_vote_waits_for_the_next_slot() {
+    let fin = cp(0, 1);
+    let (group, id) = registry(&[42]);
+    let mut fc = anchored(1);
+    install(&mut fc, &group, id);
+    fc.on_block(block(1, root(2), root(1), fin, fin));
+    fc.on_tick(2);
+
+    let vote = BlockVote {
+        target: VoteTarget {
+            block_root: root(2),
+            target_epoch: 0,
+            attestation_slot: fc.current_slot,
+            payload_present: false,
+        },
+        target_root: root(1),
+    };
+    let shuffling = ShufflingId { epoch: 0, dependent_root: root(1) };
+    fc.record_block_vote(vote, shuffling, &[0], 1);
+    fc.drain_pending_votes(1, fc.current_slot);
+    fc.recompute_head();
+    assert_eq!(weight(&fc, root(2)), 0);
+
+    fc.on_tick(3);
+    fc.drain_pending_votes(1, fc.current_slot);
+    fc.recompute_head();
+    assert_eq!(weight(&fc, root(2)), 42);
+    assert!(fc.pending_votes.iter().next().is_none());
+}
+
+#[test]
+fn only_park_block_votes_at_or_after_the_finalized_epoch() {
+    let mut fc = anchored(1);
+    fc.on_tick(SLOTS_PER_EPOCH + 2);
+    fc.lift_finalized(cp(1, 1));
+
+    for epoch in [0, 1] {
+        let vote = BlockVote {
+            target: VoteTarget {
+                block_root: root(2),
+                target_epoch: epoch,
+                attestation_slot: epoch * SLOTS_PER_EPOCH + 1,
+                payload_present: false,
+            },
+            target_root: root(1),
+        };
+        let shuffling = ShufflingId { epoch, dependent_root: root(1) };
+        fc.record_block_vote(vote, shuffling, &[0], 1);
+    }
+    let epochs = fc.pending_block_votes.iter().map(|(p, _)| p.vote.target.target_epoch);
+    assert!(epochs.eq([1]), "the finalized epoch itself is still eligible for parking");
+}
+
+#[test]
+fn unresolved_vote_is_not_marked_applied() {
+    let fin = cp(0, 1);
+    let (group, id) = registry(&[42]);
+    let mut fc = anchored(1);
+    install(&mut fc, &group, id);
+    fc.on_block(block(10, root(2), root(1), fin, fin));
+    fc.on_block(block(11, root(4), root(1), fin, fin));
+
+    // Bypass the block queue to exercise the tracker with an unresolved target.
+    vote(&mut fc, 0, root(9), 1);
+    fc.recompute_head();
+    fc.on_block(block(20, root(9), root(2), fin, fin));
+    vote(&mut fc, 0, root(4), 2);
+    fc.recompute_head();
+    assert_eq!(weight(&fc, root(2)), 0);
+    assert_eq!(weight(&fc, root(4)), 42);
+    assert_eq!(weight(&fc, root(1)), 42, "the first vote never credited weight to subtract");
+}
+
+#[test]
 fn late_block_votes_move_only_credited_weight() {
     let fin = cp(0, 1);
     let (group, id) = registry(&[42, 23]);

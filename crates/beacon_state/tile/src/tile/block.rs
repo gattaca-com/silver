@@ -112,6 +112,7 @@ impl StagedBlock {
         id: StateId,
         ssz: BlockPin,
         source: BlockSource,
+        votes: stf::BlockVotes,
     ) -> Self {
         let applied = AppliedBlock {
             id,
@@ -119,7 +120,7 @@ impl StagedBlock {
             unrealized: Default::default(),
             execution_block_hash: [0u8; 32],
             bid_block_hash: [0u8; 32],
-            votes: stf::BlockVotes::default(),
+            votes,
         };
         Self { parsed, applied, ssz, source, el_valid: false }
     }

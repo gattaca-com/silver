@@ -57,7 +57,7 @@ use crate::{
         PayloadStatus,
     },
     merkle, ssz_hash,
-    stf::{self, VoteTarget},
+    stf::{self, BlockVote, BlockVotes, VoteTarget},
     test_signing,
 };
 
@@ -3808,6 +3808,65 @@ fn build_agg_for_vi0_voting(tile: &BeaconStateTile, beacon_block_root: B256) -> 
 }
 
 #[test]
+fn block_import_preserves_the_previous_vote_until_the_voted_block_arrives() {
+    let slot = SLOTS_PER_EPOCH + 3;
+    let (mut tile, mut gossip, _rpc, _spine, mut adapter) = tile_with_producers(slot + 1);
+    seed_tile(&mut tile, 1, 0);
+    let parent_root = anchor_at_header_root(&mut tile);
+    let parent = tile.last_applied;
+
+    // Stage the transition result, then let the tile import each sibling
+    // and recompute the head when its columns arrive.
+    let mut import = |tile: &mut BeaconStateTile, block_root, slot, votes| {
+        let mut id = tile.state_at(parent, slot);
+        {
+            let mut state = tile.state.write();
+            let mut writer = state.slot_states.roll_from(id.slot_idx);
+            writer.state_mut().latest_block_root = block_root;
+            id.slot_idx = writer.commit();
+        }
+        let parsed = ParsedBlock {
+            header: BeaconBlockHeader { slot, parent_root, ..Default::default() },
+            block_root,
+            has_data_columns: true,
+            parent_state_id: parent,
+            fork: BlockFork::Fulu { payload_roots: Default::default() },
+            parent_payload_status: PayloadStatus::Full,
+        };
+        let ssz = gossip_pending(tile, &mut gossip, slot).read;
+        let staged = StagedBlock::with_state_id(parsed, id, ssz, BlockSource::Gossip, votes);
+        tile.pending_blocks.stage(staged);
+        tile.handle_data_columns_available(block_root, slot, &mut adapter.producers);
+    };
+
+    let vote_for = |block_root, attestation_slot| {
+        let target = VoteTarget {
+            block_root,
+            target_epoch: attestation_slot / SLOTS_PER_EPOCH,
+            attestation_slot,
+            payload_present: false,
+        };
+        let mut votes = BlockVotes::default();
+        votes.votes.push(BlockVote { target, target_root: parent_root }, &[0]);
+        votes
+    };
+
+    let prior = [0x11; 32];
+    let late = [0x22; 32];
+    import(&mut tile, prior, 1, BlockVotes::default());
+    import(&mut tile, [0x33; 32], 3, vote_for(prior, 2));
+    assert_eq!(node_weight(&tile, prior), MAX_EFFECTIVE_BALANCE);
+
+    import(&mut tile, [0x44; 32], slot, vote_for(late, slot - 1));
+    assert_eq!(node_weight(&tile, prior), MAX_EFFECTIVE_BALANCE);
+
+    import(&mut tile, late, slot - 2, BlockVotes::default());
+    assert_eq!(node_weight(&tile, prior), 0);
+    assert_eq!(node_weight(&tile, late), MAX_EFFECTIVE_BALANCE);
+    assert_eq!(node_weight(&tile, parent_root), MAX_EFFECTIVE_BALANCE);
+}
+
+#[test]
 fn attestation_weighs_its_block() {
     let mut tile = make_tile_at_wall_slot(31);
     seed_tile_with_keys(&mut tile, 128, 0);
@@ -6133,6 +6192,7 @@ impl ThreeForks {
             id,
             ssz,
             BlockSource::Gossip,
+            BlockVotes::default(),
         ));
         id
     }
