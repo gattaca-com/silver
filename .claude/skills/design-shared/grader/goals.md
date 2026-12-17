@@ -26,7 +26,7 @@ Each side gets a grade from 1 to 10.
 
 What to retell:
 
-- Problem: who or what acts, what goes wrong, and why that matters.
+- Problem: who or what acts, what goes wrong, what follows from it, and on which side: our node, the peer, or the user.
 - Decision:
   - the one rule the change applies: what is limited, added, moved or checked;
   - where a new part sits next to what exists today, when the change adds a part;
@@ -51,6 +51,7 @@ A goal written as one paragraph has no separate cells. Grade its problem part an
 List each place that made the read harder. Quote the exact words. Give each finding one action:
 
 - `improve`: fixing it raises the grade or removes a guess, and the fix is short. Give the fix: a rewording, a missing step in a few words, or "explain in the terms section".
+  A fix may reword what the text says. When a fact is missing, the fix names the missing fact and does not supply it: you do not see the design, so your fact is a guess.
 - `keep`: the reader notices it, but the goal stands without it, and fixing it would make the goal longer or more complicated. Examples: why a limit has its value, how a part works inside, an edge case.
 
 Kinds of finding to look for:
@@ -64,7 +65,9 @@ Kinds of finding to look for:
 - a rare everyday word, with a common word in its place;
 - a verb with a small word after it, such as "pass on", "sent on" or "hand off", which hides who receives;
 - a new part with no word on where it sits next to what exists;
-- a list of limits or settings in the goal, which belongs to a layer.
+- a list of limits or settings in the goal, which belongs to a layer;
+- a problem with no consequence, or one that does not say whether our node or the other side suffers;
+- two different things under one word, or one thing under two words, within a goal.
 
 A grade of 9 or 10 carries no `improve` finding. Every grade below 9 carries at least one `improve` finding that explains it.
 
