@@ -96,11 +96,11 @@ class Evals(unittest.TestCase):
 
     def test_compact_lists_the_far_off_and_the_lowest_goals(self):
         out, run = self.run_evals()
-        self.assertEqual([line.split() for line in out.splitlines()[2:5]],
+        self.assertEqual([line.split() for line in out.splitlines()[3:6]],
                          [["Reader", "1", "0", "1", "0", "1", "5.5"], ["Grader", "0", "2", "0", "0", "0", "5.0"], ["Rewrite", "1", "0", "1", "0", "1", "6.0"]])
         self.assertEqual([line.split()[-3:] for line in out.splitlines() if line.startswith(("✓", "✗", "·"))],
                          [["points", "1", "2+"], ["7+", "0", "0"], ["6-", "0", "0"], ["worse", "0", "0"], ["point", "worse", "1"], ["·", "better", "1"]])
-        self.assertEqual([line.split() for line in out.splitlines() if line.startswith("  PR #1 ")], [["PR", "#1", "fairness", "8", "5"], ["PR", "#1", "fairness", "5", "4"]])
+        self.assertEqual([line.split() for line in out.splitlines() if line.startswith("PR #1 ")], [["PR", "#1", "fairness", "8", "5"], ["PR", "#1", "fairness", "5", "4"]])
         saved = json.loads((run / "results.json").read_text())
         self.assertEqual(saved["goals"][0]["reader"], {"problem": 3, "decision": 10, "note": "unclear problem"})
         self.assertEqual(saved["goals"][1]["rewrite"]["notes"], {"problem": "n", "decision": "n"})
@@ -133,7 +133,7 @@ class Evals(unittest.TestCase):
                                                    "reader": {"problem": reader, "decision": reader},
                                                    "grader": {"problem": grader, "decision": grader}, "rewrite": {"problem": rewrite, "decision": rewrite}}
         results = Results([goal(i, 9, 3, i % 10) for i in range(70)], "$0")
-        self.assertLessEqual(len(results.compact(Path("run"))), 27)
+        self.assertLessEqual(len(results.compact(Path("run"))), 32)
         self.assertGreater(len(results.full(Path("run"))), 70)
 
 

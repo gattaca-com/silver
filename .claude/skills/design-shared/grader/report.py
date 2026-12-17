@@ -8,6 +8,7 @@ SIDES = ("problem", "decision")
 BANDS = (("unclear", 1, 4), ("hard", 5, 6), ("understood", 7, 8), ("clear", 9, 10))
 WIDTH = 110
 LISTED = 3
+RULE = 56
 
 
 class Results:
@@ -50,12 +51,12 @@ class Results:
             scores = [self.score(g, column) for g in self.scored(column)]
             rows.append([column.capitalize()] + [str(sum(low <= s <= high for s in scores)) for _, low, high in BANDS]
                         + [str(sum(s >= 7 for s in scores)), f"{sum(scores) / len(scores):.1f}" if scores else "-"])
-        return grid(rows)
+        return [rule("Scores")] + grid(rows)
 
     def grader_checks(self, with_goals):
         both = self.scored("reader", "grader")
         n = len(both)
-        lines = [""] + grid([["Grader vs Reader", "goals", "target"],
+        lines = ["", rule("Grader")] + grid([["Grader vs Reader", "goals", "target"],
                              check("within 2 points", sum(abs(self.gap(g)) <= 2 for g in both), math.ceil(n * 8 / 10), at_least=True),
                              check("unclear goals graded 7+", sum(self.score(g, "reader") <= 4 and self.score(g, "grader") >= 7 for g in both), 0),
                              check("clear goals graded 6-", sum(self.score(g, "reader") >= 9 and self.score(g, "grader") <= 6 for g in both), n // 20)])
@@ -66,20 +67,20 @@ class Results:
         if "rewrite" not in self.columns:
             return []
         pairs = self.scored("grader", "rewrite")
-        lines = [""] + grid([["Rewrite vs original", "goals", "target"],
+        lines = ["", rule("Writer")] + grid([["Rewrite vs original", "goals", "target"],
                              check("2+ points worse", sum(self.drop(g) <= -2 for g in pairs), 0),
                              ["· 1 point worse", str(sum(self.drop(g) == -1 for g in pairs)), ""],
                              ["· better", str(sum(self.drop(g) > 0 for g in pairs)), ""]])
         lower = sorted((g for g in pairs if self.drop(g) < 0), key=lambda g: (self.drop(g), g["id"]))
-        return lines + (self.listed("scored lower", lower, ["grader", "rewrite"], ["Original", "Rewrite"]) if with_goals else [])
+        return lines + (self.listed("Scored lower", lower, ["grader", "rewrite"], ["Original", "Rewrite"]) if with_goals else [])
 
     def listed(self, title, goals, columns, names):
         """The goals behind a check, indented under it: the largest LISTED, and how many there are."""
         if not goals:
             return []
-        rows = [[title, f"{min(len(goals), LISTED)} of {len(goals)}"] + names]
-        rows += [[f"PR #{g['pr']} {g['title']}", ""] + [str(self.score(g, c)) for c in columns] for g in goals[:LISTED]]
-        return ["  " + line for line in grid(rows)]
+        rows = [[f"{title}, {min(len(goals), LISTED)} of {len(goals)}"] + names]
+        rows += [[f"PR #{g['pr']} {g['title']}"] + [str(self.score(g, c)) for c in columns] for g in goals[:LISTED]]
+        return [""] + grid(rows)
 
     def footer(self, folder):
         return ["", f"{self.cost} · every goal: python3 {Path(__file__).with_name('evals.py')} show {folder} --full"]
@@ -106,6 +107,10 @@ class Results:
         return lines + ["", f"{self.cost} · {folder}"]
 
 
+def rule(name):
+    return f"── {name} ".ljust(RULE, "─")
+
+
 def check(label, got, target, at_least=False):
     passed = got >= target if at_least else got <= target
     return [f"{'✓' if passed else '✗'} {label}", str(got), f"{target}{'+' if at_least else ''}"]
@@ -114,7 +119,7 @@ def check(label, got, target, at_least=False):
 def grid(rows):
     """The first column left-aligned, every other column right-aligned."""
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
-    return ["  ".join(cell.ljust(w) if i == 0 else cell.rjust(w) for i, (cell, w) in enumerate(zip(r, widths))).rstrip() for r in rows]
+    return ["   ".join(cell.ljust(w) if i == 0 else cell.rjust(w) for i, (cell, w) in enumerate(zip(r, widths))).rstrip() for r in rows]
 
 
 def wrap(text, first, rest):
