@@ -28,6 +28,15 @@ struct VoteGroup<K> {
     len: u32,
 }
 
+/// A bounded insert can reclaim older votes and still lack room for the
+/// incoming group. Reclaimed votes are counted by attester.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VoteInsert {
+    Duplicate,
+    Inserted { reclaimed: usize },
+    Full { reclaimed: usize },
+}
+
 /// Votes grouped by target: one key per attestation and a flat run of
 /// attester indices, instead of a 56-byte copy of the target per attester.
 /// Consecutive pushes of the same target merge, so the single attestations of
@@ -69,22 +78,24 @@ impl<K: PartialEq> VoteBatch<K> {
         max_groups: usize,
         max_validators: usize,
         keep_on_full: impl Fn(&K) -> bool,
-    ) {
+    ) -> VoteInsert {
         if self.iter().any(|(k, v)| *k == key && v == validators) {
-            return;
+            return VoteInsert::Duplicate;
         }
         let fits = |batch: &Self| {
             batch.groups.len() < max_groups &&
                 batch.validators.len() + validators.len() <= max_validators
         };
+        let mut reclaimed = 0;
         if !fits(self) {
-            self.retain(|key, _| keep_on_full(key));
+            reclaimed = self.retain(|key, _| keep_on_full(key));
             if !fits(self) {
-                return;
+                return VoteInsert::Full { reclaimed };
             }
         }
         self.validators.extend_from_slice(validators);
         self.groups.push(VoteGroup { key, len: validators.len() as u32 });
+        VoteInsert::Inserted { reclaimed }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &[u32])> {
@@ -97,8 +108,9 @@ impl<K: PartialEq> VoteBatch<K> {
         })
     }
 
-    /// Keep the groups `keep` accepts, compacting the index array in place.
-    pub fn retain(&mut self, mut keep: impl FnMut(&K, &[u32]) -> bool) {
+    /// Compact the groups in place and return the number of removed attester
+    /// indices.
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &[u32]) -> bool) -> usize {
         let (mut read, mut write) = (0, 0);
         self.groups.retain(|g| {
             let end = read + g.len as usize;
@@ -113,6 +125,7 @@ impl<K: PartialEq> VoteBatch<K> {
             kept
         });
         self.validators.truncate(write);
+        read - write
     }
 
     pub fn clear(&mut self) {

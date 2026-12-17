@@ -1,7 +1,7 @@
 use flux_profiler::timed;
 use silver_beacon_state_data::{B256, Checkpoint, Epoch, SLOTS_PER_EPOCH, Slot, StateId};
 
-use crate::stf::VoteBatch;
+use crate::{BeaconStateCounters, stf::VoteBatch};
 
 mod head;
 mod justified_balances;
@@ -59,9 +59,9 @@ pub struct ForkChoice {
     pub(super) applied_boost_score: u64,
 
     vote_tracker: VoteTracker,
-    /// Gossip votes for the current slot or later, folded once their slot has
-    /// passed.
+    /// Eligible gossip and block votes waiting for their slot to pass.
     pub(super) pending_votes: VoteBatch,
+    /// Block votes waiting for a missing block or payload.
     pending_block_votes: VoteBatch<PendingBlockVote>,
 
     pub justified: JustifiedBalances,
@@ -364,7 +364,11 @@ impl ForkChoice {
 
     fn set_finalized(&mut self, cp: Checkpoint) {
         self.finalized_checkpoint = cp;
-        self.pending_block_votes.retain(|pending, _| pending.vote.target.target_epoch >= cp.epoch);
+        let expired =
+            self.pending_block_votes.retain(|p, _| p.vote.target.target_epoch >= cp.epoch);
+        if expired != 0 {
+            BeaconStateCounters::BlockVotesExpired.add(expired as u64);
+        }
         // Parents precede children, so one forward pass sees each parent's
         // refreshed flag before its children.
         for i in 0..self.nodes.len() {

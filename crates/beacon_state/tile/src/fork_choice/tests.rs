@@ -6,7 +6,7 @@ use silver_beacon_state_data::{
 use silver_common::PayloadResolution;
 
 use super::{vote::branch_voted_for, *};
-use crate::stf::{BlockVote, VoteTarget};
+use crate::stf::{BlockVote, VoteInsert, VoteTarget};
 
 /// Opaque per-tier bundle for topology/weight tests that never resolve
 /// state. Built field-by-field — `StateId` deliberately has no `Default`.
@@ -313,10 +313,26 @@ fn bounded_vote_groups_limit_both_keys_and_signers() {
 }
 
 #[test]
+fn bounded_vote_insert_counts_reclaimed_signers_even_if_the_new_group_cannot_fit() {
+    let mut votes = VoteBatch::default();
+    votes.push_unique(1, &[0, 1], 2, 3, |_| true);
+    votes.push_unique(2, &[2], 2, 3, |_| true);
+
+    assert_eq!(votes.push_unique(1, &[0, 1], 2, 3, |_| false), VoteInsert::Duplicate);
+    assert_eq!(votes.push_unique(3, &[3, 4, 5], 2, 3, |key| *key == 2), VoteInsert::Full {
+        reclaimed: 2
+    });
+    assert!(votes.iter().eq([(&2, &[2][..])]));
+    assert_eq!(votes.push_unique(3, &[3, 4, 5], 2, 3, |_| false), VoteInsert::Inserted {
+        reclaimed: 1
+    });
+}
+
+#[test]
 fn a_full_buffer_makes_room_for_recent_block_votes_without_finality() {
     use silver_ssz::ssz_view::MAX_ATTESTATIONS_ELECTRA;
 
-    let mut fc = anchored(1);
+    let mut fc = anchored(2);
     fc.on_tick(20 * SLOTS_PER_EPOCH);
     let buffer = |fc: &mut ForkChoice, epoch: Epoch, id: u64| {
         let mut block_root = [0; 32];
@@ -331,7 +347,7 @@ fn a_full_buffer_makes_room_for_recent_block_votes_without_finality() {
             target_root: root(1),
         };
         let shuffling = ShufflingId { epoch, dependent_root: root(1) };
-        fc.record_block_vote(vote, shuffling, &[0], 1);
+        fc.record_block_vote(vote, shuffling, &[0, 1], 2);
     };
     let capacity = 2 * SLOTS_PER_EPOCH as usize * MAX_ATTESTATIONS_ELECTRA;
     for id in 0..capacity - 1 {
@@ -340,7 +356,16 @@ fn a_full_buffer_makes_room_for_recent_block_votes_without_finality() {
     buffer(&mut fc, 2, 2);
     assert_eq!(fc.pending_block_votes.iter().count(), capacity);
 
+    // Both epochs are still protected. The new group costs two votes.
+    let dropped = BeaconStateCounters::BlockVotesDroppedAtCapacity;
+    let before = dropped.get();
+    buffer(&mut fc, 2, 4);
+    assert!(dropped.get() >= before + 2);
+
+    let reclaimed = BeaconStateCounters::BlockVotesReclaimed;
+    let before = reclaimed.get();
     buffer(&mut fc, 3, 3);
+    assert!(reclaimed.get() >= before + 2 * (capacity - 1) as u64);
     let epochs = fc.pending_block_votes.iter().map(|(p, _)| p.vote.target.target_epoch);
     assert!(epochs.eq([2, 3]), "use the imported epochs even when the clock is far ahead");
 }

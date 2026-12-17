@@ -7,7 +7,10 @@ use silver_ssz::ssz_view::{MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTING_INDICES};
 use super::{
     ExecutionStatus, ForkChoice, ForkChoiceNode, PayloadStatus, vote_targets::VoteTargets,
 };
-use crate::stf::{BlockVote, VoteTarget};
+use crate::{
+    BeaconStateCounters,
+    stf::{BlockVote, VoteInsert, VoteTarget},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VoteSource {
@@ -26,6 +29,12 @@ pub(crate) enum VoteStatus {
     Unverifiable,
     SameSlotPayload,
     InvalidPayload,
+}
+
+impl VoteStatus {
+    fn needs_evidence(self) -> bool {
+        matches!(self, Self::UnknownBlock | Self::AwaitingPayload)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -298,42 +307,66 @@ impl ForkChoice {
         validator_count: usize,
     ) {
         let pending = PendingBlockVote { vote, shuffling, validator_count };
-        if !self.apply_block_vote(&pending, validators) &&
+        if self.apply_block_vote(&pending, validators).needs_evidence() &&
             vote.target.target_epoch >= self.finalized_checkpoint.epoch
         {
-            // Under pressure, prefer the two most recent target epochs.
-            // Use the incoming vote's epoch because sync can lag the clock.
-            let keep_from = vote.target.target_epoch.saturating_sub(1);
-            self.pending_block_votes.push_unique(
-                pending,
-                validators,
-                2 * SLOTS_PER_EPOCH as usize * MAX_ATTESTATIONS_ELECTRA,
-                MAX_ATTESTATIONS_ELECTRA * MAX_ATTESTING_INDICES,
-                |p| p.vote.target.target_epoch >= keep_from,
-            );
+            self.park_block_vote(pending, validators);
         }
     }
 
-    /// Returns false only for evidence that can still arrive.
-    fn apply_block_vote(&mut self, pending: &PendingBlockVote, validators: &[u32]) -> bool {
+    fn park_block_vote(&mut self, pending: PendingBlockVote, validators: &[u32]) {
+        // Under pressure, prefer the two most recent target epochs.
+        // Use the incoming vote's epoch because sync can lag the clock.
+        let keep_from = pending.vote.target.target_epoch.saturating_sub(1);
+        let result = self.pending_block_votes.push_unique(
+            pending,
+            validators,
+            2 * SLOTS_PER_EPOCH as usize * MAX_ATTESTATIONS_ELECTRA,
+            MAX_ATTESTATIONS_ELECTRA * MAX_ATTESTING_INDICES,
+            |p| p.vote.target.target_epoch >= keep_from,
+        );
+        let (counter, reclaimed) = match result {
+            VoteInsert::Duplicate => return,
+            VoteInsert::Inserted { reclaimed } => {
+                (BeaconStateCounters::BlockVotesParked, reclaimed)
+            }
+            VoteInsert::Full { reclaimed } => {
+                (BeaconStateCounters::BlockVotesDroppedAtCapacity, reclaimed)
+            }
+        };
+        counter.add(validators.len() as u64);
+        if reclaimed != 0 {
+            BeaconStateCounters::BlockVotesReclaimed.add(reclaimed as u64);
+        }
+    }
+
+    fn apply_block_vote(&mut self, pending: &PendingBlockVote, validators: &[u32]) -> VoteStatus {
         let vote = &pending.vote;
-        match self.check_vote(vote, pending.shuffling, VoteSource::Block) {
-            VoteStatus::Eligible => self.record_or_defer_votes(
+        let status = self.check_vote(vote, pending.shuffling, VoteSource::Block);
+        if status == VoteStatus::Eligible {
+            self.record_or_defer_votes(
                 vote.target,
                 validators,
                 pending.validator_count,
                 self.current_slot,
-            ),
-            VoteStatus::UnknownBlock | VoteStatus::AwaitingPayload => return false,
-            _ => {}
+            );
         }
-        true
+        status
     }
 
     pub(super) fn retry_block_votes(&mut self, root: &B256) {
         let mut pending = std::mem::take(&mut self.pending_block_votes);
         pending.retain(|p, validators| {
-            p.vote.target.block_root != *root || !self.apply_block_vote(p, validators)
+            if p.vote.target.block_root != *root {
+                return true;
+            }
+            let counter = match self.apply_block_vote(p, validators) {
+                status if status.needs_evidence() => return true,
+                VoteStatus::Eligible => BeaconStateCounters::BlockVotesPromoted,
+                _ => BeaconStateCounters::BlockVotesRejectedOnRetry,
+            };
+            counter.add(validators.len() as u64);
+            false
         });
         self.pending_block_votes = pending;
     }
