@@ -8,6 +8,7 @@ Later it will also grade the system view, the layer views and a component's impl
 | `goals.md` | the grader's rules for goals |
 | `evals/reader-<N>.goals.md` | one reader's scores for goals from design pull requests |
 | `evals.py` | runs one eval: grades the goals, compares with the reader, rewrites each goal and grades it again |
+| `report.py` | prints a run's `results.json`, compact or full |
 | `tests/` | tests of `evals.py`, with a stand-in for the agents |
 
 No file names a person. The scores measure the text.
@@ -21,11 +22,12 @@ python3 .claude/skills/design-shared/grader/evals.py .claude/skills/design-share
 ```
 
 1. The Grader, a fresh `claude -p`, grades the original goals. The first report shows how close it is to the reader.
-2. A fresh Writer per goal rewrites it by the `GOAL/*` rules, from its pull request. It reads the pull request with `gh`.
-3. The Grader grades the rewrites. The second report gives the change per goal.
+2. A fresh Writer per pull request rewrites its goals by the `GOAL/*` rules. It gets the pull request and its diff in the prompt.
+3. The Grader grades the rewrites.
+4. The run saves `results.json` and prints the compact report: goals per score band, the targets below as ✓ or ✗, and the goals behind each miss.
 
 Fix the Grader first when the first report misses the targets below; `--grader-only` stops there. Keep a writing rule only when no goal gets worse.
-Each run keeps its files in a new temporary folder, or in `--out`.
+Each run keeps its files in a new temporary folder, or in `--out`. `evals.py show <folder> --full` prints every goal's texts and notes, at no cost.
 
 At the time of writing, the grader was within 2 points of reader 1 on 14 of 18 goals, with no unclear goal called clear. The rewritten goals averaged 7.5 against 6.2 for the originals. One grader run can differ from another by a point. Three of the 18 goals have a reader's ideal wording quoted as a model in the rules, so part of that gain is tuned on its own cases.
 
