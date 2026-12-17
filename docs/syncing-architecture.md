@@ -44,7 +44,7 @@ Four channels carry the protocol.
 
 - **`sync_needs`**: the one "I need X" / "I have X" channel. Its variants:
   - `Lookup` reports a temporary hint. `Dependency` reports when a buffered child starts or stops waiting. `Missing` reports data the node needs to recover (§7).
-  - `Waiting` reports buffered data. `Arrived` reports completed custody or an envelope.
+  - `Waiting` reports buffered data. `Arrived` reports a received block, completed custody or an envelope.
   - `Persisted { kind, slot, columns, parent_slot }` and `BackfillPrefill(Prefill)` drive backfill.
 - **`beacon_events`** carries chain facts.
   - `BlockReceived { slot, block_root, stage, parent_slot, parent_root, parent_empty, .. }` accounts for one block. A block on another branch can have a different parent at the same slot.
@@ -159,15 +159,17 @@ The tile that notices a gap reports why it needs the data on `sync_needs`. Contr
 | Selected target | The sync engine needs the selected block by root (§4). | The block arrives, is rejected or the target changes. |
 | Backfill parent | Two empty replies leave Storage waiting for a parent (§5). | Storage names a different `wanted_parent` in its next prefill. |
 
-A slot hint from a vote or child can be later than the missing block. Control checks the hint against local time plus `pending.future_tolerance` (two slots by default) on both insertion and refresh. Finality bounds live work and columns also have a data availability floor. Data Columns applies Beacon State’s clock disparity check to raw gossip and live RPC blocks before reading commitments or computing the block root.
+A slot hint from a vote or child can be later than the missing block. Control checks the hint against local time plus `pending.future_tolerance` (two slots by default) on both insertion and refresh. Finality bounds live work. Columns must also clear the data availability floor and lie within the local retention period. Data Columns applies Beacon State’s clock disparity check to raw gossip and live RPC blocks before reading commitments or computing the block root.
 
-A column availability marker can release a staged block and remains available for a later import. Beacon State suppresses a block fetch only if it has the block staged or holds a readable copy waiting on its parent or its parent’s payload.
+A column availability marker can release a staged block and remains available for a later import. Beacon State suppresses the fetch while the block is staged or held as a readable orphan. If the orphan expires or is evicted, children still waiting on it can request it again.
 
-A live `BlockReceived` ends the block fetch at any stage. `Arrived` ends the matching column or envelope fetch. A buffered envelope can also end the fetch, while buffered columns only update range coverage. Rejection clears live work for all three kinds. In the example above, the vote can expire while the child keeps the request active. The live block can then arrive while Storage still needs the history reply.
+`BlockReceived` updates the sync window. `Arrived` ends the matching live fetch for a block, columns or envelope. It travels on the same queue as a later loss, so a delayed window update cannot cancel the repair. A buffered envelope can also end the fetch, while buffered columns only update range coverage. Rejection clears live work for all three kinds. In the example above, the vote can expire while the child keeps the request active. The live block can then arrive while Storage still needs the history reply.
+
+Beacon State reports the highest slot among children still waiting for each parent or envelope. A child can need the envelope of a finalized checkpoint. If the envelope is lost, the child’s slot keeps its request eligible. When the last child expires, a final temporary lookup keeps the existing retry time.
 
 The engine allows `max_parents + 2 × max_dc` ordinary live entries (512 by default). A repair or dependency can displace a speculative lookup when the table fills. The selected target and backfill parent each have a reserved place.
 
-Control offers the earliest eligible slot first. Columns wait 400 ms for gossip and pause while a column range covers their slot. Each attempt schedules a retry after 3 s for columns or 500 ms for blocks and envelopes, even when no peer takes it. Adding another reason preserves that schedule.
+Control offers the earliest eligible slot first. Columns wait 400 ms for gossip and pause while a peer is serving a range that covers their slot. Each attempt schedules a retry after 3 s for columns or 500 ms for blocks and envelopes, even when no peer takes it. Adding another reason preserves that schedule.
 
 ## 8. Startup syncing strategy
 

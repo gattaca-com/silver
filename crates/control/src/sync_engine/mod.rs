@@ -355,7 +355,10 @@ impl SyncEngine {
     }
 
     pub fn set_clock_slot(&mut self, slot: u64) {
-        self.ctx.clock_slot = Some(slot);
+        let previous = self.ctx.clock_slot.replace(slot);
+        if previous.map(|s| s / SLOTS_PER_EPOCH) != Some(slot / SLOTS_PER_EPOCH) {
+            self.prune_settled_needs();
+        }
     }
 
     pub fn on_peer_event(&mut self, event: PeerEvent, fork_digest: Option<[u8; 4]>) {
@@ -431,12 +434,14 @@ impl SyncEngine {
                 self.ctx.root_requests.release_dependency(root, kind);
             }
             SyncNeed::Missing { root, slot, kind, columns, origin } => {
-                self.want(root, slot, kind, columns, Reason::Missing(origin), now);
+                // Backfill alone owns its parent and admits it directly.
+                debug_assert_eq!(origin, Origin::Live);
+                self.want(root, slot, kind, columns, Reason::Missing(Origin::Live), now);
             }
             SyncNeed::Arrived { root, slot, kind } => match kind {
                 DataKind::Columns => self.on_columns_covered(slot, root),
                 DataKind::Envelope => self.on_envelope_covered(slot, root),
-                DataKind::Block => debug_assert!(false, "a block arrives as `BlockReceived`"),
+                DataKind::Block => self.ctx.root_requests.retire(&root, kind, Origin::Live),
             },
             // A waiting report has not been verified. A different root cannot
             // satisfy a known block or cancel its by-root request.
@@ -469,10 +474,9 @@ impl SyncEngine {
         reason: Reason,
         now: Instant,
     ) {
-        if !matches!(reason, Reason::Missing(Origin::Backfill)) &&
-            (!self.ctx.admits_live_slot(slot) ||
-                (kind == DataKind::Columns && slot <= self.data_availability_floor()) ||
-                self.ctx.peers.is_rejected(&root))
+        if !self.ctx.admits_live_slot(slot) ||
+            (kind == DataKind::Columns && slot <= self.data_availability_floor()) ||
+            self.ctx.peers.is_rejected(&root)
         {
             return;
         }
@@ -632,7 +636,7 @@ impl SyncEngine {
             s.note_block(block_root);
         }
         self.phase.note_report(DataKind::Block, slot);
-        self.ctx.root_requests.retire(&block_root, DataKind::Block, Origin::Live);
+        // Arrived retires the request in the same queue as later losses.
         accepted
     }
 
@@ -692,7 +696,12 @@ impl SyncEngine {
 
     fn data_availability_floor(&self) -> u64 {
         let finalized_slot = self.ctx.local.finalized_slot();
-        self.published.map_or(finalized_slot, |t| t.data_availability_floor(finalized_slot))
+        // Peer Manager can place a request at the retention start itself.
+        let start =
+            self.ctx.spec.data_column_retention_start_slot(self.ctx.wall_slot().unwrap_or(0));
+        self.published
+            .map_or(finalized_slot, |t| t.data_availability_floor(finalized_slot))
+            .max(start.saturating_sub(1))
     }
 
     fn prune_settled_needs(&mut self) {

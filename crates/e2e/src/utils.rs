@@ -5,6 +5,8 @@ use std::{sync::Arc, time::Duration};
 use flux::{spine::SpineAdapter, tile::Tile};
 use silver_beacon_state::tile::{BeaconStateTile, ValidatorCustody};
 use silver_beacon_state_data::{BeaconStateReader, CheckpointState, SpecConfig};
+#[cfg(test)]
+use silver_common::TCacheRef;
 use silver_common::{
     BeaconStateEvent, DataColumnsEvent, IpBytes, Keypair, NodeId, P2pSend, P2pStreamId,
     PeerConnectionId, PeerControl, PeerEvent, PeerId, RpcInbound, RpcOutbound, RpcRequest,
@@ -100,6 +102,8 @@ pub struct PmBsHarness {
     bs_a: SpineConn,
     bs: BeaconStateTile,
     rpc_p: TProducer,
+    #[cfg(test)]
+    control_rpc: TCacheRef,
     _gossip_p: TProducer,
     _spine: Box<SilverSpine>,
     _base: ShmemDir,
@@ -187,10 +191,13 @@ impl PmBsHarness {
         )
         .unwrap();
         let cluster_in = TCache::producer(TCacheId::ClusterInbound, 1 << 12);
+        let control_rpc = TCache::producer(TCacheId::ControlRpc, 1 << 16);
+        #[cfg(test)]
+        let outbound = control_rpc.cache_ref();
         let mut ctl = Controller::new(
             pm,
             gossip_handler,
-            TCache::producer(TCacheId::ControlRpc, 1 << 16),
+            control_rpc,
             TCacheTable::from_iter([
                 rpc_p.cache_ref(),
                 TCache::producer(TCacheId::RpcColumns, 32).cache_ref(),
@@ -236,6 +243,8 @@ impl PmBsHarness {
             bs_a,
             bs,
             rpc_p,
+            #[cfg(test)]
+            control_rpc: outbound,
             _gossip_p: gossip_p,
             _spine: spine,
             _base: base,
@@ -412,7 +421,10 @@ impl PmBsHarness {
 #[test]
 #[ignore = "requires the mainnet perf fixtures from Git LFS"]
 fn columns_before_the_parent_still_allow_recovery_by_root() {
-    use silver_common::{BlockStage, DataKind, Identify, Origin, RequestId};
+    use silver_common::{
+        BlockStage, DataKind, Identify, Origin, RequestId, TReadMode, routes::Network,
+        test_util::reader,
+    };
     use silver_control::sync_engine::BATCH;
 
     use crate::perf::Fixtures;
@@ -423,6 +435,7 @@ fn columns_before_the_parent_still_allow_recovery_by_root() {
     let parent = batch.iter().position(|b| data_columns_available(b).is_some()).unwrap();
     let child = parent + 1;
     let mut h = fixtures.harness();
+    let mut outbound = reader::<Network>(h.control_rpc, "by_root", TReadMode::Sliding).unwrap();
     h.connect_peer(head);
     let (range, _, range_id) = h.next_range_request();
     let identify = Identify {
@@ -448,11 +461,13 @@ fn columns_before_the_parent_still_allow_recovery_by_root() {
     let mut request = None;
     h.inj_a.consume(|ev: P2pSend, _| {
         if let P2pSend::Rpc(RpcOutbound::Request(RpcRequestOutbound {
-            request: RpcRequest::BlockByRoot(_),
+            request: RpcRequest::BlockByRoot(read),
             application_id,
             ..
         })) = ev
         {
+            let pin = outbound.acquire(read);
+            assert_eq!(pin.buffer().unwrap().0, block_root_fulu(&batch[parent]));
             assert!(request.replace(application_id).is_none());
         }
     });

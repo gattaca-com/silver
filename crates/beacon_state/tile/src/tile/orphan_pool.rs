@@ -10,7 +10,7 @@ use silver_common::{
 
 use super::{
     BeaconStateTile, Feedback, Producers,
-    pending_blocks::{BlockArrival, BlockBlocker, BlockMeta, ProposerSlot},
+    pending_blocks::{BlockArrival, BlockBlocker, BlockMeta, Evicted, ProposerSlot},
 };
 
 impl BeaconStateTile {
@@ -86,11 +86,17 @@ impl BeaconStateTile {
     /// and an orphan may legitimately wait for the range to reach it.
     pub(super) fn expire_orphans(&mut self, wall_slot: Slot, producers: &mut Producers) {
         // A parent can itself be an orphan expiring in this pass.
-        let mut expired = Vec::new();
-        self.pending_blocks.expire(wall_slot, |blocker, slot| expired.push((blocker, slot)));
-        for (blocker, slot) in expired {
-            producers.produce(blocker.dependency(None));
+        let mut changed = Vec::new();
+        let mut dropped = Vec::new();
+        self.pending_blocks
+            .expire(wall_slot, &mut dropped, |blocker, slot| changed.push((blocker, slot)));
+        for (blocker, slot) in changed {
+            if self.pending_blocks.waiting_slot(blocker).is_some() {
+                self.request_dependency(blocker, producers);
+                continue;
+            }
             if !self.holds_dependency(blocker) {
+                // Downgrade in place so the last retry keeps its backoff.
                 producers.produce(SyncNeed::Lookup {
                     root: blocker.parent(),
                     slot,
@@ -98,6 +104,22 @@ impl BeaconStateTile {
                     columns: 0,
                 });
             }
+            producers.produce(blocker.dependency(None));
+        }
+        self.recheck_dropped_parents(dropped, producers);
+    }
+
+    fn recheck_dropped_parents(&self, dropped: Vec<B256>, producers: &mut Producers) {
+        for root in dropped {
+            self.request_dependency(BlockBlocker::ParentImported(root), producers);
+        }
+    }
+
+    pub(super) fn request_dependency(&self, blocker: BlockBlocker, producers: &mut Producers) {
+        if let Some(slot) = self.pending_blocks.waiting_slot(blocker) &&
+            !self.holds_dependency(blocker)
+        {
+            producers.produce(blocker.dependency(Some(slot)));
         }
     }
 
@@ -121,14 +143,17 @@ impl BeaconStateTile {
         let parked_at = self.ticker.current_slot();
         let pending =
             Pending { read, meta: BlockMeta::new(root, proposer_slot, arrival, parked_at) };
-        if !self.pending_blocks.park(blocker, pending, |root| {
-            producers.produce(SyncNeed::Dependency { root, kind: blocker.kind(), slot: None });
-        }) {
+        let mut evicted = Evicted::default();
+        if !self.pending_blocks.park(blocker, pending, &mut evicted) {
             return false;
         }
-        if !self.holds_dependency(blocker) {
-            producers.produce(blocker.dependency(Some(proposer_slot.slot)));
+        // Release the place used by this block before starting the next fetch.
+        producers.produce(SyncNeed::block_arrived(root, proposer_slot.slot));
+        if let Some(root) = evicted.parent {
+            producers.produce(SyncNeed::Dependency { root, kind: blocker.kind(), slot: None });
         }
+        self.request_dependency(blocker, producers);
+        self.recheck_dropped_parents(evicted.roots, producers);
         true
     }
 
@@ -150,10 +175,6 @@ impl BeaconStateTile {
     }
 
     pub(super) fn replay_blocked(&mut self, blocker: BlockBlocker, producers: &mut Producers) {
-        if self.pending_blocks.len_of(blocker) == 0 {
-            return;
-        }
-        producers.produce(blocker.dependency(None));
         let mut children = self.pending_blocks.unblock(blocker);
         for child in &mut children {
             self.replay_pending_block(blocker, child, producers);
@@ -253,16 +274,12 @@ impl BeaconStateTile {
         source: BlockSource,
         producers: &mut Producers,
     ) {
-        // BlockReceived can overtake the original dependency on sync_needs.
-        // A parked parent already answers it, even before import and replay.
-        let blocker = BlockBlocker::ParentImported(block_root);
-        if matches!(stage, BlockStage::AwaitParent | BlockStage::AwaitData) &&
-            self.pending_blocks.len_of(blocker) != 0
-        {
-            producers.produce(blocker.dependency(None));
+        let slot = SignedBeaconBlockView::slot(data);
+        // park_child already announced the receipt before requesting its parent.
+        if stage != BlockStage::AwaitParent {
+            producers.produce(SyncNeed::block_arrived(block_root, slot));
         }
         let parent_root = *SignedBeaconBlockView::parent_root(data);
-        let slot = SignedBeaconBlockView::slot(data);
         let parent =
             self.fork_choice.find_node_idx(&parent_root).map(|idx| self.fork_choice.node(idx));
         let fork = self.spec.body_fork_at_slot(slot);

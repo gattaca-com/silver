@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use flux::spine::SpineProducers;
 use silver_common::{
-    ColumnOrigin, DataColumnsEvent, DataKind, ForkName, GossipDomain, GossipTopic, IngestionTime,
-    PeerEvent, SilverSpineProducers, SyncNeed, TCacheError, TCacheId, TCacheRead, TCacheTable,
+    ColumnOrigin, DataColumnsEvent, ForkName, GossipDomain, GossipTopic, IngestionTime, PeerEvent,
+    SilverSpineProducers, SyncNeed, TCacheError, TCacheId, TCacheRead, TCacheTable,
     cell_store::{
         CellOrigin, CellStoreConfig, CellStoreEvent, CellValidationOutcome, CellValidationRequest,
         ColumnRef, CommitmentContext, ContextData, DataColumnCounters, HeaderValidationRequest,
@@ -401,12 +401,7 @@ impl CellHandler {
                     !self.pending.has_root(&root);
                 if self.pending.admit(request, now) {
                     if first_for_root {
-                        producers.produce(SyncNeed::Lookup {
-                            root,
-                            slot: request.slot,
-                            kind: DataKind::Block,
-                            columns: 0,
-                        });
+                        producers.produce(SyncNeed::lookup_block(root, request.slot));
                     }
                 } else {
                     let _ = request.pending.data.cancel(&mut self.reader);
@@ -487,12 +482,9 @@ impl CellHandler {
                     self.headers.requests.swap_remove(index);
                     Self::verdict(request.origin, request.block_root, false, producers);
                 }
-                HeaderOutcome::AwaitParent { root, slot } => producers.produce(SyncNeed::Lookup {
-                    root,
-                    slot,
-                    kind: DataKind::Block,
-                    columns: 0,
-                }),
+                HeaderOutcome::AwaitParent { root, slot } => {
+                    producers.produce(SyncNeed::lookup_block(root, slot))
+                }
                 HeaderOutcome::Ignore => {}
             }
         }
