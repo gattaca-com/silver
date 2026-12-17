@@ -111,6 +111,10 @@ Reader:
 Reader:
 
 > partially clear (I guess problem is that Control doesnt publish decoded message to queue while reading new data for decoding and now we immidiatly send message after decoding, so better utilisation of pipelining as other tile can start it work earlier)
+>
+> An ideal problem, written by the reader later:
+>
+> `Control` read all waiting gossip frames before it sent any decoded message to validation. So validation of the first message delayed until the last frame and we spend more wall time for end to end processing
 
 ### 630-2 · Reply order
 

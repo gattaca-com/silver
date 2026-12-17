@@ -34,6 +34,10 @@ What to retell:
   - where a new part sits next to what exists today, when the change adds a part;
   - what the node gains, after "so", said as a general effect and not as the problem turned round.
 
+A problem that reads well. It gives one fault, then who gets what later, less or wrong:
+
+> `Control` read all waiting gossip frames before it sent any decoded message to validation. So validation of the first message waited for the last frame, and end-to-end processing took more wall time.
+
 Two decisions that read well. Each gives the idea and no detail:
 
 > `Controller` adds a separate queue for each gossip type, in front of the shared queue. It limits how many messages of one type can sit in the shared queue unchecked, so an attestation spike no longer holds back blocks.
