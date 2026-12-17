@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import yaml
@@ -80,6 +81,53 @@ class Cut(unittest.TestCase):
         run, folder = self.build(effect)
         self.assertEqual(yaml.safe_load((folder / "tiny.doc.yaml").read_text())["goals"][0]["gain"], "effect")
         self.assertNotIn("GOAL/GAIN", run.stdout)
+
+
+class Pipeline(unittest.TestCase):
+    """A program's mode is drawn as a pipeline; the fixture's `Batch/run` has five steps."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = Path(tempfile.mkdtemp())
+        shutil.copytree(HERE / "pipeline", cls.folder, dirs_exist_ok=True)
+        cls.result = subprocess.run([sys.executable, str(DRAFTER), "build", str(cls.folder / "batch"), "--no-png"], capture_output=True, text=True)
+        cls.spec = yaml.safe_load((cls.folder / "batch.L2-RUN.view.yaml").read_text())
+        cls.svg = ET.parse(cls.folder / "batch.v1.L2-RUN.svg").getroot()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.folder)
+
+    def texts(self):
+        return [" ".join("".join(t.itertext()).split()) for t in self.svg.iter("{http://www.w3.org/2000/svg}text")]
+
+    def test_builds_clean(self):
+        self.assertNotIn("Traceback", self.result.stderr)
+        self.assertEqual(self.result.returncode, 0, self.result.stdout)
+        self.assertNotIn("ASSERT", self.result.stdout)
+
+    def test_view_kind_is_pipeline(self):
+        self.assertEqual(self.spec["kind"], "pipeline")
+        self.assertEqual([s["name"] for s in self.spec["picture"]["steps"]], ["Load", "Check", "Fix", "Recheck", "Report"])
+
+    def test_shared_agent_is_drawn_once(self):
+        self.assertEqual([n["name"] for n in self.spec["picture"]["nodes"]].count("Checker"), 1)
+        self.assertEqual(self.texts().count("Checker"), 1)
+        self.assertEqual([a["from"] for a in self.spec["picture"]["asks"] if a["to"] == "Checker"], ["Check", "Recheck"])
+
+    def test_copies_text_is_drawn(self):
+        self.assertIn("1 per failure, 4 at once", self.texts())
+
+    def test_exit_text_reads_ends(self):
+        self.assertIn("--check-only ends", self.texts())
+
+    def test_passes_label_the_then_arrows(self):
+        for label in ("jobs", "verdicts", "fixes"):
+            self.assertIn(label, self.texts())
+
+    def test_store_and_printout_sit_above(self):
+        self.assertEqual(self.spec["picture"]["reads"], [{"from": "jobs", "to": "Load", "status": "proposed"}])
+        self.assertIn("prints a summary", self.texts())
 
 
 if __name__ == "__main__":

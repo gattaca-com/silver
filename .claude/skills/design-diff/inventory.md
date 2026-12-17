@@ -51,7 +51,10 @@ versions:
 | `kind`, `form` | `process` is `agent` or `program`; `store` is `file` or `tree`; `part` is `mode`, `step` or `module` |
 | `after` | a new step's place: it follows that step, and takes over its next edge |
 | `guard` | a step's Guard cell: a kind, then the commands, rule IDs and checkers, joined by ` · ` |
-| `links` | `kind` is `send`, `read`, `write` or `call`; a `via` makes it a send, a command `via` a call |
+| `links` | `kind` is `send`, `read`, `write` or `call`; a `via` makes it a send, a command `via` a call, and a link to a person with no `via` sends its `carries` |
+| `passes` | on a program's step, what it hands the next step, drawn on the arrow between them |
+| `exit` | on a program's step, the flag that ends the run after it, such as `--grader-only` |
+| `copies` | on a link to an agent, how many copies run and how many at once, such as `1 per goal, 6 at once` |
 | `changes` | each item the Problem pays for: a part's `id`, a link as `A > B`, or `{id, what}` when two Problems share it |
 | `layers` | per drawn view, its `expected` line, and one to four `pairs` when no Problem is homed there |
 

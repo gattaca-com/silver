@@ -106,8 +106,10 @@ class Picture:
                 classes = re.findall(r"\.([\w-]+)", selector)
                 if classes:
                     self.px[classes[-1]] = float(size.group(1))
-        self.rects = [(float(r.get("x", 0)), float(r.get("y", 0)), float(r.get("width", 0)), float(r.get("height", 0)), r.get("class", ""))
-                      for r in live("rect") if r.get("class")]
+        rects = [(float(r.get("x", 0)), float(r.get("y", 0)), float(r.get("width", 0)), float(r.get("height", 0)), r.get("class", ""))
+                 for r in live("rect") if r.get("class")]
+        self.copies = [r for r in rects if "copy" in r[4].split()]          # a copy behind a stacked box is no box of its own
+        self.rects = [r for r in rects if "copy" not in r[4].split()]
         self.runs = [Run(t) for t in live("text")]
         self.paths, self.curved = [], []
         for p in (p for p in live("path") if p.get("class")):
@@ -201,7 +203,7 @@ class Picture:
             fails.append(f"LAYOUT/SCREEN the picture is {num(self.height)} px tall, over {SCREEN}; fold a stub, shorten a role, or split the view")
         fails += self.route_ends_fails()
         fails += self.near_fails()
-        for x, y, w, h, cls in self.rects:
+        for x, y, w, h, cls in self.rects + self.copies:
             if x < 0 or y < 0 or x + w > self.width or y + h > self.height:
                 fails.append(f"GEOM/CLIP a {cls.split()[0]} box at ({num(x)},{num(y)}) leaves the canvas")
         for i, a in enumerate(self.leaves):
@@ -607,7 +609,7 @@ def check_inventory(report, design, specs, pictures):
     recorded = plain(inventory.text)
     for view, picture in pictures.items():
         for run in picture.runs:
-            if {"name", "chipt"} & set(run.classes) and plain(run.text) not in recorded:
+            if {"name", "chipt"} & set(run.classes) and any(name not in recorded for name in plain(run.text).split(" · ")):     # a title may join two names
                 report.fail(f"INV/HOME {run.text!r} is drawn in {view}, but the inventory does not record it")
     for spec in specs:
         for item in walk(spec["picture"]):
@@ -992,10 +994,15 @@ def check_kinds(report, spec, design):
             report.fail(f"GUARD/KIND {spec['view']}: {name} has no kind label, and {why}; give it a `label` or a `guard`")
 
 
+def parts_of(spec):
+    """The parts a view draws inside its canvas: a focus view's areas, a pipeline's steps."""
+    return spec["picture"].get({"focus": "areas", "pipeline": "steps"}.get(spec["kind"]), [])
+
+
 def check_apart(report, spec, design):
     """`LEVEL/APART`: two boxes of one view whose roles share their stems are too thin to tell apart."""
     seen = {}
-    for area in spec["picture"].get("areas", []) if spec["kind"] == "focus" else []:
+    for area in parts_of(spec):
         role = design.role(area)
         key = frozenset(stems(plain(role))) if role else None
         if key and key in seen:
@@ -1006,10 +1013,11 @@ def check_apart(report, spec, design):
 def check_stub_roles(report, spec, design):
     """`SHAPE/ROLE`: a role says what its box adds; the far end of the box's own stub already says who works."""
     p = spec["picture"]
-    for area in p.get("areas", []) if spec["kind"] == "focus" else []:
+    for area in parts_of(spec):
         own = [o for o in p.get("out", []) if area["name"] in o.get("from", [])] + [i for i in p.get("in", []) if i.get("to") == area["name"]]
+        asked = {plain(a["to"]) for a in p.get("asks", []) if a["from"] == area["name"]}
         role = stems(plain(design.role(area) or ""))
-        for end in sorted(named_ends({"out": own})):
+        for end in sorted(named_ends({"out": own}) | asked):
             if stems(end) and stems(end) <= role:
                 report.fail(f"SHAPE/ROLE {spec['view']}: the role of {area['name']} names {end}, the far end of its own stub; say what the box adds")
 

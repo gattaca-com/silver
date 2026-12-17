@@ -1,0 +1,50 @@
+title: 'batch tool: check and fix every job · layered design'
+base: base.facts.yaml
+goals:
+  G1:
+    title: speed
+    source: '#2'
+    problem: A user checked each job by hand. Ten jobs took an hour.
+    decision: One program checks and fixes every job in order. Ten jobs take 5 minutes.
+system:
+  add:
+  - {id: jobs, kind: store, form: file, path: jobs/<N>.yaml, role: holds queued jobs, purpose: The jobs a user queued, one file per job.}
+  - {id: Checker, kind: process, form: agent, role: judges one result, purpose: Sees one result only and says whether it holds.}
+  - {id: Fixer, kind: process, form: agent, role: repairs a failed result, purpose: Gets one failed result and returns a repaired one.}
+inside:
+  Batch:
+    add:
+    - {id: run, kind: part, form: mode, role: one batch of jobs, purpose: Runs once per folder the user hands it.}
+  Batch/run:
+    add:
+    - {id: Load, kind: part, form: step, guard: deterministic · design-drafter check, passes: jobs, role: queued jobs, purpose: Reads every job in the folder.}
+    - {id: Check, kind: part, form: step, after: Load, guard: deterministic · design-drafter check, passes: verdicts, exit: --check-only, role: every job, purpose: Asks the Checker about each job.}
+    - {id: Fix, kind: part, form: step, after: Check, guard: deterministic · design-drafter check, passes: fixes, role: each failure, purpose: Starts one Fixer per failed job.}
+    - {id: Recheck, kind: part, form: step, after: Fix, guard: deterministic · design-drafter check, passes: verdicts, role: every fix, purpose: Asks the Checker about each fix.}
+    - {id: Report, kind: part, form: step, after: Recheck, guard: deterministic · design-drafter check, role: 'before, after', purpose: Prints each job's verdict before and after its fix.}
+    links:
+    - {from: Load, to: jobs, kind: read, signature: 'jobs/<N>.yaml'}
+    - {from: Check, to: Checker, via: check, carries: results, answer: verdicts, signature: 'claude -p: one result'}
+    - {from: Fix, to: Fixer, via: fix, carries: a failure, answer: a fix, copies: '1 per failure, 4 at once', signature: 'claude -p: one failure'}
+    - {from: Recheck, to: Checker, via: check, carries: results, answer: verdicts, signature: 'claude -p: one result'}
+    - {from: Report, to: User, carries: prints a summary, signature: 'stdout: one line per job'}
+problems:
+- id: P1
+  goal: [G1]
+  problem: The user has no way to run a folder of jobs at once.
+  decision: Batch gets a run mode, which reads the jobs and asks two agents.
+  changes: [jobs, Checker, Fixer, run]
+- id: P2
+  goal: [G1]
+  problem: Each job was checked and fixed by hand, one at a time.
+  decision: Batch checks every job, fixes the failures at once, and checks again.
+  changes: [Load, Check, Fix, Recheck, Report, Load > jobs, Check > Checker, Fix > Fixer, Recheck > Checker, Report > User]
+prs:
+- {id: 1, problems: [P1, P2], purpose: a batch program}
+decisions: []
+open: []
+versions:
+- {v: 1, why: the user asked for a batch program}
+layers:
+  L0: {expected: The user hands over a folder and gets one summary.}
+  L2-RUN: {expected: Every job is checked, fixed and checked again in one run.}

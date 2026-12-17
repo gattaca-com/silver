@@ -819,6 +819,34 @@ class CurrentDesign:
         self.parts(spec, self.ids() | self.ids(mode))
         return spec, left
 
+    def pipeline_view(self, mode, view):
+        """A program's mode as a pipeline: steps in a row, the files they read and what they print above, whom they ask below."""
+        f, name = self.f, self.f.name
+        owner, steps = f.nodes[mode]["owner"], sorted(f.children(mode), key=lambda n: n["order"])
+        ids, nodes, left = [s["id"] for s in steps], {}, []
+        picture = {"program": name(owner), "mode": name(mode), "label": self.label(f.nodes[owner]), **self.status(f.nodes[mode]),
+                   "steps": [{"name": s["name"], **{k: s[k] for k in ("passes", "exit") if s.get(k)}, **self.status(s)} for s in steps],
+                   "nodes": [], "reads": [], "outs": [], "asks": []}
+        for e in (e for e in f.edges if e["from"] in ids and e["kind"] == "read"):
+            store = self.box_of(e["to"]) if f.nodes[e["to"]].get("writer") else f.nodes[e["to"]].get("box") or name(e["to"])
+            nodes.setdefault(store, {"name": store, "label": self.label(f.nodes[e["to"]]), "role": self.role(e["to"]), **self.status(f.nodes[e["to"]])})
+            picture["reads"].append({"from": store, "to": name(e["from"]), **self.status(e)})
+        for e in (e for e in self.sends if e["from"] in ids):
+            target, cargo = f.nodes[e["to"]], self.cargo(e["via"]) if e.get("via") else e.get("carries")
+            if target["kind"] == "external":
+                picture["outs"].append({"from": name(e["from"]), "carries": cargo or f"→ {target['name']}", **self.status(e)})
+            elif target["kind"] == "process":
+                node = nodes.setdefault(target["name"], {"name": target["name"], "label": self.label(target), **self.status(target)})
+                node.update({"copies": e["copies"]} if e.get("copies") else {})
+                ask = {"from": name(e["from"]), "to": target["name"], "carries": cargo, "answer": self.reply_of(e), **self.status(e)}
+                picture["asks"].append({k: v for k, v in ask.items() if v})
+            else:
+                left.append(f"{quote(name(e['from']))} → {quote(target['name'])}")
+        picture["nodes"] = list(nodes.values())
+        spec = self.spec(view, "pipeline", f"L2 · {quote(name(mode))} · in {name(owner)}", picture)
+        self.parts(spec, self.ids() | self.ids(mode))
+        return spec, left
+
     @staticmethod
     def step_folds(ins, flows, outs, areas):
         """The fold order of a step view (`FLOW/FOLD`): a re-entry into a middle step, a second entry of the first step,
@@ -893,7 +921,8 @@ class CurrentDesign:
                 views.append(view)
             for mode in modes:
                 view = f"L2-{mode['name'].upper()}"
-                self.specs[view], self.left[view] = self.mode_view(mode["id"], view)
+                cut = self.pipeline_view if f.nodes[process].get("form") == "program" else self.mode_view
+                self.specs[view], self.left[view] = cut(mode["id"], view)
                 self.left[view] = list(dict.fromkeys(self.left[view]))
                 views.append(view)
         try:
@@ -1052,7 +1081,7 @@ class CurrentDesign:
         for e in self.sends + [e for e in self.gone_edges if e["kind"] == "send"]:
             via = self.channel_name(e["via"]) if e.get("via") else "message"
             variants = ", ".join(f.nodes[e["via"]].get("variants", [])) if e.get("via") in f.nodes else "—"
-            carries = (self.cargo(e["via"]) or (f"returns {self.reply_of(e)}" if self.reply_of(e) else None)) if e.get("via") else None
+            carries = (self.cargo(e["via"]) or (f"returns {self.reply_of(e)}" if self.reply_of(e) else None)) if e.get("via") else e.get("carries")
             ends = [self.node(e["from"])["name"], self.node(e["to"])["name"]]
             links.append(f"| {ends[0]} | {ends[1]} | `{via}` | {carries or '—'} | {variants or '—'} | {e.get('status', 'existing')} |{guarded(self.link_guard(e))}")
         for box in self.store_boxes:
