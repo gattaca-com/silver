@@ -646,6 +646,9 @@ pub struct RpcResponseOutbound {
 pub enum RpcInbound {
     Request(RpcRequestInbound),
     Response(RpcResponseInbound),
+    /// Follows the last request on this connection so serving work can be
+    /// cancelled in order.
+    ConnectionClosed(PeerConnectionId),
 }
 
 #[derive(Clone, Copy, Debug, TypeHash)]

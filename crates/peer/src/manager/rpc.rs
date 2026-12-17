@@ -265,6 +265,7 @@ impl PeerManager {
         silver_log::trace!(?rpc, "received rpc inbound");
 
         match rpc {
+            RpcInbound::ConnectionClosed(_) => {}
             RpcInbound::Request(RpcRequestInbound { stream_id, request }) => {
                 silver_log::debug!(?stream_id, "inbound rpc request");
                 match request {

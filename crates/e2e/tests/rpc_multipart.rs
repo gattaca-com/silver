@@ -246,4 +246,30 @@ fn silver_receives_multipart_blocks_by_range_response() {
         assert_eq!(bytes, originals[i].as_slice(), "chunk {i}: bytes mismatch");
     }
     requester.rpc_in_ra.free();
+
+    // Completing a stream leaves the connection open. Only its subsequent
+    // QUIC drain should end all serving work on the responder.
+    responder.injector_adapter.consume::<RpcInbound, _>(|event, _| {
+        assert!(!matches!(event, RpcInbound::ConnectionClosed(id) if id == resp_handle));
+    });
+    requester.network.p2p_mut().disconnect(req_handle, Instant::now());
+    let mut closed = false;
+    let mut disconnected = false;
+    let drained = drive_until(&mut requester, &mut responder, Duration::from_secs(5), |_, b| {
+        b.injector_adapter.consume::<RpcInbound, _>(|event, _| {
+            if let RpcInbound::ConnectionClosed(id) = event {
+                assert_eq!(id, resp_handle);
+                assert!(!closed);
+                closed = true;
+            }
+        });
+        b.injector_adapter.consume::<PeerEvent, _>(|event, _| {
+            if let PeerEvent::P2pDisconnect { p2p_peer, .. } = event {
+                assert_eq!(p2p_peer, resp_handle);
+                disconnected = true;
+            }
+        });
+        closed && disconnected
+    });
+    assert!(drained, "missing close notification (RPC {closed}, peer events {disconnected})");
 }

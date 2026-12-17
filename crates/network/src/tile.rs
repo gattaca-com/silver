@@ -17,7 +17,7 @@ use secp256k1::PublicKey;
 use silver_common::{
     BeaconStateEvent, CLUSTER_STATS_INTERVAL, ClusterIn, ClusterMsgIn, ClusterMsgOut, GossipMsgIn,
     GossipMsgOut, IngestionTime, P2pSend, PeerConnectionId, PeerControl, PeerEvent, PeerStats,
-    RpcOffence, RpcOutbound, SLOTS_PER_EPOCH, SilverSpine, TCacheError, TILE_IDLE_WAIT,
+    RpcInbound, RpcOffence, RpcOutbound, SLOTS_PER_EPOCH, SilverSpine, TCacheError, TILE_IDLE_WAIT,
 };
 use silver_discovery::{DiscV5, Discovery, DiscoveryEvent};
 
@@ -256,6 +256,7 @@ impl NetworkTile {
                         adapter.produce(PeerEvent::P2pPeerIdentity { p2p_peer: peer, identify });
                     }
                     NetEvent::PeerDisconnected { peer } => {
+                        adapter.produce(RpcInbound::ConnectionClosed(peer.connection));
                         adapter.produce(PeerEvent::P2pDisconnect {
                             p2p_peer: peer.connection,
                             peer_id: peer.peer_id,

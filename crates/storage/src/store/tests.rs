@@ -1462,6 +1462,96 @@ fn store_without_coverage_is_rebuilt_from_its_files() {
     let _ = std::fs::remove_dir_all(&store_path);
 }
 
+#[test]
+fn cancellation_frees_admission_before_disk_completion() {
+    use silver_common::{
+        P2pStreamId, RpcRequest, RpcRequestInbound, StreamProtocol, TCache, TCacheProducer,
+    };
+
+    use super::{MAX_INFLIGHT_QUERIES, PendingQuery, QueryUnit, RequestSource};
+
+    let dir = TempDir::new().unwrap();
+    let mut store = load_fulu(dir.path().to_str().unwrap().to_owned());
+    let old = PeerConnectionId::new(1, 0);
+    let next = PeerConnectionId::new(1, 1);
+    let stream = |peer| P2pStreamId::new(peer, 1, StreamProtocol::BeaconBlocksByRange, true);
+    let source = RequestSource::Peer(stream(old));
+    store.query_queue.push_back(PendingQuery::new(source, [QueryUnit::Block { slot: 1 }].into()));
+    let mut delivery = TCache::producer(TCacheId::StorageDelivery, 1 << 16);
+    store.file_io(|_| [0; 4], &mut delivery, &mut |_| {}).unwrap();
+    assert_eq!(store.reader.in_flight(), 1);
+
+    for id in 1..MAX_INFLIGHT_QUERIES {
+        store.queue_block_request(id as u64, BlockLookup::Slot(42));
+    }
+    let input = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
+    let mut reader = silver_common::test_util::reader::<routes::Backfill>(
+        input.cache_ref(),
+        "cancel",
+        TReadMode::Sliding,
+    )
+    .unwrap();
+    let request = |peer| RpcRequestInbound {
+        stream_id: stream(peer),
+        request: RpcRequest::blocks_by_range(1, 1),
+    };
+    store.rpc_request(&mut reader, request(old));
+    assert!(store.query_queue.back().unwrap().rate_limited);
+    store.cancel_peer_queries(old);
+    assert_eq!(store.query_queue.len(), MAX_INFLIGHT_QUERIES - 1);
+    assert_eq!(store.reader.in_flight(), 1);
+    assert_eq!(store.reader.tags().count(), 0);
+    store.rpc_request(&mut reader, request(next));
+    assert!(!store.query_queue.back().unwrap().rate_limited);
+    store.rpc_request(&mut reader, request(PeerConnectionId::new(2, 0)));
+    assert!(store.query_queue.back().unwrap().rate_limited);
+}
+
+#[test]
+fn cancelled_holes_never_retry_or_report_while_other_queries_finish() {
+    use silver_common::{P2pSend, P2pStreamId, PeerEvent, RpcOutbound, StreamProtocol, TCache};
+
+    use super::{PendingQuery, QueryUnit, RequestSource};
+
+    let dir = TempDir::new().unwrap();
+    let mut store = load_gloas(dir.path().to_str().unwrap().to_owned());
+    let mut producer = TCache::producer(TCacheId::StorageDelivery, 1 << 16);
+    let old = PeerConnectionId::new(1, 1);
+    let live = PeerConnectionId::new(2, 1);
+    let peer = |conn, protocol| RequestSource::Peer(P2pStreamId::new(conn, 0, protocol, true));
+    let api = RequestSource::Api { request_id: 7, root: [1; 32], canonical: true };
+    let column = QueryUnit::Column { slot: 1, column: 0, check_block_on_miss: true };
+    let envelope = QueryUnit::Envelope { slot: 1 };
+    for (source, unit) in [
+        (peer(old, StreamProtocol::DataColumnSidecarsByRange), column),
+        (peer(old, StreamProtocol::ExecutionPayloadEnvelopesByRange), envelope),
+        (peer(live, StreamProtocol::BeaconBlocksByRange), QueryUnit::Block { slot: 1 }),
+        (api, QueryUnit::Block { slot: 2 }),
+    ] {
+        store.query_queue.push_back(PendingQuery::new(source, [unit].into()));
+    }
+    store.file_io(|_| [0; 4], &mut producer, &mut |_| {}).unwrap();
+    assert_eq!(store.reader.in_flight(), 4);
+    store.cancel_peer_queries(old);
+    assert_eq!(store.reader.tags().count(), 2);
+    let mut replies = Vec::new();
+    let mut outcomes = Vec::new();
+    let mut api_replies = Vec::new();
+    serve(&mut store, |_| [0; 4], &mut producer, &mut |event| match event {
+        IoEvent::P2pSend(P2pSend::Rpc(RpcOutbound::Response(reply))) => {
+            replies.push(reply.stream_id.peer())
+        }
+        IoEvent::PeerEvent(PeerEvent::RpcServeOutcome { p2p_peer, .. }) => outcomes.push(p2p_peer),
+        IoEvent::ApiResponse(BeaconApiResponse::Block { request_id, .. }) => {
+            api_replies.push(request_id)
+        }
+        _ => {}
+    });
+    assert_eq!(replies, [live]);
+    assert_eq!(outcomes, [live]);
+    assert_eq!(api_replies, [7]);
+}
+
 // Two concurrent range requests must interleave chunk-by-chunk, not
 // serialize (head-of-line fairness).
 #[test]

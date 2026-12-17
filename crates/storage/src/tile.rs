@@ -390,6 +390,7 @@ impl Tile<SilverSpine> for StorageTile {
 
         // Check for data columns and incoming blocks via RPC.
         adapter.consume(|rpc: RpcInbound, producers| match rpc {
+            RpcInbound::ConnectionClosed(peer) => self.store.cancel_peer_queries(peer),
             RpcInbound::Request(req) => {
                 self.store.rpc_request(&mut self.reader, req);
             }
@@ -655,6 +656,76 @@ mod tests {
         .unwrap();
         tile.open_tcaches().unwrap();
         (tile, dc)
+    }
+
+    #[test]
+    fn close_after_a_request_cancels_only_that_generation_before_serving() {
+        use silver_common::{
+            BlockLookup, IngestionTime, P2pStreamId, PeerConnectionId, RpcOutbound, RpcRequest,
+            RpcRequestInbound, RpcResponse, StreamProtocol, rpc_rate_limit::RPC_ERR_RATE_LIMITED,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let mut tile = empty_tile(dir.path().to_str().unwrap());
+        let base = ShmemDir::new().unwrap();
+        let mut spine = Box::new(SilverSpine::new_with_base_dir(base.path(), None));
+        let mut adapter = SpineAdapter::connect_tile(&tile, &mut spine);
+        let mut network = SpineAdapter::connect_tile(&Injector, &mut spine);
+        tile.on_attach(&mut adapter);
+        tile.loop_body(&mut adapter);
+        network.subscribe_broadcast::<P2pSend>();
+        network.subscribe_broadcast::<PeerEvent>();
+
+        let old = PeerConnectionId::new(1, 1);
+        let next = PeerConnectionId::new(1, 2);
+        let overflow = PeerConnectionId::new(2, 1);
+        let request = |peer| {
+            RpcInbound::Request(RpcRequestInbound {
+                stream_id: P2pStreamId::new(peer, 1, StreamProtocol::BeaconBlocksByRange, true),
+                request: RpcRequest::blocks_by_range(1, 1),
+            })
+        };
+        // Leave one query slot free. The replacement needs it in
+        // the same pass, and a further request must hit the limit.
+        const QUERY_SLOTS: u64 = 256;
+        for id in 1..QUERY_SLOTS {
+            tile.store.queue_block_request(id, BlockLookup::Slot(42));
+        }
+        network.produce(request(old));
+        network.produce(RpcInbound::ConnectionClosed(old));
+        network.produce(request(next));
+        network.produce(RpcInbound::ConnectionClosed(old));
+        network.produce(request(overflow));
+        for _ in 0..=QUERY_SLOTS {
+            adapter.begin_loop(IngestionTime::now());
+            tile.loop_body(&mut adapter);
+            if !adapter.did_work() {
+                break;
+            }
+        }
+
+        let mut replies = Vec::new();
+        let mut outcomes = Vec::new();
+        network.consume(|event: P2pSend, _| {
+            if let P2pSend::Rpc(RpcOutbound::Response(reply)) = event {
+                if reply.stream_id.peer() == overflow {
+                    assert!(matches!(reply.response, RpcResponse::Error {
+                        error: RPC_ERR_RATE_LIMITED,
+                        ..
+                    }));
+                } else {
+                    assert!(matches!(reply.response, RpcResponse::Complete));
+                }
+                replies.push(reply.stream_id.peer());
+            }
+        });
+        network.consume(|event: PeerEvent, _| {
+            if let PeerEvent::RpcServeOutcome { p2p_peer, .. } = event {
+                outcomes.push(p2p_peer);
+            }
+        });
+        assert_eq!(replies, [next, overflow]);
+        assert_eq!(outcomes, [next, overflow]);
     }
 
     /// Backfill sidecars come straight from the network; live ones come
