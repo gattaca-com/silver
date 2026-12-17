@@ -692,6 +692,8 @@ impl Tile<SilverSpine> for Controller {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         adapter.subscribe_broadcast::<BeaconStateEvent>();
         adapter.subscribe_broadcast::<GossipMsgIn>();
+        // Storage replays saved peers once, possibly before our first pass.
+        adapter.subscribe_broadcast::<PeerEvent>();
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {

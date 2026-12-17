@@ -17,7 +17,8 @@ use secp256k1::PublicKey;
 use silver_common::{
     BeaconStateEvent, CLUSTER_STATS_INTERVAL, ClusterIn, ClusterMsgIn, ClusterMsgOut, GossipMsgIn,
     GossipMsgOut, IngestionTime, P2pSend, PeerConnectionId, PeerControl, PeerEvent, PeerStats,
-    RpcInbound, RpcOffence, RpcOutbound, SLOTS_PER_EPOCH, SilverSpine, TCacheError, TILE_IDLE_WAIT,
+    RpcInbound, RpcOffence, RpcOutbound, SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers,
+    TCacheError, TILE_IDLE_WAIT,
 };
 use silver_discovery::{DiscV5, Discovery, DiscoveryEvent};
 
@@ -121,7 +122,12 @@ impl NetworkTile {
     }
 
     #[timed]
-    fn handle_peer_control(&mut self, peer_control: PeerControl, now: Instant) {
+    fn handle_peer_control(
+        &mut self,
+        peer_control: PeerControl,
+        now: Instant,
+        producers: &mut SilverSpineProducers,
+    ) {
         match peer_control {
             PeerControl::Ban { p2p } => {
                 if let Ok(pubkey) = PublicKey::from_slice(p2p.pubkey()) {
@@ -144,7 +150,11 @@ impl NetworkTile {
                 self.inner.disc_socket.unban(ip);
             }
             PeerControl::DiscoverNodes => self.inner.discovery.find_nodes(),
-            PeerControl::VerifySavedEnr { enr } => self.inner.discovery.add_saved_enr(&enr, now),
+            PeerControl::RestorePeer { enr } => {
+                if let Some(addr) = self.inner.discovery.saved_peer_addr(&enr) {
+                    producers.produce(PeerEvent::DiscNodeFound { enr, dial_addr: Some(addr) });
+                }
+            }
             PeerControl::UpdateEnrForkId { epoch, enr_fork_id } => {
                 self.update_enr_fork_id(epoch, enr_fork_id)
             }
@@ -198,8 +208,8 @@ impl NetworkTile {
         self.inner.context.loop_start();
         // Consume peer control messages
         let now = Instant::now();
-        adapter.consume(|peer_control: PeerControl, _producers| {
-            self.handle_peer_control(peer_control, now);
+        adapter.consume(|peer_control: PeerControl, producers| {
+            self.handle_peer_control(peer_control, now, producers);
         });
 
         adapter.consume(|beacon_event: BeaconStateEvent, _producers| {

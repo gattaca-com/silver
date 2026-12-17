@@ -988,6 +988,27 @@ impl DiscV5 {
         distances
     }
 
+    /// The local peer cache is trusted for redial only. Keep the discovery
+    /// bans and address scope checks, without probing or relaying the record.
+    pub fn saved_peer_addr(&self, enr: &Enr) -> Option<SocketAddr> {
+        let id = enr.node_id();
+        if id == self.local_id || self.banned_nodes.contains(&id) || !self.emit_to_pm(enr) {
+            return None;
+        }
+        [enr.quic4_socket(), enr.quic6_socket()]
+            .into_iter()
+            .flatten()
+            .find(|&addr| relay_addr_allowed(self.local_ip_for(addr), addr))
+    }
+
+    fn local_ip_for(&self, addr: SocketAddr) -> IpAddr {
+        match addr {
+            SocketAddr::V4(_) => self.local_enr.ip4().map(IpAddr::V4),
+            SocketAddr::V6(_) => self.local_enr.ip6().map(IpAddr::V6),
+        }
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+    }
+
     fn queue_enr(&mut self, enr: &Enr, source: Option<IpAddr>, bootstrap: bool, now: Instant) {
         let id = enr.node_id();
         if id == self.local_id || self.banned_nodes.contains(&id) {
@@ -1004,12 +1025,7 @@ impl DiscV5 {
             let scope = if bootstrap {
                 addr.ip()
             } else {
-                source
-                    .or_else(|| match addr.ip() {
-                        IpAddr::V4(_) => self.local_enr.ip4().map(IpAddr::V4),
-                        IpAddr::V6(_) => self.local_enr.ip6().map(IpAddr::V6),
-                    })
-                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+                source.unwrap_or_else(|| self.local_ip_for(addr))
             };
             if !relay_addr_allowed(scope, addr) ||
                 known.is_some_and(|node| {
@@ -3404,6 +3420,48 @@ mod tests {
             a.event_queue.pop(),
             Some(DiscoveryEvent::NodeFound { dial_addr, .. }) if dial_addr == enr.quic4_socket()
         ));
+    }
+
+    #[test]
+    fn saved_peer_respects_bans_fork_and_address_scope() {
+        let (mut a, _) = make_node(19284);
+        let key = SecretKey::new(&mut rand::thread_rng());
+        let peer =
+            |ip, port, eth2| Enr::builder().ip4(ip).quic4(port).eth2(eth2).build(&key).unwrap();
+        let enr = peer(Ipv4Addr::LOCALHOST, 9001, [0; 16]);
+        assert_eq!(a.saved_peer_addr(&enr), enr.quic4_socket());
+        assert_eq!(a.saved_peer_addr(&peer(Ipv4Addr::LOCALHOST, 0, [0; 16])), None);
+        assert_eq!(a.saved_peer_addr(&peer(Ipv4Addr::LOCALHOST, 9001, [1; 16])), None);
+        assert_eq!(a.saved_peer_addr(&peer(Ipv4Addr::new(10, 0, 0, 1), 9001, [0; 16])), None);
+        let own = Enr::builder()
+            .ip4(Ipv4Addr::LOCALHOST)
+            .quic4(9001)
+            .eth2([0; 16])
+            .build(&a.local_key)
+            .unwrap();
+        assert_eq!(a.saved_peer_addr(&own), None);
+        a.ban_node(enr.node_id());
+        assert_eq!(a.saved_peer_addr(&enr), None);
+    }
+
+    #[test]
+    fn saved_peer_prefers_usable_ipv4_and_falls_back_to_ipv6() {
+        let (a, _) = make_node(19284);
+        let key = SecretKey::new(&mut rand::thread_rng());
+        let dual = |port| {
+            Enr::builder()
+                .ip4(Ipv4Addr::LOCALHOST)
+                .quic4(port)
+                .ip6("2606:4700::1".parse().unwrap())
+                .quic6(9001)
+                .eth2([0; 16])
+                .build(&key)
+                .unwrap()
+        };
+        let both = dual(9000);
+        assert_eq!(a.saved_peer_addr(&both), both.quic4_socket());
+        let v6 = dual(0);
+        assert_eq!(a.saved_peer_addr(&v6), v6.quic6_socket());
     }
 
     #[test]

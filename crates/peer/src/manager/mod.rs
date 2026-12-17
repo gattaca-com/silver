@@ -512,7 +512,7 @@ impl PeerManager {
                 self.on_disc_node_found(enr, dial_addr, now, emit);
             }
             PeerEvent::DiscNodeReload { enr } => {
-                emit(PeerControl::VerifySavedEnr { enr });
+                emit(PeerControl::RestorePeer { enr });
             }
             PeerEvent::LocalEnr { .. } => {}
             PeerEvent::DiscExternalAddress { address: _, seq } => {

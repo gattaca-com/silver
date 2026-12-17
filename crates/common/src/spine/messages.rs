@@ -1239,7 +1239,8 @@ pub enum PeerControl {
         ip: IpAddr,
     },
     DiscoverNodes,
-    VerifySavedEnr {
+    /// Restore a locally persisted peer for dialing, without a discv5 probe.
+    RestorePeer {
         enr: Enr,
     },
     UpdateEnrForkId {

@@ -841,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_reload_reverifies_and_dials_only_the_verified_address() {
+    fn saved_peer_uses_the_restored_address_on_the_next_redial() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         let kp = Keypair::from_secret(&[1u8; 32]).unwrap();
@@ -854,7 +854,7 @@ mod tests {
             .build(kp.secret_key())
             .unwrap();
         mgr.handle_event(PeerEvent::DiscNodeReload { enr }, now, &mut |c| cap.0.push(c));
-        assert!(matches!(cap.0.as_slice(), [PeerControl::VerifySavedEnr { .. }]));
+        assert!(matches!(cap.0.as_slice(), [PeerControl::RestorePeer { enr: e }] if *e == enr));
         mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
         assert_eq!(dials(&cap), 0);
 
