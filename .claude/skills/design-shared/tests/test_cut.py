@@ -73,5 +73,14 @@ class Cut(unittest.TestCase):
         self.assertEqual(run.returncode, 1)
 
 
+    def test_goal_gain_reaches_the_doc(self):
+        def effect(data):
+            data["goals"]["G1"]["decision"] = "Each run now checks the file before it writes it."
+            data["goals"]["G1"]["gain"] = "effect"
+        run, folder = self.build(effect)
+        self.assertEqual(yaml.safe_load((folder / "tiny.doc.yaml").read_text())["goals"][0]["gain"], "effect")
+        self.assertNotIn("GOAL/GAIN", run.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1145,7 +1145,7 @@ class DiffDesign(CurrentDesign):
         for view in views:
             path = self.prefix.parent / f"{self.name}.{view}.view.yaml"
             path.write_text(yaml.safe_dump(self.specs[view], sort_keys=False, allow_unicode=True, width=200))
-        goals = [{key: goal[key] for key in ("title", "source", "problem", "decision") if key in goal} for goal in self.d.goals.values()]
+        goals = [{key: goal[key] for key in ("title", "source", "problem", "decision", "gain") if key in goal} for goal in self.d.goals.values()]
         doc = {"title": self.d.data.get("title") or "", "goals": goals, "views": views}
         (self.prefix.parent / f"{self.name}.doc.yaml").write_text(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True, width=200))
         (self.prefix.parent / f"{self.name}.design.md").write_text(self.inventory(views))
