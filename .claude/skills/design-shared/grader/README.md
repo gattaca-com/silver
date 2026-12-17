@@ -6,7 +6,7 @@ Later it will also grade the system view, the layer views and a component's impl
 | File | Holds |
 | --- | --- |
 | `goals.md` | the grader's rules for goals |
-| `evals/reader-<N>.goals.md` | one reader's scores for goals from merged design pull requests |
+| `evals/reader-<N>.goals.md` | one reader's scores for goals from design pull requests |
 | `score.py` | compares a grader run, or a second reader, with a reader |
 
 No file names a person. The scores measure the text.
@@ -15,6 +15,15 @@ No file names a person. The scores measure the text.
 
 - **Proofreading.** The Read step of [show.md](../show.md) starts it on a design diff's goals. A side scored below 7 is rewritten.
 - **Evals.** `python3 score.py evals/reader-1.goals.md <grader run>.goals.md` shows whether a change to `goals.md` helped.
+
+## How a rule change is tested
+
+1. A reader scores the goals of real pull requests (`evals/`).
+2. The grader grades the same goals. `score.py` shows how close it is to the reader, so the grader stands in for a reviewer.
+3. The writer rewrites each goal by its rules ([rules.md](../../design-diff/rules.md), `GOAL/*`), from the design and the code.
+4. The grader grades the rewritten goals. The change from step 2 is what the writer's rules gained.
+
+At the time of writing, the grader was within 2 points of reader 1 on 14 of 18 goals, with no unclear goal called clear. The rewritten goals averaged 7.5 against 6.2 for the originals. One grader run can differ from another by a point.
 
 ## Scoring as a reader
 
