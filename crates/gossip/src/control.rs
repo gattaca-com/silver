@@ -214,15 +214,16 @@ pub(super) fn handle_ihaves<'a, I, F>(
     let mut received = 0;
     for ihave in haves {
         if let Some(topic) = ihave.topic_id {
-            if gossip_topic(topic, domains.parse(topic)).is_err() {
+            let Ok((topic, digest)) = gossip_topic(topic, domains.parse(topic)) else {
                 continue;
-            }
+            };
+            let subscribed = out.tx.subscribed(topic, digest);
             for have in &ihave.message_ids {
                 let Some(hash) = message_id(have, stream_id, &mut |e| out.emit(e)) else {
                     continue;
                 };
                 received += 1;
-                if !mcache.has(&hash) && !dedup.has(&hash) {
+                if subscribed && !mcache.has(&hash) && !dedup.has(&hash) {
                     scratch_buffer.push(hash);
                 }
             }
@@ -705,7 +706,7 @@ mod tests {
         assert!(rpc_within_field_budget(&read_bytes(read, &producer)));
     }
 
-    /// Count seen IDs but offer only unseen ones for a request.
+    /// Charge all IDs to the budget. Only request IDs we could recognise.
     #[test]
     fn iwant_carries_only_the_ids_kept() {
         use buffa::Message;
@@ -721,11 +722,18 @@ mod tests {
         dedup.insert(1, ids[0]);
         let rpc = RPC {
             control: buffa::MessageField::some(ControlMessage {
-                ihave: vec![ControlIHave {
-                    topic_id: Some("/eth2/8c9f62fe/beacon_block/ssz_snappy".into()),
-                    message_ids: ids.iter().map(|id| id.id.to_vec()).collect(),
-                    ..Default::default()
-                }],
+                ihave: vec![
+                    ControlIHave {
+                        topic_id: Some("/eth2/8c9f62fe/beacon_block/ssz_snappy".into()),
+                        message_ids: ids.iter().map(|id| id.id.to_vec()).collect(),
+                        ..Default::default()
+                    },
+                    ControlIHave {
+                        topic_id: Some("/eth2/8c9f62fe/voluntary_exit/ssz_snappy".into()),
+                        message_ids: vec![vec![9; MESSAGE_ID_LEN]],
+                        ..Default::default()
+                    },
+                ],
                 ..Default::default()
             }),
             ..Default::default()
@@ -743,6 +751,7 @@ mod tests {
 
         let mut iwant = None;
         let mut tx = GossipTx::new(producer);
+        tx.set_subscriptions([(GossipTopic::BeaconBlock, [0x8c, 0x9f, 0x62, 0xfe])]);
         handle_ihaves(
             &stream_id,
             ihave,
@@ -753,8 +762,8 @@ mod tests {
                 let SpinEvent::IHave { peer, received, wanted } = event else {
                     panic!("unexpected event");
                 };
-                assert_eq!((peer, received), (stream_id.peer(), 5));
-                assert_eq!(wanted, &ids[1..], "the seen id is not offered");
+                assert_eq!((peer, received), (stream_id.peer(), 6));
+                assert_eq!(wanted, &ids[1..], "seen and unsubscribed IDs are skipped");
                 assert!(iwant.replace(tx.encode_iwant(peer, &wanted[..2]).unwrap()).is_none());
             }),
             &mut Vec::new(),

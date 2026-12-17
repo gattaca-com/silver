@@ -49,7 +49,11 @@ impl Tile<SilverSpine> for Observer {
 
 impl GossipPublications {
     fn new(topic: GossipTopic, bytes: &[u8]) -> Self {
-        let mut capture = Self::attach(topic, bytes);
+        Self::with_peers(topic, bytes, Default::default())
+    }
+
+    fn with_peers(topic: GossipTopic, bytes: &[u8], scores: silver_config::ScoreParams) -> Self {
+        let mut capture = Self::attach_with_scores(topic, bytes, Some(test_domain()), scores);
         capture.crank();
         for peer in 1..=2u8 {
             capture.observer.produce(PeerEvent::P2pNewConnection {
@@ -287,7 +291,7 @@ fn blocks_publish_inline_with_peer_limits_and_rejection_feedback() {
     let now = Instant::now();
     let rescore = |capture: &mut GossipPublications| {
         let manager = &mut capture.controller.peer_manager;
-        manager.tick(now);
+        manager.tick(now, now);
         manager.sweep(now, &mut |_| {});
         manager.score(PEER_1)
     };

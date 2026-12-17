@@ -123,6 +123,13 @@ pub enum NetEvent {
         severity: silver_common::RpcSeverity,
         offence: silver_common::RpcOffence,
     },
+    IWantWritten {
+        p2p_peer: PeerConnectionId,
+        seq: u64,
+    },
+    GossipUnobserved {
+        p2p_peer: PeerConnectionId,
+    },
     Gossip {
         stream: P2pStreamId,
         msg: TCacheRead,

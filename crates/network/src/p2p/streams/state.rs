@@ -393,7 +393,7 @@ impl StreamState {
                     inbound_limits,
                     emit,
                 )?;
-                write = write.spin(io, id)?;
+                write = write.spin(io, id, emit)?;
 
                 if matches!(read, GossipReadState::Closed) && id.is_incoming() {
                     // read closed on incoming gossip stream - terminate.

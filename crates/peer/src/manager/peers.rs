@@ -314,6 +314,7 @@ impl PeerManager {
             }
         }
 
+        state.iwants.clear();
         // Clear this peer from the global IHAVE-promise index. They can't
         // fulfil anything anymore and shouldn't be re-penalised on sweep.
         self.promises.retain(|_hash, waiters| {

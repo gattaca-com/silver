@@ -295,14 +295,15 @@ fn segments_are_allocated_lazily_and_blocked_retries_survive_expiry() {
     };
     let mut io = MockIo::new(OutboundGossip::Segmented(frame, GossipTraffic::CONTROL), 7);
     let before = ALLOCATIONS.with(Cell::get);
-    let mut state = GossipWriteState::Idle.spin(&mut io, &stream()).unwrap();
+    let mut state =
+        GossipWriteState::Idle.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     assert_eq!(ALLOCATIONS.with(Cell::get) - before, 2);
     assert!(matches!(state, GossipWriteState::WritingSegments(..)));
     assert_eq!(io.written[0], 76);
     io.budget = 0;
     let before = ALLOCATIONS.with(Cell::get);
     for _ in 0..100 {
-        state = state.spin(&mut io, &stream()).unwrap();
+        state = state.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     }
     assert_eq!(ALLOCATIONS.with(Cell::get) - before, 0);
     h.columns.view_sub_reservation(assembly).unwrap().close();
@@ -321,7 +322,7 @@ fn segments_are_allocated_lazily_and_blocked_retries_survive_expiry() {
     io.budget = 13;
     let before = ALLOCATIONS.with(Cell::get);
     for _ in 0..20 {
-        state = state.spin(&mut io, &stream()).unwrap();
+        state = state.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
         if matches!(state, GossipWriteState::Idle) {
             break;
         }
@@ -352,11 +353,11 @@ fn mid_frame_error_never_starts_the_next_frame() {
     let first = h.acquire(reference).unwrap();
     let second = h.acquire(reference).unwrap();
     let mut io = MockIo::new(OutboundGossip::Segmented(first, GossipTraffic::CONTROL), 5);
-    let state = GossipWriteState::Idle.spin(&mut io, &stream()).unwrap();
+    let state = GossipWriteState::Idle.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     assert_eq!(io.written.len(), 10);
     io.pending = Some(OutboundGossip::Segmented(second, GossipTraffic::CONTROL));
     io.fail = true;
-    assert!(state.spin(&mut io, &stream()).is_err());
+    assert!(state.spin(&mut io, &stream(), &mut |_| unreachable!()).is_err());
     assert_eq!(io.written.len(), 10);
     assert!(io.pending.is_some());
     drop(io);
@@ -500,7 +501,7 @@ fn dropping_before_the_prefix_allocates_no_owners_and_releases_the_lease() {
 
     let frame = h.acquire(reference).unwrap();
     let mut io = MockIo::new(OutboundGossip::Segmented(frame, GossipTraffic::CONTROL), 0);
-    let state = GossipWriteState::Idle.spin(&mut io, &stream()).unwrap();
+    let state = GossipWriteState::Idle.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     assert!(matches!(state, GossipWriteState::WritingSegments(..)));
     assert!(h.wheel.expire(h.now + Duration::from_secs(11)).is_some());
     drop(state);
@@ -524,7 +525,8 @@ fn partial_length_prefix_and_mixed_frames_preserve_boundaries() {
     .unwrap();
     let frame = h.acquire(reference).unwrap();
     let mut io = MockIo::new(OutboundGossip::Segmented(frame, GossipTraffic::CONTROL), 1);
-    let mut state = GossipWriteState::Idle.spin(&mut io, &stream()).unwrap();
+    let mut state =
+        GossipWriteState::Idle.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     assert_eq!(io.written, [0xac]);
     assert!(matches!(state, GossipWriteState::WritingSegments(..)));
     let mut write = h.gossip.reserve(4, true).unwrap();
@@ -533,11 +535,11 @@ fn partial_length_prefix_and_mixed_frames_preserve_boundaries() {
     io.pending =
         Some(OutboundGossip::Contiguous(h.wheel.leased(read, h.now), GossipTraffic::CONTROL));
     io.budget = 0;
-    state = state.spin(&mut io, &stream()).unwrap();
+    state = state.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     assert_eq!(io.written, [0xac]);
     io.budget = 17;
     for _ in 0..30 {
-        state = state.spin(&mut io, &stream()).unwrap();
+        state = state.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
         if matches!(state, GossipWriteState::Idle) {
             break;
         }
@@ -560,7 +562,7 @@ fn written_bytes_count_toward_the_frame_traffic() {
     let mut io = MockIo::new(OutboundGossip::Contiguous(h.wheel.leased(read, h.now), traffic), 7);
     let mut state = GossipWriteState::Idle;
     for _ in 0..100 {
-        state = state.spin(&mut io, &stream()).unwrap();
+        state = state.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
         if matches!(state, GossipWriteState::Idle) && io.pending.is_none() {
             break;
         }
@@ -580,12 +582,13 @@ fn contiguous_baseline_uses_one_owner_per_write_attempt() {
         7,
     );
     let before = ALLOCATIONS.with(Cell::get);
-    let mut state = GossipWriteState::Idle.spin(&mut io, &stream()).unwrap();
+    let mut state =
+        GossipWriteState::Idle.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     assert_eq!(ALLOCATIONS.with(Cell::get) - before, 1);
     io.budget = 0;
     let before = ALLOCATIONS.with(Cell::get);
     for _ in 0..10 {
-        state = state.spin(&mut io, &stream()).unwrap();
+        state = state.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     }
     assert_eq!(ALLOCATIONS.with(Cell::get) - before, 0);
     drop(state);

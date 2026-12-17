@@ -10,14 +10,14 @@ use flux::{
     tile::Tile,
 };
 use flux_profiler::timed;
-use fxhash::FxHashMap;
+use fxhash::{FxHashMap, FxHashSet};
 use mio::{Events, Poll, Token};
 use quinn_proto::Transmit;
 use secp256k1::PublicKey;
 use silver_common::{
     BeaconStateEvent, CLUSTER_STATS_INTERVAL, ClusterIn, ClusterMsgIn, ClusterMsgOut, GossipMsgIn,
-    GossipMsgOut, IngestionTime, P2pSend, PeerControl, PeerEvent, PeerStats, RpcOffence,
-    RpcOutbound, SLOTS_PER_EPOCH, SilverSpine, TCacheError, TILE_IDLE_WAIT,
+    GossipMsgOut, IngestionTime, P2pSend, PeerConnectionId, PeerControl, PeerEvent, PeerStats,
+    RpcOffence, RpcOutbound, SLOTS_PER_EPOCH, SilverSpine, TCacheError, TILE_IDLE_WAIT,
 };
 use silver_discovery::{DiscV5, Discovery, DiscoveryEvent};
 
@@ -58,12 +58,42 @@ impl ClusterSendFailures {
     }
 }
 
+/// Network is the only writer. Spend sampled space across passes and
+/// identify a lost frame here, while we still know which peer sent it.
+/// Overwriting unread entries would lose that information in Control.
+#[derive(Default)]
+struct GossipIngress {
+    remaining: usize,
+    reported: FxHashSet<PeerConnectionId>,
+}
+
+impl GossipIngress {
+    fn begin_pass(&mut self) {
+        if !self.reported.is_empty() {
+            self.reported.clear();
+        }
+    }
+
+    fn publish(&mut self, adapter: &mut SpineAdapter<SilverSpine>, frame: GossipMsgIn) {
+        if self.remaining == 0 && self.reported.is_empty() {
+            self.remaining = adapter.producers.gossip_in.max_writable_msgs_without_speeding_past();
+        }
+        if self.remaining != 0 {
+            self.remaining -= 1;
+            adapter.produce(frame);
+        } else if self.reported.insert(frame.p2p_id.peer()) {
+            adapter.produce(PeerEvent::P2pGossipUnobserved { p2p_peer: frame.p2p_id.peer() });
+        }
+    }
+}
+
 pub struct NetworkTile {
     inner: NetworkTileInner<DiscV5>,
     last_peer_stats: Instant,
     last_cluster_stats: Instant,
     last_fork_epoch: Option<u64>,
     cluster_send_failures: ClusterSendFailures,
+    gossip_ingress: GossipIngress,
 }
 
 impl NetworkTile {
@@ -82,6 +112,7 @@ impl NetworkTile {
             last_cluster_stats: Instant::now(),
             last_fork_epoch: None,
             cluster_send_failures: ClusterSendFailures::default(),
+            gossip_ingress: GossipIngress::default(),
         })
     }
 
@@ -206,6 +237,7 @@ impl NetworkTile {
             });
         }
 
+        self.gossip_ingress.begin_pass();
         let mut on_event = |event| {
             adapter.set_ingestion_time(IngestionTime::now());
             match event {
@@ -268,11 +300,15 @@ impl NetworkTile {
                     NetEvent::InboundRateLimited { p2p_peer, severity, offence } => {
                         adapter.produce(PeerEvent::RpcMisbehaviour { p2p_peer, severity, offence });
                     }
+                    NetEvent::IWantWritten { p2p_peer, seq } => {
+                        adapter.produce(PeerEvent::P2pIWantWritten { p2p_peer, seq });
+                    }
+                    NetEvent::GossipUnobserved { p2p_peer } => {
+                        adapter.produce(PeerEvent::P2pGossipUnobserved { p2p_peer });
+                    }
                     NetEvent::Gossip { stream, msg } => {
-                        //let ts = adapter.producers.timestamp().
-                        // with_ingestion_t(IngestionTime::now()); let msg =
-                        // InternalMessage::new(ts, GossipMsgIn { p2p_id: stream, tcache: msg });
-                        adapter.produce(GossipMsgIn { p2p_id: stream, tcache: msg });
+                        self.gossip_ingress
+                            .publish(adapter, GossipMsgIn { p2p_id: stream, tcache: msg });
                     }
                     NetEvent::Cluster { stream: _, raft_id, msg } => {
                         adapter.produce(ClusterIn::Msg(ClusterMsgIn { from: raft_id, data: msg }));
@@ -616,6 +652,59 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_ingress_preserves_queued_frames_and_reports_each_affected_peer_once() {
+        use silver_common::{
+            P2pStreamId, SilverSpineConfig, StreamProtocol, TCache, TCacheId, TCacheProducer,
+            test_util::ShmemDir,
+        };
+
+        struct Receiver;
+        impl Tile<SilverSpine> for Receiver {
+            fn loop_body(&mut self, _: &mut SpineAdapter<SilverSpine>) {}
+        }
+
+        let dir = ShmemDir::new().unwrap();
+        let mut config = SilverSpineConfig::default();
+        config.gossip_in.size = 4;
+        let mut spine =
+            Box::new(SilverSpine::new_with_base_dir_and_config(dir.path(), None, config));
+        let mut adapter = SpineAdapter::connect_tile(&Receiver, &mut spine);
+        adapter.subscribe_broadcast::<GossipMsgIn>();
+        adapter.subscribe_broadcast::<PeerEvent>();
+        let mut cache = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
+        let tcache = cache.write_with(1, |buf| buf[0] = 0).unwrap();
+        let frame = |peer| GossipMsgIn {
+            p2p_id: P2pStreamId::new(peer, 0, StreamProtocol::GossipSub, true),
+            tcache,
+        };
+        let a = PeerConnectionId::new(1, 1);
+        let b = PeerConnectionId::new(2, 1);
+        let mut ingress = GossipIngress::default();
+        let room = adapter.producers.gossip_in.max_writable_msgs_without_speeding_past();
+        assert!(room > 0);
+        for _ in 0..room {
+            ingress.publish(&mut adapter, frame(a));
+        }
+        for peer in [b, b, a] {
+            ingress.publish(&mut adapter, frame(peer));
+        }
+
+        let mut losses = Vec::new();
+        adapter.consume(|event: PeerEvent, _| {
+            let PeerEvent::P2pGossipUnobserved { p2p_peer } = event else { panic!() };
+            losses.push(p2p_peer);
+        });
+        assert_eq!(losses, [b, a]);
+        let mut queued = Vec::new();
+        adapter.consume(|msg: GossipMsgIn, _| queued.push(msg.p2p_id.peer()));
+        assert_eq!(queued, vec![a; room]);
+
+        ingress.begin_pass();
+        ingress.publish(&mut adapter, frame(b));
+        assert!(adapter.consume_one(|msg: GossipMsgIn, _| assert_eq!(msg.p2p_id.peer(), b)));
+    }
 
     #[test]
     fn cluster_send_failures_span_one_outage() {

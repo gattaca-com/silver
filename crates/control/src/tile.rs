@@ -454,10 +454,10 @@ impl Controller {
                 SpinEvent::RateLimited(peer) => peer_manager.set_application_score(peer, -1.0),
                 SpinEvent::IHave { peer, received, wanted } => {
                     peer_manager.on_ihave(peer, received, wanted, now, |ids| {
-                        let Some(iwant) = tx.encode_iwant(peer, ids) else { return false };
+                        let iwant = tx.encode_iwant(peer, ids)?;
                         producers
                             .produce_with_ingestion(P2pSend::Gossip(iwant), IngestionTime::now());
-                        true
+                        Some(iwant.tcache.seq())
                     });
                 }
                 SpinEvent::Partial(_) |
@@ -691,6 +691,7 @@ impl Controller {
 impl Tile<SilverSpine> for Controller {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         adapter.subscribe_broadcast::<BeaconStateEvent>();
+        adapter.subscribe_broadcast::<silver_common::GossipMsgIn>();
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
@@ -904,14 +905,24 @@ impl Tile<SilverSpine> for Controller {
                 exchange.validated_sender(originator_stream_id.peer(), column);
             }
             let partial_serving = serving_column.is_some();
-            self.peer_manager.handle_event_with_partial(event, now, partial_serving, &mut |evt| {
-                handle_peer_control(
-                    &mut self.gossip_handler.tx,
-                    &mut self.rpc_producer,
-                    evt,
-                    producers,
-                )
-            });
+            // A busy pass may have started before this IWANT was written.
+            let event_time = match event {
+                PeerEvent::P2pIWantWritten { .. } => Instant::now(),
+                _ => now,
+            };
+            self.peer_manager.handle_event_with_partial(
+                event,
+                event_time,
+                partial_serving,
+                &mut |evt| {
+                    handle_peer_control(
+                        &mut self.gossip_handler.tx,
+                        &mut self.rpc_producer,
+                        evt,
+                        producers,
+                    )
+                },
+            );
         });
 
         // Consume every validation outcome already queued before expiring
@@ -1025,7 +1036,7 @@ impl Tile<SilverSpine> for Controller {
         if self.last_tick.elapsed() > Duration::from_millis(700) {
             self.last_tick = now;
             self.redial_due = true;
-            self.peer_manager.tick(now);
+            self.peer_manager.tick(now, self.gossip_handler.processed_through());
 
             if self.auto_ping && self.last_ping.elapsed() > Duration::from_secs(17) {
                 self.last_ping = now;
