@@ -8,12 +8,12 @@ use std::{
 use buffa::MessageView;
 use flux::{spine::SpineAdapter, timing::Instant as NetworkInstant};
 use silver_common::{
-    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn, GossipTopic,
-    GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID, MAX_ROUTABLE_GOSSIP_DOMAINS,
-    MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId, PeerEvent, PeerId, RpcOffence,
-    RpcSeverity, SelfBuiltGossip, SilverSpine, SilverSpineProducers, StreamProtocol, TCacheError,
-    TCacheProducer, TCacheRead, TCacheTable, TProducer, cell_store::PartialColumnsMode,
-    msg_id_valid_snappy, routes, typed,
+    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn, GossipOffer,
+    GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
+    MAX_ROUTABLE_GOSSIP_DOMAINS, MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId,
+    PeerEvent, PeerId, RpcOffence, RpcSeverity, SelfBuiltGossip, SilverSpine, SilverSpineProducers,
+    StreamProtocol, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer,
+    cell_store::PartialColumnsMode, msg_id_valid_snappy, routes, typed,
 };
 
 use crate::{
@@ -54,7 +54,7 @@ pub struct GossipHandler {
     mcache: MessageCache,
 
     // Scratch buffer for IWANT message IDs.
-    iwant_buffer: Vec<MessageId>,
+    iwant_buffer: Vec<GossipOffer>,
 
     // snappy block-compression for locally published messages.
     snap_encoder: snap::raw::Encoder,
@@ -77,7 +77,7 @@ pub enum SpinEvent<'a> {
     IHave {
         peer: PeerConnectionId,
         received: usize,
-        wanted: &'a [MessageId],
+        wanted: &'a [GossipOffer],
     },
 }
 

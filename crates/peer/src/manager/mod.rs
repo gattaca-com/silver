@@ -106,7 +106,7 @@ pub struct PeerManager {
     mesh: FxHashMap<GossipTopic, mesh::TopicMeshes>,
 
     // One delivery clears every (connection, IWANT sequence) waiting for the ID.
-    promises: MsgIdMap<Vec<(PeerConnectionId, u64)>>,
+    promises: promises::Promises,
 
     recent_deliveries: MsgIdMap<promises::RecentDelivery>,
     column_deliveries: partial::ColumnDeliveries,
@@ -373,27 +373,22 @@ impl PeerManager {
                 silver_log::debug!(?p2p_peer, high, bytes, wait_ms, drain_ms, "gossip backlog");
             }
             PeerEvent::P2pIWantWritten { p2p_peer, seq } => {
-                if let Some(peer) = self.peers.get_mut(&p2p_peer) &&
-                    let Some(request) = peer.iwants.get_mut(&seq) &&
-                    !request.written
-                {
-                    request.written = true;
-                    request.deadline = now + self.params.iwant_followup;
-                }
+                self.on_iwant_written(p2p_peer, seq, now);
             }
             PeerEvent::P2pGossipUnobserved { p2p_peer } => {
                 // The lost ID is unknown. Only this connection's current
-                // requests are ambiguous. The heartbeat retires their waiters.
+                // requests are ambiguous.
                 if let Some(peer) = self.peers.get_mut(&p2p_peer) {
-                    peer.iwants.clear();
+                    peer.cancel_iwants(&mut self.promises, p2p_peer);
                 }
             }
             PeerEvent::P2pOutboundMessageDropped { p2p_peer, protocol, msg } => {
                 if let P2pSend::Gossip(frame) = msg &&
                     frame.traffic == GossipTraffic::IWANT &&
-                    let Some(peer) = self.peers.get_mut(&p2p_peer)
+                    let Some(peer) = self.peers.get_mut(&p2p_peer) &&
+                    let Some(request) = peer.iwants.remove(&frame.tcache.seq())
                 {
-                    peer.iwants.remove(&frame.tcache.seq());
+                    request.retire(&mut self.promises, p2p_peer, frame.tcache.seq());
                 }
                 // Rejections and queue evictions release request capacity here.
                 // Drops alone aren't peer misbehaviour: squared P7 penalties

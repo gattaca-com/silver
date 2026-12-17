@@ -480,8 +480,7 @@ fn iwant_is_attributed_to_the_control_tile() {
 #[test]
 fn a_reply_behind_the_frame_limit_clears_only_its_own_iwant() {
     let topic = GossipTopic::BeaconBlock;
-    let params =
-        silver_config::ScoreParams { behaviour_penalty_threshold: 0.0, ..Default::default() };
+    let params = ScoreParams { behaviour_penalty_threshold: 0.0, ..Default::default() };
     let penalty = params.behaviour_penalty_weight;
     let followup = params.iwant_followup;
     let mut capture = GossipPublications::with_peers(topic, &[], params);
@@ -549,7 +548,7 @@ fn a_reply_behind_the_frame_limit_clears_only_its_own_iwant() {
 fn iwant_cache_failure_preserves_only_the_promise_for_the_written_frame() {
     let topic = GossipTopic::BeaconBlock;
     let followup = Duration::from_secs(3);
-    let scores = silver_config::ScoreParams {
+    let scores = ScoreParams {
         behaviour_penalty_threshold: 0.0,
         iwant_followup: followup,
         ..Default::default()

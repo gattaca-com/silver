@@ -135,7 +135,7 @@ impl GossipWriteState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{array, io::Write as _, net::SocketAddr, time::Instant};
 
     use quinn_proto::StreamId;
@@ -152,25 +152,44 @@ mod tests {
 
     /// Write-only io: hands out one queued gossip message, then accepts at
     /// most `budget` bytes per write call (0 = peer granting no credit).
-    struct MockIo {
-        pending: Option<OutboundGossip>,
-        retained: Vec<Bytes>,
-        written: Vec<u8>,
-        budget: usize,
+    pub(crate) struct MockIo {
+        pub(crate) pending: Option<OutboundGossip>,
+        pub(crate) budget: usize,
+        pub(crate) retained: Vec<Bytes>,
+        pub(crate) written: Vec<u8>,
+        pub(crate) fail: bool,
+    }
+
+    impl MockIo {
+        pub(crate) fn new(message: OutboundGossip, budget: usize) -> Self {
+            Self {
+                pending: Some(message),
+                budget,
+                retained: Vec::with_capacity(256),
+                written: Vec::with_capacity(4096),
+                fail: false,
+            }
+        }
     }
 
     impl StreamIo for MockIo {
-        fn write_to_stream(&mut self, _id: StreamId, data: &[u8]) -> Result<usize, StreamError> {
-            let n = data.len().min(self.budget);
+        fn cluster_next(&mut self) -> Option<Leased<TRead>> {
+            None
+        }
+
+        fn write_to_stream(&mut self, _: StreamId, data: &[u8]) -> Result<usize, StreamError> {
+            let n = self.budget.min(data.len());
             self.written.extend_from_slice(&data[..n]);
             Ok(n)
         }
-
         fn write_chunks(
             &mut self,
-            _id: StreamId,
+            _: StreamId,
             chunks: &mut [Bytes],
         ) -> Result<usize, StreamError> {
+            if self.fail {
+                return Err(StreamError::StreamClosed);
+            }
             let mut remaining = self.budget;
             for chunk in chunks {
                 let n = remaining.min(chunk.len());
@@ -183,29 +202,20 @@ mod tests {
             }
             Ok(self.budget - remaining)
         }
-
-        fn read_from_stream(&mut self, _id: StreamId, _b: &mut [u8]) -> Result<usize, StreamError> {
-            unreachable!("write-only test io")
+        fn read_from_stream(&mut self, _: StreamId, _: &mut [u8]) -> Result<usize, StreamError> {
+            unreachable!()
         }
-
-        fn close_write(&mut self, _id: StreamId) -> Result<(), StreamError> {
+        fn close_write(&mut self, _: StreamId) -> Result<(), StreamError> {
             Ok(())
         }
-
         fn rpc_next(&mut self) -> Option<AcquiredRpcOutbound> {
             None
         }
-
         fn gossip_next(&mut self) -> Option<OutboundGossip> {
             self.pending.take()
         }
-
         fn remote_addr(&self) -> SocketAddr {
             "127.0.0.1:0".parse().unwrap()
-        }
-
-        fn cluster_next(&mut self) -> Option<Leased<TRead>> {
-            None
         }
     }
 
@@ -231,15 +241,10 @@ mod tests {
         let (_consumer, _producer, msg) = queued_msg("test_gossip_wstall");
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
-        let mut io = MockIo {
-            pending: Some(OutboundGossip::Contiguous(
-                wheel.leased(msg, now),
-                GossipTraffic::CONTROL,
-            )),
-            retained: vec![],
-            written: vec![],
-            budget: 0,
-        };
+        let mut io = MockIo::new(
+            OutboundGossip::Contiguous(wheel.leased(msg, now), GossipTraffic::CONTROL),
+            0,
+        );
 
         let state = GossipWriteState::Idle
             .spin(&mut io, &p2p_id, &mut |_| unreachable!())
@@ -257,12 +262,10 @@ mod tests {
         let seq = msg.seq();
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
-        let mut io = MockIo {
-            pending: Some(OutboundGossip::Contiguous(wheel.leased(msg, now), GossipTraffic::IWANT)),
-            retained: vec![],
-            written: vec![],
-            budget: 99,
-        };
+        let mut io = MockIo::new(
+            OutboundGossip::Contiguous(wheel.leased(msg, now), GossipTraffic::IWANT),
+            99,
+        );
         let state =
             GossipWriteState::Idle.spin(&mut io, &id, &mut |_| panic!("partial write")).unwrap();
         let mut sent = Vec::new();
@@ -279,15 +282,10 @@ mod tests {
         let (_consumer, _producer, msg) = queued_msg("test_gossip_wprogress");
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
-        let mut io = MockIo {
-            pending: Some(OutboundGossip::Contiguous(
-                wheel.leased(msg, now),
-                GossipTraffic::CONTROL,
-            )),
-            retained: vec![],
-            written: vec![],
-            budget: usize::MAX,
-        };
+        let mut io = MockIo::new(
+            OutboundGossip::Contiguous(wheel.leased(msg, now), GossipTraffic::CONTROL),
+            usize::MAX,
+        );
 
         let state = GossipWriteState::Idle
             .spin(&mut io, &p2p_id, &mut |_| unreachable!())
@@ -306,15 +304,10 @@ mod tests {
         let (_consumer, _producer, msg) = queued_msg("test_gossip_announce");
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
-        let mut io = MockIo {
-            pending: Some(OutboundGossip::Contiguous(
-                wheel.leased(msg, now),
-                GossipTraffic::CONTROL,
-            )),
-            retained: vec![],
-            written: vec![],
-            budget: 2,
-        };
+        let mut io = MockIo::new(
+            OutboundGossip::Contiguous(wheel.leased(msg, now), GossipTraffic::CONTROL),
+            2,
+        );
         let p2p_id =
             P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, false);
 
@@ -344,15 +337,10 @@ mod tests {
         let payload_ptr = message.buffer().unwrap().0.as_ptr();
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
-        let mut io = MockIo {
-            pending: Some(OutboundGossip::Contiguous(
-                wheel.leased(message, now),
-                GossipTraffic::CONTROL,
-            )),
-            retained: vec![],
-            written: vec![],
-            budget: 17,
-        };
+        let mut io = MockIo::new(
+            OutboundGossip::Contiguous(wheel.leased(message, now), GossipTraffic::CONTROL),
+            17,
+        );
         let p2p_id =
             P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, false);
         let mut state =

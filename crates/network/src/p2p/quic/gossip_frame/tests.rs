@@ -2,11 +2,9 @@ use std::{
     alloc::{GlobalAlloc, Layout, System},
     io::Write,
     mem,
-    net::SocketAddr,
     time::Duration,
 };
 
-use quinn_proto::StreamId;
 use silver_common::{
     CacheFrameRef, CacheSegment, GossipTopic, GossipTraffic, GossipTrafficBytes, P2pStreamId,
     StreamProtocol, SubLayout, SubReservationRef, TCache, TCacheId, TCacheProducer, TCacheTable,
@@ -14,9 +12,7 @@ use silver_common::{
 };
 
 use super::*;
-use crate::p2p::streams::{
-    AcquiredRpcOutbound, StreamError, StreamIo, gossip_out::GossipWriteState,
-};
+use crate::p2p::streams::gossip_out::{GossipWriteState, tests::MockIo};
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
@@ -164,69 +160,6 @@ impl SegmentedWriter {
         let chunk = mem::take(self.chunk().unwrap());
         self.written(chunk.len());
         chunk
-    }
-}
-
-struct MockIo {
-    pending: Option<OutboundGossip>,
-    budget: usize,
-    retained: Vec<Bytes>,
-    written: Vec<u8>,
-    fail: bool,
-}
-
-impl MockIo {
-    fn new(message: OutboundGossip, budget: usize) -> Self {
-        Self {
-            pending: Some(message),
-            budget,
-            retained: Vec::with_capacity(256),
-            written: Vec::with_capacity(4096),
-            fail: false,
-        }
-    }
-}
-
-impl StreamIo for MockIo {
-    fn cluster_next(&mut self) -> Option<crate::p2p::quic::Leased<silver_common::TRead>> {
-        None
-    }
-
-    fn write_to_stream(&mut self, _: StreamId, data: &[u8]) -> Result<usize, StreamError> {
-        let n = self.budget.min(data.len());
-        self.written.extend_from_slice(&data[..n]);
-        Ok(n)
-    }
-    fn write_chunks(&mut self, _: StreamId, chunks: &mut [Bytes]) -> Result<usize, StreamError> {
-        if self.fail {
-            return Err(StreamError::StreamClosed);
-        }
-        let mut remaining = self.budget;
-        for chunk in chunks {
-            let n = remaining.min(chunk.len());
-            if n != 0 {
-                let accepted = chunk.split_to(n);
-                self.written.extend_from_slice(&accepted);
-                self.retained.push(accepted);
-                remaining -= n;
-            }
-        }
-        Ok(self.budget - remaining)
-    }
-    fn read_from_stream(&mut self, _: StreamId, _: &mut [u8]) -> Result<usize, StreamError> {
-        unreachable!()
-    }
-    fn close_write(&mut self, _: StreamId) -> Result<(), StreamError> {
-        Ok(())
-    }
-    fn rpc_next(&mut self) -> Option<AcquiredRpcOutbound> {
-        None
-    }
-    fn gossip_next(&mut self) -> Option<OutboundGossip> {
-        self.pending.take()
-    }
-    fn remote_addr(&self) -> SocketAddr {
-        "127.0.0.1:0".parse().unwrap()
     }
 }
 

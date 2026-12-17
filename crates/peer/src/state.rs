@@ -1,5 +1,4 @@
-//! Per-peer state: identity, subscriptions, and scoring counters. All heap
-//! allocations are one-shot at construction.
+//! Per-peer identity, subscriptions, outstanding requests and scoring counters.
 //!
 //! IHAVE→IWANT promise tracking lives in the manager, keyed by `MessageId`
 //! globally — one message arrival fulfils every promise for that id
@@ -13,7 +12,7 @@ use std::{
 
 use fxhash::FxHashMap;
 use silver_common::{
-    AgentString, CountingWitherFilter, GossipTopic, MessageId, MessageIdHashState,
+    AgentString, CountingWitherFilter, GossipOffer, GossipTopic, MessageId, MessageIdHashState,
     PeerConnectionId, PeerId, PeerScores, PeerTopicScores, StreamProtocol,
     rpc_rate_limit::{N_STREAM_PROTOCOLS, RpcRateLimit, RpcRateLimitSet},
 };
@@ -36,7 +35,7 @@ pub(crate) struct PartialCapabilities {
 /// One encoded frame can ask for several IDs. Until QUIC has accepted the
 /// whole frame, its deadline only bounds how long we retain it locally.
 pub(crate) struct Iwant {
-    pub remaining: usize,
+    pub offers: Vec<GossipOffer>,
     pub written: bool,
     pub deadline: Instant,
 }
@@ -193,7 +192,6 @@ impl PeerState {
         self.behaviour_penalty = 0.0;
         self.ihave_frames_received = 0;
         self.ihaves_received = 0;
-        self.iwants.clear();
         self.iwant_ids_sent = 0;
         self.iwant_ids_served = 0;
         self.idontwant_ids_received = 0;

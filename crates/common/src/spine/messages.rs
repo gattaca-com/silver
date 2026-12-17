@@ -51,6 +51,14 @@ pub struct SelfBuiltGossip {
     pub protobuf: TCacheRead,
 }
 
+/// An advertised ID and the wire subscription needed to observe its reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GossipOffer {
+    pub id: MessageId,
+    pub topic: GossipTopic,
+    pub digest: [u8; 4],
+}
+
 // Consumed by controller tile.
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]

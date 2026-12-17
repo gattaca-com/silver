@@ -12,10 +12,10 @@ use flux::{
 use silver_chain_spec::SpecConfig;
 use silver_common::{
     BeaconApiRequest, BeaconStateEvent, BroadcastValidation, DataColumnsEvent, Error, GossipDomain,
-    GossipTopic, IngestionTime, LocalGossipFailure, P2pSend, PeerControl, PeerEvent, PeerStats,
-    RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound, RpcResponse, RpcResponseInbound,
-    SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers, SlotSubnets, SyncNeed, SyncUpdate,
-    TCacheError, TCacheProducer, TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
+    GossipMsgIn, GossipTopic, IngestionTime, LocalGossipFailure, P2pSend, PeerControl, PeerEvent,
+    PeerStats, RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound, RpcResponse,
+    RpcResponseInbound, SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers, SlotSubnets, SyncNeed,
+    SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
     cell_store::{CellStoreConfig, CellStoreEvent, PartialColumnsMode, StoreError},
     routes,
     ssz_view::{
@@ -691,7 +691,7 @@ impl Controller {
 impl Tile<SilverSpine> for Controller {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         adapter.subscribe_broadcast::<BeaconStateEvent>();
-        adapter.subscribe_broadcast::<silver_common::GossipMsgIn>();
+        adapter.subscribe_broadcast::<GossipMsgIn>();
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {

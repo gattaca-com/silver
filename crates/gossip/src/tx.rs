@@ -1,6 +1,6 @@
 use fxhash::FxHashMap;
 use silver_common::{
-    GOSSIP_TOPIC_COUNTER_SLOTS, GossipMsgOut, GossipTopic, GossipTraffic, MessageId,
+    GOSSIP_TOPIC_COUNTER_SLOTS, GossipMsgOut, GossipOffer, GossipTopic, GossipTraffic,
     PeerConnectionId, PeerControl, TProducer, cell_store::PartialColumnsMode,
 };
 
@@ -54,12 +54,16 @@ impl GossipTx {
     pub fn encode_iwant(
         &mut self,
         peer_id: PeerConnectionId,
-        ids: &[MessageId],
+        offers: &[GossipOffer],
     ) -> Option<GossipMsgOut> {
-        if ids.is_empty() || ids.len() > control::MAX_WANT_IDS {
+        if offers.is_empty() || offers.len() > control::MAX_WANT_IDS {
             return None;
         }
-        let tcache = control::copy_iwants_to_protobuf_output(&mut self.writer, ids.iter()).ok()?;
+        let tcache = control::copy_iwants_to_protobuf_output(
+            &mut self.writer,
+            offers.iter().map(|offer| &offer.id),
+        )
+        .ok()?;
         Some(GossipMsgOut { peer_id, tcache, traffic: GossipTraffic::IWANT })
     }
 

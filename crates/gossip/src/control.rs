@@ -4,8 +4,8 @@ use buffa::{
     types::{bytes_encoded_len, encode_bytes, encode_string, string_encoded_len},
 };
 use silver_common::{
-    Error, GossipDomain, GossipTopic, MESSAGE_ID_LEN, MessageId, P2pStreamId, PeerEvent,
-    TCacheProducer, TCacheRead, TProducer, cell_store::PartialColumnsMode,
+    Error, GossipDomain, GossipOffer, GossipTopic, MESSAGE_ID_LEN, MessageId, P2pStreamId,
+    PeerEvent, TCacheProducer, TCacheRead, TProducer, cell_store::PartialColumnsMode,
 };
 
 use crate::{
@@ -203,7 +203,7 @@ pub(super) fn handle_ihaves<'a, I, F>(
     mcache: &MessageCache,
     dedup: &DedupCache,
     out: &mut Dispatch<'_, I, F>,
-    scratch_buffer: &mut Vec<MessageId>,
+    scratch_buffer: &mut Vec<GossipOffer>,
 ) where
     F: FnMut(SpinEvent<'_>, &mut GossipTx, Option<&mut I>),
 {
@@ -217,14 +217,14 @@ pub(super) fn handle_ihaves<'a, I, F>(
             let Ok((topic, digest)) = gossip_topic(topic, domains.parse(topic)) else {
                 continue;
             };
-            let subscribed = out.tx.subscribed(topic, digest);
+            let observable = topic.kind().is_some() && out.tx.subscribed(topic, digest);
             for have in &ihave.message_ids {
                 let Some(hash) = message_id(have, stream_id, &mut |e| out.emit(e)) else {
                     continue;
                 };
                 received += 1;
-                if subscribed && !mcache.has(&hash) && !dedup.has(&hash) {
-                    scratch_buffer.push(hash);
+                if observable && !mcache.has(&hash) && !dedup.has(&hash) {
+                    scratch_buffer.push(GossipOffer { id: hash, topic, digest });
                 }
             }
         }
@@ -733,6 +733,13 @@ mod tests {
                         message_ids: vec![vec![9; MESSAGE_ID_LEN]],
                         ..Default::default()
                     },
+                    ControlIHave {
+                        topic_id: Some(
+                            "/eth2/8c9f62fe/light_client_finality_update/ssz_snappy".into(),
+                        ),
+                        message_ids: vec![vec![10; MESSAGE_ID_LEN]],
+                        ..Default::default()
+                    },
                 ],
                 ..Default::default()
             }),
@@ -751,7 +758,11 @@ mod tests {
 
         let mut iwant = None;
         let mut tx = GossipTx::new(producer);
-        tx.set_subscriptions([(GossipTopic::BeaconBlock, [0x8c, 0x9f, 0x62, 0xfe])]);
+        let digest = [0x8c, 0x9f, 0x62, 0xfe];
+        tx.set_subscriptions([
+            (GossipTopic::BeaconBlock, digest),
+            (GossipTopic::LightClientFinalityUpdate, digest),
+        ]);
         handle_ihaves(
             &stream_id,
             ihave,
@@ -762,8 +773,12 @@ mod tests {
                 let SpinEvent::IHave { peer, received, wanted } = event else {
                     panic!("unexpected event");
                 };
-                assert_eq!((peer, received), (stream_id.peer(), 6));
-                assert_eq!(wanted, &ids[1..], "seen and unsubscribed IDs are skipped");
+                assert_eq!((peer, received), (stream_id.peer(), 7));
+                let expected = ids[1..]
+                    .iter()
+                    .map(|&id| GossipOffer { id, topic: GossipTopic::BeaconBlock, digest })
+                    .collect::<Vec<_>>();
+                assert_eq!(wanted, expected, "skip seen, unsubscribed and unsupported IDs");
                 assert!(iwant.replace(tx.encode_iwant(peer, &wanted[..2]).unwrap()).is_none());
             }),
             &mut Vec::new(),

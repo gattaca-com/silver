@@ -314,13 +314,7 @@ impl PeerManager {
             }
         }
 
-        state.iwants.clear();
-        // Clear this peer from the global IHAVE-promise index. They can't
-        // fulfil anything anymore and shouldn't be re-penalised on sweep.
-        self.promises.retain(|_hash, waiters| {
-            waiters.retain(|(c, _)| *c != conn);
-            !waiters.is_empty()
-        });
+        state.cancel_iwants(&mut self.promises, conn);
 
         // Archive counters for reputation persistence.
         self.archived.insert(peer_id, ArchivedState {
@@ -485,6 +479,7 @@ impl PeerManager {
             }
         }
         self.sweep_work.drop_inactive_subscriptions = true;
+        self.retire_unsubscribed();
     }
 
     pub fn activate_topics(
@@ -556,6 +551,7 @@ impl PeerManager {
         now: Instant,
         emit: &mut impl FnMut(PeerControl),
     ) {
+        let generation = self.subscriptions_generation;
         for topic in topics {
             let Some(index) = self.our_topics.iter().position(|&ours| ours == topic) else {
                 continue;
@@ -588,6 +584,9 @@ impl PeerManager {
                     subscribe: false,
                 });
             }
+        }
+        if generation != self.subscriptions_generation {
+            self.retire_unsubscribed();
         }
     }
 
