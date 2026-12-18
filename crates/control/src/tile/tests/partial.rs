@@ -427,6 +427,57 @@ fn queue_ihave(
 }
 
 #[test]
+fn final_frame_keeps_its_publication_but_only_the_new_connection_announces() {
+    let topic = GossipTopic::VoluntaryExit;
+    let mut sender = GossipPublications::attach(topic, &[]);
+    let bytes = vec![0x42; topic.min_uncompressed_size()];
+    let built = sender.controller.gossip_handler.publish(topic, &bytes).unwrap();
+    let outgoing = sender.outbound.acquire(built.protobuf);
+    let subscription = |subscribe| protobuf::rpc::SubOpts {
+        subscribe: Some(subscribe),
+        topic_id: Some(GossipTopic::DataColumnSidecar(3).to_wire("00000000")),
+        requests_partial: Some(true),
+        ..Default::default()
+    };
+    let announcements = protobuf::RPC {
+        subscriptions: vec![subscription(true), subscription(false)],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let mut tile = GossipPublications::attach(topic, &[]);
+    tile.adapter.subscribe_broadcast::<GossipMsgIn>();
+    let stream = |peer| P2pStreamId::new(peer, 0, StreamProtocol::GossipSubV13, true);
+    let next = PeerConnectionId::new(PEER_1.index(), PEER_1.generation() + 1);
+    let mut last = announcements.clone();
+    last.extend_from_slice(rpc_body(outgoing.buffer().unwrap().0));
+    queue_gossip(&mut tile, stream(PEER_1), &last);
+    queue_gossip(&mut tile, stream(next), &announcements);
+    tile.controller.gossip_handler.set_subscriptions([(topic, test_domain().digest())]);
+    tile.controller.gossip_handler.on_disconnect(PEER_1, IngestionTime::now().internal());
+
+    let mut announced = Vec::new();
+    let mut published = Vec::new();
+    tile.controller.gossip_handler.spin(
+        &mut tile.adapter,
+        None::<&mut TProducer>,
+        &mut |event, _, _, _| match event {
+            SpinEvent::Event(GossipHandlerEvent::PeerEvent(
+                PeerEvent::P2pGossipExtensions { p2p_peer, .. } |
+                PeerEvent::P2pGossipTopicSubscribe { p2p_peer, .. } |
+                PeerEvent::P2pGossipPartialCaps { p2p_peer, .. } |
+                PeerEvent::P2pGossipTopicUnsubscribe { p2p_peer, .. },
+            )) => announced.push(*p2p_peer),
+            SpinEvent::Event(GossipHandlerEvent::NewGossip(msg)) => {
+                published.push((msg.stream_id, msg.msg_hash));
+            }
+            _ => {}
+        },
+    );
+    assert_eq!(announced, [next; 4]);
+    assert_eq!(published, [(stream(PEER_1), built.msg_id)]);
+}
+
+#[test]
 fn subscription_graft_precedes_iwant_from_the_same_rpc() {
     let topic = GossipTopic::BeaconBlock;
     let mut tile = GossipPublications::attach(topic, &[]);

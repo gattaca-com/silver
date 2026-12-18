@@ -20,12 +20,13 @@ enum State {
     /// The kernel is filling the reservation, so it must not drop yet.
     Reading(TReservation, usize),
     Done(ReadOutcome),
+    Cancelled,
 }
 
 struct Read<T> {
     path: PathBuf,
     file: Option<FileToken>,
-    tag: T,
+    tag: Option<T>,
     state: State,
 }
 
@@ -60,7 +61,20 @@ impl<T> FileReader<T> {
     }
 
     pub(super) fn tags(&self) -> impl Iterator<Item = &T> {
-        self.reads.iter().map(|read| &read.tag)
+        self.reads.iter().filter_map(|read| read.tag.as_ref())
+    }
+
+    /// Drop the caller's work now. Sizing and reading must wait for their
+    /// disk completion before we can close the file and release its buffer.
+    pub(super) fn cancel_where(&mut self, matches: impl Fn(&T) -> bool) {
+        for read in &mut self.reads {
+            if read.tag.as_ref().is_some_and(&matches) {
+                read.tag = None;
+                if matches!(read.state, State::Reserving(_)) {
+                    read.state = State::Cancelled;
+                }
+            }
+        }
     }
 
     /// Paths are built one way, so bytes compare exactly.
@@ -77,7 +91,7 @@ impl<T> FileReader<T> {
             }
             Err(error) => (None, State::Done(ReadOutcome::Failed(error))),
         };
-        self.reads.push(Read { path, file, tag, state });
+        self.reads.push(Read { path, file, tag: Some(tag), state });
     }
 
     /// Reaps completions and hands each finished read to `done`. A read that
@@ -96,7 +110,8 @@ impl<T> FileReader<T> {
                 _ => return,
             };
             if let Some(read) = reads.iter_mut().find(|read| read.file == Some(file)) {
-                read.state = std::mem::replace(&mut read.state, State::Sizing).after(event);
+                let state = std::mem::replace(&mut read.state, State::Sizing);
+                read.state = state.after(event, read.tag.is_none());
             }
         });
 
@@ -112,7 +127,7 @@ impl<T> FileReader<T> {
                     read.state = fill(&mut self.disk, file, reservation, len);
                 }
             }
-            if !matches!(read.state, State::Done(_)) {
+            if !matches!(read.state, State::Done(_) | State::Cancelled) {
                 index += 1;
                 continue;
             }
@@ -120,15 +135,22 @@ impl<T> FileReader<T> {
             if let Some(file) = read.file {
                 self.disk.close(file);
             }
-            let State::Done(outcome) = read.state else { unreachable!("matched above") };
-            done(read.tag, outcome, producer);
+            if let (Some(tag), State::Done(outcome)) = (read.tag, read.state) {
+                done(tag, outcome, producer);
+            }
         }
     }
 }
 
 impl State {
-    fn after(self, event: DiskEvent) -> Self {
+    fn after(self, event: DiskEvent, cancelled: bool) -> Self {
         match (self, event) {
+            (Self::Sizing, DiskEvent::FileLen { .. }) |
+            (Self::Reading(..), DiskEvent::ReadInto { .. })
+                if cancelled =>
+            {
+                Self::Cancelled
+            }
             (Self::Sizing, DiskEvent::FileLen { len, .. }) => Self::Reserving(len as usize),
             (Self::Sizing, DiskEvent::Failed { error, .. })
                 if error.kind() == ErrorKind::NotFound =>
@@ -171,4 +193,83 @@ fn fill(disk: &mut DiskIo, file: FileToken, mut reservation: TReservation, len: 
         return State::Done(ReadOutcome::Failed(Error::other("file closed before its read")));
     }
     State::Reading(reservation, len)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use silver_common::{TCache, TCacheId};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn step(reader: &mut FileReader<()>, producer: &mut TProducer, deadline: Instant) {
+        assert!(Instant::now() < deadline, "disk operation did not finish");
+        reader.step(producer, |_, _, _| panic!("cancelled work reached the caller"));
+    }
+
+    fn reap_cancelled(reader: &mut FileReader<()>, producer: &mut TProducer, deadline: Instant) {
+        while reader.in_flight() != 0 {
+            step(reader, producer, deadline);
+        }
+        assert!(!reader.is_idle(), "the file close must still be in flight");
+        while !reader.is_idle() {
+            step(reader, producer, deadline);
+        }
+    }
+
+    #[test]
+    fn cancellation_before_read_skips_reservation_and_reaps_closes() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("block");
+        std::fs::write(&path, b"block").unwrap();
+        let mut producer = TCache::producer(TCacheId::StorageDelivery, 1 << 12);
+        let mut reader = FileReader::new().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        reader.start(path.clone(), ());
+        reader.start("bad\0path".into(), ());
+        assert!(matches!(reader.reads[0].state, State::Sizing));
+        assert!(matches!(reader.reads[1].state, State::Done(_)));
+        reader.cancel_where(|_| true);
+        reap_cancelled(&mut reader, &mut producer, deadline);
+        assert_eq!(producer.next_seq(), 0);
+
+        let full = producer.reserve(producer.cache_ref().max_payload_len(), true).unwrap();
+        reader.start(path, ());
+        while !matches!(reader.reads[0].state, State::Reserving(_)) {
+            step(&mut reader, &mut producer, deadline);
+        }
+        reader.cancel_where(|_| true);
+        reap_cancelled(&mut reader, &mut producer, deadline);
+        drop(full);
+    }
+
+    #[test]
+    fn cancelled_read_keeps_its_reservation_until_kernel_completion() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("block");
+        std::fs::write(&path, b"block").unwrap();
+        let mut producer = TCache::producer(TCacheId::StorageDelivery, 1 << 12);
+        let mut reader = FileReader::new().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        reader.start(path.clone(), ());
+        let descriptor = loop {
+            if let State::Reading(reservation, _) = &mut reader.reads[0].state {
+                break reservation.descriptor();
+            }
+            step(&mut reader, &mut producer, deadline);
+        };
+        reader.ring_fd();
+        reader.cancel_where(|_| true);
+        assert_eq!(reader.tags().count(), 0);
+        assert_eq!(reader.in_flight(), 1);
+        assert!(reader.busy_with(&path));
+        assert_eq!(producer.blocking_reservation(), Some(0));
+        reap_cancelled(&mut reader, &mut producer, deadline);
+        assert_eq!(producer.blocking_reservation(), None);
+        assert!(producer.read_buffer(descriptor).unwrap().is_empty(), "cancelled bytes committed");
+        assert!(!reader.busy_with(&path));
+    }
 }

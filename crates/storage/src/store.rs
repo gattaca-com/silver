@@ -417,6 +417,10 @@ impl PendingQuery {
         Self { rate_limited: true, ..Self::new(source, VecDeque::new()) }
     }
 
+    fn is_from(&self, peer: PeerConnectionId) -> bool {
+        matches!(self.source, RequestSource::Peer(stream) if stream.peer() == peer)
+    }
+
     fn deliver(
         &mut self,
         unit: &QueryUnit,
@@ -877,6 +881,11 @@ impl Store {
         entries
     }
 
+    pub(super) fn cancel_peer_queries(&mut self, peer: PeerConnectionId) {
+        self.query_queue.retain(|query| !query.is_from(peer));
+        self.reader.cancel_where(|(query, _)| query.is_from(peer));
+    }
+
     #[timed]
     pub(super) fn rpc_request(
         &mut self,
@@ -888,13 +897,14 @@ impl Store {
         // drains straight to a rate-limited error. A `Complete` would read as
         // "nothing stored" and get us penalised.
         let peer = stream_id.peer();
-        let queries = self.query_queue.iter().chain(self.reader.tags().map(|(query, _)| query));
-        let of_peer = queries
-            .filter(|q| matches!(q.source, RequestSource::Peer(id) if id.peer() == peer))
-            .count();
-        if of_peer >= MAX_INFLIGHT_QUERIES_PER_PEER ||
-            self.query_queue.len() + self.reader.in_flight() >= MAX_INFLIGHT_QUERIES
-        {
+        // Cancelled reads keep a disk slot until completion and have no query tag.
+        let mut total = self.query_queue.len();
+        let mut of_peer = self.query_queue.iter().filter(|q| q.is_from(peer)).count();
+        for (query, _) in self.reader.tags() {
+            total += 1;
+            of_peer += usize::from(query.is_from(peer));
+        }
+        if of_peer >= MAX_INFLIGHT_QUERIES_PER_PEER || total >= MAX_INFLIGHT_QUERIES {
             silver_log::warn!(?stream_id, of_peer, "queries at capacity");
             self.query_queue.push_back(PendingQuery::rate_limited(RequestSource::Peer(stream_id)));
             return;

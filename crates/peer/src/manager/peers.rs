@@ -1714,6 +1714,16 @@ mod tests {
         let mut emit = |c| cap.0.push(c);
         for event in [
             PeerEvent::P2pGossipExtensions { p2p_peer: conn, partial_messages: true },
+            PeerEvent::P2pGossipTopicSubscribe {
+                p2p_peer: conn,
+                topic: GossipTopic::BeaconBlock,
+                digest: [0; 4],
+            },
+            PeerEvent::P2pGossipTopicUnsubscribe {
+                p2p_peer: conn,
+                topic: GossipTopic::BeaconBlock,
+                digest: [0; 4],
+            },
             PeerEvent::P2pGossipTopicSubscribe { p2p_peer: conn, topic, digest: [0; 4] },
             PeerEvent::P2pGossipPartialCaps {
                 p2p_peer: conn,
@@ -1736,6 +1746,7 @@ mod tests {
 
         let peer = mgr.peers.get(&conn).unwrap();
         assert!(peer.partial_extensions);
+        assert_eq!(peer.subscriptions.len(), 1);
         assert!(peer.subscriptions[&([0; 4], topic)].requests);
         assert_eq!(mgr.subscribers.of([0; 4], topic), [conn]);
     }
@@ -2814,6 +2825,31 @@ mod tests {
             now,
             &mut |c| cap.0.push(c),
         );
+    }
+
+    #[test]
+    fn refused_duplicate_does_not_requeue_early_announcements() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let keep_dialler = peer_id(99).as_bytes() < peer_id(1).as_bytes();
+        connect_dialler(&mut mgr, &mut cap, 1, 1, keep_dialler, now);
+        let refused = connection_id(2);
+        let announcement =
+            PeerEvent::P2pGossipExtensions { p2p_peer: refused, partial_messages: true };
+        mgr.handle_event(announcement, now, &mut |_| {});
+        connect_dialler(&mut mgr, &mut cap, 2, 1, !keep_dialler, now);
+        assert!(!mgr.peers.contains_key(&refused));
+        assert!(mgr.pending_announcements.take(refused).is_empty());
+
+        // The transport can deliver another frame before it confirms the close.
+        mgr.handle_event(announcement, now, &mut |_| {});
+        mgr.handle_event(
+            PeerEvent::P2pDisconnect { p2p_peer: refused, peer_id: peer_id(1) },
+            now,
+            &mut |_| {},
+        );
+        assert!(mgr.pending_announcements.take(refused).is_empty());
+        assert!(mgr.peers.contains_key(&connection_id(1)));
     }
 
     #[test]

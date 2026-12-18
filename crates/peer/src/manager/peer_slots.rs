@@ -25,6 +25,10 @@ impl PeerSlots {
         self.len
     }
 
+    pub(super) fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
     pub(crate) fn contains_key(&self, conn: &PeerConnectionId) -> bool {
         self.get(conn).is_some()
     }

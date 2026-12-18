@@ -1002,7 +1002,7 @@ impl Tile<SilverSpine> for DataColumnsTile {
         });
 
         adapter.consume(|rpc: RpcInbound, producers| match rpc {
-            RpcInbound::Request(_) => {}
+            RpcInbound::Request(_) | RpcInbound::ConnectionClosed(_) => {}
             RpcInbound::Response(rsp) => {
                 let id = RequestId::from(rsp.application_id);
                 match rsp.response {
