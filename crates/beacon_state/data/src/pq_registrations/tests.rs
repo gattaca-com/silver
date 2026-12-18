@@ -1,5 +1,9 @@
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use silver_ssz::{merkle::hash_list, progressive::ProgressiveHasher, ssz_view::XMSS_PUBKEY_SIZE};
+use silver_ssz::{
+    merkle::hash_list,
+    progressive::ProgressiveHasher,
+    ssz_view::{PQ_RANDAO_SIZE, ValidatorPqData},
+};
 
 use super::{PqRegistration, Registry, RegistryGroup, ValidatorPqRegistration, XmssPubkey};
 use crate::{B256, ring::Id};
@@ -27,7 +31,10 @@ fn xmss_pubkey(id: u16) -> XmssPubkey {
 fn registration(validator_index: u64, pubkey: u16) -> ValidatorPqRegistration {
     ValidatorPqRegistration {
         validator_index,
-        pq_data: [xmss_pubkey(pubkey), [validator_index as u8; XMSS_PUBKEY_SIZE]],
+        pq_data: ValidatorPqData {
+            xmss_pubkey: xmss_pubkey(pubkey),
+            randao: [validator_index as u8; PQ_RANDAO_SIZE],
+        },
         target_index: validator_index,
         sweep_threshold: 0,
         slot: 0,
@@ -36,7 +43,7 @@ fn registration(validator_index: u64, pubkey: u16) -> ValidatorPqRegistration {
 
 fn consolidation(validator_index: u64, target_index: u64) -> ValidatorPqRegistration {
     ValidatorPqRegistration {
-        pq_data: [[0; XMSS_PUBKEY_SIZE]; 2],
+        pq_data: ValidatorPqData::ZERO,
         target_index,
         ..registration(validator_index, 0)
     }
@@ -127,7 +134,7 @@ fn apply_to_model(list: &mut Vec<ValidatorPqRegistration>, op: Op) {
             let taken = |held: &ValidatorPqRegistration| {
                 new.target_index == new.validator_index &&
                     held.validator_index != new.validator_index &&
-                    held.pq_data[0] == new.pq_data[0]
+                    held.pq_data.xmss_pubkey == new.pq_data.xmss_pubkey
             };
             if list.iter().any(taken) {
                 return;

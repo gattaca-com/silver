@@ -48,7 +48,10 @@ impl SszRecord for ValidatorPqRegistration {
         const TARGET: usize = 8 + VALIDATOR_PQ_DATA_SIZE;
         Self {
             validator_index: u64_le(src, 0),
-            pq_data: [src[8..RANDAO].try_into().unwrap(), src[RANDAO..TARGET].try_into().unwrap()],
+            pq_data: ValidatorPqData {
+                xmss_pubkey: src[8..RANDAO].try_into().unwrap(),
+                randao: src[RANDAO..TARGET].try_into().unwrap(),
+            },
             target_index: u64_le(src, TARGET),
             sweep_threshold: u16::from_le_bytes([src[TARGET + 8], src[TARGET + 9]]),
             slot: u64_le(src, TARGET + 10),
@@ -57,7 +60,8 @@ impl SszRecord for ValidatorPqRegistration {
 
     fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
         w.write_all(&self.validator_index.to_le_bytes())?;
-        w.write_all(self.pq_data.as_flattened())?;
+        w.write_all(&self.pq_data.xmss_pubkey)?;
+        w.write_all(&self.pq_data.randao)?;
         w.write_all(&self.target_index.to_le_bytes())?;
         w.write_all(&self.sweep_threshold.to_le_bytes())?;
         w.write_all(&self.slot.to_le_bytes())
@@ -74,14 +78,14 @@ impl PqRegistration for ValidatorPqRegistration {
 
     #[inline]
     fn xmss_pubkey(&self) -> Option<&XmssPubkey> {
-        (self.target_index == self.validator_index).then_some(&self.pq_data[0])
+        (self.target_index == self.validator_index).then_some(&self.pq_data.xmss_pubkey)
     }
 
     #[inline]
     fn leaf(&self) -> B256 {
         merkleize(&[
             uint64_chunk(self.validator_index),
-            hash_fixed_bytes(self.pq_data.as_flattened()),
+            hash_fixed_bytes(&self.pq_data.to_bytes()),
             uint64_chunk(self.target_index),
             uint64_chunk(self.sweep_threshold.into()),
             uint64_chunk(self.slot),
