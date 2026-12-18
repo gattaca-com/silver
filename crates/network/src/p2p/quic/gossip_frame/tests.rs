@@ -2,11 +2,9 @@ use std::{
     alloc::{GlobalAlloc, Layout, System},
     io::Write,
     mem,
-    net::SocketAddr,
     time::Duration,
 };
 
-use quinn_proto::StreamId;
 use silver_common::{
     CacheFrameRef, CacheSegment, GossipTopic, GossipTraffic, GossipTrafficBytes, P2pStreamId,
     StreamProtocol, SubLayout, SubReservationRef, TCache, TCacheId, TCacheProducer, TCacheTable,
@@ -14,9 +12,7 @@ use silver_common::{
 };
 
 use super::*;
-use crate::p2p::streams::{
-    AcquiredRpcOutbound, StreamError, StreamIo, gossip_out::GossipWriteState,
-};
+use crate::p2p::streams::gossip_out::{GossipWriteState, tests::MockIo};
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
@@ -167,69 +163,6 @@ impl SegmentedWriter {
     }
 }
 
-struct MockIo {
-    pending: Option<OutboundGossip>,
-    budget: usize,
-    retained: Vec<Bytes>,
-    written: Vec<u8>,
-    fail: bool,
-}
-
-impl MockIo {
-    fn new(message: OutboundGossip, budget: usize) -> Self {
-        Self {
-            pending: Some(message),
-            budget,
-            retained: Vec::with_capacity(256),
-            written: Vec::with_capacity(4096),
-            fail: false,
-        }
-    }
-}
-
-impl StreamIo for MockIo {
-    fn cluster_next(&mut self) -> Option<crate::p2p::quic::Leased<silver_common::TRead>> {
-        None
-    }
-
-    fn write_to_stream(&mut self, _: StreamId, data: &[u8]) -> Result<usize, StreamError> {
-        let n = self.budget.min(data.len());
-        self.written.extend_from_slice(&data[..n]);
-        Ok(n)
-    }
-    fn write_chunks(&mut self, _: StreamId, chunks: &mut [Bytes]) -> Result<usize, StreamError> {
-        if self.fail {
-            return Err(StreamError::StreamClosed);
-        }
-        let mut remaining = self.budget;
-        for chunk in chunks {
-            let n = remaining.min(chunk.len());
-            if n != 0 {
-                let accepted = chunk.split_to(n);
-                self.written.extend_from_slice(&accepted);
-                self.retained.push(accepted);
-                remaining -= n;
-            }
-        }
-        Ok(self.budget - remaining)
-    }
-    fn read_from_stream(&mut self, _: StreamId, _: &mut [u8]) -> Result<usize, StreamError> {
-        unreachable!()
-    }
-    fn close_write(&mut self, _: StreamId) -> Result<(), StreamError> {
-        Ok(())
-    }
-    fn rpc_next(&mut self) -> Option<AcquiredRpcOutbound> {
-        None
-    }
-    fn gossip_next(&mut self) -> Option<OutboundGossip> {
-        self.pending.take()
-    }
-    fn remote_addr(&self) -> SocketAddr {
-        "127.0.0.1:0".parse().unwrap()
-    }
-}
-
 fn stream() -> P2pStreamId {
     P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, false)
 }
@@ -295,14 +228,15 @@ fn segments_are_allocated_lazily_and_blocked_retries_survive_expiry() {
     };
     let mut io = MockIo::new(OutboundGossip::Segmented(frame, GossipTraffic::CONTROL), 7);
     let before = ALLOCATIONS.with(Cell::get);
-    let mut state = GossipWriteState::Idle.spin(&mut io, &stream()).unwrap();
+    let mut state =
+        GossipWriteState::Idle.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     assert_eq!(ALLOCATIONS.with(Cell::get) - before, 2);
     assert!(matches!(state, GossipWriteState::WritingSegments(..)));
     assert_eq!(io.written[0], 76);
     io.budget = 0;
     let before = ALLOCATIONS.with(Cell::get);
     for _ in 0..100 {
-        state = state.spin(&mut io, &stream()).unwrap();
+        state = state.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     }
     assert_eq!(ALLOCATIONS.with(Cell::get) - before, 0);
     h.columns.view_sub_reservation(assembly).unwrap().close();
@@ -321,7 +255,7 @@ fn segments_are_allocated_lazily_and_blocked_retries_survive_expiry() {
     io.budget = 13;
     let before = ALLOCATIONS.with(Cell::get);
     for _ in 0..20 {
-        state = state.spin(&mut io, &stream()).unwrap();
+        state = state.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
         if matches!(state, GossipWriteState::Idle) {
             break;
         }
@@ -352,11 +286,11 @@ fn mid_frame_error_never_starts_the_next_frame() {
     let first = h.acquire(reference).unwrap();
     let second = h.acquire(reference).unwrap();
     let mut io = MockIo::new(OutboundGossip::Segmented(first, GossipTraffic::CONTROL), 5);
-    let state = GossipWriteState::Idle.spin(&mut io, &stream()).unwrap();
+    let state = GossipWriteState::Idle.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     assert_eq!(io.written.len(), 10);
     io.pending = Some(OutboundGossip::Segmented(second, GossipTraffic::CONTROL));
     io.fail = true;
-    assert!(state.spin(&mut io, &stream()).is_err());
+    assert!(state.spin(&mut io, &stream(), &mut |_| unreachable!()).is_err());
     assert_eq!(io.written.len(), 10);
     assert!(io.pending.is_some());
     drop(io);
@@ -500,7 +434,7 @@ fn dropping_before_the_prefix_allocates_no_owners_and_releases_the_lease() {
 
     let frame = h.acquire(reference).unwrap();
     let mut io = MockIo::new(OutboundGossip::Segmented(frame, GossipTraffic::CONTROL), 0);
-    let state = GossipWriteState::Idle.spin(&mut io, &stream()).unwrap();
+    let state = GossipWriteState::Idle.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     assert!(matches!(state, GossipWriteState::WritingSegments(..)));
     assert!(h.wheel.expire(h.now + Duration::from_secs(11)).is_some());
     drop(state);
@@ -524,7 +458,8 @@ fn partial_length_prefix_and_mixed_frames_preserve_boundaries() {
     .unwrap();
     let frame = h.acquire(reference).unwrap();
     let mut io = MockIo::new(OutboundGossip::Segmented(frame, GossipTraffic::CONTROL), 1);
-    let mut state = GossipWriteState::Idle.spin(&mut io, &stream()).unwrap();
+    let mut state =
+        GossipWriteState::Idle.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     assert_eq!(io.written, [0xac]);
     assert!(matches!(state, GossipWriteState::WritingSegments(..)));
     let mut write = h.gossip.reserve(4, true).unwrap();
@@ -533,11 +468,11 @@ fn partial_length_prefix_and_mixed_frames_preserve_boundaries() {
     io.pending =
         Some(OutboundGossip::Contiguous(h.wheel.leased(read, h.now), GossipTraffic::CONTROL));
     io.budget = 0;
-    state = state.spin(&mut io, &stream()).unwrap();
+    state = state.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     assert_eq!(io.written, [0xac]);
     io.budget = 17;
     for _ in 0..30 {
-        state = state.spin(&mut io, &stream()).unwrap();
+        state = state.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
         if matches!(state, GossipWriteState::Idle) {
             break;
         }
@@ -560,7 +495,7 @@ fn written_bytes_count_toward_the_frame_traffic() {
     let mut io = MockIo::new(OutboundGossip::Contiguous(h.wheel.leased(read, h.now), traffic), 7);
     let mut state = GossipWriteState::Idle;
     for _ in 0..100 {
-        state = state.spin(&mut io, &stream()).unwrap();
+        state = state.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
         if matches!(state, GossipWriteState::Idle) && io.pending.is_none() {
             break;
         }
@@ -580,12 +515,13 @@ fn contiguous_baseline_uses_one_owner_per_write_attempt() {
         7,
     );
     let before = ALLOCATIONS.with(Cell::get);
-    let mut state = GossipWriteState::Idle.spin(&mut io, &stream()).unwrap();
+    let mut state =
+        GossipWriteState::Idle.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     assert_eq!(ALLOCATIONS.with(Cell::get) - before, 1);
     io.budget = 0;
     let before = ALLOCATIONS.with(Cell::get);
     for _ in 0..10 {
-        state = state.spin(&mut io, &stream()).unwrap();
+        state = state.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     }
     assert_eq!(ALLOCATIONS.with(Cell::get) - before, 0);
     drop(state);

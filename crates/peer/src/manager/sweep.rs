@@ -327,7 +327,7 @@ mod tests {
     fn reports(mgr: &mut PeerManager, now: Instant) -> (Vec<(u8, GossipTopic)>, Vec<(u8, u32)>) {
         let seed = |id| (1..=3).find(|&seed| peer_id(seed) == id).expect("a fixture peer");
         let (mut topics, mut scores) = (Vec::new(), Vec::new());
-        mgr.tick(now);
+        mgr.tick(now, now);
         mgr.sweep(now, &mut |output| match output {
             SweepOutput::TopicScores(t) => topics.push((seed(t.id), t.topic)),
             SweepOutput::Scores(s) => scores.push((seed(s.id), s.mesh_count)),

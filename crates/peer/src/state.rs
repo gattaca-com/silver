@@ -1,5 +1,4 @@
-//! Per-peer state: identity, subscriptions, and scoring counters. All heap
-//! allocations are one-shot at construction.
+//! Per-peer identity, subscriptions, outstanding requests and scoring counters.
 //!
 //! IHAVE→IWANT promise tracking lives in the manager, keyed by `MessageId`
 //! globally — one message arrival fulfils every promise for that id
@@ -13,7 +12,7 @@ use std::{
 
 use fxhash::FxHashMap;
 use silver_common::{
-    AgentString, CountingWitherFilter, GossipTopic, MessageId, MessageIdHashState,
+    AgentString, CountingWitherFilter, GossipOffer, GossipTopic, MessageId, MessageIdHashState,
     PeerConnectionId, PeerId, PeerScores, PeerTopicScores, StreamProtocol,
     rpc_rate_limit::{N_STREAM_PROTOCOLS, RpcRateLimit, RpcRateLimitSet},
 };
@@ -31,6 +30,14 @@ pub(crate) const TOPICS_PER_PEER_CAP: usize = 96;
 pub(crate) struct PartialCapabilities {
     pub requests: bool,
     pub supports_sending: bool,
+}
+
+/// One encoded frame can ask for several IDs. Until QUIC has accepted the
+/// whole frame, its deadline only bounds how long we retain it locally.
+pub(crate) struct Iwant {
+    pub offers: Vec<GossipOffer>,
+    pub written: bool,
+    pub deadline: Instant,
 }
 
 /// One live peer's state.
@@ -68,6 +75,9 @@ pub(crate) struct PeerState {
     // Global score components.
     pub application_score: f64, // P5
     pub behaviour_penalty: f64, // P7, quadratic over threshold
+
+    // Each key is the frame's sequence in ControlGossip.
+    pub iwants: FxHashMap<u64, Iwant>,
 
     // Per-heartbeat rate-limit counters; reset every `heartbeat_interval`.
     pub ihave_frames_received: u16, // caps IWANT issuance via max_ihave_messages
@@ -137,6 +147,7 @@ impl Default for PeerState {
             behaviour_penalty: 0.0,
             ihave_frames_received: 0,
             ihaves_received: 0,
+            iwants: FxHashMap::default(),
             iwant_ids_sent: 0,
             iwant_ids_served: 0,
             idontwant_ids_received: 0,

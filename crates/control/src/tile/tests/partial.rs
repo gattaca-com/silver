@@ -397,7 +397,13 @@ fn connect_gossip_peer(tile: &mut GossipPublications) {
     tile.sent();
 }
 
-fn queue_ihave(tile: &mut GossipPublications, wire: &str, ids: Vec<Vec<u8>>, subscribe: bool) {
+fn queue_ihave(
+    tile: &mut GossipPublications,
+    peer: PeerConnectionId,
+    wire: &str,
+    ids: Vec<Vec<u8>>,
+    subscribe: bool,
+) {
     let mut rpc = protobuf::RPC {
         control: buffa::MessageField::some(protobuf::ControlMessage {
             ihave: vec![protobuf::ControlIHave {
@@ -416,7 +422,7 @@ fn queue_ihave(tile: &mut GossipPublications, wire: &str, ids: Vec<Vec<u8>>, sub
             ..Default::default()
         });
     }
-    let stream = P2pStreamId::new(PEER_1, 0, StreamProtocol::GossipSub, true);
+    let stream = P2pStreamId::new(peer, 0, StreamProtocol::GossipSub, true);
     queue_gossip(tile, stream, &rpc.encode_to_vec());
 }
 
@@ -427,7 +433,7 @@ fn subscription_graft_precedes_iwant_from_the_same_rpc() {
     connect_gossip_peer(&mut tile);
     let wire = topic.to_wire("00000000");
     let advertised = [1; MESSAGE_ID_LEN];
-    queue_ihave(&mut tile, &wire, vec![advertised.to_vec()], true);
+    queue_ihave(&mut tile, PEER_1, &wire, vec![advertised.to_vec()], true);
     tile.crank();
 
     let frames = tile.sent();
@@ -452,7 +458,13 @@ fn iwant_is_attributed_to_the_control_tile() {
     let topic = GossipTopic::BeaconBlock;
     let mut tile = GossipPublications::attach(topic, &[]);
     connect_gossip_peer(&mut tile);
-    queue_ihave(&mut tile, &topic.to_wire("00000000"), vec![vec![1; MESSAGE_ID_LEN]], false);
+    queue_ihave(
+        &mut tile,
+        PEER_1,
+        &topic.to_wire("00000000"),
+        vec![vec![1; MESSAGE_ID_LEN]],
+        false,
+    );
     tile.crank();
 
     let control_id = tile.adapter.producers.timestamp().tile_id();
@@ -466,10 +478,77 @@ fn iwant_is_attributed_to_the_control_tile() {
 }
 
 #[test]
-fn iwant_cache_failure_preserves_only_the_promise_for_the_queued_frame() {
+fn a_reply_behind_the_frame_limit_clears_only_its_own_iwant() {
+    let topic = GossipTopic::BeaconBlock;
+    let params = ScoreParams { behaviour_penalty_threshold: 0.0, ..Default::default() };
+    let penalty = params.behaviour_penalty_weight;
+    let followup = params.iwant_followup;
+    let mut capture = GossipPublications::with_peers(topic, &[], params);
+
+    let mut sender = GossipPublications::attach(topic, &[]);
+    let answer = sender
+        .controller
+        .gossip_handler
+        .publish_in_domain(topic, test_domain(), &vec![7; topic.min_uncompressed_size()])
+        .unwrap();
+    let wire = topic.to_wire("00000000");
+    queue_ihave(&mut capture, PEER_1, &wire, vec![vec![1; MESSAGE_ID_LEN]], false);
+    queue_ihave(&mut capture, PEER_2, &wire, vec![answer.msg_id.id.to_vec()], false);
+    queue_ihave(&mut capture, PEER_2, &wire, vec![vec![3; MESSAGE_ID_LEN]], false);
+    capture.crank();
+    let mut sent = Vec::new();
+    capture.observer.consume(|event: P2pSend, _| {
+        if let P2pSend::Gossip(frame) = event &&
+            frame.traffic == GossipTraffic::IWANT
+        {
+            sent.push((frame.peer_id, frame.tcache.seq()));
+        }
+    });
+    // Peer 1 misses. Peer 2 replies to the second IWANT. The third
+    // frame never leaves our local send queue.
+    assert_eq!(sent.len(), 3);
+    for &(p2p_peer, seq) in &sent[..2] {
+        capture.observer.produce(PeerEvent::P2pIWantWritten { p2p_peer, seq });
+    }
+    GossipKind::BeaconBlock.subscribe(&mut capture.observer);
+    let stream = P2pStreamId::new(PEER_2, 0, StreamProtocol::GossipSub, true);
+    for _ in 0..256 {
+        queue_gossip(&mut capture, stream, &[]);
+    }
+    let frame = sender.outbound.acquire(answer.protobuf);
+    queue_gossip(&mut capture, stream, rpc_body(frame.buffer().unwrap().0));
+    capture.crank();
+    capture.observer.consume(|_: GossipBlock, _| panic!("reply passed the frame limit"));
+
+    let due = Instant::now() + followup;
+    let through = capture.controller.gossip_handler.processed_through();
+    let scores = |manager: &mut PeerManager, now, through| {
+        manager.tick(now, through);
+        let mut scores = Vec::new();
+        manager.sweep(now, &mut |output| {
+            if let SweepOutput::Scores(score) = output {
+                scores.push((score.id, score.p7_behaviour));
+            }
+        });
+        scores
+    };
+    let first = Keypair::from_secret(&[1; 32]).unwrap().peer_id();
+    let second = Keypair::from_secret(&[2; 32]).unwrap().peer_id();
+    let waiting = scores(&mut capture.controller.peer_manager, due, through);
+    assert!(waiting.contains(&(first, 0.0)) && waiting.contains(&(second, 0.0)));
+    capture.crank();
+    assert!(
+        capture.observer.consume_one(|GossipBlock(msg), _| assert_eq!(msg.msg_hash, answer.msg_id))
+    );
+    let caught_up = scores(&mut capture.controller.peer_manager, due + Duration::from_secs(1), due);
+    assert!(caught_up.contains(&(first, penalty)) && caught_up.contains(&(second, 0.0)));
+}
+
+#[test]
+fn iwant_cache_failure_preserves_only_the_promise_for_the_written_frame() {
     let topic = GossipTopic::BeaconBlock;
     let followup = Duration::from_secs(3);
-    let scores = silver_config::ScoreParams {
+    let scores = ScoreParams {
         behaviour_penalty_threshold: 0.0,
         iwant_followup: followup,
         ..Default::default()
@@ -484,13 +563,19 @@ fn iwant_cache_failure_preserves_only_the_promise_for_the_queued_frame() {
     let later = now + Duration::from_secs(1);
     let wire = topic.to_wire("00000000");
     let first = vec![vec![1; MESSAGE_ID_LEN], vec![2; MESSAGE_ID_LEN]];
-    queue_ihave(&mut tile, &wire, first.clone(), false);
+    queue_ihave(&mut tile, PEER_1, &wire, first.clone(), false);
     let start = tile.controller.gossip_handler.tx.writer.next_seq();
     tile.controller.spin_gossip(&mut tile.adapter, now);
     let frames = tile.sent();
     let [(PEER_1, frame)] = frames.as_slice() else { panic!("expected the first IWANT") };
     let rpc = protobuf::RPCView::decode_view(rpc_body(frame)).unwrap();
     assert_eq!(&rpc.control.as_option().unwrap().iwant[0].message_ids[..], first.as_slice());
+
+    tile.controller.peer_manager.handle_event(
+        PeerEvent::P2pIWantWritten { p2p_peer: PEER_1, seq: start },
+        now,
+        &mut |_| {},
+    );
 
     // Leave exactly the space used by the previous IWANT. Either reply fits
     // individually.
@@ -500,7 +585,13 @@ fn iwant_cache_failure_preserves_only_the_promise_for_the_queued_frame() {
     let _held =
         writer.reserve(writer.cache_ref().max_payload_len() - used - iwant_size, false).unwrap();
     assert_eq!(writer.cache_ref().capacity() - writer.next_seq() as usize, iwant_size);
-    queue_ihave(&mut tile, &wire, vec![vec![3; MESSAGE_ID_LEN], vec![4; MESSAGE_ID_LEN]], true);
+    queue_ihave(
+        &mut tile,
+        PEER_1,
+        &wire,
+        vec![vec![3; MESSAGE_ID_LEN], vec![4; MESSAGE_ID_LEN]],
+        true,
+    );
     tile.controller.spin_gossip(&mut tile.adapter, later);
     let frames = tile.sent();
     let [(PEER_1, frame)] = frames.as_slice() else { panic!("only the GRAFT should fit") };
@@ -511,7 +602,7 @@ fn iwant_cache_failure_preserves_only_the_promise_for_the_queued_frame() {
 
     let mut p7_at = |time| {
         let manager = &mut tile.controller.peer_manager;
-        manager.tick(time);
+        manager.tick(time, time);
         let mut p7 = None;
         manager.sweep(time, &mut |output| {
             if let SweepOutput::Scores(scores) = output {
@@ -521,7 +612,7 @@ fn iwant_cache_failure_preserves_only_the_promise_for_the_queued_frame() {
         p7.expect("connected peer score")
     };
     let first_penalty = p7_at(now + followup);
-    assert!(first_penalty < 0.0, "the first IWANT was queued and never fulfilled");
+    assert!(first_penalty < 0.0, "the first IWANT was written and never fulfilled");
     assert_eq!(p7_at(later + followup), first_penalty, "the unsent IWANT adds no penalty");
 }
 

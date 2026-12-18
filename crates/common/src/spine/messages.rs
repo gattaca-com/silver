@@ -51,6 +51,14 @@ pub struct SelfBuiltGossip {
     pub protobuf: TCacheRead,
 }
 
+/// An advertised ID and the wire subscription needed to observe its reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GossipOffer {
+    pub id: MessageId,
+    pub topic: GossipTopic,
+    pub digest: [u8; 4],
+}
+
 // Consumed by controller tile.
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
@@ -736,6 +744,16 @@ pub enum PeerEvent {
         bytes: u32,
         wait_ms: u32,
         drain_ms: u32,
+    },
+    /// QUIC accepted the full IWANT frame. The sequence identifies its
+    /// ControlGossip reservation even after the frame itself is gone.
+    P2pIWantWritten {
+        p2p_peer: PeerConnectionId,
+        seq: u64,
+    },
+    /// Local pressure blocked a delivery before its message ID was known.
+    P2pGossipUnobserved {
+        p2p_peer: PeerConnectionId,
     },
     /// A send was rejected or an older queued message was evicted.
     /// This event owns send-failure accounting; stream errors are diagnostics.

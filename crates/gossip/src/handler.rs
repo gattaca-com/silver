@@ -8,12 +8,12 @@ use std::{
 use buffa::MessageView;
 use flux::{spine::SpineAdapter, timing::Instant as NetworkInstant};
 use silver_common::{
-    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn, GossipTopic,
-    GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID, MAX_ROUTABLE_GOSSIP_DOMAINS,
-    MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId, PeerEvent, PeerId, RpcOffence,
-    RpcSeverity, SelfBuiltGossip, SilverSpine, SilverSpineProducers, StreamProtocol, TCacheError,
-    TCacheProducer, TCacheRead, TCacheTable, TProducer, cell_store::PartialColumnsMode,
-    msg_id_valid_snappy, routes, typed,
+    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn, GossipOffer,
+    GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
+    MAX_ROUTABLE_GOSSIP_DOMAINS, MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId,
+    PeerEvent, PeerId, RpcOffence, RpcSeverity, SelfBuiltGossip, SilverSpine, SilverSpineProducers,
+    StreamProtocol, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer,
+    cell_store::PartialColumnsMode, msg_id_valid_snappy, routes, typed,
 };
 
 use crate::{
@@ -54,7 +54,7 @@ pub struct GossipHandler {
     mcache: MessageCache,
 
     // Scratch buffer for IWANT message IDs.
-    iwant_buffer: Vec<MessageId>,
+    iwant_buffer: Vec<GossipOffer>,
 
     // snappy block-compression for locally published messages.
     snap_encoder: snap::raw::Encoder,
@@ -63,6 +63,7 @@ pub struct GossipHandler {
     extensions: ExtensionTracker,
     publish_budget: PublishBudget,
     disconnected: VecDeque<(PeerConnectionId, NetworkInstant)>,
+    processed_through: Instant,
 
     // Last: the mcache's acquired reads point into it.
     reader: typed::Reader<routes::Gossip>,
@@ -76,7 +77,7 @@ pub enum SpinEvent<'a> {
     IHave {
         peer: PeerConnectionId,
         received: usize,
-        wanted: &'a [MessageId],
+        wanted: &'a [GossipOffer],
     },
 }
 
@@ -103,6 +104,10 @@ where
     pub(crate) fn emit(&mut self, event: GossipHandlerEvent) {
         self.dispatch(SpinEvent::Event(&event));
     }
+
+    pub(crate) fn unobserved(&mut self, p2p_peer: PeerConnectionId) {
+        self.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipUnobserved { p2p_peer }));
+    }
 }
 
 impl GossipHandler {
@@ -126,6 +131,7 @@ impl GossipHandler {
             extensions: ExtensionTracker::default(),
             publish_budget: PublishBudget::new(slot_duration),
             disconnected: VecDeque::new(),
+            processed_through: Instant::now(),
             iwant_buffer: Vec::with_capacity(256),
             snap_encoder: snap::raw::Encoder::new(),
             snap_scratch: Vec::new(),
@@ -396,6 +402,11 @@ impl GossipHandler {
         self.tx.set_subscriptions(subscriptions);
     }
 
+    /// Deadlines beyond this point may still have timely replies in gossip_in.
+    pub fn processed_through(&self) -> Instant {
+        self.processed_through
+    }
+
     pub fn spin<I: ColumnIngress, F>(
         &mut self,
         adapter: &mut SpineAdapter<SilverSpine>,
@@ -426,6 +437,7 @@ impl GossipHandler {
 
             let acquired = self.reader.acquire_in::<routes::NetworkIngress>(msg.tcache);
             let Ok((mut buffer, recv_ts)) = acquired.buffer() else {
+                out.unobserved(msg.p2p_id.peer());
                 return;
             };
 
@@ -599,6 +611,13 @@ impl GossipHandler {
         // A later frame lets us retire a disconnect even if ingress never empties.
         let drained = consumed < MAX_FRAMES_PER_PASS;
         let last_frame = adapter.ingestion_t().internal();
+        // The single producer stamps frames in order. A full pass only proves
+        // progress through its last frame, even under continuous input.
+        if drained {
+            self.processed_through = now;
+        } else if let Some(at) = now.checked_sub(last_frame.elapsed().into()) {
+            self.processed_through = self.processed_through.max(at);
+        }
         while let Some(&(peer, at)) = self.disconnected.front() {
             if !drained && last_frame <= at {
                 break;
@@ -795,13 +814,17 @@ mod tests {
             });
             frames
         };
+        let before_spin = Instant::now();
         assert_eq!(spin(&mut handler), MAX_FRAMES_PER_PASS);
+        assert!(handler.processed_through() <= before_spin);
         assert!(handler.extensions.streams.contains_key(&PEER));
         assert_eq!(spin(&mut handler), MAX_FRAMES_PER_PASS);
         assert!(!handler.extensions.streams.contains_key(&PEER));
         assert!(handler.extensions.streams.contains_key(&next));
         assert!(handler.tx.writer.reserve(1, false).is_some());
+        let before_drain = Instant::now();
         assert_eq!(spin(&mut handler), 1);
+        assert!(handler.processed_through() >= before_drain);
         assert!(handler.extensions.streams.is_empty());
     }
 

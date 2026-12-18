@@ -11,9 +11,9 @@ use flux_profiler::timed;
 use fxhash::FxHashMap;
 use pending_announcements::PendingAnnouncements;
 use silver_common::{
-    AgentString, ForkName, GossipDomain, GossipTopic, MAX_ROUTABLE_GOSSIP_DOMAINS, P2pSend,
-    PeerConnectionId, PeerControl, PeerEvent, PeerId, RpcOutbound, RpcSeverity, StreamProtocol,
-    SyncUpdate,
+    AgentString, ForkName, GossipDomain, GossipTopic, GossipTraffic, MAX_ROUTABLE_GOSSIP_DOMAINS,
+    P2pSend, PeerConnectionId, PeerControl, PeerEvent, PeerId, RpcOutbound, RpcSeverity,
+    StreamProtocol, SyncUpdate,
     ssz_view::{METADATA_SIZE, MetadataView, STATUS_V2_SIZE},
 };
 use silver_config::{ScoreParams, SyncingConfig, TrustedPeer};
@@ -105,12 +105,8 @@ pub struct PeerManager {
     /// by fork digest during a transition (see `mesh::TopicMeshes`).
     mesh: FxHashMap<GossipTopic, mesh::TopicMeshes>,
 
-    /// Outstanding IHAVE→IWANT promises, keyed by `MessageId`. Each entry
-    /// holds every (conn, deadline) that has promised that id. Any one
-    /// peer's delivery via `PeerEvent::NewGossip` clears the entry for all
-    /// of them — broken-promise penalty only applies if the message never
-    /// arrives from anyone by `iwant_followup`.
-    promises: MsgIdMap<Vec<(PeerConnectionId, Instant)>>,
+    // One delivery clears every (connection, IWANT sequence) waiting for the ID.
+    promises: promises::Promises,
 
     recent_deliveries: MsgIdMap<promises::RecentDelivery>,
     column_deliveries: partial::ColumnDeliveries,
@@ -376,7 +372,24 @@ impl PeerManager {
             PeerEvent::P2pGossipBacklog { p2p_peer, high, bytes, wait_ms, drain_ms } => {
                 silver_log::debug!(?p2p_peer, high, bytes, wait_ms, drain_ms, "gossip backlog");
             }
+            PeerEvent::P2pIWantWritten { p2p_peer, seq } => {
+                self.on_iwant_written(p2p_peer, seq, now);
+            }
+            PeerEvent::P2pGossipUnobserved { p2p_peer } => {
+                // The lost ID is unknown. Only this connection's current
+                // requests are ambiguous.
+                if let Some(peer) = self.peers.get_mut(&p2p_peer) {
+                    peer.cancel_iwants(&mut self.promises, p2p_peer);
+                }
+            }
             PeerEvent::P2pOutboundMessageDropped { p2p_peer, protocol, msg } => {
+                if let P2pSend::Gossip(frame) = msg &&
+                    frame.traffic == GossipTraffic::IWANT &&
+                    let Some(peer) = self.peers.get_mut(&p2p_peer) &&
+                    let Some(request) = peer.iwants.remove(&frame.tcache.seq())
+                {
+                    request.retire(&mut self.promises, p2p_peer, frame.tcache.seq());
+                }
                 // Rejections and queue evictions release request capacity here.
                 // Drops alone aren't peer misbehaviour: squared P7 penalties
                 // would graylist the mesh during a local uplink stall.
@@ -577,14 +590,14 @@ impl PeerManager {
     /// The periodic sweep: heartbeat rollover and score decay when due, then
     /// rescore and population management. Its per-peer work runs at the
     /// next `sweep`.
-    pub fn tick(&mut self, now: Instant) {
+    pub fn tick(&mut self, now: Instant, gossip_through: Instant) {
         // Mesh entries persist (empty vecs stay), so refreshing the gauges
         // here rather than at each mutation is exact.
         for (topic, meshes) in &self.mesh {
             crate::counters::GossipTopicCounters::mesh(*topic, meshes.total());
         }
         if now.saturating_duration_since(self.last_heartbeat) >= self.params.heartbeat_interval {
-            self.heartbeat(now);
+            self.heartbeat(now, gossip_through);
             self.sweep_work.reset_heartbeat = true;
             self.last_heartbeat = now;
         }
@@ -769,7 +782,7 @@ pub(crate) mod fixture {
     impl PeerManager {
         /// The control loop's order: record the periodic work, then run it.
         pub(crate) fn run_tick(&mut self, now: Instant, emit: &mut impl FnMut(PeerControl)) {
-            self.tick(now);
+            self.tick(now, now);
             self.run_sweep(now, emit);
         }
 

@@ -3,16 +3,20 @@
 //! decisions that follow. The heartbeat sweep that turns an unkept
 //! promise into a penalty lives here too.
 
-use std::{collections::HashMap, time::Instant};
+use std::{collections::hash_map::Entry, time::Instant};
 
 use flux_profiler::timed;
 use silver_common::{
-    GossipMsgOut, GossipTopic, GossipTraffic, LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, P2pSend,
-    PeerConnectionId, PeerControl, PeerId, SelfBuiltGossip, TCacheRead,
+    GossipMsgOut, GossipOffer, GossipTopic, GossipTraffic, LOCAL_GOSSIP_STREAM_ID, MessageId,
+    Nanos, P2pSend, PeerConnectionId, PeerControl, PeerId, SelfBuiltGossip, TCacheRead,
 };
 
 use super::PeerManager;
-use crate::{counters::GossipFlowCounters, scoring};
+use crate::{
+    counters::GossipFlowCounters,
+    scoring,
+    state::{Iwant, MsgIdMap, PeerState},
+};
 
 const MESH_MESSAGE_DELIVERIES_WINDOW_NS: u64 = 2_000_000_000;
 // Several times an honest mesh peer's per-heartbeat rate of large messages,
@@ -51,17 +55,49 @@ impl RecentDelivery {
     }
 }
 
+pub(super) type Promises = MsgIdMap<Vec<(PeerConnectionId, u64)>>;
+
+// A delivery removes the whole ID. A local cancellation or timeout removes
+// only this request, even if another peer or a later write wants the same ID.
+fn take_waiter(promises: &mut Promises, id: MessageId, conn: PeerConnectionId, seq: u64) -> bool {
+    let Entry::Occupied(mut entry) = promises.entry(id) else { return false };
+    let waiters = entry.get_mut();
+    let Some(index) = waiters.iter().position(|&w| w == (conn, seq)) else { return false };
+    waiters.swap_remove(index);
+    if waiters.is_empty() {
+        entry.remove();
+    }
+    true
+}
+
+impl Iwant {
+    pub(super) fn retire(&self, promises: &mut Promises, conn: PeerConnectionId, seq: u64) -> bool {
+        let mut missing = false;
+        for offer in &self.offers {
+            missing |= take_waiter(promises, offer.id, conn, seq);
+        }
+        missing
+    }
+}
+
+impl PeerState {
+    pub(super) fn cancel_iwants(&mut self, promises: &mut Promises, conn: PeerConnectionId) {
+        for (seq, request) in self.iwants.drain() {
+            request.retire(promises, conn, seq);
+        }
+    }
+}
+
 impl PeerManager {
-    /// Count every advertised ID, including the ones we have seen. Request
-    /// unseen IDs within the peer's budget. Only a queued IWANT starts a
-    /// promise.
+    /// Count all advertised IDs against the budget. A queued IWANT gives
+    /// us a sequence to track. Its reply timer starts on write confirmation.
     pub fn on_ihave(
         &mut self,
         conn: PeerConnectionId,
         received: usize,
-        wanted: &[MessageId],
+        wanted: &[GossipOffer],
         now: Instant,
-        queue_iwant: impl FnOnce(&[MessageId]) -> bool,
+        queue_iwant: impl FnOnce(&[GossipOffer]) -> Option<u64>,
     ) {
         let Some(peer) = self.peers.get_mut(&conn) else {
             return;
@@ -81,18 +117,73 @@ impl PeerManager {
                 .min(max_ids.saturating_sub(peer.iwant_ids_sent)),
         };
         let wanted = &wanted[..wanted.len().min(usize::from(budget))];
-        if wanted.is_empty() || !queue_iwant(wanted) {
+        if wanted.is_empty() {
             return;
         }
+        let Some(seq) = queue_iwant(wanted) else { return };
         peer.iwant_ids_sent = peer.iwant_ids_sent.saturating_add(wanted.len() as u16);
 
-        // Same peer IHAVEing the same id twice is one outstanding promise.
-        let deadline = now + self.params.iwant_followup;
-        for &hash in wanted.iter() {
-            let entry = self.promises.entry(hash).or_default();
-            if !entry.iter().any(|(c, _)| *c == conn) {
-                entry.push((conn, deadline));
+        let mut offers = Vec::with_capacity(wanted.len());
+        for &offer in wanted {
+            let waiters = self.promises.entry(offer.id).or_default();
+            // An earlier write might never finish. Track retries until one
+            // succeeds, but never renew an already confirmed promise.
+            if waiters.iter().any(|&(c, old)| {
+                c == conn && (old == seq || peer.iwants.get(&old).is_some_and(|req| req.written))
+            }) {
+                continue;
             }
+            waiters.push((conn, seq));
+            offers.push(offer);
+        }
+        if !offers.is_empty() {
+            peer.iwants.insert(seq, Iwant {
+                offers,
+                written: false,
+                deadline: now + self.params.iwant_followup,
+            });
+        }
+    }
+
+    pub(super) fn on_iwant_written(&mut self, conn: PeerConnectionId, seq: u64, now: Instant) {
+        let Some(peer) = self.peers.get_mut(&conn) else { return };
+        let Entry::Occupied(mut entry) = peer.iwants.entry(seq) else { return };
+        let request = entry.get_mut();
+        if request.written {
+            return;
+        }
+        // The first completed write wins for each ID. Other requests can
+        // still have unrelated IDs, so only remove their overlapping waits.
+        request.offers.retain(|offer| {
+            let Some(waiters) = self.promises.get_mut(&offer.id) else { return false };
+            if !waiters.contains(&(conn, seq)) {
+                return false;
+            }
+            waiters.retain(|&(c, s)| c != conn || s == seq);
+            true
+        });
+        if request.offers.is_empty() {
+            entry.remove();
+        } else {
+            request.written = true;
+            request.deadline = now + self.params.iwant_followup;
+        }
+    }
+
+    // Once we leave a wire topic the decoder ignores its replies. Cancel
+    // these waits at departure so a quick rejoin cannot revive them.
+    pub(super) fn retire_unsubscribed(&mut self) {
+        for (conn, peer) in self.peers.iter_mut() {
+            peer.iwants.retain(|&seq, request| {
+                request.offers.retain(|offer| {
+                    let active = self.mesh.get(&offer.topic).and_then(|m| m.get(offer.digest));
+                    if active.is_none() {
+                        take_waiter(&mut self.promises, offer.id, conn, seq);
+                    }
+                    active.is_some()
+                });
+                !request.offers.is_empty()
+            });
         }
     }
 
@@ -187,12 +278,9 @@ impl PeerManager {
         }
     }
 
-    /// A fully-validated inbound gossip message arrived — this is the first
-    /// (dedup-clean) delivery from any peer. Clear all promises for this id
-    /// (every peer who IHAVE'd it kept their word, regardless of who
-    /// actually reached us first), credit P2/P3 on the delivering peer, and
-    /// fan out the pre-encoded IDONTWANT frame to every mesh peer except
-    /// the sender so they stop racing this id toward us.
+    /// The first recognised delivery clears every wait for this ID before
+    /// validation. Credit the sender and tell the other mesh peers to stop
+    /// sending copies.
     #[timed]
     pub(super) fn on_new_gossip(
         &mut self,
@@ -205,8 +293,6 @@ impl PeerManager {
     ) {
         crate::counters::GossipTopicCounters::recv(topic);
 
-        // Any peer who promised this id is released — they did their job;
-        // we just got another copy from someone else first.
         self.promises.remove(&msg_hash);
 
         if !matches!(topic, GossipTopic::DataColumnSidecar(_)) &&
@@ -411,7 +497,7 @@ impl PeerManager {
         }
     }
 
-    pub(super) fn heartbeat(&mut self, now: Instant) {
+    pub(super) fn heartbeat(&mut self, now: Instant, gossip_through: Instant) {
         self.column_deliveries.expire(now);
 
         let recv_now = Nanos::now();
@@ -419,23 +505,31 @@ impl PeerManager {
             recv_now.0.saturating_sub(delivery.received_at.0) <= MESH_MESSAGE_DELIVERIES_WINDOW_NS
         });
 
-        // Sweep expired promises from the global map. Expired entries
-        // credit `behaviour_penalty` to the peer who promised but didn't
-        // come through (nor did anyone else for that id).
-        let mut penalties: HashMap<PeerConnectionId, u32> = HashMap::new();
-        self.promises.retain(|_hash, waiters| {
-            waiters.retain(|(conn, deadline)| {
-                if now >= *deadline {
-                    *penalties.entry(*conn).or_insert(0) += 1;
-                    false
-                } else {
-                    true
+        let mut penalties = Vec::new();
+        for (conn, peer) in self.peers.iter_mut() {
+            let mut penalise = false;
+            peer.iwants.retain(|&seq, request| {
+                if now < request.deadline {
+                    return true;
                 }
+                let caught_up = gossip_through >= request.deadline;
+                if request.written &&
+                    !caught_up &&
+                    now - request.deadline < self.params.iwant_followup
+                {
+                    // A timely reply may still be in gossip_in. Bound the
+                    // extra wait even when ingress never catches up.
+                    return true;
+                }
+                let missing = request.retire(&mut self.promises, conn, seq);
+                penalise |= missing && request.written && caught_up;
+                false
             });
-            !waiters.is_empty()
-        });
-        for (conn, _count) in penalties {
-            // TODO seem to be over eagerly banning people here
+            if penalise {
+                penalties.push(conn);
+            }
+        }
+        for conn in penalties {
             self.add_behaviour_penalty(conn, 1.0, "broken gossip promises");
         }
     }
@@ -445,11 +539,30 @@ impl PeerManager {
 mod tests {
     use std::{io::Write as _, time::Duration};
 
-    use silver_common::{PeerEvent, SszCache, SyncUpdate, TCache, TCacheId, TCacheProducer};
+    use silver_common::{
+        PeerEvent, SszCache, StreamProtocol, SyncUpdate, TCache, TCacheId, TCacheProducer,
+    };
     use silver_config::ScoreParams;
 
     use super::*;
     use crate::manager::fixture::*;
+
+    impl PeerManager {
+        fn offer(
+            &mut self,
+            conn: PeerConnectionId,
+            received: usize,
+            ids: &[MessageId],
+            now: Instant,
+            queue: impl FnOnce(&[GossipOffer]) -> Option<u64>,
+        ) {
+            let offers: Vec<_> = ids
+                .iter()
+                .map(|&id| GossipOffer { id, topic: GossipTopic::BeaconBlock, digest: [0; 4] })
+                .collect();
+            self.on_ihave(conn, received, &offers, now, queue);
+        }
+    }
 
     fn test_domain() -> silver_common::GossipDomain {
         silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu)
@@ -526,7 +639,7 @@ mod tests {
             mgr.params.gossip_threshold - 1.0;
 
         let hash = silver_common::MessageId { id: [7u8; 20] };
-        mgr.on_ihave(connection_id(1), 1, &[hash], now, |_| true);
+        mgr.offer(connection_id(1), 1, &[hash], now, |_| Some(1));
         assert!(mgr.promises.is_empty());
     }
 
@@ -541,13 +654,17 @@ mod tests {
         let ids =
             |from: u8| (from..from + 5).map(|i| MessageId { id: [i; 20] }).collect::<Vec<_>>();
         let wanted = ids(0);
-        mgr.on_ihave(connection_id(1), 5, &wanted, now, |queued| {
-            assert_eq!(queued, &wanted[..3], "asked up to the budget");
-            true
+        mgr.offer(connection_id(1), 5, &wanted, now, |queued| {
+            assert_eq!(
+                queued.iter().map(|o| o.id).collect::<Vec<_>>(),
+                &wanted[..3],
+                "asked up to the budget"
+            );
+            Some(1)
         });
         assert_eq!(mgr.promises.len(), 3);
 
-        mgr.on_ihave(connection_id(1), 5, &ids(10), now, |_| panic!("the budget is spent"));
+        mgr.offer(connection_id(1), 5, &ids(10), now, |_| panic!("the budget is spent"));
         assert_eq!(mgr.promises.len(), 3);
     }
 
@@ -561,9 +678,9 @@ mod tests {
 
         for frame in 0..3u8 {
             let mut sent = false;
-            mgr.on_ihave(connection_id(1), 1, &[MessageId { id: [frame; 20] }], now, |_| {
+            mgr.offer(connection_id(1), 1, &[MessageId { id: [frame; 20] }], now, |_| {
                 sent = true;
-                true
+                Some(u64::from(frame))
             });
             assert_eq!(sent, frame < 2, "frame {frame}");
         }
@@ -577,7 +694,7 @@ mod tests {
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         let hash = silver_common::MessageId { id: [7u8; 20] };
-        mgr.on_ihave(connection_id(1), 1, &[hash], now, |_| true);
+        mgr.offer(connection_id(1), 1, &[hash], now, |_| Some(1));
         assert_eq!(mgr.promises.len(), 1);
 
         mgr.handle_event(
@@ -593,23 +710,205 @@ mod tests {
         assert!(mgr.promises.is_empty());
     }
 
+    fn written(mgr: &mut PeerManager, peer: PeerConnectionId, seq: u64, now: Instant) {
+        mgr.handle_event(PeerEvent::P2pIWantWritten { p2p_peer: peer, seq }, now, &mut |_| {});
+    }
+
     #[test]
-    fn broken_promise_sweep_adds_penalty() {
-        let mut now = Instant::now();
-        let mut params = ScoreParams::default();
-        params.iwant_followup = Duration::from_secs(3);
-        params.heartbeat_interval = Duration::from_millis(100);
-        let (mut mgr, mut cap) = fixture(vec![], params);
-        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
+    fn first_completed_write_owns_the_deadline_even_if_the_first_stream_stalls() {
+        let now = Instant::now();
+        let peer = connection_id(1);
+        let id = MessageId { id: [1; 20] };
+        for later_write in [false, true] {
+            let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+            connect(&mut mgr, &mut cap, peer, 1, now);
+            mgr.offer(peer, 1, &[id], now, |_| Some(1));
+            mgr.offer(peer, 1, &[id], now, |_| Some(2));
+            let sent = now + Duration::from_secs(1);
+            written(&mut mgr, peer, 2, sent);
+            if later_write {
+                written(&mut mgr, peer, 1, sent + Duration::from_secs(1));
+            }
+            let deadline = sent + mgr.params.iwant_followup;
+            mgr.heartbeat(deadline, deadline);
+            assert_eq!(mgr.peers[&peer].behaviour_penalty, 1.0);
+            assert!(mgr.promises.is_empty());
+            assert!(mgr.peers[&peer].iwants.is_empty());
+            mgr.heartbeat(
+                deadline + mgr.params.iwant_followup,
+                deadline + mgr.params.iwant_followup,
+            );
+            assert_eq!(mgr.peers[&peer].behaviour_penalty, 1.0);
+        }
+    }
 
-        let hash = silver_common::MessageId { id: [7u8; 20] };
-        mgr.on_ihave(connection_id(1), 1, &[hash], now, |_| true);
+    #[test]
+    fn leaving_a_subnet_or_fork_retires_only_its_ids_even_if_we_rejoin() {
+        let now = Instant::now();
+        let peer = connection_id(1);
+        let block = GossipTopic::BeaconBlock;
+        let subnet = GossipTopic::BeaconAttestation(4);
+        let (mut mgr, mut cap) = fixture(vec![block, subnet], ScoreParams::default());
+        connect(&mut mgr, &mut cap, peer, 1, now);
+        mgr.set_active_domains([0; 4], Some([1; 4]), &mut |_| {});
+        let [a, b, c] = [1, 2, 3].map(|i| MessageId { id: [i; 20] });
+        let offers = [
+            GossipOffer { id: a, topic: subnet, digest: [0; 4] },
+            GossipOffer { id: b, topic: block, digest: [1; 4] },
+            GossipOffer { id: c, topic: block, digest: [0; 4] },
+        ];
+        mgr.on_ihave(peer, 3, &offers, now, |_| Some(1));
+        mgr.update_duty_subnets(0, [], [subnet], now, &mut |_| {});
+        assert!(!mgr.promises.contains_key(&a));
+        assert_eq!(mgr.promises.len(), 2);
+        written(&mut mgr, peer, 1, now);
+        mgr.set_active_domains([0; 4], None, &mut |_| {});
+        mgr.update_duty_subnets(0, [subnet], [], now, &mut |_| {});
+        mgr.set_active_domains([0; 4], Some([1; 4]), &mut |_| {});
+        assert_eq!(mgr.promises.len(), 1);
+        assert!(mgr.promises.contains_key(&c));
+        let deadline = now + mgr.params.iwant_followup;
+        mgr.heartbeat(deadline, deadline);
+        assert_eq!(mgr.peers[&peer].behaviour_penalty, 1.0);
+        assert!(mgr.promises.is_empty());
+    }
 
-        now += Duration::from_secs(4);
-        mgr.run_tick(now, &mut |c| cap.0.push(c));
+    #[test]
+    fn only_written_iwants_can_cost_a_peer_and_expiries_count_once() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let peer = connection_id(1);
+        connect(&mut mgr, &mut cap, peer, 1, now);
+        let ids = [1, 2, 3].map(|i| MessageId { id: [i; 20] });
+        mgr.offer(peer, 3, &ids, now, |_| None);
+        assert!(mgr.promises.is_empty());
+        mgr.offer(peer, 2, &ids[..2], now, |_| Some(1));
+        mgr.offer(peer, 1, &ids[2..], now, |_| Some(2));
 
-        let s = mgr.score(connection_id(1)).unwrap();
-        assert!(s <= 0.0, "expected non-positive score after broken promise, got {s}");
+        let sent = now + Duration::from_secs(2);
+        written(&mut mgr, peer, 1, sent);
+        written(&mut mgr, peer, 2, sent);
+        mgr.promises.remove(&ids[0]);
+        // The second offer and a repeated write notice cannot extend the wait.
+        let later = sent + Duration::from_secs(1);
+        mgr.offer(peer, 1, &ids[1..2], later, |_| Some(3));
+        written(&mut mgr, peer, 3, later);
+        written(&mut mgr, peer, 1, later);
+        mgr.heartbeat(later, later);
+        assert_eq!(mgr.peers[&peer].behaviour_penalty, 0.0);
+        assert_eq!(mgr.promises.len(), 2);
+
+        let deadline = sent + mgr.params.iwant_followup;
+        mgr.heartbeat(deadline, deadline);
+        assert_eq!(mgr.peers[&peer].behaviour_penalty, 1.0);
+        assert!(mgr.promises.is_empty());
+        assert!(mgr.peers[&peer].iwants.is_empty());
+    }
+
+    #[test]
+    fn dropped_or_unconfirmed_iwants_retire_without_penalty() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let peer = connection_id(1);
+        connect(&mut mgr, &mut cap, peer, 1, now);
+        let frame =
+            GossipMsgOut { peer_id: peer, tcache: mk_tcache_read(), traffic: GossipTraffic::IWANT };
+        let seq = frame.tcache.seq();
+        let ids = [1, 2].map(|i| MessageId { id: [i; 20] });
+        mgr.offer(peer, 1, &ids[..1], now, |_| Some(seq));
+        mgr.offer(peer, 1, &ids[1..], now, |_| Some(seq + 1));
+        mgr.handle_event(
+            PeerEvent::P2pOutboundMessageDropped {
+                p2p_peer: peer,
+                protocol: StreamProtocol::GossipSub,
+                msg: P2pSend::Gossip(frame),
+            },
+            now,
+            &mut |_| {},
+        );
+        written(&mut mgr, peer, seq, now);
+        assert_eq!(mgr.peers[&peer].iwants.len(), 1);
+        let deadline = now + mgr.params.iwant_followup;
+        mgr.heartbeat(deadline, deadline);
+        written(&mut mgr, peer, seq + 1, deadline);
+        assert_eq!(mgr.peers[&peer].behaviour_penalty, 0.0);
+        assert!(mgr.promises.is_empty());
+        assert!(mgr.peers[&peer].iwants.is_empty());
+    }
+
+    #[test]
+    fn unseen_frame_only_excuses_outstanding_waits_on_that_connection() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let a = connection_id(1);
+        let b = connection_id(2);
+        let id = MessageId { id: [9; 20] };
+        for (peer, seed) in [(a, 1), (b, 2)] {
+            connect(&mut mgr, &mut cap, peer, seed, now);
+            mgr.offer(peer, 1, &[id], now, |_| Some(1));
+            written(&mut mgr, peer, 1, now);
+        }
+        mgr.handle_event(PeerEvent::P2pGossipUnobserved { p2p_peer: a }, now, &mut |_| {});
+        let recovered = now + Duration::from_secs(1);
+        mgr.offer(a, 1, &[id], recovered, |_| Some(2));
+        written(&mut mgr, a, 2, recovered);
+        let deadline = now + mgr.params.iwant_followup;
+        mgr.heartbeat(deadline, deadline);
+        assert_eq!(mgr.peers[&a].behaviour_penalty, 0.0);
+        assert_eq!(mgr.peers[&b].behaviour_penalty, 1.0);
+        let next = recovered + mgr.params.iwant_followup;
+        mgr.heartbeat(next, next);
+        assert_eq!(mgr.peers[&a].behaviour_penalty, 1.0);
+        assert!(mgr.promises.is_empty());
+    }
+
+    #[test]
+    fn timely_reply_behind_a_pass_limit_can_still_fulfil_a_wait() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let peer = connection_id(1);
+        connect(&mut mgr, &mut cap, peer, 1, now);
+        let ids = [1, 2].map(|i| MessageId { id: [i; 20] });
+        mgr.offer(peer, 2, &ids, now, |_| Some(1));
+        written(&mut mgr, peer, 1, now);
+        let deadline = now + mgr.params.iwant_followup;
+        mgr.heartbeat(deadline, deadline - Duration::from_millis(1));
+        assert_eq!(mgr.promises.len(), 2);
+        assert_eq!(mgr.peers[&peer].behaviour_penalty, 0.0);
+        mgr.promises.remove(&ids[0]);
+        mgr.heartbeat(deadline + mgr.params.heartbeat_interval, deadline);
+        assert_eq!(mgr.peers[&peer].behaviour_penalty, 1.0, "one ID still missing");
+        assert!(mgr.promises.is_empty());
+
+        mgr.offer(peer, 2, &ids, deadline, |_| Some(2));
+        written(&mut mgr, peer, 2, deadline);
+        mgr.heartbeat(deadline + mgr.params.iwant_followup * 2, deadline);
+        assert!(mgr.promises.is_empty(), "a stuck queue cannot pin waits");
+        assert_eq!(mgr.peers[&peer].behaviour_penalty, 1.0);
+    }
+
+    #[test]
+    fn a_delayed_write_cannot_arm_a_replacement_connection() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let old = connection_id(1);
+        let new = PeerConnectionId::new(old.index(), old.generation() + 1);
+        let id = MessageId { id: [1; 20] };
+        connect(&mut mgr, &mut cap, old, 1, now);
+        mgr.offer(old, 1, &[id], now, |_| Some(7));
+        mgr.handle_event(
+            PeerEvent::P2pDisconnect { p2p_peer: old, peer_id: peer_id(1) },
+            now,
+            &mut |_| {},
+        );
+        assert!(mgr.promises.is_empty());
+        connect(&mut mgr, &mut cap, new, 2, now);
+        mgr.offer(new, 1, &[id], now, |_| Some(7));
+        written(&mut mgr, old, 7, now);
+        let deadline = now + mgr.params.iwant_followup;
+        mgr.heartbeat(deadline, deadline);
+        assert_eq!(mgr.peers[&new].behaviour_penalty, 0.0);
+        assert!(mgr.promises.is_empty());
     }
 
     /// Over-cap IHAVEs are ignored without penalty — no P7, and no promise
@@ -625,7 +924,7 @@ mod tests {
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         for _ in 0..8 {
-            mgr.on_ihave(connection_id(1), 1, &[], now, |_| true);
+            mgr.offer(connection_id(1), 1, &[], now, |_| Some(1));
         }
         mgr.run_tick(now + Duration::from_millis(100), &mut |c| cap.0.push(c));
         let s = mgr.score(connection_id(1)).unwrap();
@@ -641,7 +940,7 @@ mod tests {
         let (mut mgr, mut cap) = fixture(vec![], params);
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
-        mgr.on_ihave(connection_id(1), 1, &[], now, |_| true);
+        mgr.offer(connection_id(1), 1, &[], now, |_| Some(1));
 
         now += Duration::from_secs(5);
         mgr.run_tick(now, &mut |c| cap.0.push(c));
@@ -729,7 +1028,8 @@ mod tests {
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
         let hash = silver_common::MessageId { id: [7u8; 20] };
-        mgr.on_ihave(connection_id(1), 1, &[hash], now, |_| true);
+        mgr.offer(connection_id(1), 1, &[hash], now, |_| Some(1));
+        written(&mut mgr, connection_id(1), 1, now);
 
         now += Duration::from_secs(1);
         mgr.handle_event(
@@ -750,7 +1050,8 @@ mod tests {
 
         connect(&mut mgr, &mut cap, connection_id(2), 2, now);
         let other = silver_common::MessageId { id: [8u8; 20] };
-        mgr.on_ihave(connection_id(2), 1, &[other], now, |_| true);
+        mgr.offer(connection_id(2), 1, &[other], now, |_| Some(1));
+        written(&mut mgr, connection_id(2), 1, now);
         now += Duration::from_secs(5);
         mgr.run_tick(now, &mut |c| cap.0.push(c));
         let score_broken = mgr.score(connection_id(2)).unwrap();
@@ -775,8 +1076,10 @@ mod tests {
         connect(&mut mgr, &mut cap, connection_id(2), 2, now);
 
         let hash = silver_common::MessageId { id: [42u8; 20] };
-        mgr.on_ihave(connection_id(1), 1, &[hash], now, |_| true);
-        mgr.on_ihave(connection_id(2), 1, &[hash], now, |_| true);
+        mgr.offer(connection_id(1), 1, &[hash], now, |_| Some(1));
+        written(&mut mgr, connection_id(1), 1, now);
+        mgr.offer(connection_id(2), 1, &[hash], now, |_| Some(1));
+        written(&mut mgr, connection_id(2), 1, now);
 
         now += Duration::from_secs(1);
         mgr.handle_event(
@@ -796,7 +1099,8 @@ mod tests {
 
         connect(&mut mgr, &mut cap, connection_id(3), 3, now);
         let other = silver_common::MessageId { id: [99u8; 20] };
-        mgr.on_ihave(connection_id(3), 1, &[other], now, |_| true);
+        mgr.offer(connection_id(3), 1, &[other], now, |_| Some(1));
+        written(&mut mgr, connection_id(3), 1, now);
         now += Duration::from_secs(5);
         mgr.run_tick(now, &mut |c| cap.0.push(c));
 

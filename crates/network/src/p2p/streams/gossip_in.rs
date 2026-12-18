@@ -268,6 +268,7 @@ impl GossipReadState {
                     return Ok(Spin::Next(Self::ReadingBody { reservation, progress }));
                 }
                 if fail_count == 0 {
+                    emit(NetEvent::GossipUnobserved { p2p_peer: p2p_id.peer() });
                     silver_log::warn!(reservation_len, "failed to allocate incoming gossip");
                 }
                 // An incomplete body may be what keeps the ring full.
@@ -301,6 +302,7 @@ impl GossipReadState {
                     return Ok(Spin::Frame { buf: [0u8; 10], read: 0 });
                 }
                 if evict_asked && progress.evict_due(now) {
+                    emit(NetEvent::GossipUnobserved { p2p_peer: p2p_id.peer() });
                     NetworkCounters::GossipBodyEvicted.inc();
                     silver_log::debug!(
                         ?p2p_id,
@@ -633,6 +635,7 @@ mod tests {
         // 10 of 100 bytes in 500 ms: far from complete, so no stay.
         let evicted = NetworkCounters::GossipBodyEvicted.get();
         let later = now + Duration::from_millis(500);
+        let mut loss = None;
         let slow = slow
             .spin(
                 &mut slow_io,
@@ -641,9 +644,13 @@ mod tests {
                 &slow_id,
                 later,
                 &mut limits,
-                &mut |_| {},
+                &mut |event| {
+                    let NetEvent::GossipUnobserved { p2p_peer } = event else { panic!() };
+                    loss = Some(p2p_peer);
+                },
             )
             .unwrap();
+        assert_eq!(loss, Some(slow_id.peer()));
         assert_eq!(evict, None);
         assert!(NetworkCounters::GossipBodyEvicted.get() > evicted);
         assert!(matches!(slow, GossipReadState::Discard { .. }));
@@ -985,6 +992,7 @@ mod tests {
             wire.extend_from_slice(&[0xbb; 100]);
             let mut fast_io = MockIo { data: wire, pos: 0, eof: false };
             let mut fast = GossipReadState::default();
+            let mut blocked = None;
             loop {
                 fast_io.pos = 0;
                 fast = fast
@@ -996,6 +1004,10 @@ mod tests {
                         now,
                         &mut limits,
                         &mut |event| {
+                            if let NetEvent::GossipUnobserved { p2p_peer } = event {
+                                assert!(blocked.replace(p2p_peer).is_none());
+                                return;
+                            }
                             let NetEvent::Gossip { msg, .. } = event else {
                                 panic!("expected gossip");
                             };
@@ -1009,6 +1021,7 @@ mod tests {
                     break;
                 }
             }
+            assert_eq!(blocked, Some(fast_id.peer()));
             let blocked_head = producer.next_seq();
             let GossipReadState::ReadingBody { reservation, .. } = &slow else {
                 panic!("expected unfinished body");
@@ -1193,14 +1206,17 @@ mod tests {
         let mut io = MockIo { data: wire, pos: 0, eof: false };
         let id = P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, true);
         let mut state = GossipReadState::default();
+        let mut losses = 0;
         for _ in 0..3 {
             state = state
-                .spin(&mut io, &mut producer, &mut None, &id, now, &mut limits, &mut |_| {
-                    panic!("full cache emitted")
+                .spin(&mut io, &mut producer, &mut None, &id, now, &mut limits, &mut |event| {
+                    assert!(matches!(event, NetEvent::GossipUnobserved { p2p_peer } if p2p_peer == id.peer()));
+                    losses += 1;
                 })
                 .unwrap();
             assert!(matches!(state, GossipReadState::AllocBody { .. }));
         }
+        assert_eq!(losses, 1);
         assert!(!limits.admit_gossip(1, now));
 
         drop(held);

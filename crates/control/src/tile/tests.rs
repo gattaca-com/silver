@@ -3,7 +3,7 @@ use std::{io::Write, sync::Arc, time::Duration};
 use silver_chain_spec::SpecConfig;
 use silver_common::{
     BeaconApiResponse, BroadcastValidation, ColumnOrigin, ForkName, GossipBlock, GossipKind,
-    GossipMsgIn, GossipMsgOut, GossipTraffic, GossipTrafficBytes, HeadChange, IpBytes, Keypair,
+    GossipMsgOut, GossipTraffic, GossipTrafficBytes, HeadChange, IpBytes, Keypair,
     LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, P2pStreamId, PayloadResolution, PeerConnectionId,
     PeerId, RpcOffence, RpcSeverity, SlashingKind, SszCache, StreamProtocol, TCache, TCacheId,
     TCacheProducer, TCacheRead, TCacheTable, TProducer, TReadMode, TileId, routes,
@@ -13,6 +13,7 @@ use silver_common::{
     test_util::{ShmemDir, TestReader, empty_signed_envelope},
     typed,
 };
+use silver_config::ScoreParams;
 use silver_peer::SyncingConfig;
 
 fn test_domain() -> silver_common::GossipDomain {
@@ -49,7 +50,11 @@ impl Tile<SilverSpine> for Observer {
 
 impl GossipPublications {
     fn new(topic: GossipTopic, bytes: &[u8]) -> Self {
-        let mut capture = Self::attach(topic, bytes);
+        Self::with_peers(topic, bytes, Default::default())
+    }
+
+    fn with_peers(topic: GossipTopic, bytes: &[u8], scores: ScoreParams) -> Self {
+        let mut capture = Self::attach_with_scores(topic, bytes, Some(test_domain()), scores);
         capture.crank();
         for peer in 1..=2u8 {
             capture.observer.produce(PeerEvent::P2pNewConnection {
@@ -83,7 +88,7 @@ impl GossipPublications {
         topic: GossipTopic,
         bytes: &[u8],
         domain: Option<GossipDomain>,
-        scores: silver_config::ScoreParams,
+        scores: ScoreParams,
     ) -> Self {
         let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
         let cluster_in = TCache::producer(TCacheId::ClusterInbound, 1 << 16);
@@ -287,7 +292,7 @@ fn blocks_publish_inline_with_peer_limits_and_rejection_feedback() {
     let now = Instant::now();
     let rescore = |capture: &mut GossipPublications| {
         let manager = &mut capture.controller.peer_manager;
-        manager.tick(now);
+        manager.tick(now, now);
         manager.sweep(now, &mut |_| {});
         manager.score(PEER_1)
     };

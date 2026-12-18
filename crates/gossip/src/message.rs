@@ -74,6 +74,7 @@ where
 
     let Some(kind) = topic.kind() else { return Ok(()) };
     if !admission.has_room(kind, false, writable) {
+        out.unobserved(stream_id.peer());
         return Ok(());
     }
 
@@ -118,6 +119,7 @@ where
                 .reserve(len, false)
                 .ok_or(Error::BufferTooSmall)
                 .inspect_err(|e| {
+                    out.unobserved(stream_id.peer());
                     silver_log::error!(
                         ?e,
                         len,
@@ -152,6 +154,7 @@ where
                         }));
                     }
                 } else {
+                    out.unobserved(stream_id.peer());
                     silver_log::error!(
                         ?stream_id,
                         ?topic,
@@ -379,6 +382,46 @@ mod tests {
             read_message_length(&snappy_length_prefix(topic.max_uncompressed_size() + 1), &topic),
             Err(Error::GossipPayloadTooLarge)
         ));
+    }
+
+    #[test]
+    fn local_capacity_loss_is_reported_before_recognition() {
+        let topic = GossipTopic::BeaconBlock;
+        let wire = topic.to_wire("00000000");
+        let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
+        let stream = P2pStreamId::new(PEER_A, 3, StreamProtocol::GossipSubV13, true);
+        let compressed = snap::raw::Encoder::new()
+            .compress_vec(&vec![1; topic.min_uncompressed_size()])
+            .unwrap();
+        let mut tx = GossipTx::new(TCache::producer(TCacheId::ControlGossip, 1 << 16));
+        tx.set_subscriptions([(topic, [0; 4])]);
+        let mut ssz = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
+        let mut dedup = DedupCache::default();
+        let _reader = TestReader::single(ssz.cache_ref(), "full_ssz", TReadMode::Strict).unwrap();
+        ssz.write_with(ssz.cache_ref().max_payload_len(), |_| {}).unwrap();
+        for writable in [0, 1] {
+            let mut events = Vec::new();
+            let result = handle_incoming(
+                &wire,
+                domains.parse(&wire),
+                &compressed,
+                &stream,
+                Nanos::now(),
+                &mut dedup,
+                &mut GossipAdmission::default(),
+                |_| writable,
+                &mut ssz,
+                &mut Dispatch::new(&mut tx, None, collect_events(&mut events)),
+            );
+            if writable == 0 {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(Error::BufferTooSmall)));
+            }
+            assert!(matches!(events.as_slice(), [GossipHandlerEvent::PeerEvent(
+                PeerEvent::P2pGossipUnobserved { p2p_peer: PEER_A }
+            )]));
+        }
     }
 
     #[test]

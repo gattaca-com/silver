@@ -7,7 +7,7 @@ use silver_common::{
 };
 
 use crate::{
-    NetworkCounters,
+    NetEvent, NetworkCounters,
     p2p::{
         quic::{OutboundGossip, SegmentedWriter},
         streams::{StreamError, StreamIo},
@@ -31,6 +31,7 @@ pub(crate) enum GossipWriteState {
     Writing {
         chunk: Bytes,
         traffic: GossipTraffic,
+        seq: u64,
     },
     WritingSegments(SegmentedWriter, GossipTraffic),
 }
@@ -45,9 +46,10 @@ impl GossipWriteState {
         mut self,
         io: &mut S,
         p2p_id: &P2pStreamId,
+        emit: &mut impl FnMut(NetEvent),
     ) -> Result<Self, StreamError> {
         loop {
-            match self.spin_inner(io, p2p_id)? {
+            match self.spin_inner(io, p2p_id, emit)? {
                 Spin::Ok(gossip_write_state) => return Ok(gossip_write_state),
                 Spin::Next(gossip_write_state) => {
                     self = gossip_write_state;
@@ -59,6 +61,7 @@ impl GossipWriteState {
         self,
         io: &mut S,
         p2p_id: &P2pStreamId,
+        emit: &mut impl FnMut(NetEvent),
     ) -> Result<Spin, StreamError> {
         match self {
             Self::Announcing { mut written, partial_columns } => {
@@ -93,7 +96,7 @@ impl GossipWriteState {
                                 NetworkCounters::GossipMsgSkipped.inc();
                                 return Ok(Spin::Next(Self::Idle));
                             };
-                            Self::Writing { chunk: Bytes::from_owner(r_offset), traffic }
+                            Self::Writing { chunk: Bytes::from_owner(r_offset), traffic, seq }
                         }
                         OutboundGossip::Segmented(frame, traffic) => {
                             Self::WritingSegments(frame.into_writer(), traffic)
@@ -102,13 +105,16 @@ impl GossipWriteState {
                 }
                 None => Ok(Spin::Ok(Self::Idle)),
             },
-            Self::Writing { mut chunk, traffic } => {
+            Self::Writing { mut chunk, traffic, seq } => {
                 let n = io.write_chunks(p2p_id.stream_id(), slice::from_mut(&mut chunk))?;
                 GossipTrafficBytes::Sent.add(traffic, n);
                 if chunk.is_empty() {
+                    if traffic == GossipTraffic::IWANT {
+                        emit(NetEvent::IWantWritten { p2p_peer: p2p_id.peer(), seq });
+                    }
                     return Ok(Spin::Next(Self::Idle));
                 }
-                Ok(Spin::Ok(Self::Writing { chunk, traffic }))
+                Ok(Spin::Ok(Self::Writing { chunk, traffic, seq }))
             }
             Self::WritingSegments(mut frame, traffic) => {
                 let chunk = frame.chunk().ok_or(StreamError::InvalidGossipFrame)?;
@@ -129,7 +135,7 @@ impl GossipWriteState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{array, io::Write as _, net::SocketAddr, time::Instant};
 
     use quinn_proto::StreamId;
@@ -146,25 +152,44 @@ mod tests {
 
     /// Write-only io: hands out one queued gossip message, then accepts at
     /// most `budget` bytes per write call (0 = peer granting no credit).
-    struct MockIo {
-        pending: Option<Leased<TRead>>,
-        retained: Vec<Bytes>,
-        written: Vec<u8>,
-        budget: usize,
+    pub(crate) struct MockIo {
+        pub(crate) pending: Option<OutboundGossip>,
+        pub(crate) budget: usize,
+        pub(crate) retained: Vec<Bytes>,
+        pub(crate) written: Vec<u8>,
+        pub(crate) fail: bool,
+    }
+
+    impl MockIo {
+        pub(crate) fn new(message: OutboundGossip, budget: usize) -> Self {
+            Self {
+                pending: Some(message),
+                budget,
+                retained: Vec::with_capacity(256),
+                written: Vec::with_capacity(4096),
+                fail: false,
+            }
+        }
     }
 
     impl StreamIo for MockIo {
-        fn write_to_stream(&mut self, _id: StreamId, data: &[u8]) -> Result<usize, StreamError> {
-            let n = data.len().min(self.budget);
+        fn cluster_next(&mut self) -> Option<Leased<TRead>> {
+            None
+        }
+
+        fn write_to_stream(&mut self, _: StreamId, data: &[u8]) -> Result<usize, StreamError> {
+            let n = self.budget.min(data.len());
             self.written.extend_from_slice(&data[..n]);
             Ok(n)
         }
-
         fn write_chunks(
             &mut self,
-            _id: StreamId,
+            _: StreamId,
             chunks: &mut [Bytes],
         ) -> Result<usize, StreamError> {
+            if self.fail {
+                return Err(StreamError::StreamClosed);
+            }
             let mut remaining = self.budget;
             for chunk in chunks {
                 let n = remaining.min(chunk.len());
@@ -177,29 +202,20 @@ mod tests {
             }
             Ok(self.budget - remaining)
         }
-
-        fn read_from_stream(&mut self, _id: StreamId, _b: &mut [u8]) -> Result<usize, StreamError> {
-            unreachable!("write-only test io")
+        fn read_from_stream(&mut self, _: StreamId, _: &mut [u8]) -> Result<usize, StreamError> {
+            unreachable!()
         }
-
-        fn close_write(&mut self, _id: StreamId) -> Result<(), StreamError> {
+        fn close_write(&mut self, _: StreamId) -> Result<(), StreamError> {
             Ok(())
         }
-
         fn rpc_next(&mut self) -> Option<AcquiredRpcOutbound> {
             None
         }
-
         fn gossip_next(&mut self) -> Option<OutboundGossip> {
-            self.pending.take().map(|read| OutboundGossip::Contiguous(read, GossipTraffic::CONTROL))
+            self.pending.take()
         }
-
         fn remote_addr(&self) -> SocketAddr {
             "127.0.0.1:0".parse().unwrap()
-        }
-
-        fn cluster_next(&mut self) -> Option<Leased<TRead>> {
-            None
         }
     }
 
@@ -225,18 +241,38 @@ mod tests {
         let (_consumer, _producer, msg) = queued_msg("test_gossip_wstall");
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
-        let mut io = MockIo {
-            pending: Some(wheel.leased(msg, now)),
-            retained: vec![],
-            written: vec![],
-            budget: 0,
-        };
+        let mut io = MockIo::new(
+            OutboundGossip::Contiguous(wheel.leased(msg, now), GossipTraffic::CONTROL),
+            0,
+        );
 
-        let state = GossipWriteState::Idle.spin(&mut io, &p2p_id).expect("blocked write parks");
+        let state = GossipWriteState::Idle
+            .spin(&mut io, &p2p_id, &mut |_| unreachable!())
+            .expect("blocked write parks");
         assert!(matches!(state, GossipWriteState::Writing { ref chunk, .. } if chunk.len() == 100));
         assert_eq!(wheel.active_count(), 1);
         drop(state);
         assert_eq!(wheel.active_count(), 0);
+    }
+
+    #[test]
+    fn iwant_reports_its_sequence_only_after_the_last_byte() {
+        let id = P2pStreamId::new(PeerConnectionId::new(1, 3), 4, StreamProtocol::GossipSub, false);
+        let (_consumer, _producer, msg) = queued_msg("test_iwant_written");
+        let seq = msg.seq();
+        let now = Instant::now();
+        let wheel = Box::new(OutboundLeaseWheel::new(now));
+        let mut io = MockIo::new(
+            OutboundGossip::Contiguous(wheel.leased(msg, now), GossipTraffic::IWANT),
+            99,
+        );
+        let state =
+            GossipWriteState::Idle.spin(&mut io, &id, &mut |_| panic!("partial write")).unwrap();
+        let mut sent = Vec::new();
+        let state = state.spin(&mut io, &id, &mut |event| sent.push(event)).unwrap();
+        assert!(matches!(state, GossipWriteState::Idle));
+        assert!(matches!(sent.as_slice(), [NetEvent::IWantWritten { p2p_peer, seq: written }]
+            if *p2p_peer == id.peer() && *written == seq));
     }
 
     #[test]
@@ -246,14 +282,14 @@ mod tests {
         let (_consumer, _producer, msg) = queued_msg("test_gossip_wprogress");
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
-        let mut io = MockIo {
-            pending: Some(wheel.leased(msg, now)),
-            retained: vec![],
-            written: vec![],
-            budget: usize::MAX,
-        };
+        let mut io = MockIo::new(
+            OutboundGossip::Contiguous(wheel.leased(msg, now), GossipTraffic::CONTROL),
+            usize::MAX,
+        );
 
-        let state = GossipWriteState::Idle.spin(&mut io, &p2p_id).expect("write completes");
+        let state = GossipWriteState::Idle
+            .spin(&mut io, &p2p_id, &mut |_| unreachable!())
+            .expect("write completes");
         assert!(matches!(state, GossipWriteState::Idle));
         assert_eq!(wheel.active_count(), 1, "Quinn child must outlive the queue/write root");
 
@@ -268,18 +304,16 @@ mod tests {
         let (_consumer, _producer, msg) = queued_msg("test_gossip_announce");
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
-        let mut io = MockIo {
-            pending: Some(wheel.leased(msg, now)),
-            retained: vec![],
-            written: vec![],
-            budget: 2,
-        };
+        let mut io = MockIo::new(
+            OutboundGossip::Contiguous(wheel.leased(msg, now), GossipTraffic::CONTROL),
+            2,
+        );
         let p2p_id =
             P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, false);
 
         let mut state = GossipWriteState::Announcing { written: 0, partial_columns: false };
         for _ in 0..64 {
-            state = state.spin(&mut io, &p2p_id).unwrap();
+            state = state.spin(&mut io, &p2p_id, &mut |_| unreachable!()).unwrap();
         }
         assert!(matches!(state, GossipWriteState::Idle));
         let frame = GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME;
@@ -303,15 +337,14 @@ mod tests {
         let payload_ptr = message.buffer().unwrap().0.as_ptr();
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
-        let mut io = MockIo {
-            pending: Some(wheel.leased(message, now)),
-            retained: vec![],
-            written: vec![],
-            budget: 17,
-        };
+        let mut io = MockIo::new(
+            OutboundGossip::Contiguous(wheel.leased(message, now), GossipTraffic::CONTROL),
+            17,
+        );
         let p2p_id =
             P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, false);
-        let mut state = GossipWriteState::Idle.spin(&mut io, &p2p_id).unwrap();
+        let mut state =
+            GossipWriteState::Idle.spin(&mut io, &p2p_id, &mut |_| unreachable!()).unwrap();
         assert!(
             matches!(state, GossipWriteState::Writing { ref chunk, .. } if chunk.len() == payload.len() - 17)
         );
@@ -320,7 +353,7 @@ mod tests {
         assert_eq!(wheel.active_count(), 1);
 
         io.budget = 0;
-        state = state.spin(&mut io, &p2p_id).unwrap();
+        state = state.spin(&mut io, &p2p_id, &mut |_| unreachable!()).unwrap();
         assert!(
             matches!(state, GossipWriteState::Writing { ref chunk, .. } if chunk.len() == payload.len() - 17)
         );
@@ -342,7 +375,7 @@ mod tests {
 
         io.budget = 31;
         for _ in 0..payload.len().div_ceil(io.budget) {
-            state = state.spin(&mut io, &p2p_id).unwrap();
+            state = state.spin(&mut io, &p2p_id, &mut |_| unreachable!()).unwrap();
             if matches!(state, GossipWriteState::Idle) {
                 break;
             }
