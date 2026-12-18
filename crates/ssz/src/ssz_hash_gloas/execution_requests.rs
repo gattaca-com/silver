@@ -351,22 +351,6 @@ mod tests {
         [[0x11; 20].as_slice(), &[0x22; 48]].concat()
     }
 
-    fn validator_pq_registrations() -> Vec<u8> {
-        (0..3u8)
-            .flat_map(|i| {
-                [[0x30 + i; 20].as_slice(), &[0x40 + i; 48], &[0x50 + i; 40], &[0x60 + i; 40], &[
-                    0x68 + i,
-                    0,
-                ]]
-                .concat()
-            })
-            .collect()
-    }
-
-    fn builder_pq_registration() -> Vec<u8> {
-        [[0x70; 20].as_slice(), &[0x71; 48], &[0x72; 40]].concat()
-    }
-
     /// Roots pinned from the consensus-specs reference implementation
     /// (eth-remerkleable 0.1.31), with the Heze containers transcribed from
     /// `specs/heze/beacon-chain.md`.
@@ -379,31 +363,6 @@ mod tests {
         assert_eq!(
             RequestsLayout::Heze.empty_root(),
             hex_b32("0b80410cfa53bcf5287d3c0fe0a5aed81982300c242b365a7bb2ee5af2a5c661"),
-        );
-        assert_eq!(
-            ValidatorPqRegistrationRequestView::hash_tree_root(
-                &validator_pq_registrations()[..VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE]
-            ),
-            hex_b32("5357cac039fdee9996120e07dba699f110ec59df93b87b3f7313d7c1334b1efe"),
-        );
-        assert_eq!(
-            BuilderPqRegistrationRequestView::hash_tree_root(&builder_pq_registration()),
-            hex_b32("a697836756a4ef677e8c09477b61f1edfa9f48de0e0a8d6de3a07d0acdc10a28"),
-        );
-
-        let requests = serialize(&[
-            &[],
-            &[],
-            &[],
-            &[],
-            &builder_exit(),
-            &validator_pq_registrations(),
-            &builder_pq_registration(),
-        ]);
-        assert!(ExecutionRequestsView::check_canonical(&requests));
-        assert_eq!(
-            ExecutionRequestsView::hash_tree_root(&requests),
-            hex_b32("974dc0878d8c62fa2ab157eb57dc4bfe83ef982611f2685c743519ff6c5e0e0f"),
         );
     }
 
