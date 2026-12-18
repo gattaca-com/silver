@@ -3,7 +3,9 @@ use std::{
     io::{self, Write},
 };
 
-use silver_ssz::ssz_view::{BUILDER_PQ_DATA_SIZE, VALIDATOR_PQ_DATA_SIZE, XMSS_PUBKEY_SIZE};
+use silver_ssz::ssz_view::{
+    BUILDER_PQ_DATA_SIZE, VALIDATOR_PQ_DATA_SIZE, ValidatorPqData, XMSS_PUBKEY_SIZE,
+};
 
 use crate::{
     merkle::{hash_fixed_bytes, merkleize, uint64_chunk},
@@ -28,7 +30,7 @@ pub trait PqRegistration: SszRecord + Copy + PartialEq + Send + Sync + 'static {
 pub struct ValidatorPqRegistration {
     pub validator_index: u64,
     /// The leanXMSS public key, plus RANDAO bytes. Zero in a consolidation.
-    pub pq_data: [u8; VALIDATOR_PQ_DATA_SIZE],
+    pub pq_data: ValidatorPqData,
     /// `validator_index` itself, else the validator this one consolidates into.
     pub target_index: u64,
     pub sweep_threshold: u16,
@@ -42,10 +44,11 @@ impl SszRecord for ValidatorPqRegistration {
     const SSZ_SIZE: usize = 8 + VALIDATOR_PQ_DATA_SIZE + 8 + 2 + 8;
 
     fn read_ssz(src: &[u8]) -> Self {
+        const RANDAO: usize = 8 + XMSS_PUBKEY_SIZE;
         const TARGET: usize = 8 + VALIDATOR_PQ_DATA_SIZE;
         Self {
             validator_index: u64_le(src, 0),
-            pq_data: src[8..TARGET].try_into().unwrap(),
+            pq_data: [src[8..RANDAO].try_into().unwrap(), src[RANDAO..TARGET].try_into().unwrap()],
             target_index: u64_le(src, TARGET),
             sweep_threshold: u16::from_le_bytes([src[TARGET + 8], src[TARGET + 9]]),
             slot: u64_le(src, TARGET + 10),
@@ -54,7 +57,7 @@ impl SszRecord for ValidatorPqRegistration {
 
     fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
         w.write_all(&self.validator_index.to_le_bytes())?;
-        w.write_all(&self.pq_data)?;
+        w.write_all(self.pq_data.as_flattened())?;
         w.write_all(&self.target_index.to_le_bytes())?;
         w.write_all(&self.sweep_threshold.to_le_bytes())?;
         w.write_all(&self.slot.to_le_bytes())
@@ -71,15 +74,14 @@ impl PqRegistration for ValidatorPqRegistration {
 
     #[inline]
     fn xmss_pubkey(&self) -> Option<&XmssPubkey> {
-        (self.target_index == self.validator_index)
-            .then(|| self.pq_data.first_chunk().expect("an XMSS public key prefix"))
+        (self.target_index == self.validator_index).then_some(&self.pq_data[0])
     }
 
     #[inline]
     fn leaf(&self) -> B256 {
         merkleize(&[
             uint64_chunk(self.validator_index),
-            hash_fixed_bytes(&self.pq_data),
+            hash_fixed_bytes(self.pq_data.as_flattened()),
             uint64_chunk(self.target_index),
             uint64_chunk(self.sweep_threshold.into()),
             uint64_chunk(self.slot),

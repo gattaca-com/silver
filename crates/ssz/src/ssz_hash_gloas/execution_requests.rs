@@ -306,7 +306,7 @@ impl FixedContainer for ValidatorPqRegistrationRequestView {
         merkleize(&[
             addr,
             hash_fixed_bytes(Self::validator_pubkey(d)),
-            hash_fixed_bytes(Self::pq_data(d)),
+            hash_fixed_bytes(Self::pq_data(d).as_flattened()),
             uint64_chunk(Self::sweep_threshold(d).into()),
         ])
     }

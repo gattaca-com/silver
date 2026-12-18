@@ -2855,7 +2855,9 @@ impl BuilderExitRequestView {
 //   [148..150) sweep_threshold
 
 pub const XMSS_PUBKEY_SIZE: usize = 40;
-pub const VALIDATOR_PQ_DATA_SIZE: usize = XMSS_PUBKEY_SIZE + 40;
+/// A leanXMSS public key, then as many RANDAO bytes.
+pub type ValidatorPqData = [[u8; XMSS_PUBKEY_SIZE]; 2];
+pub const VALIDATOR_PQ_DATA_SIZE: usize = size_of::<ValidatorPqData>();
 pub const VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE: usize = 20 + 48 + VALIDATOR_PQ_DATA_SIZE + 2;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -2872,10 +2874,16 @@ impl ValidatorPqRegistrationRequestView {
         fixed(buf, 20)
     }
     #[inline]
-    pub fn pq_data(
+    pub fn pq_data(buf: &[u8; VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE]) -> ValidatorPqData {
+        [*fixed(buf, 68), *fixed(buf, 68 + XMSS_PUBKEY_SIZE)]
+    }
+    /// A `pq_data` of 32 zero bytes and a BLS public key consolidates into
+    /// the validator holding that key.
+    #[inline]
+    pub fn consolidation_target(
         buf: &[u8; VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE],
-    ) -> &[u8; VALIDATOR_PQ_DATA_SIZE] {
-        fixed(buf, 68)
+    ) -> Option<&[u8; 48]> {
+        (*fixed::<32>(buf, 68) == [0; 32]).then(|| fixed(buf, 68 + 32))
     }
     #[inline]
     pub fn sweep_threshold(buf: &[u8; VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE]) -> u16 {
