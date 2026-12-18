@@ -19,33 +19,45 @@ pub trait PqRegistration: SszRecord + Copy + PartialEq + Send + Sync + 'static {
     type Key: Copy + Eq + Hash;
 
     fn key(&self) -> Self::Key;
-    /// Unique across the list's live registrations.
-    fn xmss_pubkey(&self) -> &XmssPubkey;
+    /// Unique across the list's live registrations. `None` claims no key.
+    fn xmss_pubkey(&self) -> Option<&XmssPubkey>;
     fn leaf(&self) -> B256;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ValidatorPqRegistration {
     pub validator_index: u64,
-    /// The leanXMSS public key, plus VRF reserved bytes.
+    /// The leanXMSS public key, plus RANDAO bytes. Zero in a consolidation.
     pub pq_data: [u8; VALIDATOR_PQ_DATA_SIZE],
+    /// `validator_index` itself, else the validator this one consolidates into.
+    pub target_index: u64,
+    pub sweep_threshold: u16,
+    /// The slot of the latest write.
+    pub slot: u64,
 }
 
 impl SszRecord for ValidatorPqRegistration {
     const FIELD: &'static str = "validator_pq_registrations";
     const SSZ_LIMIT: usize = usize::MAX;
-    const SSZ_SIZE: usize = 8 + VALIDATOR_PQ_DATA_SIZE;
+    const SSZ_SIZE: usize = 8 + VALIDATOR_PQ_DATA_SIZE + 8 + 2 + 8;
 
     fn read_ssz(src: &[u8]) -> Self {
+        const TARGET: usize = 8 + VALIDATOR_PQ_DATA_SIZE;
         Self {
             validator_index: u64_le(src, 0),
-            pq_data: src[8..Self::SSZ_SIZE].try_into().unwrap(),
+            pq_data: src[8..TARGET].try_into().unwrap(),
+            target_index: u64_le(src, TARGET),
+            sweep_threshold: u16::from_le_bytes([src[TARGET + 8], src[TARGET + 9]]),
+            slot: u64_le(src, TARGET + 10),
         }
     }
 
     fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
         w.write_all(&self.validator_index.to_le_bytes())?;
-        w.write_all(&self.pq_data)
+        w.write_all(&self.pq_data)?;
+        w.write_all(&self.target_index.to_le_bytes())?;
+        w.write_all(&self.sweep_threshold.to_le_bytes())?;
+        w.write_all(&self.slot.to_le_bytes())
     }
 }
 
@@ -58,13 +70,20 @@ impl PqRegistration for ValidatorPqRegistration {
     }
 
     #[inline]
-    fn xmss_pubkey(&self) -> &XmssPubkey {
-        self.pq_data.first_chunk().expect("an XMSS public key prefix")
+    fn xmss_pubkey(&self) -> Option<&XmssPubkey> {
+        (self.target_index == self.validator_index)
+            .then(|| self.pq_data.first_chunk().expect("an XMSS public key prefix"))
     }
 
     #[inline]
     fn leaf(&self) -> B256 {
-        merkleize(&[uint64_chunk(self.validator_index), hash_fixed_bytes(&self.pq_data)])
+        merkleize(&[
+            uint64_chunk(self.validator_index),
+            hash_fixed_bytes(&self.pq_data),
+            uint64_chunk(self.target_index),
+            uint64_chunk(self.sweep_threshold.into()),
+            uint64_chunk(self.slot),
+        ])
     }
 }
 
@@ -73,23 +92,27 @@ impl PqRegistration for ValidatorPqRegistration {
 pub struct BuilderPqRegistration {
     pub builder_pubkey: BLSPubkey,
     pub pq_data: [u8; BUILDER_PQ_DATA_SIZE],
+    /// The slot of the latest write.
+    pub slot: u64,
 }
 
 impl SszRecord for BuilderPqRegistration {
     const FIELD: &'static str = "builder_pq_registrations";
     const SSZ_LIMIT: usize = usize::MAX;
-    const SSZ_SIZE: usize = 48 + BUILDER_PQ_DATA_SIZE;
+    const SSZ_SIZE: usize = 48 + BUILDER_PQ_DATA_SIZE + 8;
 
     fn read_ssz(src: &[u8]) -> Self {
         Self {
             builder_pubkey: src[..48].try_into().unwrap(),
-            pq_data: src[48..Self::SSZ_SIZE].try_into().unwrap(),
+            pq_data: src[48..Self::SSZ_SIZE - 8].try_into().unwrap(),
+            slot: u64_le(src, Self::SSZ_SIZE - 8),
         }
     }
 
     fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
         w.write_all(&self.builder_pubkey)?;
-        w.write_all(&self.pq_data)
+        w.write_all(&self.pq_data)?;
+        w.write_all(&self.slot.to_le_bytes())
     }
 }
 
@@ -102,12 +125,16 @@ impl PqRegistration for BuilderPqRegistration {
     }
 
     #[inline]
-    fn xmss_pubkey(&self) -> &XmssPubkey {
-        &self.pq_data
+    fn xmss_pubkey(&self) -> Option<&XmssPubkey> {
+        Some(&self.pq_data)
     }
 
     #[inline]
     fn leaf(&self) -> B256 {
-        merkleize(&[hash_fixed_bytes(&self.builder_pubkey), hash_fixed_bytes(&self.pq_data)])
+        merkleize(&[
+            hash_fixed_bytes(&self.builder_pubkey),
+            hash_fixed_bytes(&self.pq_data),
+            uint64_chunk(self.slot),
+        ])
     }
 }
