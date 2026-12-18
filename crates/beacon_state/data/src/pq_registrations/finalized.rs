@@ -114,8 +114,10 @@ impl<R: PqRegistration> Registry<R> {
             if self.slot_of_key.get(&old.key()) == Some(&slot) {
                 self.slot_of_key.remove(&old.key());
             }
-            if self.slot_of_xmss_pubkey.get(old.xmss_pubkey()) == Some(&slot) {
-                self.slot_of_xmss_pubkey.remove(old.xmss_pubkey());
+            if let Some(pubkey) = old.xmss_pubkey() &&
+                self.slot_of_xmss_pubkey.get(pubkey) == Some(&slot)
+            {
+                self.slot_of_xmss_pubkey.remove(pubkey);
             }
             self.slots[slot as usize] = registration;
             self.leaves[slot as usize] = registration.leaf();
@@ -139,6 +141,8 @@ impl<R: PqRegistration> Registry<R> {
 
     fn index(&mut self, slot: u32, registration: &R) {
         self.slot_of_key.insert(registration.key(), slot);
-        self.slot_of_xmss_pubkey.insert(*registration.xmss_pubkey(), slot);
+        if let Some(pubkey) = registration.xmss_pubkey() {
+            self.slot_of_xmss_pubkey.insert(*pubkey, slot);
+        }
     }
 }
