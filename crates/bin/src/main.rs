@@ -259,7 +259,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
         congestion,
         backlog_marks,
-    );
+    )
+    .with_dial_reserve(config.target_dialled_peers());
     let identify = config.identify(&keypair)?;
 
     let now = Instant::now();

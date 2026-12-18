@@ -14,6 +14,10 @@ pub(super) const HANDSHAKES_BEFORE_RETRY: usize = 16;
 /// Leaves room for several honest nodes behind one NAT.
 const MAX_INBOUND_PER_IP: u32 = 8;
 
+/// One holder is commonly routed a whole /56 or /48, so the /64 limit alone
+/// multiplies by its 256 or 65536 subnets.
+const MAX_INBOUND_PER_IPV6_SITE: u32 = 4 * MAX_INBOUND_PER_IP;
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Admission {
     Accept,
@@ -27,21 +31,33 @@ pub(crate) struct InboundAdmission {
     /// Hard transport-level connection cap; inbound accepts refused beyond
     /// it. Outbound dials are bounded separately by the peer manager.
     max_connections: usize,
+    /// Below `max_connections` by the slots only our own dials may fill:
+    /// inbound peers alone can then never be every peer we have.
+    max_inbound: usize,
     trusted_peer_ips: FxHashMap<PeerId, IpAddr>,
     cluster_member_ips: FxHashMap<u64, IpAddr>,
     handshaking: usize,
+    inbound: usize,
     inbound_per_ip: FxHashMap<IpAddr, u32>,
+    inbound_per_ipv6_site: FxHashMap<Ipv6Addr, u32>,
 }
 
 impl InboundAdmission {
     pub(crate) fn new(max_connections: usize, trusted_peer_ips: FxHashMap<PeerId, IpAddr>) -> Self {
         Self {
             max_connections,
+            max_inbound: max_connections,
             trusted_peer_ips,
             cluster_member_ips: FxHashMap::default(),
             handshaking: 0,
+            inbound: 0,
             inbound_per_ip: FxHashMap::default(),
+            inbound_per_ipv6_site: FxHashMap::default(),
         }
+    }
+
+    pub(crate) fn reserve_for_dials(&mut self, slots: usize) {
+        self.max_inbound = self.max_connections.saturating_sub(slots);
     }
 
     pub(crate) fn set_trusted_peer_ip(&mut self, peer_id: PeerId, ip: IpAddr) {
@@ -74,26 +90,36 @@ impl InboundAdmission {
         // The peer manager's table indexes at most twice the cap, so trusted
         // overflow beyond it would be refused there anyway.
         let cap = if trusted { 2 * self.max_connections } else { self.max_connections };
-        if population >= cap {
+        if population >= cap || (self.inbound >= self.max_inbound && !trusted) {
             return Admission::Refuse;
         }
 
         // Loopback traffic is local, and local multi-node setups all share it.
         let from_ip = self.inbound_per_ip.get(&per_ip_key(remote.ip())).copied().unwrap_or(0);
-        if from_ip >= MAX_INBOUND_PER_IP && !trusted && !remote.ip().is_loopback() {
+        let from_site = ipv6_site(remote.ip())
+            .and_then(|site| self.inbound_per_ipv6_site.get(&site).copied())
+            .unwrap_or(0);
+        let over_source_cap =
+            from_ip >= MAX_INBOUND_PER_IP || from_site >= MAX_INBOUND_PER_IPV6_SITE;
+        if over_source_cap && !trusted && !remote.ip().is_loopback() {
             return Admission::Refuse;
         }
 
         // Validating repeat sources keeps an address's quota for traffic that
         // really comes from it.
-        let near_cap = population + HANDSHAKES_BEFORE_RETRY >= self.max_connections;
+        let near_cap = population + HANDSHAKES_BEFORE_RETRY >= self.max_connections ||
+            self.inbound + HANDSHAKES_BEFORE_RETRY >= self.max_inbound;
         let crowded = near_cap || self.handshaking >= HANDSHAKES_BEFORE_RETRY || from_ip > 0;
         if !validated && crowded { Admission::Retry } else { Admission::Accept }
     }
 
     pub(crate) fn accepted(&mut self, remote: IpAddr) {
         self.handshaking += 1;
+        self.inbound += 1;
         *self.inbound_per_ip.entry(per_ip_key(remote)).or_default() += 1;
+        if let Some(site) = ipv6_site(remote) {
+            *self.inbound_per_ipv6_site.entry(site).or_default() += 1;
+        }
     }
 
     pub(crate) fn handshake_ended(&mut self) {
@@ -101,11 +127,19 @@ impl InboundAdmission {
     }
 
     pub(crate) fn closed(&mut self, remote: IpAddr) {
-        if let Entry::Occupied(mut count) = self.inbound_per_ip.entry(per_ip_key(remote)) {
-            *count.get_mut() -= 1;
-            if *count.get() == 0 {
-                count.remove();
-            }
+        self.inbound -= 1;
+        release(self.inbound_per_ip.entry(per_ip_key(remote)));
+        if let Some(site) = ipv6_site(remote) {
+            release(self.inbound_per_ipv6_site.entry(site));
+        }
+    }
+}
+
+fn release<K>(entry: Entry<'_, K, u32>) {
+    if let Entry::Occupied(mut count) = entry {
+        *count.get_mut() -= 1;
+        if *count.get() == 0 {
+            count.remove();
         }
     }
 }
@@ -115,6 +149,13 @@ fn per_ip_key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(_) => ip,
         IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64)).into(),
+    }
+}
+
+fn ipv6_site(ip: IpAddr) -> Option<Ipv6Addr> {
+    match ip {
+        IpAddr::V4(_) => None,
+        IpAddr::V6(v6) => Some(Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << (128 - 48)))),
     }
 }
 
@@ -211,6 +252,45 @@ mod tests {
         let other_64 = Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 0);
         assert_eq!(admission.decide(addr(same_64), true, 0), Admission::Refuse);
         assert_eq!(admission.decide(addr(other_64), true, 0), Admission::Accept);
+    }
+
+    #[test]
+    fn inbound_per_ipv6_site_is_capped_across_its_64s() {
+        let mut admission = admission(100);
+        let in_site = |subnet: u16| Ipv6Addr::new(0x2001, 0xdb8, 0, subnet, 0, 0, 0, 1);
+        for subnet in 0..MAX_INBOUND_PER_IPV6_SITE as u16 {
+            assert_eq!(admission.decide(addr(in_site(subnet)), true, 0), Admission::Accept);
+            admission.accepted(in_site(subnet).into());
+            admission.handshake_ended();
+        }
+        let other_site = Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1);
+        assert_eq!(admission.decide(addr(in_site(0xffff)), true, 0), Admission::Refuse);
+        assert_eq!(admission.decide(addr(other_site), true, 0), Admission::Accept);
+
+        admission.closed(in_site(0).into());
+        assert_eq!(admission.decide(addr(in_site(0xffff)), true, 0), Admission::Accept);
+    }
+
+    #[test]
+    fn inbound_leaves_the_dial_reserve_free() {
+        let mut admission = admission(100);
+        admission.reserve_for_dials(60);
+        let max_inbound = 40;
+        for inbound in 0..max_inbound {
+            let near_cap = inbound + HANDSHAKES_BEFORE_RETRY >= max_inbound;
+            let unvalidated = if near_cap { Admission::Retry } else { Admission::Accept };
+            assert_eq!(admission.decide(addr(OTHER), false, inbound), unvalidated);
+
+            let remote = addr([10, 0, 0, inbound as u8]);
+            assert_eq!(admission.decide(remote, true, inbound), Admission::Accept);
+            admission.accepted(remote.ip());
+            admission.handshake_ended();
+        }
+        assert_eq!(admission.decide(addr(OTHER), true, max_inbound), Admission::Refuse);
+        assert_eq!(admission.decide(addr(TRUSTED), true, max_inbound), Admission::Accept);
+
+        admission.closed(IpAddr::from([10, 0, 0, 0]));
+        assert_eq!(admission.decide(addr(OTHER), true, max_inbound - 1), Admission::Accept);
     }
 
     #[test]
