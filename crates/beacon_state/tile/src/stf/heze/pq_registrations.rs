@@ -3,7 +3,7 @@ use silver_beacon_state_data::{
 };
 use silver_common::ssz_view::{
     BUILDER_PQ_REGISTRATION_REQUEST_SIZE, BuilderPqRegistrationRequestView,
-    VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, ValidatorPqRegistrationRequestView, XMSS_PUBKEY_SIZE,
+    VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, ValidatorPqData, ValidatorPqRegistrationRequestView,
 };
 
 use crate::stf::validator::is_active;
@@ -50,7 +50,7 @@ fn process_validator_pq_registration_request(
         {
             return;
         }
-        (target_index, [[0; XMSS_PUBKEY_SIZE]; 2])
+        (target_index, ValidatorPqData::ZERO)
     } else {
         (validator_index as u64, ValidatorPqRegistrationRequestView::pq_data(request))
     };
@@ -131,7 +131,9 @@ mod tests {
 
     fn registered(view: &StateWriterView) -> Vec<(u64, u8, u8)> {
         let registrations = view.pq_registrations.validators.reader().iter();
-        registrations.map(|r| (r.validator_index, r.pq_data[0][0], r.pq_data[1][39])).collect()
+        registrations
+            .map(|r| (r.validator_index, r.pq_data.xmss_pubkey[0], r.pq_data.randao[39]))
+            .collect()
     }
 
     #[test]
