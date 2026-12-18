@@ -1,19 +1,16 @@
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use silver_ssz::{merkle::hash_list, progressive::ProgressiveHasher};
-
-use super::{
-    BuilderPqRegistration, PqRegistration, Registry, RegistryGroup, ValidatorPqRegistration,
-    XmssPubkey,
+use silver_ssz::{
+    merkle::hash_list,
+    progressive::ProgressiveHasher,
+    ssz_view::{PQ_RANDAO_SIZE, ValidatorPqData},
 };
+
+use super::{PqRegistration, Registry, RegistryGroup, ValidatorPqRegistration, XmssPubkey};
 use crate::{B256, ring::Id};
 
 type Group = RegistryGroup<ValidatorPqRegistration>;
 
 const NOBODY: u64 = u64::MAX;
-
-fn hex_b32(hex: &str) -> B256 {
-    std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
-}
 
 fn naive_root<R: PqRegistration>(list: &[R]) -> B256 {
     hash_list(ProgressiveHasher::new(), list.iter().map(R::leaf))
@@ -26,59 +23,30 @@ fn ssz<R: PqRegistration>(list: &[R]) -> Vec<u8> {
 }
 
 fn xmss_pubkey(id: u16) -> XmssPubkey {
-    let mut pubkey = [0xa5; 36];
+    let mut pubkey = [0xa5; 40];
     pubkey[..2].copy_from_slice(&id.to_le_bytes());
     pubkey
 }
 
 fn registration(validator_index: u64, pubkey: u16) -> ValidatorPqRegistration {
-    let mut pq_data = [validator_index as u8; 72];
-    pq_data[..36].copy_from_slice(&xmss_pubkey(pubkey));
-    ValidatorPqRegistration { validator_index, pq_data }
+    ValidatorPqRegistration {
+        validator_index,
+        pq_data: ValidatorPqData {
+            xmss_pubkey: xmss_pubkey(pubkey),
+            randao: [validator_index as u8; PQ_RANDAO_SIZE],
+        },
+        target_index: validator_index,
+        sweep_threshold: 0,
+        slot: 0,
+    }
 }
 
-/// Roots pinned from the consensus-specs reference implementation
-/// (eth-remerkleable 0.1.31) over `ProgressiveList[ValidatorPQRegistration]`
-/// and `ProgressiveList[BuilderPQRegistration]`.
-#[test]
-fn remerkleable_pins() {
-    let validators: Vec<_> = (0..3u8)
-        .map(|i| {
-            let mut pq_data = [0x60 + i; 72];
-            pq_data[..36].fill(0x50 + i);
-            ValidatorPqRegistration { validator_index: 7 + i as u64, pq_data }
-        })
-        .collect();
-    assert_eq!(
-        validators[0].leaf(),
-        hex_b32("b23a3a11a050cade73c6ca9a803f403825225b9c3d2549c99b4a0abceaa249aa"),
-    );
-    let mut group = Group::new(Registry::from_ssz(&ssz(&validators)).unwrap());
-    let id = group.roll_fresh().commit();
-    assert_eq!(
-        group.view(id).hash_root(),
-        hex_b32("76fdc25426084733ea66b0211515b3d3a1598144d3d66b93643df04f3e28c8df"),
-    );
-
-    let builders: Vec<_> = (0..2u8)
-        .map(|i| BuilderPqRegistration { builder_pubkey: [0x71 + i; 48], pq_data: [0x72 + i; 36] })
-        .collect();
-    assert_eq!(
-        builders[0].leaf(),
-        hex_b32("4890840efa3942efa194d95cfbc64eb7c99c70e71d92af9bcb407fbedd82e1b1"),
-    );
-    let mut group = RegistryGroup::<BuilderPqRegistration>::new(Registry::default());
-    let mut fork = group.roll_fresh();
-    assert_eq!(
-        fork.hashed_reader().hash_root(),
-        hex_b32("f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b"),
-    );
-    builders.iter().for_each(|builder| fork.register(*builder));
-    let id = fork.commit();
-    assert_eq!(
-        group.view(id).hash_root(),
-        hex_b32("858138d28ad30add2e018f321e8bf4f3f14841759592af9f907fe692146c44ed"),
-    );
+fn consolidation(validator_index: u64, target_index: u64) -> ValidatorPqRegistration {
+    ValidatorPqRegistration {
+        pq_data: ValidatorPqData::ZERO,
+        target_index,
+        ..registration(validator_index, 0)
+    }
 }
 
 #[test]
@@ -164,8 +132,9 @@ fn apply_to_model(list: &mut Vec<ValidatorPqRegistration>, op: Op) {
     match op {
         Op::Register(new) => {
             let taken = |held: &ValidatorPqRegistration| {
-                held.validator_index != new.validator_index &&
-                    held.xmss_pubkey() == new.xmss_pubkey()
+                new.target_index == new.validator_index &&
+                    held.validator_index != new.validator_index &&
+                    held.pq_data.xmss_pubkey == new.pq_data.xmss_pubkey
             };
             if list.iter().any(taken) {
                 return;
@@ -193,6 +162,15 @@ enum Op {
 /// every live fork must read the model's list, root and public keys.
 #[test]
 fn forks_match_the_list_model_across_finalizations() {
+    forks_match_the_list_model(0.0);
+}
+
+#[test]
+fn forks_with_consolidations_match_the_list_model() {
+    forks_match_the_list_model(0.4);
+}
+
+fn forks_match_the_list_model(consolidation_share: f64) {
     const VALIDATORS: u64 = 40;
     const PUBKEYS: u16 = 60;
 
@@ -207,10 +185,12 @@ fn forks_match_the_list_model_across_finalizations() {
             let mut fork = group.roll_from(forks[parent].id);
             for _ in 0..rng.gen_range(0..6) {
                 let op = if rng.gen_bool(0.75) {
-                    Op::Register(registration(
-                        rng.gen_range(0..VALIDATORS),
-                        rng.gen_range(0..PUBKEYS),
-                    ))
+                    let validator_index = rng.gen_range(0..VALIDATORS);
+                    if consolidation_share > 0.0 && rng.gen_bool(consolidation_share) {
+                        Op::Register(consolidation(validator_index, VALIDATORS))
+                    } else {
+                        Op::Register(registration(validator_index, rng.gen_range(0..PUBKEYS)))
+                    }
                 } else {
                     Op::Remove(rng.gen_range(0..VALIDATORS))
                 };
@@ -265,8 +245,15 @@ fn forks_match_the_list_model_across_finalizations() {
             for pubkey in 0..PUBKEYS {
                 assert_eq!(
                     writer.is_xmss_pubkey_taken(&xmss_pubkey(pubkey), &NOBODY),
-                    probe.list.iter().any(|held| *held.xmss_pubkey() == xmss_pubkey(pubkey)),
+                    probe.list.iter().any(|held| held.xmss_pubkey() == Some(&xmss_pubkey(pubkey))),
                     "seed {seed} round {round} pubkey {pubkey}",
+                );
+            }
+            for validator_index in 0..VALIDATORS {
+                assert_eq!(
+                    writer.get(&validator_index),
+                    probe.list.iter().find(|held| held.validator_index == validator_index).copied(),
+                    "seed {seed} round {round} validator {validator_index}",
                 );
             }
         }

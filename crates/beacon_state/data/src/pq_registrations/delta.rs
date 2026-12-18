@@ -240,7 +240,9 @@ impl<R: PqRegistration> DeltaIndex<R> {
 
     fn insert(&mut self, slot: u32, registration: &R) {
         self.slot_of_key.insert(registration.key(), slot);
-        self.slot_of_xmss_pubkey.insert(*registration.xmss_pubkey(), slot);
+        if let Some(pubkey) = registration.xmss_pubkey() {
+            self.slot_of_xmss_pubkey.insert(*pubkey, slot);
+        }
     }
 }
 
@@ -370,17 +372,24 @@ impl<'a, R: PqRegistration> PqRegistryWriteView<'a, R> {
         let held_by_another = |slot: u32| {
             self.fork
                 .live_slot(self.base, slot as usize)
-                .is_some_and(|held| held.xmss_pubkey() == pubkey && held.key() != *registrant)
+                .is_some_and(|held| held.xmss_pubkey() == Some(pubkey) && held.key() != *registrant)
         };
         self.index.slot_of_xmss_pubkey.get(pubkey).copied().is_some_and(held_by_another) ||
             self.base.slot_of_xmss_pubkey(pubkey).is_some_and(held_by_another)
+    }
+
+    pub fn get(&mut self, key: &R::Key) -> Option<R> {
+        let slot = self.slot_of_key(key)?;
+        Some(self.fork.read(self.base, slot as usize))
     }
 
     /// Ignored when another registrant holds the public key. Otherwise
     /// overwrites the registrant's live registration in place, else adds it
     /// at the end of the list.
     pub fn register(&mut self, registration: R) {
-        if self.is_xmss_pubkey_taken(registration.xmss_pubkey(), &registration.key()) {
+        if let Some(pubkey) = registration.xmss_pubkey() &&
+            self.is_xmss_pubkey_taken(pubkey, &registration.key())
+        {
             return;
         }
         match self.slot_of_key(&registration.key()) {

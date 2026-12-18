@@ -3,12 +3,13 @@ use silver_beacon_state_data::{
 };
 use silver_common::ssz_view::{
     BUILDER_PQ_REGISTRATION_REQUEST_SIZE, BuilderPqRegistrationRequestView,
-    VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, ValidatorPqRegistrationRequestView,
+    VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, ValidatorPqData, ValidatorPqRegistrationRequestView,
 };
 
+use crate::stf::validator::is_active;
+
 pub fn process_validator_pq_registration_requests(view: &mut StateWriterView, data: &[u8]) {
-    for request in data.chunks_exact(VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE) {
-        let request = request.try_into().expect("VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE bytes");
+    for request in data.as_chunks::<VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE>().0 {
         process_validator_pq_registration_request(view, request);
     }
 }
@@ -34,15 +35,37 @@ fn process_validator_pq_registration_request(
         return;
     }
 
+    let sweep_threshold = ValidatorPqRegistrationRequestView::sweep_threshold(request);
+    let consolidation_target = ValidatorPqRegistrationRequestView::consolidation_target(request);
+    let (target_index, pq_data) = if let Some(target_pubkey) = consolidation_target {
+        let Some(target) = view.validators.find_by_pubkey(target_pubkey) else {
+            return;
+        };
+        let target_index = target as u64;
+        let registrations = &mut view.pq_registrations.validators;
+        if target == validator_index ||
+            sweep_threshold != 0 ||
+            !is_active(&view.validators.reader(), target, view.slot.reader().current_epoch()) ||
+            registrations.get(&target_index).map(|r| r.target_index) != Some(target_index)
+        {
+            return;
+        }
+        (target_index, ValidatorPqData::ZERO)
+    } else {
+        (validator_index as u64, ValidatorPqRegistrationRequestView::pq_data(request))
+    };
+
     view.pq_registrations.validators.register(ValidatorPqRegistration {
         validator_index: validator_index as u64,
-        pq_data: *ValidatorPqRegistrationRequestView::pq_data(request),
+        pq_data,
+        target_index,
+        sweep_threshold,
+        slot: view.slot.state().slot,
     });
 }
 
 pub fn process_builder_pq_registration_requests(view: &mut StateWriterView, data: &[u8]) {
-    for request in data.chunks_exact(BUILDER_PQ_REGISTRATION_REQUEST_SIZE) {
-        let request = request.try_into().expect("BUILDER_PQ_REGISTRATION_REQUEST_SIZE bytes");
+    for request in data.as_chunks::<BUILDER_PQ_REGISTRATION_REQUEST_SIZE>().0 {
         process_builder_pq_registration_request(view, request);
     }
 }
@@ -65,9 +88,16 @@ fn process_builder_pq_registration_request(
         return;
     }
 
+    let pq_data = *BuilderPqRegistrationRequestView::pq_data(request);
+    // Unlike a validator's, a builder's own registration of the same data counts.
+    if view.pq_registrations.builders.get(&builder_pubkey).is_some_and(|r| r.pq_data == pq_data) {
+        return;
+    }
+
     view.pq_registrations.builders.register(BuilderPqRegistration {
         builder_pubkey,
-        pq_data: *BuilderPqRegistrationRequestView::pq_data(request),
+        pq_data,
+        slot: view.slot.state().slot,
     });
 }
 
@@ -91,17 +121,19 @@ mod tests {
         credentials
     }
 
-    fn validator_request(source: [u8; 20], pubkey: u8, xmss: u8, vrf: u8) -> Vec<u8> {
-        [&source[..], &[pubkey; 48], &[xmss; 36], &[vrf; 36]].concat()
+    fn validator_request(source: [u8; 20], pubkey: u8, xmss: u8, randao: u8) -> Vec<u8> {
+        [&source[..], &[pubkey; 48], &[xmss; 40], &[randao; 40], &[0; 2]].concat()
     }
 
     fn builder_request(source: [u8; 20], pubkey: u8, xmss: u8) -> Vec<u8> {
-        [&source[..], &[pubkey; 48], &[xmss; 36]].concat()
+        [&source[..], &[pubkey; 48], &[xmss; 40]].concat()
     }
 
     fn registered(view: &StateWriterView) -> Vec<(u64, u8, u8)> {
         let registrations = view.pq_registrations.validators.reader().iter();
-        registrations.map(|r| (r.validator_index, r.pq_data[0], r.pq_data[71])).collect()
+        registrations
+            .map(|r| (r.validator_index, r.pq_data.xmss_pubkey[0], r.pq_data.randao[39]))
+            .collect()
     }
 
     #[test]

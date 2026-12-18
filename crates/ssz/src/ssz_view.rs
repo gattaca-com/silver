@@ -2848,14 +2848,35 @@ impl BuilderExitRequestView {
 
 // -- ValidatorPQRegistrationRequest (Heze ExecutionRequests element) --
 //
-// All fixed, 140B.
+// All fixed, 150B.
 //   [0..20)    source_address
 //   [20..68)   validator_pubkey
-//   [68..140)  pq_data: leanXMSS pubkey (36) ++ 36 bytes reserved for VRF data
+//   [68..148)  pq_data: leanXMSS pubkey (40) ++ 40 RANDAO bytes
+//   [148..150) sweep_threshold
 
-pub const XMSS_PUBKEY_SIZE: usize = 36;
-pub const VALIDATOR_PQ_DATA_SIZE: usize = XMSS_PUBKEY_SIZE + 36;
-pub const VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE: usize = 20 + 48 + VALIDATOR_PQ_DATA_SIZE;
+pub const XMSS_PUBKEY_SIZE: usize = 40;
+pub const PQ_RANDAO_SIZE: usize = 40;
+pub const VALIDATOR_PQ_DATA_SIZE: usize = XMSS_PUBKEY_SIZE + PQ_RANDAO_SIZE;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidatorPqData {
+    pub xmss_pubkey: [u8; XMSS_PUBKEY_SIZE],
+    pub randao: [u8; PQ_RANDAO_SIZE],
+}
+
+impl ValidatorPqData {
+    pub const ZERO: Self = Self { xmss_pubkey: [0; XMSS_PUBKEY_SIZE], randao: [0; PQ_RANDAO_SIZE] };
+
+    /// The SSZ `Bytes80`.
+    pub fn to_bytes(&self) -> [u8; VALIDATOR_PQ_DATA_SIZE] {
+        let mut bytes = [0; VALIDATOR_PQ_DATA_SIZE];
+        let (xmss_pubkey, randao) = bytes.split_at_mut(XMSS_PUBKEY_SIZE);
+        xmss_pubkey.copy_from_slice(&self.xmss_pubkey);
+        randao.copy_from_slice(&self.randao);
+        bytes
+    }
+}
+pub const VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE: usize = 20 + 48 + VALIDATOR_PQ_DATA_SIZE + 2;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 #[repr(C)]
@@ -2871,19 +2892,29 @@ impl ValidatorPqRegistrationRequestView {
         fixed(buf, 20)
     }
     #[inline]
-    pub fn pq_data(
+    pub fn pq_data(buf: &[u8; VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE]) -> ValidatorPqData {
+        ValidatorPqData { xmss_pubkey: *fixed(buf, 68), randao: *fixed(buf, 68 + XMSS_PUBKEY_SIZE) }
+    }
+    /// A `pq_data` of 32 zero bytes and a BLS public key consolidates into
+    /// the validator holding that key.
+    #[inline]
+    pub fn consolidation_target(
         buf: &[u8; VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE],
-    ) -> &[u8; VALIDATOR_PQ_DATA_SIZE] {
-        fixed(buf, 68)
+    ) -> Option<&[u8; 48]> {
+        (*fixed::<32>(buf, 68) == [0; 32]).then(|| fixed(buf, 68 + 32))
+    }
+    #[inline]
+    pub fn sweep_threshold(buf: &[u8; VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE]) -> u16 {
+        u16::from_le_bytes(*fixed(buf, 68 + VALIDATOR_PQ_DATA_SIZE))
     }
 }
 
 // -- BuilderPQRegistrationRequest (Heze ExecutionRequests element) ----
 //
-// All fixed, 104B.
+// All fixed, 108B.
 //   [0..20)    source_address
 //   [20..68)   builder_pubkey
-//   [68..104)  pq_data: leanXMSS pubkey
+//   [68..108)  pq_data: leanXMSS pubkey
 
 pub const BUILDER_PQ_DATA_SIZE: usize = XMSS_PUBKEY_SIZE;
 pub const BUILDER_PQ_REGISTRATION_REQUEST_SIZE: usize = 20 + 48 + BUILDER_PQ_DATA_SIZE;
