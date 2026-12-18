@@ -7,8 +7,15 @@ use silver_common::{
 use super::{
     ControlCounters, Placement, SyncAction,
     peers::PeerView,
-    sync_window::{Needs, Slot, SyncWindow},
+    sync_window::{BlockState, Needs, Slot, SyncWindow},
 };
+
+/// A retry uses the same wire request ID but starts a fresh peer claim.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct BlockAttempt {
+    request_id: u64,
+    retry: bool,
+}
 
 #[derive(Clone, Copy)]
 struct Range {
@@ -16,6 +23,7 @@ struct Range {
     start: Slot,
     count: u64,
     columns: u128,
+    probe: bool,
 }
 
 impl Range {
@@ -93,6 +101,28 @@ enum RangeState {
     Settling(Settling),
 }
 
+/// A search cursor is only a scheduling hint. Each probe gives the oldest
+/// missing batch another turn, even if the probe also received no blocks.
+#[derive(Default)]
+struct BlockSearch {
+    through: Slot,
+    probe_next: bool,
+}
+
+impl BlockSearch {
+    fn probe(&mut self, window: &SyncWindow, up_to: Slot) -> Option<Slot> {
+        if !std::mem::take(&mut self.probe_next) {
+            return None;
+        }
+        let next = self.through.checked_add(1)?;
+        let start = (next..=up_to).find(|&slot| window.coverage(slot).block == BlockState::Unknown);
+        if start.is_none() {
+            self.through = 0;
+        }
+        start
+    }
+}
+
 pub(super) struct Ranges {
     origin: Origin,
     batch: u64,
@@ -100,6 +130,7 @@ pub(super) struct Ranges {
     settle: Duration,
     ranges: [RangeState; 3],
     unhelpful: [Unhelpful; 3],
+    search: BlockSearch,
 }
 
 impl Ranges {
@@ -111,6 +142,7 @@ impl Ranges {
             settle,
             ranges: [RangeState::Idle; 3],
             unhelpful: [Unhelpful::default(); 3],
+            search: BlockSearch::default(),
         }
     }
 
@@ -120,6 +152,7 @@ impl Ranges {
 
     pub(super) fn reset(&mut self) {
         self.ranges = [RangeState::Idle; 3];
+        self.search = BlockSearch::default();
     }
 
     fn inflight_of(&mut self, request_id: u64) -> Option<(DataKind, &mut Inflight)> {
@@ -138,13 +171,30 @@ impl Ranges {
         }
     }
 
+    pub(super) fn block_request(&self) -> Option<BlockAttempt> {
+        match self.ranges[DataKind::Block.index()] {
+            RangeState::WithPeers(r) if matches!(r.placement, Placement::WithPeer) => {
+                Some(BlockAttempt {
+                    request_id: r.range.request_id,
+                    retry: r.silent_from.is_some(),
+                })
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn on_chunk_received(&mut self, request_id: u64) {
         if let Some((_, r)) = self.inflight_of(request_id) {
             r.received = r.received.saturating_add(1);
         }
     }
 
-    pub(super) fn missing_block_witness(&self) -> bool {
+    pub(super) fn blocked_probe(&self) -> bool {
+        matches!(self.ranges[DataKind::Block.index()], RangeState::WithPeers(r)
+            if r.range.probe && matches!(r.placement, Placement::AwaitingPeer { .. }))
+    }
+
+    pub(super) fn retrying_empty_blocks(&self) -> bool {
         matches!(
             self.ranges[DataKind::Block.index()],
             RangeState::WithPeers(Inflight {
@@ -176,10 +226,8 @@ impl Ranges {
         }
     }
 
-    /// Returns a span that two peers holding it answered with silence. One
-    /// peer's silence is not believed: it re-offers the range to any other
-    /// peer. A peer holds an envelope span only below its head: the head's
-    /// payload may not be revealed yet.
+    /// Live block silence is reported per answer. Envelopes and backfill
+    /// still need two witnesses. The head's payload may not be revealed yet.
     pub(super) fn on_terminator(
         &mut self,
         peers: &PeerView,
@@ -188,6 +236,7 @@ impl Ranges {
         delivered: bool,
         now: Instant,
     ) -> Option<(DataKind, (Slot, Slot))> {
+        let live = self.origin == Origin::Live;
         let (kind, r) = self.inflight_of(request_id)?;
         let (range, received, reported) = (r.range, r.received, r.reported);
         let span = (range.start, range.end());
@@ -200,22 +249,36 @@ impl Ranges {
             kind != DataKind::Columns &&
             peers.claims_span(peer, span.0..=held_up_to);
         let confirmed = silent && r.silent_from.is_some_and(|first| first != peer);
-        // A confirming request that fails, or lands on a peer without the
-        // span, must not erase the first silence: the range would go back to
-        // the silent peer.
-        if !confirmed && received == 0 && (silent || r.silent_from.is_some()) {
+        let live_block = live && kind == DataKind::Block;
+        let first = r.silent_from.is_none();
+        // Only envelopes and backfill wait for a second witness. A failed
+        // live retry must also give the search for a child a turn.
+        let retry = if live_block {
+            first && silent
+        } else {
+            !confirmed && received == 0 && (silent || !first)
+        };
+        if retry {
             silver_log::debug!(?peer, start = span.0, end = span.1, "silent range, confirming");
             r.silent_from.get_or_insert(peer);
             r.placement = Placement::AwaitingPeer { retry_at: now };
-            if delivered {
+            if delivered && !range.probe {
                 self.unhelpful[kind.index()].peers.push(peer);
+            }
+            if live_block {
+                self.search.through = self.search.through.max(range.end());
+                self.search.probe_next = !range.probe;
+                return Some((kind, span));
             }
             return None;
         }
 
         // Columns come from several peers, each holding a part.
-        if delivered && kind != DataKind::Columns {
+        if delivered && kind != DataKind::Columns && !range.probe {
             self.unhelpful[kind.index()].peers.push(peer);
+        }
+        if range.probe && received != 0 {
+            self.search = BlockSearch::default();
         }
 
         // Silence leaves nothing in anyone's hands to wait for, so the span is
@@ -245,6 +308,13 @@ impl Ranges {
             }
             let avoid = self.unhelpful[kind.index()].peers;
             let placed = emit(r.range.action(kind, self.origin, r.silent_from, avoid));
+            if !placed && kind == DataKind::Block && self.search.through != 0 {
+                // A lone peer may have quota for a probe before it can serve
+                // the whole missing range again. Still try the oldest first.
+                self.search.probe_next = !r.range.probe;
+                self.ranges[kind.index()] = RangeState::Idle;
+                continue;
+            }
             r.placement = Placement::after_emit(placed, now);
             self.ranges[kind.index()] = RangeState::WithPeers(r);
         }
@@ -299,27 +369,52 @@ impl Ranges {
             if matches!(state, RangeState::WithPeers(_)) || !needs.reachable(kind, last) {
                 continue;
             }
-            let Some(start) = (window.tail().saturating_add(1)..=last)
-                .find(|&slot| window.coverage(slot).owes(kind, slot, needs))
+            // A withheld Gloas payload can only be resolved by the next
+            // child when there is no second peer to serve envelopes.
+            let live_block = self.origin == Origin::Live && kind == DataKind::Block;
+            let next = window.tail().saturating_add(1);
+            let parent = window.coverage(next);
+            let needs_child = live_block &&
+                parent.block == BlockState::Applied &&
+                parent.owes(DataKind::Envelope, next, needs);
+            let last = if needs_child {
+                last.saturating_add(1).min(window.ceiling()).min(up_to)
+            } else {
+                last
+            };
+            let Some(first) =
+                (next..=last).find(|&slot| window.coverage(slot).owes(kind, slot, needs))
             else {
                 continue;
             };
-            if last < up_to && last - start < shortest - 1 {
+            if !needs_child && last < up_to && last - first < shortest - 1 {
                 continue;
             }
             if let RangeState::Settling(settling) = state &&
-                settling.holds(start, now, self.settle)
+                settling.holds(first, now, self.settle)
             {
                 continue;
             }
-            // Trim both ends to what is owed: `start` already skipped what we
-            // hold below, and gossip fills the top of the window while the
-            // middle is still being fetched.
-            let cap = last.min(start.saturating_add(self.batch.saturating_sub(1)));
-            // Isolate a live block gap. A response containing the child
-            // could never give two peers a chance to confirm the gap alone.
+            let unhelpful = &mut self.unhelpful[kind.index()];
+            if unhelpful.start != first {
+                *unhelpful = Unhelpful { start: first, peers: AvoidedPeers::default() };
+                if live_block {
+                    self.search = BlockSearch::default();
+                }
+            }
+            let avoid = unhelpful.peers;
+            // Only a block probe can pass the ring. Keep the same single
+            // in-flight batch and leave data requests inside their budgets.
+            let probe = live_block.then(|| self.search.probe(window, up_to)).flatten();
+            // A full batch takes 30s to refill on a lone peer, almost the
+            // entire chain stall timeout. Reserve room for another attempt.
+            let (start, limit, batch) = match probe {
+                Some(slot) => (slot, up_to, self.batch / 2),
+                None => (first, last, self.batch),
+            };
+            let cap = limit.min(start.saturating_add(batch.saturating_sub(1)));
             let owed = |&slot: &Slot| window.coverage(slot).owes(kind, slot, needs);
-            let end = if self.origin == Origin::Live && kind == DataKind::Block {
+            let end = if live_block {
                 (start..=cap).take_while(owed).last()
             } else {
                 (start..=cap).rev().find(owed)
@@ -331,17 +426,10 @@ impl Ranges {
                 DataKind::Columns => self.columns_missing(window, start, end, needs),
                 DataKind::Block | DataKind::Envelope => self.columns,
             };
-            let range = Range { request_id, start, count, columns };
-
-            // A good answer covers the first slot it was asked for, so asking
-            // from the same slot again means the last one did not.
-            let unhelpful = &mut self.unhelpful[kind.index()];
-            if unhelpful.start != start {
-                *unhelpful = Unhelpful { start, peers: AvoidedPeers::default() };
-            }
+            let range = Range { request_id, start, count, columns, probe: probe.is_some() };
 
             silver_log::debug!(?kind, start, count, origin = ?self.origin, "range request");
-            let placed = emit(range.action(kind, self.origin, None, unhelpful.peers));
+            let placed = emit(range.action(kind, self.origin, None, avoid));
             if placed {
                 ControlCounters::RangesIssued.inc();
             } else {

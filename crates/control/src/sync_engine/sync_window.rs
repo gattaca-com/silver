@@ -41,7 +41,8 @@ pub(super) struct Needs {
     pub(super) data_availability_floor: Slot,
     pub(super) custody: u128,
     pub(super) gloas_fork_slot: Slot,
-    /// While columns are owed, nothing is fetched further above the tail.
+    /// Caps normal ranges while columns are owed. Only block probes can pass
+    /// it.
     pub(super) column_ceiling: Slot,
 }
 
@@ -107,10 +108,31 @@ struct Entry {
     slot: Slot,
     coverage: Coverage,
     seen_blocks: SeenBlocks,
+    selected: bool,
+}
+
+impl Entry {
+    // Data reports can arrive before their block. A change of root must
+    // discard that data, even if we have not seen a block at this slot yet.
+    fn use_root(&mut self, root: [u8; 32]) {
+        if self.seen_blocks.root != root {
+            self.coverage = Coverage::default();
+            self.seen_blocks.root = root;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Gap {
+    parent: Slot,
+    child: Slot,
+    root: [u8; 32],
 }
 
 pub struct SyncWindow {
     slots: [Entry; N],
+    // A selected link can cross the whole ring while its parent still owes data.
+    deferred: Vec<Gap>,
     tail: Slot,
     /// The tail is never lowered past this.
     floor: Slot,
@@ -118,7 +140,7 @@ pub struct SyncWindow {
 
 impl SyncWindow {
     pub fn new() -> Self {
-        Self { slots: [Entry::default(); N], tail: 0, floor: 0 }
+        Self { slots: [Entry::default(); N], deferred: Vec::new(), tail: 0, floor: 0 }
     }
 
     pub(super) fn set_tail(&mut self, slot: Slot) {
@@ -136,15 +158,23 @@ impl SyncWindow {
 
     pub(super) fn advance_tail(&mut self, end: Slot, needs: Needs) -> bool {
         let before = self.tail;
-        let mut tail = self.tail;
-        while tail < end {
-            let slot = tail.saturating_add(1);
+        while self.tail < end {
+            if let Some(&gap) = self.deferred.last() &&
+                (gap.parent <= self.tail || gap.child <= self.ceiling())
+            {
+                self.deferred.pop();
+                if gap.parent <= self.tail {
+                    self.set_tail(self.tail.max((gap.child - 1).min(end)));
+                }
+                self.apply_gap(gap);
+                continue;
+            }
+            let slot = self.tail + 1;
             if !self.coverage(slot).complete(slot, needs) {
                 break;
             }
-            tail = slot;
+            self.tail = slot;
         }
-        self.set_tail(tail);
         self.tail != before
     }
 
@@ -158,6 +188,24 @@ impl SyncWindow {
 
     pub(super) fn seen_blocks(&self, slot: Slot) -> SeenBlocks {
         self.entry(slot).seen_blocks
+    }
+
+    pub(super) fn accepts_block(&self, slot: Slot, root: [u8; 32]) -> bool {
+        let entry = self.entry(slot);
+        entry.coverage.block != BlockState::Empty &&
+            (!entry.selected || entry.seen_blocks.root == root)
+    }
+
+    pub(super) fn accepts_data(&mut self, slot: Slot, root: [u8; 32]) -> bool {
+        let entry = self.entry(slot);
+        if entry.selected || entry.seen_blocks.count != 0 {
+            return entry.seen_blocks.root == root;
+        }
+        if entry.coverage.block == BlockState::Empty {
+            return false;
+        }
+        self.update(slot, |e| e.use_root(root));
+        true
     }
 
     fn entry(&self, slot: Slot) -> Entry {
@@ -192,8 +240,8 @@ impl SyncWindow {
             if state == BlockState::Applied ||
                 matches!(e.coverage.block, BlockState::Unknown | BlockState::Empty)
             {
+                e.use_root(block_root);
                 e.coverage.block = state;
-                e.seen_blocks.root = block_root;
             }
             e.seen_blocks.count += 1;
         });
@@ -214,6 +262,44 @@ impl SyncWindow {
             if e.coverage.block == BlockState::Unknown {
                 e.coverage.block = BlockState::Empty;
             }
+        });
+    }
+
+    pub(super) fn selected_gap(&mut self, parent: Slot, child: Slot, root: [u8; 32]) {
+        if child <= self.tail || child.saturating_sub(parent) <= 1 {
+            return;
+        }
+        let gap = Gap { parent, child, root };
+        if child <= self.ceiling() {
+            self.apply_gap(gap);
+        } else if let Err(i) = self.deferred.binary_search_by(|g| child.cmp(&g.child)) {
+            // Newest first so an older link from a deep reorg is consumed first.
+            let at = if self.deferred.len() == N {
+                if i == 0 {
+                    return;
+                }
+                self.deferred.remove(0);
+                i - 1
+            } else {
+                i
+            };
+            self.deferred.insert(at, gap);
+        }
+    }
+
+    fn apply_gap(&mut self, gap: Gap) {
+        let last = (gap.child - 1).min(self.ceiling());
+        for slot in gap.parent.max(self.tail).saturating_add(1)..=last {
+            self.update(slot, |e| e.coverage.block = BlockState::Empty);
+        }
+        // A probe can import the child before this window can retain its data
+        // reports. Ask for it again in that case so the holders reannounce them.
+        self.update(gap.child, |e| {
+            if e.seen_blocks.root != gap.root {
+                e.seen_blocks.count = 0;
+                e.use_root(gap.root);
+            }
+            e.selected = true;
         });
     }
 
@@ -258,6 +344,7 @@ impl SyncWindow {
     }
 
     pub(super) fn drop_above(&mut self, up_to: Slot) {
+        self.deferred.retain(|g| g.child <= up_to);
         for entry in &mut self.slots {
             if entry.slot > up_to {
                 *entry = Entry::default();

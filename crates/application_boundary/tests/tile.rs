@@ -239,6 +239,7 @@ fn block_received(slot: u64, byte: u8, stage: BlockStage) -> BeaconStateEvent {
         block_root: [byte; 32],
         stage,
         source: BlockSource::Gossip,
+        parent_root: [0; 32],
         parent_slot: Some(slot - 1),
         parent_empty: false,
     }

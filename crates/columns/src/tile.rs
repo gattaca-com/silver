@@ -1448,6 +1448,7 @@ mod tests {
             block_root,
             stage,
             source: BlockSource::Rpc,
+            parent_root: [0; 32],
             parent_slot: None,
             parent_empty: false,
         }

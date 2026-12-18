@@ -26,7 +26,7 @@ flowchart LR
   ST["Storage"]
   DC["Columns"]
 
-  BS -->|"beacon_events: Status · BlockReceived · BlockRejected · Reorg · ReplayComplete"| CTL
+  BS -->|"beacon_events: Status · BlockReceived · BlockRejected · Reorg · SyncGap · ReplayComplete"| CTL
   BS -->|"sync_needs: Missing · Arrived"| CTL
   DC -->|"sync_needs: Missing · Arrived"| CTL
   ST -->|"sync_needs: Missing · Persisted · BackfillPrefill"| CTL
@@ -45,9 +45,10 @@ Four channels carry the protocol.
 - **`sync_needs`**: the one "I need X" / "I have X" channel. Its variants:
   - `Missing { root, slot, kind, columns, origin }` and `Arrived { root, slot, kind }` drive requests by root.
   - `Persisted { kind, slot, columns, parent_slot }` and `BackfillPrefill(Prefill)` drive backfill.
-- **`beacon_events`**: chain facts. `BlockReceived { slot, block_root, stage, parent_slot, parent_empty, .. }` is the important one.
+- **`beacon_events`** carries chain facts.
+  - `BlockReceived { slot, block_root, stage, parent_slot, parent_root, parent_empty, .. }` accounts for one block. A block on another branch can have a different parent at the same slot.
   - `stage` shows the difference between *we hold it* and *it is in the chain*.
-  - A live block accounts for its own slot. Its parent link describes one branch. Other branches can contain blocks in the intervening slots.
+  - `SyncGap { parent_slot, child_slot, child_root }` reports a direct parent link on the branch selected by fork choice. Beacon State reports each skip crossed by a batch, after any `Reorg`. It walks at most 128 links per pass and resumes a deeper walk before processing new input. When the live target changes, Beacon State replays the retained branch in the same bounded passes. Control can still need a gap more than 128 links behind an unchanged head.
   - In Gloas, `parent_empty` on an applied or already known child tells Control which `parent_slot` had its payload withheld.
   - `Status` pairs the selected head's slot and root with the local finalized checkpoint. When fork choice has passed the current target, `sync_ancestor` also carries the target slot and the selected chain's last block at or before it.
 - **`peer_events`** carries `RpcMisbehaviour` reports. An `OutsideRange` offence includes the request ID so the sync engine can account for a discarded response while the peer manager applies the penalty.
@@ -101,7 +102,9 @@ The data-availability floor is the higher of the local finalized slot and a fina
 
 The difference between `Parked` and `Applied` is important. A slot can hold more than one block. Thus a block that we hold prevents a second request, but settles nothing. Only an apply settles a slot. Thus the tail can not go past a slot that the chain is not built on. `Applied` never changes back: a sibling that parks later tells nothing about the block that applied. A rejected block takes the blocks parked on it down with it, so a `BlockRejected` makes every parked slot owed again.
 
-The tail is the mark of completed work: all slots at the tail and below it are done. The head selected by fork choice sets the tail at the first status, after a replay, and on each status while `Following` or `Stalled`. While `Syncing`, only coverage in the window moves the tail up. An apply above the tail is progress on one chain, not proof about the slots between. Finality is a floor: each write of the tail is clamped to the local finalized slot. The beacon state tile refuses a block before finality, thus no request can settle a slot below it.
+The tail marks the end of completed work. The head selected by fork choice sets the tail at the first status, after a replay, and on each status while `Following` or `Stalled`. While `Syncing`, the tail advances through complete slots and proven gaps. The local finalized slot sets a floor because Beacon State refuses blocks before finality.
+
+Only `SyncGap` can mark a live slot `Empty`. It covers the slots strictly between the parent and child, even if a sibling arrives there. Both endpoints still need their own data. Control retains the selected child root so an earlier or later sibling cannot supply the child's block, columns or envelope. The window retains up to 128 links beyond the ring, preferring those nearest the tail. Once the parent is complete the tail can jump to the slot before the child. Control asks for the child again if its earlier reports fell outside the ring. A reorg removes the invalidated links and their coverage above the common ancestor.
 
 One cycle uses four tiles:
 
@@ -110,10 +113,12 @@ One cycle uses four tiles:
 3. The responses come in. **beacon_state** applies or parks each block and envelope, then reports it. **columns** validates the sidecars, then reports custody completion.
 4. **control** puts those reports into the window. The tail moves across the consecutive complete slots.
 
-Four guards keep the tail correct. All four are in the engine:
+The engine handles incomplete replies as follows.
 
-- **Proof of emptiness.** Control isolates a live gap by ending the block request before the next block it already holds. Two distinct peers must claim the span and each complete the request without sending any blocks. Only then can the window mark the gap empty. If no second peer can take the request and the target fits in the fetch window, Control also asks for the target by root. This can recover the parent chain while the gap remains open.
-- **Answers that do not help.** A range starts at the first slot owed. If the next range starts at the same slot, the last answer did not cover it. Control puts that peer in `avoid`, and the peer manager ranks it behind other peers that have made progress. The list holds the last four peers and resets when the start moves.
+- **Empty block replies.** Control offers the missing range to another peer. Even repeated empty replies leave every kind of data owed and the stall timer running. If the retry fails or also comes back empty, Control looks for a child farther ahead. A block probe can reach past the ring, up to the target, in batches of at most 32 slots. This costs half a normal batch against the peer's quota. Each probe gives the oldest missing range another turn. Only one block range can be outstanding. An empty probe also gets one try on another connection. A node waiting on a Gloas payload can request a short block range to find the child that resolves it, even when the column budget limits the batch.
+- **By-root fallback.** Control asks for a nearby target by root if a second peer is unavailable. If a probe cannot be placed, the target itself could be the next child across a long gap. Its by-root request has a separate quota. Beacon State still enforces its limit on how far ahead it parks an orphan.
+- **Scoring.** Control remembers up to 128 eligible empty replies and 128 recent verified links. This covers evidence arriving before or after the end of a request. A new placement on another peer starts a fresh check of its advertised chain. For each reply it follows one path of applied or already known blocks from inside the span, matching parent roots. The path must reach the answering peer's advertised finalized root for a finalized span, or its exact head otherwise. Control sends one `OmittedBlock` action to Peer Manager for each contradicted reply. Peer Manager applies a two-point penalty to that connection. Ambiguous paths, lost evidence, changes to the relevant claim, disconnects, reorgs and changes of target can leave an omission unpenalized.
+- **Answers that do not help.** A range starts at the first slot owed. If the next range starts at the same slot, the last answer did not cover it. Control puts that peer in `avoid`, and the peer manager ranks it behind other peers that have made progress. The list holds the last four peers and resets when the earliest missing slot moves. Forward probes leave this list alone.
 - **Escalation after a stall.** If the tail stops, the engine escalates. After 8 s it looks for more peers. After 32 s it marks the chain unavailable, thus selection tries a different chain.
 - **Settlement.** Control counts received chunks separately from processing reports. An out-of-range chunk rules out silence. Its rejection settles one receipt on the matching request, even if the report arrives before the wire event or after the terminator. A rejected chunk adds no coverage. Control can retry as soon as all receipts have reports. Timeouts still cover incomplete reports, such as one custody completion for several sidecars.
 

@@ -1013,8 +1013,8 @@ pub struct Prefill {
     pub wanted_parent: [u8; 32],
 }
 
-/// Sync fetches at most this many slots above its tail, so holders of data
-/// that waits on a fetched block size for it.
+/// Width of the live sync window. Holders of data waiting on a fetched
+/// block size for this many slots above the tail.
 pub const SYNC_FETCH_CEILING: u64 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
@@ -1585,6 +1585,7 @@ pub enum BeaconStateEvent {
         block_root: [u8; 32],
         stage: BlockStage,
         source: BlockSource,
+        parent_root: [u8; 32],
         // missing if we haven't seen the parent, which is then reported
         // separately as `RequestBlock`
         parent_slot: Option<u64>,
@@ -1596,6 +1597,13 @@ pub enum BeaconStateEvent {
     },
     Reorg {
         lca_slot: u64,
+    },
+    /// The selected child builds directly on the parent. Only slots strictly
+    /// between them are empty.
+    SyncGap {
+        parent_slot: u64,
+        child_slot: u64,
+        child_root: [u8; 32],
     },
     PersistBlock {
         ssz: BlockRead,
@@ -1979,6 +1987,7 @@ impl BeaconStateEvent {
             Self::BlockReceived { .. } |
             Self::AttestersShuffling { .. } |
             Self::Reorg { .. } |
+            Self::SyncGap { .. } |
             Self::PoolChange(_) |
             Self::PayloadAttributes(_) => SszView::None,
         }

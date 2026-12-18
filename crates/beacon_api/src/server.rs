@@ -3787,6 +3787,7 @@ mod tests {
             block_root: root,
             stage: BlockStage::Applied,
             source: BlockSource::Gossip,
+            parent_root: *SignedBeaconBlockView::parent_root(&block),
             parent_slot: None,
             parent_empty: false,
         };

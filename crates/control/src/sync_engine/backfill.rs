@@ -118,9 +118,8 @@ impl Backfill {
         delivered: bool,
         now: Instant,
     ) {
-        // The one emptiness storage cannot prove: a run with no block above it
-        // has no link over it. As on the live chase, peers that hold the span
-        // and served nothing are the proof.
+        // Two empty replies trigger a by-root chase. Storage still needs a
+        // parent link to advance past the gap.
         let Some((DataKind::Block, span)) =
             self.ranges.on_terminator(peers, request_id, peer, delivered, now)
         else {

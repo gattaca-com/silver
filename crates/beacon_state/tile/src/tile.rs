@@ -281,6 +281,8 @@ pub struct BeaconStateTile {
 
     bootstrap_root: B256,
     last_seen_head_root: B256,
+    replay_sync_gaps: bool,
+    remaining_sync_gaps: Option<(usize, Slot)>,
     /// Kept separate from the reorg marker: an early Status must not hide a
     /// reorg that the end-of-loop check has yet to report.
     emitted_head: Option<HeadObservation>,
@@ -416,6 +418,8 @@ impl BeaconStateTile {
             justified_balances_pending: false,
             bootstrap_root: [0; 32],
             last_seen_head_root: [0u8; 32],
+            replay_sync_gaps: false,
+            remaining_sync_gaps: None,
             emitted_head: None,
             sent_fcu: None,
             initial_status_emitted: false,
@@ -857,17 +861,12 @@ impl BeaconStateTile {
     }
 
     fn announce_head_change(&mut self, producers: &mut Producers) {
-        self.try_detect_reorg(producers);
-        self.publish_status_on_head_change(producers);
-        self.send_fcu_on_change(producers);
-    }
-
-    /// Covers changes since the last Status, including execution verdicts.
-    fn publish_status_on_head_change(&mut self, producers: &mut Producers) {
         let head = self.selected_head();
+        self.publish_chain_change(head, producers);
         if Some(head.observation) != self.emitted_head {
             self.publish_selected_head(head, producers);
         }
+        self.send_fcu_on_change(producers);
     }
 
     /// Returns `true` iff at least one slot was processed (so head_slot
@@ -1262,6 +1261,10 @@ impl BeaconStateTile {
         if target.is_syncing() != self.sync_target.is_syncing() {
             silver_log::info!(from = ?self.sync_target, to = ?target, "BeaconState mode transition");
         }
+        // Wait until the batch has finished pruning fork choice before
+        // starting a walk that can continue into the next pass.
+        self.replay_sync_gaps =
+            target.is_syncing() && (self.replay_sync_gaps || target != self.sync_target);
         self.sync_target = target;
         // A batch can cross the target before Control's selection reaches us.
         if let Some(slot) = target.target_slot().filter(|&s| s != 0) {
@@ -1580,6 +1583,13 @@ impl Tile<SilverSpine> for BeaconStateTile {
     fn loop_body(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         self.gossip_bans.advance(self.ticker.current_slot());
         self.events_producer.loop_start();
+        // Finish a deep branch change before any new input can prune or replace its
+        // nodes.
+        if let Some((idx, floor)) = self.remaining_sync_gaps.take() {
+            self.remaining_sync_gaps = self.publish_sync_gaps(idx, floor, &mut adapter.producers);
+            adapter.mark_work();
+            return;
+        }
         if !self.initial_status_emitted {
             silver_log::info!("producing initial status");
             self.publish_status(&mut adapter.producers);
@@ -1592,8 +1602,11 @@ impl Tile<SilverSpine> for BeaconStateTile {
             self.syncing_loop(adapter)
         }
 
-        if self.fork_choice.take_head_moved() {
+        if self.fork_choice.take_head_moved() || self.replay_sync_gaps {
             self.announce_head_change(&mut adapter.producers);
+            if self.remaining_sync_gaps.is_some() {
+                adapter.mark_work();
+            }
         }
 
         if self.boundary_precompute_step() || self.justified_balances_step() {

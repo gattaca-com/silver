@@ -65,21 +65,29 @@ impl Syncing {
     pub(super) fn retry_requests(
         &mut self,
         ctx: &mut Ctx,
-        window: &SyncWindow,
+        window: &mut SyncWindow,
         now: Instant,
         emit: &mut impl FnMut(SyncAction) -> bool,
     ) {
+        // A selected link and the last RPC terminator can arrive together.
+        // Settle the gap before spending the next peer's quota on a retry.
+        self.advance_tail(ctx, window, now);
+        self.ranges.retire_overtaken(window.tail());
+        let seeking_child = self.ranges.retrying_empty_blocks();
+        let blocked = self.ranges.blocked_probe();
         self.ranges.reoffer_unplaced(now, emit);
-        // A sibling can fill the target slot, or a skipped slot can leave
-        // us without a second peer. In either case fetch the block by root
-        // once its parent chain fits in Beacon State's pending window.
+        // By-root has a separate quota. A distant target can itself be
+        // the next child. Beacon State still bounds any missing-parent chase.
         let slot = self.target.target_slot().expect("syncing has a target");
         if !self.target_seen &&
             slot > ctx.local.finalized_slot() &&
             (ctx.local.head_slot >= slot ||
                 window.tail() >= slot ||
                 window.seen_blocks(slot).count > 0 ||
-                (slot <= window.ceiling() && self.ranges.missing_block_witness()))
+                blocked ||
+                (slot <= window.ceiling() &&
+                    seeking_child &&
+                    self.ranges.inflight_span(DataKind::Block).is_none()))
         {
             ctx.root_requests.want_target(self.chain_root(), slot, now);
         }
@@ -114,17 +122,17 @@ impl Syncing {
         now: Instant,
     ) {
         // Column silence proves nothing: the peer may custody none of ours.
+        let attempt = self.ranges.block_request();
         let Some((kind, span)) =
             self.ranges.on_terminator(&ctx.peers, request_id, peer, delivered, now)
         else {
             return;
         };
-        let span = span.0..=span.1;
         match kind {
-            DataKind::Block => span.for_each(|slot| window.mark_empty(slot)),
+            DataKind::Block => ctx.peers.note_empty(peer, attempt, span.0..=span.1),
             DataKind::Envelope => {
                 let needs = self.needs(ctx);
-                span.for_each(|slot| window.note_envelope_silence(slot, needs));
+                (span.0..=span.1).for_each(|slot| window.note_envelope_silence(slot, needs));
             }
             DataKind::Columns => {}
         }
@@ -139,8 +147,6 @@ impl Syncing {
         now: Instant,
         emit: &mut impl FnMut(SyncAction) -> bool,
     ) -> bool {
-        self.advance_tail(ctx, window, now);
-        self.ranges.retire_overtaken(window.tail());
         let abandoned = self.report_stalled_tail(ctx, window, now, emit);
         self.issue_requests(ctx, window, now, emit);
         abandoned
