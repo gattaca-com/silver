@@ -31,6 +31,8 @@ pub trait Discovery {
     fn local_id(&self) -> NodeId;
 
     fn add_enr(&mut self, enr: &Enr, now: Instant);
+
+    /// Recheck a saved routing entry before we relay it to other nodes.
     fn add_saved_enr(&mut self, _enr: &Enr, _now: Instant) {}
 
     fn find_nodes(&mut self);
