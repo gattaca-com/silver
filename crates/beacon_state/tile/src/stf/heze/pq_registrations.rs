@@ -2,15 +2,14 @@ use silver_beacon_state_data::{
     BuilderPqRegistration, FAR_FUTURE_EPOCH, StateWriterView, ValidatorPqRegistration,
 };
 use silver_common::ssz_view::{
-    BUILDER_PQ_REGISTRATION_REQUEST_SIZE, BuilderPqRegistrationRequestView, VALIDATOR_PQ_DATA_SIZE,
-    VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, ValidatorPqRegistrationRequestView,
+    BUILDER_PQ_REGISTRATION_REQUEST_SIZE, BuilderPqRegistrationRequestView,
+    VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, ValidatorPqRegistrationRequestView, XMSS_PUBKEY_SIZE,
 };
 
 use crate::stf::validator::is_active;
 
 pub fn process_validator_pq_registration_requests(view: &mut StateWriterView, data: &[u8]) {
-    for request in data.chunks_exact(VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE) {
-        let request = request.try_into().expect("VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE bytes");
+    for request in data.as_chunks::<VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE>().0 {
         process_validator_pq_registration_request(view, request);
     }
 }
@@ -36,12 +35,9 @@ fn process_validator_pq_registration_request(
         return;
     }
 
-    let pq_data = ValidatorPqRegistrationRequestView::pq_data(request);
     let sweep_threshold = ValidatorPqRegistrationRequestView::sweep_threshold(request);
-    let (target_index, pq_data) = if pq_data[..32] != [0; 32] {
-        (validator_index as u64, *pq_data)
-    } else {
-        let target_pubkey = pq_data[32..].try_into().expect("a BLS public key after 32 zeros");
+    let consolidation_target = ValidatorPqRegistrationRequestView::consolidation_target(request);
+    let (target_index, pq_data) = if let Some(target_pubkey) = consolidation_target {
         let Some(target) = view.validators.find_by_pubkey(target_pubkey) else {
             return;
         };
@@ -54,7 +50,9 @@ fn process_validator_pq_registration_request(
         {
             return;
         }
-        (target_index, [0; VALIDATOR_PQ_DATA_SIZE])
+        (target_index, [[0; XMSS_PUBKEY_SIZE]; 2])
+    } else {
+        (validator_index as u64, ValidatorPqRegistrationRequestView::pq_data(request))
     };
 
     view.pq_registrations.validators.register(ValidatorPqRegistration {
@@ -67,8 +65,7 @@ fn process_validator_pq_registration_request(
 }
 
 pub fn process_builder_pq_registration_requests(view: &mut StateWriterView, data: &[u8]) {
-    for request in data.chunks_exact(BUILDER_PQ_REGISTRATION_REQUEST_SIZE) {
-        let request = request.try_into().expect("BUILDER_PQ_REGISTRATION_REQUEST_SIZE bytes");
+    for request in data.as_chunks::<BUILDER_PQ_REGISTRATION_REQUEST_SIZE>().0 {
         process_builder_pq_registration_request(view, request);
     }
 }
@@ -134,7 +131,7 @@ mod tests {
 
     fn registered(view: &StateWriterView) -> Vec<(u64, u8, u8)> {
         let registrations = view.pq_registrations.validators.reader().iter();
-        registrations.map(|r| (r.validator_index, r.pq_data[0], r.pq_data[79])).collect()
+        registrations.map(|r| (r.validator_index, r.pq_data[0][0], r.pq_data[1][39])).collect()
     }
 
     #[test]
