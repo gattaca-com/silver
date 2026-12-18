@@ -40,15 +40,17 @@ flowchart LR
   NET -->|"rpc_inbound"| DC
 ```
 
-Three channels carry the protocol:
+Four channels carry the protocol.
 
 - **`sync_needs`**: the one "I need X" / "I have X" channel. Its variants:
   - `Missing { root, slot, kind, columns, origin }` and `Arrived { root, slot, kind }` drive requests by root.
   - `Persisted { kind, slot, columns, parent_slot }` and `BackfillPrefill(Prefill)` drive backfill.
 - **`beacon_events`**: chain facts. `BlockReceived { slot, block_root, stage, parent_slot, parent_empty, .. }` is the important one.
   - `stage` shows the difference between *we hold it* and *it is in the chain*.
-  - `parent_slot` is the proof for the engine that the slots between are empty.
-  - `parent_empty` (Gloas) proves that the parent owes no envelope.
+  - A live block accounts for its own slot. Its parent link describes one branch. Other branches can contain blocks in the intervening slots.
+  - In Gloas, `parent_empty` on an applied or already known child tells Control which `parent_slot` had its payload withheld.
+  - `Status` pairs the selected head's slot and root with the local finalized checkpoint. When fork choice has passed the current target, `sync_ancestor` also carries the target slot and the selected chain's last block at or before it.
+- **`peer_events`** carries `RpcMisbehaviour` reports. An `OutsideRange` offence includes the request ID so the sync engine can account for a discarded response while the peer manager applies the penalty.
 - **`sync_target`**: the one decision that the engine publishes. It puts each other tile into the correct mode.
 
 The columns tile reports custody completion as `Arrived { kind: Columns }`. `DataColumnsEvent::Available` is not that signal: a supernode reaches it at 64 of 128 columns while it still owes the rest. Coverage must mean that the node holds what it owes.
@@ -56,6 +58,8 @@ The columns tile reports custody completion as `Arrived { kind: Columns }`. `Dat
 `rpc_inbound` is a **broadcast**. Each tile sees each response, and filters on the `(kind, origin)` pair of the request id (`RequestId::is`). Each tile takes only the data that it requested. Live blocks and envelopes go to the beacon state tile, backfill data to the storage tile, live columns to the columns tile. That filter is the routing contract. It keeps a response out of a tile that did not request it. Without the filter, each foreign object costs a tcache acquire and an import attempt.
 
 Two tiles can need one object. One pair is shared on purpose: `(Block, Live)` goes to the beacon state tile *and* to the columns tile. The columns tile needs the block before the beacon state tile makes a decision on it. If not, a block that waits for columns never gets to the tile that requests them.
+
+Network attaches the original slot span to each by-range response in `RpcResponseInbound::requested_range`. This span is independent of the number of columns requested per slot. The shared `RpcResponseInbound::acquire` check runs before the receiving tile processes a block, sidecar or envelope. Both readers drop a bad live block, and only Beacon State reports it. Columns owns live sidecar reports and Storage owns all backfill reports. By-root requests carry no span. Control never needs to read the response bytes.
 
 ## 3. Sync engine target
 
@@ -66,18 +70,23 @@ Two tiles can need one object. One pair is shared on purpose: `(Block, Live)` go
 - `Following`: there is nothing better to get
 - `Stalled`: we are behind, but no peer offers a usable target
 
+Peer votes count towards the exact target, including its height and root. Control checks a head target against fork choice at the advertised slot. For a finalized target it accepts a matching finalized checkpoint or the matching block at the epoch boundary on the selected chain. If that slot was skipped, the preceding block can be the checkpoint. A head always needs an actual block at its slot. Beacon State republishes status if it has already passed a newly selected target, so a batch that crosses the target can settle it.
+
+When a sibling fills the target slot, Control asks for the advertised block by root. Among responsive peers the peer manager prefers those that actually advertised that root. Receiving the block ends that request. Fork choice still has to select its branch for the target to be reached. A target change cancels the request unless a child independently needs the same parent. Once following, the node handles competing blocks at the same height through gossip and fork choice.
+
 The target is sticky. The engine keeps it while the node did not reach it, peers still back it, and it is not excluded. The `Phase` of the engine agrees with the target (`Idle` / `Syncing` / `Following` / `Stalled`) and owns the state of that phase. `Ctx` holds the facts that stay longer than one target: the config, the peer and local views, backfill, and the by-root needs. The `SyncWindow` is next to `Ctx` on the engine, because it is a ledger for the current target. Selection runs only after a change to its inputs. The engine publishes the target once for each real change.
 
 `Stalled` sends no range requests, but gossip imports continue.
 
 ## 4. Syncing: the window
 
-The `SyncWindow` is a ring of 128 slots (`FETCH_CEILING = 2 × BATCH`) above the tail. For each slot it holds three facts:
+The `SyncWindow` is a ring of 128 slots (`FETCH_CEILING = 2 × BATCH`) above the tail. Each slot records its coverage.
 
 ```
 Coverage { block: Unknown | Empty | Parked | Applied,
            columns_covered: bool,
-           envelope_covered: bool }
+           columns_received: u128,
+           payload: Owed | Revealed | Withheld | Silent }
 ```
 
 Two derived questions control the behaviour:
@@ -90,9 +99,9 @@ Two derived questions control the behaviour:
 
 The data-availability floor is the higher of the local finalized slot and a finalized target's slot. Finalized blocks import without their columns.
 
-The difference between `Parked` and `Applied` is important. A slot can hold more than one block. Thus a block that we hold prevents a second request, but settles nothing. Only an apply settles a slot. Thus the tail can not go past a slot that the chain is not built on. `Applied` never changes back: a sibling that parks later tells nothing about the block that applied.
+The difference between `Parked` and `Applied` is important. A slot can hold more than one block. Thus a block that we hold prevents a second request, but settles nothing. Only an apply settles a slot. Thus the tail can not go past a slot that the chain is not built on. `Applied` never changes back: a sibling that parks later tells nothing about the block that applied. A rejected block takes the blocks parked on it down with it, so a `BlockRejected` makes every parked slot owed again.
 
-The tail is the mark of completed work: all slots at the tail and below it are done. The imported head of the beacon state tile sets the tail at the first status, after a replay, and on each status while `Following`. While `Syncing`, only coverage in the window moves the tail up. An apply above the tail is progress on one chain, not proof about the slots between. Finality is a floor: each write of the tail is clamped to the local finalized slot. The beacon state tile refuses a block before finality, thus no request can settle a slot below it.
+The tail is the mark of completed work: all slots at the tail and below it are done. The head selected by fork choice sets the tail at the first status, after a replay, and on each status while `Following` or `Stalled`. While `Syncing`, only coverage in the window moves the tail up. An apply above the tail is progress on one chain, not proof about the slots between. Finality is a floor: each write of the tail is clamped to the local finalized slot. The beacon state tile refuses a block before finality, thus no request can settle a slot below it.
 
 One cycle uses four tiles:
 
@@ -101,11 +110,12 @@ One cycle uses four tiles:
 3. The responses come in. **beacon_state** applies or parks each block and envelope, then reports it. **columns** validates the sidecars, then reports custody completion.
 4. **control** puts those reports into the window. The tail moves across the consecutive complete slots.
 
-Three guards keep the tail correct. All three are in the engine:
+Four guards keep the tail correct. All four are in the engine:
 
-- **Proof of emptiness.** A `BlockReceived` with a `parent_slot` marks the slots between parent and child `Empty`. A block range can also end with no block at all. If the peer claims that span, its silence marks the full span `Empty`.
+- **Proof of emptiness.** Control isolates a live gap by ending the block request before the next block it already holds. Two distinct peers must claim the span and each complete the request without sending any blocks. Only then can the window mark the gap empty. If no second peer can take the request and the target fits in the fetch window, Control also asks for the target by root. This can recover the parent chain while the gap remains open.
+- **Answers that do not help.** A range starts at the first slot owed. If the next range starts at the same slot, the last answer did not cover it. Control puts that peer in `avoid`, and the peer manager ranks it behind other peers that have made progress. The list holds the last four peers and resets when the start moves.
 - **Escalation after a stall.** If the tail stops, the engine escalates. After 8 s it looks for more peers. After 32 s it marks the chain unavailable, thus selection tries a different chain.
-- **Settlement.** The end of a response shows that the peer is done, not that the tiles are done. The engine counts the objects from the wire against the reports from the tiles. It holds the span while a tile still owes one, thus it never asks again for a range that a tile still verifies. `SETTLE_TIMEOUT` (2 s without progress) is the backup, because one `Arrived` per slot does not agree with many sidecars per slot.
+- **Settlement.** Control counts received chunks separately from processing reports. An out-of-range chunk rules out silence. Its rejection settles one receipt on the matching request, even if the report arrives before the wire event or after the terminator. A rejected chunk adds no coverage. Control can retry as soon as all receipts have reports. Timeouts still cover incomplete reports, such as one custody completion for several sidecars.
 
 A change to a different chain discards the ranges in flight. It also lowers the tail to the imported head and drops all coverage above it. Coverage uses the slot as the key, and a slot number tells nothing about the branch that filled it. The window is a work ledger for the current target, not a record of a branch. A `Reorg` does the same at the common ancestor, and a rejected block restarts the ranges.
 
@@ -113,11 +123,11 @@ A change to a different chain discards the ranges in flight. It also lowers the 
 
 The storage tile knows which history is missing, because it writes the history. Backfill runs only while `Following`. Storage then publishes the highest window at or below finality that misses data, as `BackfillPrefill(Prefill)`. A `Prefill` describes 32 slots (`PREFILL_SLOTS`): blocks held, slots proven empty, columns and envelopes covered, the custody columns missing, and `wanted_parent`: the root of the block the chain links to next.
 
-The engine's `Backfill` seeds its own `SyncWindow` from that description. It then runs the same range machinery as the live chase, with `Origin::Backfill`. Each storage write comes back as `Persisted`, which updates that window. A persisted block's `parent_slot` proves the slots below it empty, as on the live chase. One mechanism covers all three kinds, and the backfill state stays constant for any quantity of history.
+The engine's `Backfill` seeds its own `SyncWindow` from that description. It then runs the same range machinery as the live chase, with `Origin::Backfill`. Each storage write comes back as `Persisted`, which updates that window. Storage links blocks by parent root from finalized history. A persisted block's `parent_slot` can therefore settle the gap between those two blocks. One mechanism covers all three kinds, and the backfill state stays constant for any quantity of history.
 
 **Storage confirms completion; the peer does not.** After a range ends, the engine waits for `Persisted` reports. After `BACKFILL_SETTLE_TIMEOUT` (30 s) without progress, it asks for the range again. This finds a peer that ended a range but served only a part of it. The storage tile can not link across the hole, and backfill data goes to no other tile that could find it. Thus a "done" from the peer has no value here.
 
-**A silent range.** Storage links blocks by root, from `wanted_parent` downward. Thus it proves emptiness only from a block. A range that holds no block gives it nothing to link. A peer that claims the span and serves no block marks the range `Empty` in the engine, and storage can not use that mark. So on that silence the engine also asks for `wanted_parent` by root, with `Origin::Backfill`. Storage accepts that block even below its window. Its parent link then proves the gap empty, and the walk moves below it. The chase ends when a `Prefill` names a different `wanted_parent`.
+**A silent range.** Storage links blocks by root, from `wanted_parent` downward. Thus it proves emptiness only from a block. A range that holds no block gives it nothing to link. Two peers confirming silence can mark the span `Empty` in the engine. Storage still needs a block to link. So on that silence the engine also asks for `wanted_parent` by root, with `Origin::Backfill`. Storage accepts that block even below its window. Its parent link then proves the gap empty, and the walk moves below it. The chase ends when a `Prefill` names a different `wanted_parent`.
 
 **Standing still.** A window can have nothing left to ask while storage still describes it. That means the engine took something as done that never reached the disk. A peer can answer silently over blocks it holds, for example. After `BACKFILL_SETTLE_TIMEOUT`, the engine forgets its own marks on the window and asks for it again.
 

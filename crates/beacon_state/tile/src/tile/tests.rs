@@ -15,8 +15,9 @@ use silver_common::{
     EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipTopic, HeadChange,
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult, MessageId, NodeId, P2pStreamId,
     PayloadResolution, PayloadValidationStatus, PeerConnectionId, PeerEvent, Pending, PoolChange,
-    ProduceBlockFailure, ProposerPreparation, StreamProtocol, SyncNeed, TCache, TCacheId,
-    TCacheProducer, TCacheRead, TCacheTable, TProducer, block_root_fulu, routes,
+    ProduceBlockFailure, ProposerPreparation, RpcOffence, RpcResponseInbound, SlotRange,
+    StreamProtocol, SyncNeed, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer,
+    block_root_fulu, routes,
     routes::BlockPin,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
@@ -1330,6 +1331,32 @@ fn startup_status_uses_the_seeded_anchor_on_both_forks() {
 }
 
 #[test]
+fn a_late_sync_target_gets_the_selected_ancestor_even_across_a_skip() {
+    let mut rig = HeadRig::new();
+    let a = rig.import(A_ROOT, 95, A_PREVIOUS, A_CURRENT);
+    rig.import(B_ROOT, 95, B_PREVIOUS, B_CURRENT);
+    let child = [0xCC; 32];
+    rig.import_child(child, 97, A_ROOT, a, B_PREVIOUS, B_CURRENT);
+    rig.crank();
+
+    for target in [
+        SyncUpdate::SyncingHead { head_slot: 95, head_root: B_ROOT },
+        SyncUpdate::SyncingFinalized { target_epoch: 3, target_root: A_ROOT },
+    ] {
+        rig.tile.on_sync_update(target, &mut rig.adapter.producers);
+        let published = rig.drain();
+        let [BeaconStateEvent::Status { ssz, sync_ancestor: Some(ancestor), .. }] =
+            published.0.as_slice()
+        else {
+            panic!("expected a fresh status with the ancestor for {target:?}")
+        };
+        assert_eq!(StatusView::head_root(ssz), &child);
+        assert_eq!(ancestor.target_slot, target.target_slot().unwrap());
+        assert_eq!((ancestor.block_slot, ancestor.block_root), (95, A_ROOT));
+    }
+}
+
+#[test]
 fn fulu_head_change_is_classified_against_the_last_complete_status() {
     let mut rig = HeadRig::new();
     rig.import(A_ROOT, 71, A_PREVIOUS, A_CURRENT);
@@ -2537,6 +2564,7 @@ fn live_block_response(ssz: TCacheRead) -> RpcInbound {
     RpcInbound::Response(RpcResponseInbound {
         application_id: RequestId { kind: DataKind::Block, origin: Origin::Live, seq: 0 }.into(),
         stream_id: TEST_STREAM_ID,
+        requested_range: None,
         response: RpcResponse::BeaconBlock {
             fork_digest: [0u8; 4],
             ssz: typed::Read::produced(ssz),
@@ -2863,6 +2891,7 @@ fn backfill_block_response_is_not_parked() {
         RpcInbound::Response(RpcResponseInbound {
             application_id: RequestId { kind, origin, seq: 0 }.into(),
             stream_id: TEST_STREAM_ID,
+            requested_range: None,
             response: RpcResponse::BeaconBlock {
                 fork_digest: [0u8; 4],
                 ssz: typed::Read::produced(ssz),
@@ -2883,6 +2912,70 @@ fn backfill_block_response_is_not_parked() {
     assert_eq!(tile.pending_blocks.orphan_parents(), 1, "live block parks on its missing parent");
 }
 
+#[test]
+fn block_outside_the_requested_range_is_dropped_and_charged() {
+    let (mut tile, _gp, mut rp, _spine, mut adapter) = tile_with_producers(200);
+    seed_tile_with_keys(&mut tile, 4, 10);
+
+    adapter.consume(|_: PeerEvent, _| {});
+
+    let mut deliver = |tile: &mut BeaconStateTile, start| {
+        let mut response = live_block_response(rpc_block(&mut rp, 11, [0xB5u8; 32]));
+        if let RpcInbound::Response(inbound) = &mut response {
+            inbound.requested_range = Some(SlotRange { start, count: 8 });
+        }
+        tile.on_rpc_inbound(response, &mut adapter.producers);
+
+        let mut charged = 0;
+        adapter.consume(|event: PeerEvent, _| {
+            if let PeerEvent::RpcMisbehaviour { offence: RpcOffence::OutsideRange { .. }, .. } =
+                event
+            {
+                charged += 1;
+            }
+        });
+        charged
+    };
+
+    assert_eq!(deliver(&mut tile, 12), 1, "slot 11 was not asked for");
+    assert_eq!(tile.pending_blocks.orphan_parents(), 0, "the block is dropped");
+
+    assert_eq!(deliver(&mut tile, 11), 0);
+    assert_eq!(tile.pending_blocks.orphan_parents(), 1, "a block in the range parks");
+}
+
+#[test]
+fn envelope_outside_the_requested_range_is_dropped_before_parking() {
+    let (mut tile, _gp, mut rpc, _spine, mut adapter) = tile_with_producers(200);
+    seed_tile(&mut tile, 4, 10);
+    adapter.consume(|_: PeerEvent, _| {});
+    let root = [0xE5; 32];
+    let ssz = write_ssz(&mut rpc, &empty_signed_envelope(12, root));
+    let application_id =
+        RequestId { kind: DataKind::Envelope, origin: Origin::Live, seq: 23 }.into();
+    let inbound = RpcResponseInbound {
+        application_id,
+        stream_id: TEST_STREAM_ID,
+        requested_range: Some(SlotRange { start: 10, count: 2 }),
+        response: RpcResponse::ExecutionPayloadEnvelope {
+            fork_digest: [0; 4],
+            ssz: typed::Read::produced(ssz),
+        },
+    };
+    tile.on_rpc_inbound(RpcInbound::Response(inbound), &mut adapter.producers);
+    let mut charges = Vec::new();
+    adapter.consume(|event: PeerEvent, _| {
+        if let PeerEvent::RpcMisbehaviour {
+            offence: RpcOffence::OutsideRange { request_id }, ..
+        } = event
+        {
+            charges.push(request_id);
+        }
+    });
+    assert_eq!(charges, [application_id]);
+    assert!(!tile.pending_envelopes.holds(&root));
+}
+
 /// Storage's historical envelopes ride the same response queue. Their block
 /// is long gone from fork choice, so handling one spends a signature check on
 /// traffic that is not ours.
@@ -2900,6 +2993,7 @@ fn backfill_envelope_response_is_not_parked() {
         RpcInbound::Response(RpcResponseInbound {
             application_id: RequestId { kind, origin, seq: 0 }.into(),
             stream_id: TEST_STREAM_ID,
+            requested_range: None,
             response: envelope(ssz),
         })
     };

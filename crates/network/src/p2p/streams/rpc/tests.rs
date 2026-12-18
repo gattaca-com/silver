@@ -71,8 +71,10 @@ fn recovered_cached_requests_keep_the_original_descriptor() {
             peer: PeerConnectionId::new(12, 0),
             request,
         });
-        let recovered = AcquiredRpcOutbound::from((original, &mut consumer))
-            .into_message(PeerConnectionId::new(12, 0));
+        let acquired = AcquiredRpcOutbound::from((original, &mut consumer));
+        let AcquiredRpcOutbound::Request(outbound) = &acquired else { unreachable!() };
+        assert_eq!(outbound.request.requested_range(), None);
+        let recovered = acquired.into_message(PeerConnectionId::new(12, 0));
         assert_eq!(recovered.protocol(), original.protocol());
         let RpcOutbound::Request(RpcRequestOutbound {
             request:
@@ -144,6 +146,7 @@ fn max_response_chunks_follow_the_request() {
         unreachable!();
     };
     assert_eq!(blocks.request.max_response_chunks().unwrap(), 3);
+    assert_eq!(blocks.request.requested_range(), Some(SlotRange { start: 5, count: 3 }));
 
     let columns = RpcRequest::data_columns_by_range(10, 4, 0b111);
     let msg = RpcOutbound::Request(RpcRequestOutbound {
@@ -156,6 +159,11 @@ fn max_response_chunks_follow_the_request() {
         unreachable!();
     };
     assert_eq!(columns.request.max_response_chunks().unwrap(), 12);
+    assert_eq!(columns.request.requested_range(), Some(SlotRange { start: 10, count: 4 }));
+    let envelopes =
+        AcquiredRpcRequest::from((RpcRequest::envelopes_by_range(21, 7), &mut consumer));
+    assert_eq!(envelopes.requested_range(), Some(SlotRange { start: 21, count: 7 }));
+    assert_eq!(AcquiredRpcRequest::Ping([0; PING_SIZE]).requested_range(), None);
     assert_eq!(AcquiredRpcRequest::Ping([0; PING_SIZE]).max_response_chunks().unwrap(), 1);
 }
 
@@ -231,14 +239,21 @@ fn multipart_response_past_the_requested_count_is_rejected() {
         false,
     );
     let mut io = WireIo { data: wire, pos: 0 };
+    let requested = SlotRange { start: 5, count: 1 };
     let state = StreamState::OutgoingRpc {
         rpc: RpcOut::ReadResponse(RpcReadResponse::new(7, 0, now, &mut codec.dec)),
         max_chunks: 1,
+        requested_range: Some(requested),
     };
     let mut responses = 0;
     let err = state
         .spin(&mut io, &mut id, &mut context, Some(&mut codec), now, &mut limits, &mut |e| {
-            if matches!(e, NetEvent::RpcInbound(RpcInbound::Response(_))) {
+            if let NetEvent::RpcInbound(RpcInbound::Response(rsp)) = e {
+                assert_eq!(
+                    rsp.requested_range,
+                    Some(requested),
+                    "the chunk names what was asked for"
+                );
                 responses += 1;
             }
         })
@@ -283,6 +298,7 @@ fn column_response_chunks_land_in_their_own_ring() {
         let state = StreamState::OutgoingRpc {
             rpc: RpcOut::ReadResponse(RpcReadResponse::new(7, 0, now, &mut codec.dec)),
             max_chunks: 1,
+            requested_range: None,
         };
         let mut landed = Vec::new();
         let _ = state.spin(

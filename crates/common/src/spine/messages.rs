@@ -24,10 +24,12 @@ use crate::{
     ssz_hash::HashedBody,
     ssz_view::{
         BEACON_BLOCK_FIXED, BLOCKS_BY_RANGE_REQ_SIZE, DC_BY_RANGE_REQ_MAX,
-        EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE,
-        GOODBYE_SIZE, METADATA_SIZE, PING_SIZE, SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE,
-        STATUS_V1_SIZE, STATUS_V2_SIZE, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView,
-        SszView, StatusView,
+        DataColumnSidecarFuluView, DataColumnSidecarGloasView, EXECUTION_PAYLOAD_ENVELOPE_MIN,
+        EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE, EXECUTION_PAYLOAD_FIXED_GLOAS,
+        ExecutionPayloadEnvelopeView, ExecutionPayloadView, GOODBYE_SIZE, METADATA_SIZE, PING_SIZE,
+        SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE, STATUS_V1_SIZE, STATUS_V2_SIZE,
+        SidecarLayout, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView, SszView,
+        StatusView,
     },
     typed::{Accepts, Cache, Pin, Producer, Read, Reader},
 };
@@ -630,7 +632,79 @@ pub type OutboundResponse = RpcResponse<Read<StorageDelivery>, Read<StorageDeliv
 pub struct RpcResponseInbound {
     pub application_id: u64,
     pub stream_id: P2pStreamId,
+    /// Set only for by-range requests. Column counts do not multiply the slot
+    /// span.
+    pub requested_range: Option<SlotRange>,
     pub response: InboundResponse,
+}
+
+impl RpcResponseInbound {
+    /// Only the owning tile reports a bad chunk. A second reader of the same
+    /// broadcast (live blocks also go to Columns) must drop it silently.
+    pub fn acquire<C, R>(
+        &self,
+        ssz: Read<C>,
+        reader: &mut Reader<R>,
+        report: impl FnOnce(PeerEvent),
+    ) -> Option<Pin<C, R>>
+    where
+        R: Accepts<C, Producer>,
+    {
+        let pin = reader.acquire(ssz);
+        if let Some(range) = self.requested_range &&
+            let Ok((bytes, _)) = pin.buffer() &&
+            let Some(slot) = self.chunk_slot(bytes) &&
+            !range.contains(slot)
+        {
+            silver_log::warn!(stream_id = ?self.stream_id, slot, ?range, "rpc chunk outside the requested range");
+            report(PeerEvent::RpcMisbehaviour {
+                p2p_peer: self.stream_id.peer(),
+                severity: RpcSeverity::LowTolerance,
+                offence: RpcOffence::OutsideRange { request_id: self.application_id },
+            });
+            return None;
+        }
+        Some(pin)
+    }
+
+    // Leave malformed SSZ to the consumer's normal validation.
+    fn chunk_slot(&self, bytes: &[u8]) -> Option<u64> {
+        match self.response {
+            RpcResponse::BeaconBlock { .. } => {
+                SignedBeaconBlockView::check_size(bytes).then(|| SignedBeaconBlockView::slot(bytes))
+            }
+            RpcResponse::DataColumnSidecar { .. } => Some(match SidecarLayout::of(bytes)? {
+                SidecarLayout::Fulu => DataColumnSidecarFuluView::slot(bytes),
+                SidecarLayout::Gloas => DataColumnSidecarGloasView::slot(bytes),
+            }),
+            RpcResponse::ExecutionPayloadEnvelope { .. } => {
+                if !SignedExecutionPayloadEnvelopeView::check_size(bytes) {
+                    return None;
+                }
+                let message = SignedExecutionPayloadEnvelopeView::message(bytes);
+                if !ExecutionPayloadEnvelopeView::check_size(message) {
+                    return None;
+                }
+                let payload = ExecutionPayloadEnvelopeView::payload(message);
+                (payload.len() >= EXECUTION_PAYLOAD_FIXED_GLOAS)
+                    .then(|| ExecutionPayloadView::slot_number(payload))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
+#[repr(C)]
+pub struct SlotRange {
+    pub start: u64,
+    pub count: u64,
+}
+
+impl SlotRange {
+    pub fn contains(&self, slot: u64) -> bool {
+        slot.checked_sub(self.start).is_some_and(|ahead| ahead < self.count)
+    }
 }
 
 #[derive(Clone, Copy, Debug, TypeHash)]
@@ -821,6 +895,10 @@ pub enum PeerEvent {
         recv_ts: Nanos,
         accepted: bool,
     },
+    /// A by-range stream brought a custody column the node did not hold.
+    ColumnRangeAnswered {
+        stream_id: P2pStreamId,
+    },
     P2pGossipInvalidControl {
         p2p_peer: PeerConnectionId,
     },
@@ -1010,8 +1088,8 @@ impl SyncNeed {
     }
 }
 
-/// Sync target chosen by the peer manager.
-#[derive(Clone, Copy, PartialEq, Eq, TypeHash)]
+/// Sync target chosen by Control.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, TypeHash)]
 #[repr(C, u8)]
 pub enum SyncUpdate {
     /// Chase a specific finalized checkpoint. Pinned until reached or
@@ -1020,7 +1098,7 @@ pub enum SyncUpdate {
         target_epoch: u64,
         target_root: [u8; 32],
     },
-    /// Sync to a peer's head slot.
+    /// Sync to a peer's head block.
     SyncingHead {
         head_root: [u8; 32],
         head_slot: u64,
@@ -1067,6 +1145,14 @@ impl SyncUpdate {
         }
     }
 
+    pub fn target_root(self) -> Option<B256> {
+        match self {
+            Self::SyncingFinalized { target_root, .. } => Some(target_root),
+            Self::SyncingHead { head_root, .. } => Some(head_root),
+            Self::Following | Self::Stalled => None,
+        }
+    }
+
     pub fn end_slot(self) -> u64 {
         const EPOCHS_TO_FINALIZE: u64 = 2;
         match self {
@@ -1075,20 +1161,6 @@ impl SyncUpdate {
             }
             Self::SyncingHead { head_slot, .. } => head_slot,
             Self::Following | Self::Stalled => 0,
-        }
-    }
-
-    pub fn same_target_as(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Following, Self::Following) | (Self::Stalled, Self::Stalled) => true,
-            (
-                Self::SyncingFinalized { target_epoch: e1, target_root: r1 },
-                Self::SyncingFinalized { target_epoch: e2, target_root: r2 },
-            ) => e1 == e2 && r1 == r2,
-            (Self::SyncingHead { head_root: r1, .. }, Self::SyncingHead { head_root: r2, .. }) => {
-                r1 == r2
-            }
-            _ => false,
         }
     }
 
@@ -1137,6 +1209,7 @@ pub enum RpcOffence {
     ErrorResponse,
     OversizedBlock,
     InvalidBlock,
+    OutsideRange { request_id: u64 },
     InvalidColumn,
     KzgProof,
     InvalidBackfillColumn,
@@ -1153,6 +1226,7 @@ impl RpcOffence {
             Self::ErrorResponse => "rpc error response",
             Self::OversizedBlock => "oversized rpc block",
             Self::InvalidBlock => "invalid rpc block",
+            Self::OutsideRange { .. } => "rpc chunk outside the requested range",
             Self::InvalidColumn => "invalid data column",
             Self::KzgProof => "data column kzg proof failed",
             Self::InvalidBackfillColumn => "invalid backfill data column",
@@ -1452,6 +1526,16 @@ pub struct PtcObservation {
     pub blob_data_available: bool,
 }
 
+/// The selected head's last block at or before a sync target. An epoch
+/// boundary may be skipped, but a head claim names an actual block slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
+#[repr(C)]
+pub struct SyncAncestor {
+    pub target_slot: u64,
+    pub block_slot: u64,
+    pub block_root: B256,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
@@ -1473,6 +1557,7 @@ pub enum BeaconStateEvent {
     Status {
         ssz: [u8; STATUS_V2_SIZE],
         latest_block_slot: u64,
+        sync_ancestor: Option<SyncAncestor>,
         wall_slot: u64,
         head_optimistic: bool,
         enr_fork_id: [u8; 16],

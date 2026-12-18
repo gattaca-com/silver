@@ -1,16 +1,10 @@
 use std::ops::RangeInclusive;
 
 use fxhash::FxHashMap;
-use silver_common::{PeerConnectionId, ssz_view::StatusView};
+use silver_common::{PeerConnectionId, SyncUpdate, ssz_view::StatusView};
 use silver_peer::{RejectedRoots, SyncingConfig};
 
 use super::{SLOTS_PER_EPOCH, sync_window::Slot};
-
-#[derive(Clone, Copy)]
-struct HeadAgg {
-    head_slot: u64,
-    peer_count: u16,
-}
 
 #[derive(Clone, Copy)]
 struct PeerClaim {
@@ -47,8 +41,7 @@ impl PeerClaim {
 
 pub(super) struct PeerView {
     claims: FxHashMap<PeerConnectionId, PeerClaim>,
-    finalized_counts: FxHashMap<(u64, [u8; 32]), u16>,
-    head_counts: FxHashMap<[u8; 32], HeadAgg>,
+    counts: FxHashMap<SyncUpdate, usize>,
     rejected: RejectedRoots,
     /// Roots whose chain stalled on a slot nobody served.
     unavailable: RejectedRoots,
@@ -58,8 +51,7 @@ impl PeerView {
     pub(super) fn new(cap: usize) -> Self {
         Self {
             claims: FxHashMap::default(),
-            finalized_counts: FxHashMap::default(),
-            head_counts: FxHashMap::default(),
+            counts: FxHashMap::default(),
             rejected: RejectedRoots::new(cap),
             unavailable: RejectedRoots::new(cap),
         }
@@ -147,85 +139,31 @@ impl PeerView {
     }
 
     fn rebuild_counts(&mut self) {
-        self.finalized_counts.clear();
-        self.head_counts.clear();
+        self.counts.clear();
         for claim in self.claims.values() {
-            *self
-                .finalized_counts
-                .entry((claim.finalized_epoch, claim.finalized_root))
-                .or_insert(0) += 1;
-            self.head_counts
-                .entry(claim.head_root)
-                .and_modify(|a| {
-                    a.peer_count = a.peer_count.saturating_add(1);
-                    a.head_slot = a.head_slot.max(claim.head_slot);
-                })
-                .or_insert(HeadAgg { head_slot: claim.head_slot, peer_count: 1 });
+            let finalized = SyncUpdate::SyncingFinalized {
+                target_epoch: claim.finalized_epoch,
+                target_root: claim.finalized_root,
+            };
+            let head =
+                SyncUpdate::SyncingHead { head_slot: claim.head_slot, head_root: claim.head_root };
+            *self.counts.entry(finalized).or_default() += 1;
+            *self.counts.entry(head).or_default() += 1;
         }
     }
 
-    fn min_target_backers(&self, cfg: &SyncingConfig) -> u64 {
-        (self.claims.len() as u64).checked_div(cfg.target_backing_divisor).unwrap_or(0).max(1)
+    pub(super) fn backers(&self, target: SyncUpdate) -> usize {
+        self.counts.get(&target).copied().unwrap_or(0)
     }
 
-    pub(super) fn backs_finalized(&self, epoch: u64, root: &[u8; 32]) -> bool {
-        self.finalized_counts.contains_key(&(epoch, *root))
-    }
-
-    pub(super) fn backs_head(&self, root: &[u8; 32]) -> bool {
-        self.head_counts.contains_key(root)
-    }
-
-    pub(super) fn best_finalized_target(
+    /// A vote is for an exact (kind, height, root) claim. Two different
+    /// heights for one root cannot combine to meet the backing threshold.
+    pub(super) fn candidates(
         &self,
-        our_epoch: u64,
-        our_head_slot: u64,
-        wall_slot: u64,
         cfg: &SyncingConfig,
-        block_gap: bool,
-    ) -> Option<(u64, [u8; 32])> {
-        let lag = if block_gap { 0 } else { cfg.finalized_lag_threshold_epochs };
-        let trigger_epoch = our_epoch.saturating_add(lag);
-        let min_backers = self.min_target_backers(cfg);
-        self.finalized_counts
-            .iter()
-            .filter(|((epoch, root), backers)| {
-                let target_slot = epoch.saturating_mul(SLOTS_PER_EPOCH);
-                u64::from(**backers) >= min_backers &&
-                    *epoch >= trigger_epoch &&
-                    target_slot > our_head_slot &&
-                    !self.is_excluded(root) &&
-                    target_slot <= wall_slot.saturating_add(cfg.wall_clock_tolerance_slots)
-            })
-            .max_by(|a, b| {
-                a.1.cmp(b.1).then_with(|| a.0.0.cmp(&b.0.0)).then_with(|| a.0.1.cmp(&b.0.1))
-            })
-            .map(|(&(e, r), _)| (e, r))
-    }
-
-    pub(super) fn best_head_target(
-        &self,
-        our_head_slot: u64,
-        wall_slot: u64,
-        cfg: &SyncingConfig,
-        block_gap: bool,
-    ) -> Option<([u8; 32], u64)> {
-        let head_lag = if block_gap { 0 } else { cfg.head_lag_threshold_slots };
-        let min_backers = self.min_target_backers(cfg);
-        self.head_counts
-            .iter()
-            .filter(|(root, a)| {
-                u64::from(a.peer_count) >= min_backers &&
-                    a.head_slot > our_head_slot.saturating_add(head_lag) &&
-                    a.head_slot <= wall_slot.saturating_add(cfg.wall_clock_tolerance_slots) &&
-                    !self.is_excluded(root)
-            })
-            .max_by(|a, b| {
-                a.1.peer_count
-                    .cmp(&b.1.peer_count)
-                    .then_with(|| a.1.head_slot.cmp(&b.1.head_slot))
-                    .then_with(|| a.0.cmp(b.0))
-            })
-            .map(|(&head_root, a)| (head_root, a.head_slot))
+    ) -> impl Iterator<Item = (SyncUpdate, usize)> {
+        let min =
+            (self.claims.len() as u64).checked_div(cfg.target_backing_divisor).unwrap_or(0).max(1);
+        self.counts.iter().filter_map(move |(&target, &n)| (n as u64 >= min).then_some((target, n)))
     }
 }

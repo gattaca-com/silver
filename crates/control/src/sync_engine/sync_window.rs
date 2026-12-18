@@ -181,13 +181,7 @@ impl SyncWindow {
         f(entry);
     }
 
-    pub fn block_received(
-        &mut self,
-        slot: Slot,
-        block_root: [u8; 32],
-        parent_slot: Option<Slot>,
-        applied: bool,
-    ) {
+    pub fn block_received(&mut self, slot: Slot, block_root: [u8; 32], applied: bool) {
         let state = match applied {
             true => BlockState::Applied,
             false => BlockState::Parked,
@@ -203,10 +197,14 @@ impl SyncWindow {
             }
             e.seen_blocks.count += 1;
         });
-        if let Some(parent) = parent_slot {
-            let first = parent.max(self.tail).saturating_add(1);
-            for empty in first..slot.min(self.ceiling().saturating_add(1)) {
-                self.mark_empty(empty);
+    }
+
+    /// A rejected block takes the blocks parked on it down with it. Nothing
+    /// here says which those are, so every parked slot is owed again.
+    pub(super) fn forget_parked(&mut self) {
+        for entry in &mut self.slots {
+            if entry.coverage.block == BlockState::Parked {
+                entry.coverage.block = BlockState::Unknown;
             }
         }
     }
@@ -299,13 +297,13 @@ mod tests {
     fn bare_window_reseeds_onto_a_lower_range() {
         let mut window = SyncWindow::new();
         window.set_tail(999);
-        window.block_received(1000, [1; 32], None, true);
+        window.block_received(1000, [1; 32], true);
         assert!(window.advance_tail(1031, needs()), "its own coverage moves the tail");
         assert_eq!(window.tail(), 1000);
 
         window.set_tail(967);
         window.drop_above(967);
-        window.block_received(968, [2; 32], None, true);
+        window.block_received(968, [2; 32], true);
         assert_eq!(
             window.coverage(968).block,
             BlockState::Applied,
@@ -314,12 +312,12 @@ mod tests {
     }
 
     #[test]
-    fn far_future_block_marks_only_window_slots_empty() {
+    fn far_future_block_does_not_change_the_window() {
         let mut window = SyncWindow::new();
         window.set_tail(9);
-        window.block_received(u64::MAX, [1; 32], Some(10), false);
-        assert_eq!(window.coverage(11).block, BlockState::Empty);
-        assert_eq!(window.coverage(window.ceiling()).block, BlockState::Empty);
+        window.block_received(u64::MAX, [1; 32], false);
+        assert_eq!(window.coverage(11).block, BlockState::Unknown);
+        assert_eq!(window.coverage(window.ceiling()).block, BlockState::Unknown);
     }
 
     #[test]

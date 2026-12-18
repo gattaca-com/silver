@@ -221,6 +221,8 @@ pub(crate) fn decay(state: &mut PeerState, params: &ScoreParams) {
         state.application_score = 0.0;
     }
 
+    state.column_ranges_unanswered = state.column_ranges_unanswered.saturating_sub(1);
+
     for t in state.topic_stats.values_mut() {
         decay_to_floor(
             &mut t.first_deliveries,
@@ -430,5 +432,13 @@ mod tests {
             decay(&mut state, &params);
         }
         assert_eq!(state.behaviour_penalty, 0.0);
+    }
+
+    #[test]
+    fn decay_forgives_one_unanswered_column_range() {
+        let mut state = mk_state(Instant::now());
+        state.column_ranges_unanswered = 2;
+        decay(&mut state, &ScoreParams::default());
+        assert_eq!(state.column_ranges_unanswered, 1);
     }
 }

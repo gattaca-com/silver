@@ -1,7 +1,7 @@
 use flux::type_hash_derive::TypeHash;
 
 use crate::{
-    RpcRequest, StreamProtocol, TCacheError, TCacheProducer,
+    PeerConnectionId, RpcRequest, StreamProtocol, TCacheError, TCacheProducer,
     ssz_view::{
         BeaconBlocksByRangeRequestView, DC_BY_ROOT_ID_MIN, DataColumnSidecarsByRangeRequestView,
         DataColumnsByRootRequestView, ExecutionPayloadEnvelopesByRangeRequestView,
@@ -55,6 +55,10 @@ pub struct SyncRequest {
 }
 
 impl SyncRequest {
+    pub fn is_live_range(&self) -> bool {
+        self.origin == Origin::Live && matches!(self.scope, Scope::Range { .. })
+    }
+
     pub fn protocol(&self) -> StreamProtocol {
         match (self.kind, self.scope) {
             (DataKind::Block, Scope::Range { .. }) => StreamProtocol::BeaconBlocksByRange,
@@ -87,6 +91,24 @@ impl SyncRequest {
             DataKind::Columns => slots.saturating_mul(self.columns.count_ones() as u64),
         }
         .max(1)
+    }
+}
+
+/// Peers to rank last when a request is placed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AvoidedPeers([Option<PeerConnectionId>; 4]);
+
+impl AvoidedPeers {
+    /// The oldest peer is forgotten once the list is full.
+    pub fn push(&mut self, peer: PeerConnectionId) {
+        if !self.contains(peer) {
+            self.0.rotate_right(1);
+            self.0[0] = Some(peer);
+        }
+    }
+
+    pub fn contains(&self, peer: PeerConnectionId) -> bool {
+        self.0.contains(&Some(peer))
     }
 }
 

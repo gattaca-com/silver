@@ -396,31 +396,36 @@ impl Tile<SilverSpine> for StorageTile {
             }
             RpcInbound::Response(rsp) => {
                 let id = RequestId::from(rsp.application_id);
+                let report = |e| IoEvent::PeerEvent(e).produce(producers);
                 match rsp.response {
-                    silver_common::RpcResponse::BeaconBlock { fork_digest: _, ssz }
+                    silver_common::RpcResponse::BeaconBlock { ssz, .. }
                         if id.is(DataKind::Block, Origin::Backfill) =>
                     {
-                        let t_read = self.reader.acquire(ssz);
-                        self.store.backfill_block(t_read.into_inner());
+                        if let Some(block) = rsp.acquire(ssz, &mut self.reader, report) {
+                            self.store.backfill_block(block.into_inner());
+                        }
                     }
-                    silver_common::RpcResponse::DataColumnSidecar { fork_digest: _, ssz }
+                    silver_common::RpcResponse::DataColumnSidecar { ssz, .. }
                         if id.is(DataKind::Columns, Origin::Backfill) =>
                     {
                         silver_log::debug!("backfill data column sidecar over rpc");
-                        let t_read = self.reader.acquire(ssz);
+                        let Some(column) = rsp.acquire(ssz, &mut self.reader, report) else {
+                            return
+                        };
                         self.store.backfill_data_column(
-                            t_read.into_inner(),
+                            column.into_inner(),
                             rsp.stream_id.peer(),
                             Instant::now(),
                             &mut |io| io.produce(producers),
                         );
                     }
-                    silver_common::RpcResponse::ExecutionPayloadEnvelope {
-                        fork_digest: _,
-                        ssz,
-                    } if id.is(DataKind::Envelope, Origin::Backfill) => {
-                        let t_read = self.reader.acquire(ssz);
-                        self.store.backfill_envelope(t_read.into_inner(), &mut |io| {
+                    silver_common::RpcResponse::ExecutionPayloadEnvelope { ssz, .. }
+                        if id.is(DataKind::Envelope, Origin::Backfill) =>
+                    {
+                        let Some(envelope) = rsp.acquire(ssz, &mut self.reader, report) else {
+                            return
+                        };
+                        self.store.backfill_envelope(envelope.into_inner(), &mut |io| {
                             io.produce(producers)
                         });
                     }
@@ -568,7 +573,11 @@ mod tests {
 
     use silver_beacon_state_data::BeaconStateOwner;
     use silver_common::{
-        DataColumnsEvent, TCache, TCacheId, TCacheProducer, routes, test_util::ShmemDir, typed,
+        DataColumnsEvent, P2pStreamId, PeerConnectionId, RpcOffence, RpcResponse,
+        RpcResponseInbound, SlotRange, StreamProtocol, TCache, TCacheId, TCacheProducer, routes,
+        ssz_view::DATA_COLUMN_SIDECAR_GLOAS_MIN,
+        test_util::{ShmemDir, empty_signed_envelope},
+        typed,
     };
     use tempfile::TempDir;
 
@@ -630,11 +639,12 @@ mod tests {
     }
 
     fn empty_tile(store_dir: &str) -> StorageTile {
-        empty_tile_with_columns(store_dir).0
+        empty_tile_with_producers(store_dir).0
     }
 
-    /// Also returns the data-columns producer the tile's persist reader is on.
-    fn empty_tile_with_columns(store_dir: &str) -> (StorageTile, TProducer) {
+    fn empty_tile_with_producers(
+        store_dir: &str,
+    ) -> (StorageTile, TProducer, TProducer, TProducer) {
         let pg = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
         let dc = TCache::producer(TCacheId::ControlSlot, 1 << 16);
         let rpc = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
@@ -655,7 +665,82 @@ mod tests {
         )
         .unwrap();
         tile.open_tcaches().unwrap();
-        (tile, dc)
+        (tile, dc, rpc, rpc_columns)
+    }
+
+    #[test]
+    fn backfill_reports_each_out_of_range_chunk_with_its_request_id() {
+        let directory = TempDir::new().unwrap();
+        let (mut tile, _, mut rpc, mut columns) =
+            empty_tile_with_producers(directory.path().to_str().unwrap());
+        let base = ShmemDir::new().unwrap();
+        let mut spine = Box::new(SilverSpine::new_with_base_dir(base.path(), None));
+        let mut storage = SpineAdapter::connect_tile(&tile, &mut spine);
+        let mut injector = SpineAdapter::connect_tile(&Injector, &mut spine);
+        storage.consume(|_: RpcInbound, _| {});
+        injector.consume(|_: PeerEvent, _| {});
+
+        let peer = PeerConnectionId::new(7, 1);
+        let mut send = |kind, protocol, response| {
+            let application_id = RequestId { kind, origin: Origin::Backfill, seq: 17 }.into();
+            injector.produce(RpcInbound::Response(RpcResponseInbound {
+                application_id,
+                stream_id: P2pStreamId::new(peer, 0, protocol, false),
+                requested_range: Some(SlotRange { start: 8, count: 3 }),
+                response,
+            }));
+            application_id
+        };
+        let mut write = |bytes: &[u8]| {
+            typed::Read::produced(
+                rpc.write_with(bytes.len(), |buf| buf.copy_from_slice(bytes)).unwrap(),
+            )
+        };
+        let block =
+            send(DataKind::Block, StreamProtocol::BeaconBlocksByRange, RpcResponse::BeaconBlock {
+                fork_digest: [0; 4],
+                ssz: write(&make_block(11, false)),
+            });
+        let envelope = send(
+            DataKind::Envelope,
+            StreamProtocol::ExecutionPayloadEnvelopesByRange,
+            RpcResponse::ExecutionPayloadEnvelope {
+                fork_digest: [0; 4],
+                ssz: write(&empty_signed_envelope(7, [1; 32])),
+            },
+        );
+        let sidecar = columns
+            .write_with(DATA_COLUMN_SIDECAR_GLOAS_MIN, |buf| {
+                buf.fill(0);
+                for off in [8, 12] {
+                    buf[off..off + 4]
+                        .copy_from_slice(&(DATA_COLUMN_SIDECAR_GLOAS_MIN as u32).to_le_bytes());
+                }
+                buf[16..24].copy_from_slice(&11u64.to_le_bytes());
+            })
+            .unwrap();
+        let column = send(
+            DataKind::Columns,
+            StreamProtocol::DataColumnSidecarsByRange,
+            RpcResponse::DataColumnSidecar {
+                fork_digest: [0; 4],
+                ssz: typed::Read::produced(sidecar),
+            },
+        );
+        tile.loop_body(&mut storage);
+        let mut charges = Vec::new();
+        injector.consume(|event: PeerEvent, _| {
+            if let PeerEvent::RpcMisbehaviour {
+                p2p_peer,
+                offence: RpcOffence::OutsideRange { request_id },
+                ..
+            } = event
+            {
+                assert_eq!(p2p_peer, peer);
+                charges.push(request_id);
+            }
+        });
+        assert_eq!(charges, [block, envelope, column]);
     }
 
     #[test]
@@ -733,12 +818,9 @@ mod tests {
     #[test]
     fn fetched_columns_are_readable_through_both_readers() {
         let directory = TempDir::new().unwrap();
-        let mut tile = empty_tile(directory.path().to_str().unwrap());
-        let mut ring = TCache::producer(TCacheId::RpcColumns, 1 << 16);
+        let (mut tile, _, _, mut ring) =
+            empty_tile_with_producers(directory.path().to_str().unwrap());
         let mut table = *tile.reader.table();
-        table.set(ring.cache_ref());
-        (tile.reader, tile.persist_reader) = (Reader::new(table), Reader::new(table));
-        tile.open_tcaches().unwrap();
         // The Columns reader also opens the gossip and handoff rings.
         let gossip = TCache::producer(TCacheId::ControlGossip, 1 << 16);
         let handoff = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 16);
@@ -757,7 +839,8 @@ mod tests {
     #[test]
     fn idle_storage_follows_the_data_columns_floor_without_persist_events() {
         let directory = TempDir::new().unwrap();
-        let (mut tile, mut producer) = empty_tile_with_columns(directory.path().to_str().unwrap());
+        let (mut tile, mut producer, ..) =
+            empty_tile_with_producers(directory.path().to_str().unwrap());
         let base = ShmemDir::new().unwrap();
         let mut spine = Box::new(SilverSpine::new_with_base_dir(base.path(), None));
         let mut adapter = SpineAdapter::connect_tile(&tile, &mut spine);

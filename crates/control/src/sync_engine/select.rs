@@ -1,6 +1,29 @@
 use silver_common::SyncUpdate;
 
-use super::{Ctx, SLOTS_PER_EPOCH};
+use super::{Ctx, LocalView};
+
+impl LocalView {
+    /// A head names an actual block. A checkpoint names the last block at
+    /// or before its epoch boundary, which may have been skipped.
+    fn reached(&self, target: SyncUpdate) -> bool {
+        let (Some(slot), Some(root)) = (target.target_slot(), target.target_root()) else {
+            return false;
+        };
+        let checkpoint = matches!(target, SyncUpdate::SyncingFinalized { .. });
+        if checkpoint && self.finalized_slot() >= slot && self.finalized_root == root {
+            return true;
+        }
+        if self.head_slot == slot {
+            return self.head_root == Some(root);
+        }
+        self.head_slot > slot &&
+            self.ancestor.is_some_and(|a| {
+                a.target_slot == slot &&
+                    a.block_root == root &&
+                    (a.block_slot == slot || (checkpoint && a.block_slot < slot))
+            })
+    }
+}
 
 pub(super) fn select_target(
     ctx: &Ctx,
@@ -8,55 +31,73 @@ pub(super) fn select_target(
     current: Option<SyncUpdate>,
 ) -> Option<SyncUpdate> {
     let local = &ctx.local;
-    if !local.have_status {
+    let peers = &ctx.peers;
+    if !local.have_status || (current.is_none() && !peers.received_statuses()) {
         return None;
     }
 
-    let local_head_slot = local.head_imported_slot;
-    let wall_slot = local.wall_slot;
-
-    if let Some(SyncUpdate::SyncingFinalized { target_epoch, target_root }) = current {
-        let target_slot = target_epoch.saturating_mul(SLOTS_PER_EPOCH);
-        let reached = (local.finalized_epoch >= target_epoch &&
-            local.finalized_root == target_root) ||
-            local_head_slot >= target_slot;
-        if !reached &&
-            !ctx.peers.is_excluded(&target_root) &&
-            ctx.peers.backs_finalized(target_epoch, &target_root)
-        {
-            return Some(SyncUpdate::SyncingFinalized { target_epoch, target_root });
-        }
-    }
-
-    if let Some(SyncUpdate::SyncingHead { head_root, head_slot }) = current {
-        let reached = local_head_slot >= head_slot;
-        if !reached && !ctx.peers.is_excluded(&head_root) && ctx.peers.backs_head(&head_root) {
-            return Some(SyncUpdate::SyncingHead { head_root, head_slot });
-        }
-    }
-
-    if let Some((epoch, root)) = ctx.peers.best_finalized_target(
-        local.finalized_epoch,
-        local_head_slot,
-        wall_slot,
-        &ctx.cfg,
-        block_gap,
-    ) {
-        return Some(SyncUpdate::SyncingFinalized { target_epoch: epoch, target_root: root });
-    }
-
-    if let Some((head_root, head_slot)) =
-        ctx.peers.best_head_target(local_head_slot, wall_slot, &ctx.cfg, block_gap)
+    let unfinished = current.filter(|t| t.is_syncing() && !local.reached(*t));
+    let backed = unfinished.filter(|&t| peers.backers(t) != 0);
+    if let Some(target) = backed &&
+        let Some(root) = target.target_root() &&
+        !peers.is_excluded(&root)
     {
-        return Some(SyncUpdate::SyncingHead { head_root, head_slot });
+        return Some(target);
     }
 
-    if current.is_none() && !ctx.peers.received_statuses() {
-        return None;
+    let cfg = &ctx.cfg;
+    let max_slot = local.wall_slot.saturating_add(cfg.wall_clock_tolerance_slots);
+    let epoch_lag = if block_gap { 1 } else { cfg.finalized_lag_threshold_epochs.max(1) };
+    let head_lag = if block_gap || unfinished.is_some() { 0 } else { cfg.head_lag_threshold_slots };
+    let local_backers = local.head_root.map_or(0, |head_root| {
+        peers.backers(SyncUpdate::SyncingHead { head_slot: local.head_slot, head_root })
+    });
+
+    // Prefer a usable checkpoint, then the best-backed head. Keep an
+    // unavailable candidate as evidence that we are still behind.
+    let best = peers
+        .candidates(cfg)
+        .filter_map(|(target, backers)| {
+            let slot = target.target_slot()?;
+            let root = target.target_root()?;
+            if slot > max_slot || slot < local.head_slot || local.reached(target) {
+                return None;
+            }
+            let checkpoint = match target {
+                SyncUpdate::SyncingFinalized { target_epoch, .. } => {
+                    if target_epoch < local.finalized_epoch.saturating_add(epoch_lag) {
+                        return None;
+                    }
+                    true
+                }
+                SyncUpdate::SyncingHead { .. } => {
+                    // While following, gossip and fork choice handle siblings.
+                    // At startup or during catch-up prefer our fork in a tie.
+                    let competing = slot == local.head_slot &&
+                        current != Some(SyncUpdate::Following) &&
+                        backers > local_backers;
+                    if slot <= local.finalized_slot() ||
+                        (!competing && slot <= local.head_slot.saturating_add(head_lag))
+                    {
+                        return None;
+                    }
+                    false
+                }
+                SyncUpdate::Stalled | SyncUpdate::Following => return None,
+            };
+            let usable = !peers.is_excluded(&root);
+            Some(((usable, checkpoint, backers, slot, root), target))
+        })
+        .max_by_key(|(rank, _)| *rank);
+    if let Some(((usable, ..), target)) = best {
+        return Some(if usable { target } else { SyncUpdate::Stalled });
     }
 
-    // No usable sync target was found above, so if we are behind, we are stalled.
-    let peers_ahead = ctx.peers.any_peer_ahead_of(local_head_slot, &ctx.cfg);
-    let stalled = block_gap && !ctx.peers.any_peer_level_with(local_head_slot, &ctx.cfg);
-    if peers_ahead || stalled { Some(SyncUpdate::Stalled) } else { Some(SyncUpdate::Following) }
+    let peers_ahead = peers.any_peer_ahead_of(local.head_slot, cfg);
+    let stalled = block_gap && !peers.any_peer_level_with(local.head_slot, cfg);
+    if backed.is_some() || peers_ahead || stalled {
+        Some(SyncUpdate::Stalled)
+    } else {
+        Some(SyncUpdate::Following)
+    }
 }

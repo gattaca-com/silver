@@ -2665,6 +2665,7 @@ mod tests {
         BeaconStateEvent::Status {
             ssz,
             latest_block_slot: slot,
+            sync_ancestor: None,
             wall_slot: slot,
             head_optimistic: optimistic,
             enr_fork_id: [0; 16],

@@ -11,8 +11,8 @@ pub use crate::{
         parse_eth2_multiaddr,
     },
     request::{
-        DataKind, Origin, RequestId, Scope, SyncRequest, data_columns_by_range_tokens,
-        data_columns_by_root_tokens,
+        AvoidedPeers, DataKind, Origin, RequestId, Scope, SyncRequest,
+        data_columns_by_range_tokens, data_columns_by_root_tokens,
     },
     spine::{
         AcquiredRead as TRead, Consumer as TConsumer, Error as TCacheError, Producer as TProducer,

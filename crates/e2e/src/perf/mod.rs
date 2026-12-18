@@ -53,7 +53,7 @@ impl Fixtures {
         let (state_ssz, _) = self.dir.root().read_finalized_state().expect("finalized state");
         // Empty when absent: the harness then decompresses every key.
         let pubkeys = fs::read(self.dir.root().finalized_pubkeys()).unwrap_or_default();
-        PmBsHarness::with_pubkeys(&state_ssz, &pubkeys, self.blocks.len())
+        PmBsHarness::with_pubkeys(&state_ssz, &pubkeys, &self.blocks)
     }
 }
 

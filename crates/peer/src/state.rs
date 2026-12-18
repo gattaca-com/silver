@@ -13,7 +13,7 @@ use std::{
 use fxhash::FxHashMap;
 use silver_common::{
     AgentString, CountingWitherFilter, GossipOffer, GossipTopic, MessageId, MessageIdHashState,
-    PeerConnectionId, PeerId, PeerScores, PeerTopicScores, StreamProtocol,
+    P2pStreamId, PeerConnectionId, PeerId, PeerScores, PeerTopicScores, StreamProtocol,
     rpc_rate_limit::{N_STREAM_PROTOCOLS, RpcRateLimit, RpcRateLimitSet},
 };
 
@@ -95,6 +95,13 @@ pub(crate) struct PeerState {
     pub outbound_in_flight: [u32; N_STREAM_PROTOCOLS],
     /// A stalled peer is a fallback until a tracked RPC delivers a data chunk.
     pub rpc_stalled: bool,
+    /// Live column ranges sent to the peer that brought no valid custody
+    /// column the node did not hold. Each score decay takes one off, so a
+    /// peer with nothing new to give is asked again.
+    pub column_ranges_unanswered: u32,
+    /// The stream that last took one off `column_ranges_unanswered`: a range
+    /// answers for itself once, however many columns it brings.
+    pub column_range_credited: Option<P2pStreamId>,
 
     // Prune backoff deadlines per wire topic
     pub backoffs: FxHashMap<TopicKey, Instant>,
@@ -154,6 +161,8 @@ impl Default for PeerState {
             outbound_rpc_limits: RpcRateLimitSet::default(),
             outbound_in_flight: [0; N_STREAM_PROTOCOLS],
             rpc_stalled: false,
+            column_ranges_unanswered: 0,
+            column_range_credited: None,
             backoffs: FxHashMap::default(),
             advertised_backoffs: FxHashMap::default(),
             cached_score: 0.0,
@@ -198,6 +207,8 @@ impl PeerState {
         self.outbound_rpc_limits = RpcRateLimitSet::default();
         self.outbound_in_flight = [0; N_STREAM_PROTOCOLS];
         self.rpc_stalled = false;
+        self.column_ranges_unanswered = 0;
+        self.column_range_credited = None;
         self.backoffs.clear();
         self.advertised_backoffs.clear();
         self.cached_score = 0.0;

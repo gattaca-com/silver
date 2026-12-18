@@ -750,6 +750,11 @@ fn gossip_columns_are_relayed_and_rpc_columns_only_persisted() {
                 out.publications.is_empty(),
                 "following={following}: RPC columns are republished off `Persist`, not here"
             );
+            assert_eq!(
+                out.range_answers.iter().any(|stream| stream.peer() == PEER_A),
+                CUSTODY_COLUMNS & (1 << index) != 0,
+                "following={following}: a stored by-range column credits its stream"
+            );
         }
     }
 }

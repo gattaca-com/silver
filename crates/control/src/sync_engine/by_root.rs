@@ -4,7 +4,7 @@ use std::{
 };
 
 use fxhash::FxHashMap;
-use silver_common::{DataKind, Origin, RequestId, Scope, SyncRequest, hex32};
+use silver_common::{AvoidedPeers, DataKind, Origin, RequestId, Scope, SyncRequest, hex32};
 
 use super::{ControlCounters, SyncAction, sync_window::Slot};
 
@@ -33,6 +33,7 @@ struct Need {
     wanted_at: Slot,
     due: Instant,
     attempts: u32,
+    target_only: bool,
 }
 
 impl Need {
@@ -59,7 +60,8 @@ impl Need {
     }
 
     fn new(kind: DataKind, origin: Origin, columns: u128, wanted_at: Slot, now: Instant) -> Self {
-        let mut need = Self { kind, origin, columns, wanted_at, due: now, attempts: 0 };
+        let mut need =
+            Self { kind, origin, columns, wanted_at, due: now, attempts: 0, target_only: false };
         need.due = now + need.due_in();
         need
     }
@@ -117,6 +119,7 @@ impl ByRootRequests {
                 let held = e.get_mut();
                 (held.origin, held.columns) = (need.origin, need.columns);
                 held.wanted_at = held.wanted_at.max(need.wanted_at);
+                held.target_only &= need.target_only;
             }
             Entry::Vacant(e) => {
                 let due = need.due;
@@ -141,6 +144,29 @@ impl ByRootRequests {
             "an empty column mask asks for nothing; `Arrived` is how a need clears"
         );
         self.insert(root, Need::new(kind, origin, columns, wanted_at, now));
+    }
+
+    pub(super) fn want_target(&mut self, root: [u8; 32], slot: Slot, now: Instant) {
+        // This is polled on every drive. If full, wait for space without
+        // recording another refusal each turn.
+        if self.needs.len() < self.cap &&
+            !self.needs.contains_key(&NeedKey { root, kind: DataKind::Block })
+        {
+            let mut need = Need::new(DataKind::Block, Origin::Live, 0, slot, now);
+            need.target_only = true;
+            self.insert(root, need);
+        }
+    }
+
+    /// A child may still need this block after we switch targets.
+    pub(super) fn retire_target(&mut self, root: [u8; 32]) {
+        if self
+            .needs
+            .get(&NeedKey { root, kind: DataKind::Block })
+            .is_some_and(|need| need.target_only)
+        {
+            self.retire(&root, DataKind::Block);
+        }
     }
 
     pub(super) fn retire(&mut self, root: &[u8; 32], kind: DataKind) {
@@ -267,7 +293,12 @@ fn offer(need: &mut Need, root: [u8; 32], next_id: &mut u64, now: Instant) -> Sy
             "by-root need unanswered; still escalating"
         );
     }
-    SyncAction::Request { request_id, request: need.request(root), exclude: None }
+    SyncAction::Request {
+        request_id,
+        request: need.request(root),
+        exclude: None,
+        avoid: AvoidedPeers::default(),
+    }
 }
 
 #[cfg(test)]

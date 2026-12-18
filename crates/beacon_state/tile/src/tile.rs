@@ -21,9 +21,8 @@ use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
     DataColumnsEvent, DataKind, EngineResp, GossipKind, GossipTopic, HeadChange, HeadRoots,
     NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus, PtcObservation, ReplayBlock,
-    RequestId, RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine,
-    SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer, hex32,
-    routes,
+    RequestId, RpcInbound, RpcResponse, SidecarBidResponse, SilverSpine, SyncAncestor, SyncNeed,
+    SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer, hex32, routes,
     ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
     typed,
@@ -670,8 +669,7 @@ impl BeaconStateTile {
         buf
     }
 
-    /// Slot of the highest block we've imported (`last_applied`), excluding
-    /// empty slots. Sync's request watermark keys off this.
+    /// Slot of the last applied block, which may differ from the selected head.
     fn last_applied_block_slot(&self) -> Slot {
         self.slot_state_at(self.last_applied).latest_block_header.slot
     }
@@ -699,6 +697,16 @@ impl BeaconStateTile {
             previous_duty_dependent_root: dependent(epoch.saturating_sub(1))?,
             current_duty_dependent_root: dependent(epoch)?,
         })
+    }
+
+    fn sync_ancestor(&self, head: SelectedHead) -> Option<SyncAncestor> {
+        let target_slot = self.sync_target.target_slot()?;
+        if target_slot == 0 || self.fork_choice.node(head.idx).slot <= target_slot {
+            return None;
+        }
+        let block_root = self.fork_choice.checkpoint_block_of(head.idx, target_slot)?;
+        let idx = self.fork_choice.find_node_idx(&block_root)?;
+        Some(SyncAncestor { target_slot, block_root, block_slot: self.fork_choice.node(idx).slot })
     }
 
     fn status_event(&mut self, head: SelectedHead) -> BeaconStateEvent {
@@ -738,6 +746,7 @@ impl BeaconStateTile {
         BeaconStateEvent::Status {
             ssz: self.status_payload(curr.root, head.idx),
             latest_block_slot: self.last_applied_block_slot(),
+            sync_ancestor: self.sync_ancestor(head),
             wall_slot: self.ticker.current_slot(),
             head_optimistic: curr.optimistic,
             enr_fork_id: self.enr_fork_id(),
@@ -1254,6 +1263,13 @@ impl BeaconStateTile {
             silver_log::info!(from = ?self.sync_target, to = ?target, "BeaconState mode transition");
         }
         self.sync_target = target;
+        // A batch can cross the target before Control's selection reaches us.
+        if let Some(slot) = target.target_slot().filter(|&s| s != 0) {
+            let head = self.selected_head();
+            if self.fork_choice.node(head.idx).slot > slot {
+                self.publish_selected_head(head, producers);
+            }
+        }
         if !self.da_required() {
             let dropped = self.pending_blocks.drop_all_staged();
             if dropped > 0 {
@@ -1264,19 +1280,18 @@ impl BeaconStateTile {
     }
 
     fn on_rpc_inbound(&mut self, m: RpcInbound, producers: &mut Producers) {
-        let RpcInbound::Response(RpcResponseInbound { application_id, stream_id, response }) = m
-        else {
-            return;
-        };
-
-        let id = RequestId::from(application_id);
-
-        match response {
+        let RpcInbound::Response(rsp) = m else { return };
+        let id = RequestId::from(rsp.application_id);
+        let stream_id = rsp.stream_id;
+        match rsp.response {
             RpcResponse::BeaconBlock { fork_digest: _, ssz }
                 if id.is(DataKind::Block, Origin::Live) =>
             {
                 silver_log::debug!(?stream_id, "received beacon block over rpc");
-                let acquired = self.reader.acquire(ssz);
+                let Some(acquired) = rsp.acquire(ssz, &mut self.reader, |e| producers.produce(e))
+                else {
+                    return
+                };
                 self.handle_rpc_block(
                     stream_id,
                     typed::Pin::<routes::PayloadCaches, _>::from(acquired).into(),
@@ -1287,7 +1302,10 @@ impl BeaconStateTile {
             RpcResponse::ExecutionPayloadEnvelope { fork_digest: _, ssz }
                 if id.is(DataKind::Envelope, Origin::Live) =>
             {
-                let acquired = self.reader.acquire(ssz);
+                let Some(acquired) = rsp.acquire(ssz, &mut self.reader, |e| producers.produce(e))
+                else {
+                    return
+                };
                 match acquired.buffer() {
                     Ok((data, _)) => {
                         self.handle_execution_payload_envelope(

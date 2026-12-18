@@ -527,6 +527,7 @@ fn status_event(head_slot: u64, wall_slot: u64, head_optimistic: bool) -> Beacon
     BeaconStateEvent::Status {
         ssz,
         latest_block_slot: head_slot,
+        sync_ancestor: None,
         wall_slot,
         head_optimistic,
         enr_fork_id: [0u8; 16],
@@ -560,6 +561,7 @@ fn head_status(
     BeaconStateEvent::Status {
         ssz,
         latest_block_slot: slot,
+        sync_ancestor: None,
         wall_slot: slot,
         head_optimistic: optimistic,
         enr_fork_id: [0u8; 16],

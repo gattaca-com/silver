@@ -6,8 +6,8 @@ use std::collections::VecDeque;
 
 use fxhash::FxHashSet;
 use silver_common::{
-    BlockSource, GossipTopic, PeerConnectionId, PeerStatus, RpcSeverity, StreamProtocol,
-    SyncUpdate,
+    AvoidedPeers, BlockSource, GossipTopic, P2pStreamId, PeerConnectionId, PeerStatus, RpcSeverity,
+    StreamProtocol, SyncUpdate,
     ssz_view::{METADATA_SIZE, STATUS_V2_SIZE, StatusView},
 };
 
@@ -115,19 +115,53 @@ impl PeerManager {
         self.metadata = metadata;
     }
 
-    /// Pick the connected, protocol-supporting peer with the highest cached
-    /// score that also satisfies the caller-supplied `eligible` predicate
-    /// (e.g., "not at outstanding-request cap"). Returns `None` when no peer
-    /// matches.
+    // shortcut: one stream is remembered, so two ranges whose columns arrive in
+    // turn earn one credit per column. Keep a set of streams if that ranks a
+    // peer too well.
+    pub(super) fn column_range_answered(&mut self, stream: P2pStreamId) {
+        if let Some(state) = self.peers.get_mut(&stream.peer()) &&
+            state.column_range_credited != Some(stream)
+        {
+            state.column_range_credited = Some(stream);
+            state.column_ranges_unanswered = state.column_ranges_unanswered.saturating_sub(1);
+        }
+    }
+
+    /// Stalled peers rank last, then those in `avoid`; the score breaks ties.
+    pub(super) fn placement_rank(
+        &self,
+        peer: PeerConnectionId,
+        avoid: AvoidedPeers,
+    ) -> Option<(bool, bool, f64)> {
+        let (preferred, score) = self.peers.get(&peer)?.rpc_priority();
+        Some((preferred, !avoid.contains(peer), score))
+    }
+
+    /// Pick the connected, protocol-supporting peer of the highest rank that
+    /// also satisfies the caller-supplied `eligible` predicate (e.g., "not at
+    /// outstanding-request cap"). Returns `None` when no peer matches.
     pub fn best_peer_for(
         &self,
         protocol: StreamProtocol,
+        block_root: Option<[u8; 32]>,
+        avoid: AvoidedPeers,
         eligible: impl Fn(PeerConnectionId) -> bool,
     ) -> Option<PeerConnectionId> {
         self.database
             .live_peers_supporting(protocol)
             .filter(|p| eligible(*p))
-            .filter_map(|peer| Some((peer, self.peers.get(&peer)?.rpc_priority())))
+            .filter_map(|peer| {
+                let (responsive, helpful, score) = self.placement_rank(peer, avoid)?;
+                // A higher-scoring peer on a sibling branch may never have
+                // seen this block. Prefer peers that explicitly advertised it.
+                let advertised = block_root.is_some_and(|root| {
+                    self.database.peer_status_bytes(peer).is_some_and(|status| {
+                        *StatusView::head_root(status) == root ||
+                            *StatusView::finalized_root(status) == root
+                    })
+                });
+                Some((peer, (responsive, helpful, advertised, score)))
+            })
             .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(peer, _)| peer)
     }
