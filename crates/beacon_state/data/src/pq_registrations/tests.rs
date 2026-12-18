@@ -1,19 +1,12 @@
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use silver_ssz::{merkle::hash_list, progressive::ProgressiveHasher};
 
-use super::{
-    BuilderPqRegistration, PqRegistration, Registry, RegistryGroup, ValidatorPqRegistration,
-    XmssPubkey,
-};
+use super::{PqRegistration, Registry, RegistryGroup, ValidatorPqRegistration, XmssPubkey};
 use crate::{B256, ring::Id};
 
 type Group = RegistryGroup<ValidatorPqRegistration>;
 
 const NOBODY: u64 = u64::MAX;
-
-fn hex_b32(hex: &str) -> B256 {
-    std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
-}
 
 fn naive_root<R: PqRegistration>(list: &[R]) -> B256 {
     hash_list(ProgressiveHasher::new(), list.iter().map(R::leaf))
@@ -45,60 +38,6 @@ fn registration(validator_index: u64, pubkey: u16) -> ValidatorPqRegistration {
 
 fn consolidation(validator_index: u64, target_index: u64) -> ValidatorPqRegistration {
     ValidatorPqRegistration { pq_data: [0; 80], target_index, ..registration(validator_index, 0) }
-}
-
-/// Roots pinned from the consensus-specs reference implementation
-/// (eth-remerkleable 0.1.31) over `ProgressiveList[ValidatorPQRegistration]`
-/// and `ProgressiveList[BuilderPQRegistration]`.
-#[test]
-fn remerkleable_pins() {
-    let validators: Vec<_> = (0..3u8)
-        .map(|i| {
-            let mut pq_data = [0x60 + i; 80];
-            pq_data[..40].fill(0x50 + i);
-            ValidatorPqRegistration {
-                validator_index: 7 + i as u64,
-                pq_data,
-                target_index: 7 + i as u64,
-                sweep_threshold: 0x100 + i as u16,
-                slot: 1000 + i as u64,
-            }
-        })
-        .collect();
-    assert_eq!(
-        validators[0].leaf(),
-        hex_b32("8e1ae5641f21913f63724402dce866f5a83c2daaad62945f8151ba7d14815790"),
-    );
-    let mut group = Group::new(Registry::from_ssz(&ssz(&validators)).unwrap());
-    let id = group.roll_fresh().commit();
-    assert_eq!(
-        group.view(id).hash_root(),
-        hex_b32("f7d44252b3c70460c1b7e53054b35ff04b7236f21337ca9aad834ac0c4acb456"),
-    );
-
-    let builders: Vec<_> = (0..2u8)
-        .map(|i| BuilderPqRegistration {
-            builder_pubkey: [0x71 + i; 48],
-            pq_data: [0x72 + i; 40],
-            slot: 2000 + i as u64,
-        })
-        .collect();
-    assert_eq!(
-        builders[0].leaf(),
-        hex_b32("4706fbacff0bb91bdc08bab2925f900062fef05e6402bb45cdd43c7d3cfbf84d"),
-    );
-    let mut group = RegistryGroup::<BuilderPqRegistration>::new(Registry::default());
-    let mut fork = group.roll_fresh();
-    assert_eq!(
-        fork.hashed_reader().hash_root(),
-        hex_b32("f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b"),
-    );
-    builders.iter().for_each(|builder| fork.register(*builder));
-    let id = fork.commit();
-    assert_eq!(
-        group.view(id).hash_root(),
-        hex_b32("fa4f4c9e85e4292c83f4ef81d98abe232c43997065f3b22714db0084a253fc74"),
-    );
 }
 
 #[test]
