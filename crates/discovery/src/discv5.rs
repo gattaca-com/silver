@@ -385,18 +385,25 @@ impl DiscV5 {
     fn on_pong(
         &mut self,
         src_id: NodeId,
+        src_addr: SocketAddr,
         request_id: RequestId,
         ip: IpAddr,
         port: u16,
         now: Instant,
     ) {
-        match self.pending_pings.remove(&request_id) {
-            Some((expected, _)) if expected == src_id => {}
-            _ => return,
+        if self.pending_pings.get(&request_id).is_none_or(|(expected, _)| *expected != src_id) {
+            return;
+        }
+        self.pending_pings.remove(&request_id);
+
+        // A peer sees only the address family it reached us on.
+        let socket = SocketAddr::new(ip, port);
+        let source = src_addr.ip().to_canonical();
+        if ip.is_ipv4() != source.is_ipv4() || !relay_addr_allowed(source, socket) {
+            return;
         }
 
-        let socket = SocketAddr::new(ip, port);
-        self.ip_votes.cast(src_id, socket, now);
+        self.ip_votes.cast(src_id, vote_source(src_addr), socket, now);
         if !self.ip_votes.has_majority(socket, self.config.ip_vote_threshold, now) {
             return;
         }
@@ -669,7 +676,7 @@ impl DiscV5 {
                 self.on_ping(src_id, src_addr, request_id, enr_seq, stored_enr_seq);
             }
             Message::Pong { request_id, ip, port, .. } => {
-                self.on_pong(src_id, request_id, ip, port, now);
+                self.on_pong(src_id, src_addr, request_id, ip, port, now);
             }
             Message::FindNode { request_id, distances } => {
                 self.send_nodes_response(src_id, src_addr, request_id, &distances);
@@ -1604,6 +1611,12 @@ fn rate_limit_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Local multi-node setups share the loopback address.
+fn vote_source(src_addr: SocketAddr) -> SocketAddr {
+    let ip = src_addr.ip().to_canonical();
+    if ip.is_loopback() { src_addr } else { SocketAddr::new(rate_limit_key(ip), 0) }
+}
+
 struct SentRequest {
     to_id: NodeId,
     to_addr: SocketAddr,
@@ -2039,19 +2052,26 @@ mod tests {
         let now = Instant::now();
         // A has no IP so every Pong-observed address is "new".
         let sk = SecretKey::new(&mut rand::thread_rng());
-        let a_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19041);
+        // A peer reports an IPv6 address only over IPv6.
+        let ipv6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let a_addr = SocketAddr::new(ipv6, 19041);
         let enr = Enr::builder().build(&sk).unwrap();
         let mut a = DiscV5::new(DiscoveryConfig::default(), sk, enr, [0u8; 4]);
 
-        // Need 3 distinct peers to cross IP_VOTE_THRESHOLD (one vote per NodeId).
-        let (mut b, b_addr) = make_node(19042);
-        let (mut c, c_addr) = make_node(19043);
-        let (mut d, d_addr) = make_node(19044);
+        // Need 3 distinct peers to cross IP_VOTE_THRESHOLD (one vote per source).
+        let make_node6 = |port: u16| {
+            let sk = SecretKey::new(&mut rand::thread_rng());
+            let enr = Enr::builder().ip6(Ipv6Addr::LOCALHOST).udp6(port).build(&sk).unwrap();
+            let disco = DiscV5::new(DiscoveryConfig::default(), sk, enr, [0u8; 4]);
+            (disco, SocketAddr::new(ipv6, port))
+        };
+        let (mut b, b_addr) = make_node6(19042);
+        let (mut c, c_addr) = make_node6(19043);
+        let (mut d, d_addr) = make_node6(19044);
         do_handshake(&mut a, a_addr, &mut b, b_addr, now);
         do_handshake(&mut a, a_addr, &mut c, c_addr, now);
         do_handshake(&mut a, a_addr, &mut d, d_addr, now);
 
-        let ipv6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
         let port = 19041u16;
 
         a.pending_pings.insert(RequestId::from(100u64), (b.local_id, now));
@@ -2914,10 +2934,27 @@ mod tests {
         assert!(b.sessions.contains_key(&a.local_id), "B re-established the session with A");
     }
 
+    /// Each vote comes from its own source, in the scope of the voted address.
     fn pong_vote(node: &mut DiscV5, voter: NodeId, addr: SocketAddr, now: Instant) {
+        let id = node.next_id();
+        let source = if addr.ip().is_loopback() {
+            SocketAddr::new(addr.ip(), 20000 + id as u16)
+        } else {
+            SocketAddr::new(Ipv4Addr::new(10, 0, 0, id as u8).into(), 9000)
+        };
+        pong_vote_from(node, voter, source, addr, now);
+    }
+
+    fn pong_vote_from(
+        node: &mut DiscV5,
+        voter: NodeId,
+        source: SocketAddr,
+        addr: SocketAddr,
+        now: Instant,
+    ) {
         let rid = RequestId::from(node.next_id());
         node.pending_pings.insert(rid, (voter, now));
-        node.on_pong(voter, rid, addr.ip(), addr.port(), now);
+        node.on_pong(voter, source, rid, addr.ip(), addr.port(), now);
     }
 
     fn external_addr_changed(node: &mut DiscV5) -> bool {
@@ -2970,6 +3007,56 @@ mod tests {
         pong_vote(&mut a, NodeId::random(), new_addr, now);
         pong_vote(&mut a, NodeId::random(), new_addr, now);
         assert!(external_addr_changed(&mut a), "three live votes still move the address");
+    }
+
+    #[test]
+    fn identities_on_one_host_cannot_move_external_addr() {
+        let now = Instant::now();
+        let (mut a, _) = make_node(19204);
+        let new_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 6, 6, 6)), 1);
+
+        for port in 9000..9003 {
+            let source = SocketAddr::new(Ipv4Addr::new(10, 0, 0, 1).into(), port);
+            pong_vote_from(&mut a, NodeId::random(), source, new_addr, now);
+        }
+        assert!(!external_addr_changed(&mut a));
+    }
+
+    #[test]
+    fn pong_vote_outside_the_source_family_or_scope_is_ignored() {
+        let now = Instant::now();
+        let (mut a, _) = make_node(19205);
+        let public = |last| SocketAddr::new(Ipv4Addr::new(8, 8, 8, last).into(), 9000);
+        let voted = [
+            SocketAddr::new("2001:4860::1".parse().unwrap(), 9000),
+            SocketAddr::new(Ipv4Addr::new(9, 9, 9, 9).into(), 0),
+            SocketAddr::new(Ipv4Addr::new(224, 0, 0, 1).into(), 9000),
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9000),
+            SocketAddr::new(Ipv4Addr::new(10, 6, 6, 6).into(), 9000),
+        ];
+
+        for addr in voted {
+            for last in 1..4 {
+                pong_vote_from(&mut a, NodeId::random(), public(last), addr, now);
+            }
+            assert!(!external_addr_changed(&mut a), "{addr} moved the address");
+        }
+        assert_eq!(a.local_enr.ip6(), None);
+    }
+
+    #[test]
+    fn pong_from_another_peer_keeps_the_pending_ping() {
+        let now = Instant::now();
+        let (mut a, a_addr) = make_node(19206);
+        let (pinged, other) = (NodeId::random(), NodeId::random());
+        let rid = RequestId::from(7u64);
+        a.pending_pings.insert(rid, (pinged, now));
+
+        a.on_pong(other, a_addr, rid, a_addr.ip(), a_addr.port(), now);
+        assert!(a.pending_pings.contains_key(&rid));
+
+        a.on_pong(pinged, a_addr, rid, a_addr.ip(), a_addr.port(), now);
+        assert!(!a.pending_pings.contains_key(&rid));
     }
 
     #[test]

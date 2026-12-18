@@ -10,20 +10,23 @@ use silver_common::NodeId;
 const VOTE_TTL: Duration = Duration::from_secs(30 * 60);
 
 struct Vote {
+    voter: NodeId,
     addr: SocketAddr,
     cast_at: Instant,
 }
 
+/// Keyed by the voter's source, so identities sharing a host hold one vote.
 #[derive(Default)]
-pub struct IpVotes(FxHashMap<NodeId, Vote>);
+pub struct IpVotes(FxHashMap<SocketAddr, Vote>);
 
 impl IpVotes {
-    pub fn cast(&mut self, voter: NodeId, addr: SocketAddr, now: Instant) {
-        self.0.insert(voter, Vote { addr, cast_at: now });
+    pub fn cast(&mut self, voter: NodeId, source: SocketAddr, addr: SocketAddr, now: Instant) {
+        self.remove(&voter);
+        self.0.insert(source, Vote { voter, addr, cast_at: now });
     }
 
     pub fn remove(&mut self, voter: &NodeId) {
-        self.0.remove(voter);
+        self.0.retain(|_, v| v.voter != *voter);
     }
 
     pub fn expire(&mut self, now: Instant) {
@@ -60,19 +63,30 @@ mod tests {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)), 9000)
     }
 
+    fn source(last: u8) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 16, 0, last)), 9000)
+    }
+
+    fn cast_from(
+        votes: &mut IpVotes,
+        sources: std::ops::Range<u8>,
+        addr: SocketAddr,
+        now: Instant,
+    ) {
+        for last in sources {
+            votes.cast(NodeId::random(), source(last), addr, now);
+        }
+    }
+
     #[test]
     fn threshold_and_strict_majority_are_both_required() {
         let now = Instant::now();
         let mut votes = IpVotes::default();
-        for _ in 0..3 {
-            votes.cast(NodeId::random(), v4(1), now);
-        }
+        cast_from(&mut votes, 0..3, v4(1), now);
         assert!(votes.has_majority(v4(1), 3, now));
         assert!(!votes.has_majority(v4(1), 4, now));
 
-        for _ in 0..3 {
-            votes.cast(NodeId::random(), v4(2), now);
-        }
+        cast_from(&mut votes, 3..6, v4(2), now);
         assert!(!votes.has_majority(v4(1), 3, now), "a tie is not a majority");
     }
 
@@ -80,13 +94,9 @@ mod tests {
     fn other_family_does_not_dilute_majority() {
         let now = Instant::now();
         let mut votes = IpVotes::default();
-        for _ in 0..3 {
-            votes.cast(NodeId::random(), v4(1), now);
-        }
+        cast_from(&mut votes, 0..3, v4(1), now);
         let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9000);
-        for _ in 0..5 {
-            votes.cast(NodeId::random(), v6, now);
-        }
+        cast_from(&mut votes, 3..8, v6, now);
         assert!(votes.has_majority(v4(1), 3, now));
         assert!(votes.has_majority(v6, 3, now));
     }
@@ -95,9 +105,7 @@ mod tests {
     fn expired_votes_do_not_count() {
         let now = Instant::now();
         let mut votes = IpVotes::default();
-        for _ in 0..3 {
-            votes.cast(NodeId::random(), v4(1), now);
-        }
+        cast_from(&mut votes, 0..3, v4(1), now);
         let later = now + VOTE_TTL;
         assert!(!votes.has_majority(v4(1), 3, later));
 
@@ -110,9 +118,20 @@ mod tests {
         let now = Instant::now();
         let mut votes = IpVotes::default();
         let voter = NodeId::random();
-        votes.cast(voter, v4(1), now);
-        votes.cast(voter, v4(2), now);
+        votes.cast(voter, source(1), v4(1), now);
+        votes.cast(voter, source(2), v4(2), now);
         assert!(votes.has_majority(v4(2), 1, now));
         assert!(!votes.has_majority(v4(1), 1, now));
+    }
+
+    #[test]
+    fn identities_sharing_a_source_hold_one_vote() {
+        let now = Instant::now();
+        let mut votes = IpVotes::default();
+        for _ in 0..3 {
+            votes.cast(NodeId::random(), source(1), v4(1), now);
+        }
+        assert!(votes.has_majority(v4(1), 1, now));
+        assert!(!votes.has_majority(v4(1), 2, now));
     }
 }
