@@ -1031,6 +1031,7 @@ pub enum SyncNeed {
     },
     /// The range backfill is working on.
     BackfillPrefill(Prefill),
+    /// Lost bytes or outstanding custody for a verified block.
     Missing {
         root: [u8; 32],
         slot: u64,
@@ -1052,9 +1053,32 @@ pub enum SyncNeed {
         kind: DataKind,
         columns: u128,
     },
+    /// Unconfirmed demand. The referring slot may be later than the block.
+    Lookup {
+        root: [u8; 32],
+        slot: u64,
+        kind: DataKind,
+        columns: u128,
+    },
+    /// A parked child needs its parent or the parent's envelope.
+    /// `None` releases the last wait on this queue, in order with the request.
+    Dependency {
+        root: [u8; 32],
+        slot: Option<u64>,
+        kind: DataKind,
+    },
 }
 
 impl SyncNeed {
+    pub fn lookup_block(root: [u8; 32], slot: u64) -> Self {
+        Self::Lookup { root, slot, kind: DataKind::Block, columns: 0 }
+    }
+
+    /// Ordered with subsequent losses and requests for the next parent.
+    pub fn block_arrived(root: [u8; 32], slot: u64) -> Self {
+        Self::Arrived { root, slot, kind: DataKind::Block }
+    }
+
     pub fn missing_block(root: [u8; 32], slot: u64) -> Self {
         Self::live_missing(DataKind::Block, root, slot, 0)
     }

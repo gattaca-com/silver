@@ -17,7 +17,8 @@ fn request_only_on_third_distinct_sender() {
     let root = [0xaa; 32];
     let aggregate = build_agg_for_vi0_voting(&tile, root);
     let slot = SignedAggregateAndProofView::agg_slot(&aggregate);
-    missing_blocks(&mut adapter);
+    tile.pending_blocks.mark_available(root, slot);
+    sync_needs(&mut adapter);
     let local = NewGossipMsg {
         stream_id: LOCAL_GOSSIP_STREAM_ID,
         ..gossip_msg(&mut gossip, &aggregate, TOPIC)
@@ -29,9 +30,9 @@ fn request_only_on_third_distinct_sender() {
         let msg = from_peer(gossip_msg(&mut gossip, &aggregate, TOPIC), peer, i as u64);
         tile.on_gossip(msg, &mut adapter.producers);
         tile.flush_aggregates(&mut adapter.producers);
-        let requests = missing_blocks(&mut adapter);
+        let requests = sync_needs(&mut adapter);
         if i == 5 {
-            assert_eq!(requests, [(root, slot)]);
+            assert_eq!(requests, [SyncNeed::lookup_block(root, slot)]);
         } else {
             assert!(requests.is_empty(), "unexpected request at {i}");
         }

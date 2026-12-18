@@ -3,8 +3,8 @@ use std::collections::hash_map::Entry;
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot, StateId};
 use silver_common::{
-    BlockSource, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, P2pStreamId, PayloadValidationStatus,
-    Pending, Released, Waiting, hex32, routes::BlockPin,
+    BlockSource, DataKind, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, P2pStreamId,
+    PayloadValidationStatus, Pending, Released, SyncNeed, Waiting, hex32, routes::BlockPin,
 };
 use silver_config::PendingBounds;
 
@@ -23,10 +23,21 @@ pub(super) enum BlockBlocker {
 }
 
 impl BlockBlocker {
-    fn parent(self) -> B256 {
+    pub(super) fn parent(self) -> B256 {
         match self {
             Self::ParentImported(root) | Self::ParentPayloadVerified(root) => root,
         }
+    }
+
+    pub(super) fn kind(self) -> DataKind {
+        match self {
+            Self::ParentImported(_) => DataKind::Block,
+            Self::ParentPayloadVerified(_) => DataKind::Envelope,
+        }
+    }
+
+    pub(super) fn dependency(self, slot: Option<Slot>) -> SyncNeed {
+        SyncNeed::Dependency { root: self.parent(), kind: self.kind(), slot }
     }
 }
 
@@ -97,6 +108,13 @@ pub(super) enum StagedVerdict {
     Rejected(BlockSource),
 }
 
+/// A displaced orphan can itself be the parent of another parked block.
+#[derive(Default)]
+pub(super) struct Evicted {
+    pub(super) parent: Option<B256>,
+    pub(super) roots: Vec<B256>,
+}
+
 /// Blocks parked on a parent, keyed by its root.
 struct Orphans {
     waiting: Waiting<B256, BlockMeta, BlockPin>,
@@ -116,7 +134,12 @@ impl Orphans {
     /// then be as fresh as the blocks it would keep out. An orphan ranks at
     /// least as high as the orphans waiting on it, so the ancestors a by-root
     /// walk fetches keep the rank of the walk's tip.
-    fn park(&mut self, parent: B256, mut pending: Pending<BlockMeta, BlockPin>) -> bool {
+    fn park(
+        &mut self,
+        parent: B256,
+        mut pending: Pending<BlockMeta, BlockPin>,
+        evicted: &mut Evicted,
+    ) -> bool {
         let root = pending.meta.root;
         let siblings = self.waiting.waiting_on_mut(&parent);
         if let Some(held) = siblings.iter_mut().find(|held| held.meta.root == root) {
@@ -132,9 +155,9 @@ impl Orphans {
             pending.meta.rank = pending.meta.rank.max(waiting);
         }
         let parked = if at_parent_cap {
-            self.replace_sibling_below(&parent, pending)
+            self.replace_sibling_below(&parent, pending, evicted)
         } else {
-            (!at_pool_cap || self.evict_parent_below(pending.meta.rank)) &&
+            (!at_pool_cap || self.evict_parent_below(pending.meta.rank, evicted)) &&
                 self.waiting.park(parent, pending)
         };
         if parked {
@@ -150,23 +173,30 @@ impl Orphans {
         false
     }
 
-    /// `expired` is called once per parent left with no children, with a
-    /// dropped child's slot.
-    fn expire(&mut self, wall_slot: Slot, mut expired: impl FnMut(B256, Slot)) {
+    fn expire(
+        &mut self,
+        wall_slot: Slot,
+        dropped: &mut Vec<B256>,
+        mut changed: impl FnMut(B256, Slot),
+    ) {
         self.waiting.trim(|parent, children| {
             let Some(first) = children.iter().find(|p| p.meta.expired(wall_slot)) else { return };
             let slot = first.meta.slot;
             let before = children.len();
-            children.retain(|p| !p.meta.expired(wall_slot));
+            children.retain(|p| {
+                if p.meta.expired(wall_slot) {
+                    dropped.push(p.meta.root);
+                    return false;
+                }
+                true
+            });
             silver_log::warn!(
                 parent = hex32(parent),
                 dropped = before - children.len(),
                 wall_slot,
                 "orphans expired: parent still missing"
             );
-            if children.is_empty() {
-                expired(*parent, slot);
-            }
+            changed(*parent, slot);
         });
     }
 
@@ -182,6 +212,7 @@ impl Orphans {
         &mut self,
         parent: &B256,
         pending: Pending<BlockMeta, BlockPin>,
+        evicted: &mut Evicted,
     ) -> bool {
         let rank = pending.meta.rank;
         let Some(lowest) = self
@@ -199,12 +230,13 @@ impl Orphans {
             slot = lowest.meta.slot,
             "orphan evicted for a higher-ranked sibling"
         );
+        evicted.roots.push(lowest.meta.root);
         *lowest = pending;
         true
     }
 
     /// Evicts the parent whose best orphan ranks lowest.
-    fn evict_parent_below(&mut self, rank: Rank) -> bool {
+    fn evict_parent_below(&mut self, rank: Rank, evicted: &mut Evicted) -> bool {
         let Some((victim, victim_rank)) = self
             .waiting
             .iter()
@@ -216,6 +248,8 @@ impl Orphans {
         else {
             return false;
         };
+        evicted.parent = Some(victim);
+        evicted.roots.extend(self.waiting.waiting_on(&victim).iter().map(|p| p.meta.root));
         self.waiting.discard(&victim);
         silver_log::debug!(
             parent = hex32(&victim),
@@ -277,8 +311,9 @@ impl PendingBlocks {
         &mut self,
         blocker: BlockBlocker,
         pending: Pending<BlockMeta, BlockPin>,
+        evicted: &mut Evicted,
     ) -> bool {
-        self.orphans_of(blocker).park(blocker.parent(), pending)
+        self.orphans_of(blocker).park(blocker.parent(), pending, evicted)
     }
 
     pub(super) fn unblock(&mut self, blocker: BlockBlocker) -> Released<BlockMeta, BlockPin> {
@@ -293,14 +328,19 @@ impl PendingBlocks {
         self.orphans_of(blocker).waiting.recycle(released);
     }
 
-    /// Drops orphans parked longer than `ORPHAN_TIMEOUT_SLOTS`; `expired` is
-    /// called once per blocker left with no children, with a dropped child's
-    /// slot, so the dependency can be requested again.
-    pub(super) fn expire(&mut self, wall_slot: Slot, mut expired: impl FnMut(BlockBlocker, Slot)) {
-        self.orphans
-            .expire(wall_slot, |parent, slot| expired(BlockBlocker::ParentImported(parent), slot));
-        self.payload_orphans.expire(wall_slot, |parent, slot| {
-            expired(BlockBlocker::ParentPayloadVerified(parent), slot)
+    /// Report each changed wait with one expired child's slot. The caller
+    /// rechecks remaining children after both pools have been trimmed.
+    pub(super) fn expire(
+        &mut self,
+        wall_slot: Slot,
+        dropped: &mut Vec<B256>,
+        mut changed: impl FnMut(BlockBlocker, Slot),
+    ) {
+        self.orphans.expire(wall_slot, dropped, |parent, slot| {
+            changed(BlockBlocker::ParentImported(parent), slot)
+        });
+        self.payload_orphans.expire(wall_slot, dropped, |parent, slot| {
+            changed(BlockBlocker::ParentPayloadVerified(parent), slot)
         });
     }
 
@@ -308,13 +348,21 @@ impl PendingBlocks {
         self.orphans.waiting.len()
     }
 
-    #[cfg(test)]
-    pub(super) fn len_of(&self, blocker: BlockBlocker) -> usize {
+    fn children(&self, blocker: BlockBlocker) -> &[Pending<BlockMeta, BlockPin>] {
         let orphans = match blocker {
             BlockBlocker::ParentImported(_) => &self.orphans,
             BlockBlocker::ParentPayloadVerified(_) => &self.payload_orphans,
         };
-        orphans.waiting.waiting_on(&blocker.parent()).len()
+        orphans.waiting.waiting_on(&blocker.parent())
+    }
+
+    pub(super) fn waiting_slot(&self, blocker: BlockBlocker) -> Option<Slot> {
+        self.children(blocker).iter().map(|child| child.meta.slot).max()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len_of(&self, blocker: BlockBlocker) -> usize {
+        self.children(blocker).len()
     }
 
     pub(super) fn staged_len(&self) -> usize {
@@ -328,7 +376,6 @@ impl PendingBlocks {
     /// Whether the block waits here on a dependency, so fetching it is waste.
     pub(super) fn holds(&self, block_root: &B256) -> bool {
         self.staged.contains_key(block_root) ||
-            self.available.contains_key(block_root) ||
             self.orphans.holds(block_root) ||
             self.payload_orphans.holds(block_root)
     }

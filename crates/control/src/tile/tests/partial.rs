@@ -1,6 +1,6 @@
 use buffa::{Message, MessageView};
 use silver_common::{
-    MESSAGE_ID_LEN, TCacheId, TCacheTable, TReadMode,
+    DataKind, MESSAGE_ID_LEN, TCacheId, TCacheTable, TReadMode,
     cell_store::{AssemblyRequest, CellStoreEvent, ColumnAvailability, CommitmentContext},
     decode_varint,
     routes::{Cells, Network},
@@ -801,7 +801,12 @@ fn partial_rollover_recovers_the_old_slot_and_preserves_new_requests() {
         let (slot, expires) = ingress.slot_window();
         assert_eq!(slot, 10);
         assert!(tile.observer.consume_internal_message_one::<SyncNeed, _>(|msg, _| {
-            assert_eq!(msg.data(), &SyncNeed::missing_columns([8; 32], 9, 1));
+            assert_eq!(msg.data(), &SyncNeed::Lookup {
+                root: [8; 32],
+                slot: 9,
+                kind: DataKind::Columns,
+                columns: 1
+            });
             assert_ne!(msg.ingestion_time(), frame_ingestion);
         }));
         if matches!(parts, FrameParts::Payload) {

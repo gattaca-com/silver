@@ -826,9 +826,9 @@ impl Tile<SilverSpine> for Controller {
             &mut self.peer_manager,
         );
 
-        adapter.consume(|need: SyncNeed, _producers| self.sync_engine.on_sync_need(need, now));
-
         self.handle_latest_status(latest_status_event, &mut adapter.producers);
+
+        adapter.consume(|need: SyncNeed, _producers| self.sync_engine.on_sync_need(need, now));
 
         adapter.consume(|event: DataColumnsEvent, producers| {
             if let Some(exchange) = &mut self.partial_exchange {
