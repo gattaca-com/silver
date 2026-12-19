@@ -1,9 +1,9 @@
 use std::{
-    io::Write,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    thread::JoinHandle,
     time::{Duration, Instant as StdInstant},
 };
 
@@ -13,17 +13,38 @@ use pprof::criterion::{Output, PProfProfiler};
 use quinn_proto::{Endpoint, EndpointConfig};
 use rand::{Rng, SeedableRng};
 use silver_common::{
-    GossipMsgOut, GossipTraffic, Keypair, P2pStreamId, PeerConnectionId, TCache, TCacheId,
-    TCacheProducer, TCacheTable, typed,
+    GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME, Keypair, P2pStreamId, TCache, TCacheId, TCacheProducer,
+    TCacheTable, typed,
 };
 use silver_discovery::Discovery;
 use silver_network::{
     BacklogMarks, Context, InboundLimits, NetEvent, NetworkTileEvent, NetworkTileInner, P2p,
-    SendResult, TolerantCubicConfig,
+    TolerantCubicConfig,
 };
+use silver_relay_pool::GossipWriter;
 use tracing_subscriber::filter::LevelFilter;
 
+mod support;
+
 const BATCH_SIZE: usize = 8192 * 10;
+
+/// Always unbind the server before the next sample, including during unwinding.
+struct EchoServer {
+    running: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for EchoServer {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() &&
+            let Err(error) = handle.join() &&
+            !std::thread::panicking()
+        {
+            std::panic::resume_unwind(error);
+        }
+    }
+}
 
 pub fn broadcast(c: &mut Criterion) {
     let _guard = tracing_subscriber::fmt().with_max_level(LevelFilter::DEBUG).init();
@@ -47,7 +68,8 @@ pub fn broadcast(c: &mut Criterion) {
                     let running = Arc::new(AtomicBool::new(true));
                     let gi_producer = TCache::producer(TCacheId::NetworkIngress, 2 << 24);
                     let mut gi_consumer = gi_producer.cache_ref().consumer("bench").unwrap();
-                    let mut go_producer = TCache::producer(TCacheId::ControlGossip, 2 << 24);
+                    // Two 16 MiB budgets match the original 32 MiB echo buffer.
+                    let mut go_producer = GossipWriter::new(16 << 20);
                     let rpc_in = TCache::producer(TCacheId::NetworkProcessing, 32);
                     let rpc_out = TCache::producer(TCacheId::StorageDelivery, 32);
                     let control_rpc = TCache::producer(TCacheId::ControlRpc, 32);
@@ -55,7 +77,7 @@ pub fn broadcast(c: &mut Criterion) {
                     let cluster_in = TCache::producer(TCacheId::ClusterInbound, 32);
                     let cluster_out = TCache::producer(TCacheId::ClusterOutbound, 32);
                     let tcaches = TCacheTable::from_iter(
-                        [&go_producer, &rpc_out, &control_rpc, &cluster_out].map(|p| p.cache_ref()),
+                        [&rpc_out, &control_rpc, &cluster_out].map(|p| p.cache_ref()),
                     );
 
                     let (mut server_tile, server_id) = {
@@ -80,7 +102,8 @@ pub fn broadcast(c: &mut Criterion) {
                             InboundLimits::UNLIMITED,
                             congestion,
                             BacklogMarks::default(),
-                        );
+                        )
+                        .with_relay_pool(go_producer.deliveries());
 
                         let context = Context {
                             gossip_producer: gi_producer,
@@ -111,43 +134,29 @@ pub fn broadcast(c: &mut Criterion) {
                     let r = running.clone();
                     let server_handle = std::thread::spawn(move || {
                         while r.load(Ordering::Relaxed) {
+                            server_tile.context_mut().loop_start();
                             server_tile.spin(&mut |_: NetworkTileEvent| {});
                             while let Ok((read, _)) = gi_consumer.read() {
                                 let payload = &read[size_of::<P2pStreamId>()..];
-                                let mut prefix = [0u8; 10];
-                                let prefix_len =
-                                    silver_common::encode_varint(payload.len() as u64, &mut prefix)
-                                        .unwrap();
-                                for _ in 0..2 {
-                                    if let Some(mut reservation) =
-                                        go_producer.reserve(prefix_len + payload.len(), true)
-                                    {
-                                        let id: &P2pStreamId = read.into();
-                                        reservation.write_all(&prefix[..prefix_len]).unwrap();
-                                        reservation.write_all(payload).unwrap();
-                                        if !matches!(
-                                            server_tile.enqueue_gossip(
-                                                GossipMsgOut {
-                                                    peer_id: id.peer(),
-                                                    tcache: reservation.read(),
-                                                    traffic: GossipTraffic::CONTROL,
-                                                },
-                                                std::time::Instant::now()
-                                            ),
-                                            SendResult::Ok
-                                        ) {
-                                            println!("send failed!");
-                                        }
-                                        break;
-                                    } else {
-                                        // try again
-                                    }
+                                let id: &P2pStreamId = read.into();
+                                if payload != &GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME[1..] &&
+                                    (server_tile.p2p_mut().pending(id.peer().index()) >= 1000 ||
+                                        !support::enqueue(
+                                            &mut server_tile,
+                                            &mut go_producer,
+                                            id.peer(),
+                                            payload,
+                                        ))
+                                {
+                                    // Leave the consumer at this frame until the next spin.
+                                    break;
                                 }
                                 gi_consumer.free();
                             }
                         }
                     });
 
+                    let server = EchoServer { running, handle: Some(server_handle) };
                     let data = data.clone();
                     let secret = secp256k1::SecretKey::new(&mut rng);
                     let key_bytes: [u8; 32] = secret.secret_bytes();
@@ -157,7 +166,7 @@ pub fn broadcast(c: &mut Criterion) {
 
                     let gi_producer = TCache::producer(TCacheId::NetworkIngress, 2 << 24);
                     let gi_consumer = gi_producer.cache_ref().consumer("bench").unwrap();
-                    let go_producer = TCache::producer(TCacheId::ControlGossip, 2 << 28);
+                    let go_producer = GossipWriter::new(support::CLIENT_BUDGET);
                     let rpc_in = TCache::producer(TCacheId::NetworkProcessing, 32);
                     let rpc_out = TCache::producer(TCacheId::StorageDelivery, 32);
                     let control_rpc = TCache::producer(TCacheId::ControlRpc, 32);
@@ -165,7 +174,7 @@ pub fn broadcast(c: &mut Criterion) {
                     let cluster_in = TCache::producer(TCacheId::ClusterInbound, 32);
                     let cluster_out = TCache::producer(TCacheId::ClusterOutbound, 32);
                     let tcaches = TCacheTable::from_iter(
-                        [&go_producer, &rpc_out, &control_rpc, &cluster_out].map(|p| p.cache_ref()),
+                        [&rpc_out, &control_rpc, &cluster_out].map(|p| p.cache_ref()),
                     );
 
                     let context = Context {
@@ -189,7 +198,8 @@ pub fn broadcast(c: &mut Criterion) {
                         InboundLimits::UNLIMITED,
                         TolerantCubicConfig::default(),
                         BacklogMarks::default(),
-                    );
+                    )
+                    .with_relay_pool(go_producer.deliveries());
                     p2p.connect(
                         server_id.clone(),
                         "127.0.0.1:20001".parse().unwrap(),
@@ -209,17 +219,25 @@ pub fn broadcast(c: &mut Criterion) {
 
                     let h = hdrhistogram::Histogram::<u64>::new_with_max(1000000, 3).unwrap();
                     std::thread::sleep(Duration::from_millis(200));
-                    (server_handle, client, h, go_producer, gi_consumer, running, data)
+                    (server, client, h, go_producer, gi_consumer, data)
                 },
-                |(handle, mut client, mut h, mut producer, mut consumer, running, mut data)| {
+                |(server, mut client, mut h, mut producer, mut consumer, mut data)| {
                     let mut count = 0;
                     let mut r_peer = None;
 
+                    let deadline = StdInstant::now() + Duration::from_secs(60);
                     while count < total {
+                        if server.handle.as_ref().unwrap().is_finished() ||
+                            StdInstant::now() >= deadline
+                        {
+                            drop(server);
+                            panic!("stalled after {count} bytes");
+                        }
+                        client.context_mut().loop_start();
                         client.spin(&mut |evt| match evt {
                             NetworkTileEvent::P2pNet(net_event) => match net_event {
                                 NetEvent::PeerConnected { peer, .. } => {
-                                    r_peer.replace(peer);
+                                    r_peer.replace(peer.connection);
                                 }
                                 _ => {}
                             },
@@ -228,6 +246,10 @@ pub fn broadcast(c: &mut Criterion) {
 
                         while let Ok((read, _)) = consumer.read() {
                             let buf = &read[size_of::<P2pStreamId>()..];
+                            if buf == &GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME[1..] {
+                                consumer.free();
+                                continue;
+                            }
                             count += buf.len();
                             let instant = u64::from_le_bytes(buf[..8].try_into().unwrap());
                             let elapsed = Instant(instant).elapsed().as_micros_u64();
@@ -235,57 +257,23 @@ pub fn broadcast(c: &mut Criterion) {
                             consumer.free();
                         }
 
-                        // Try to send a msg
-                        if r_peer.is_some() &&
-                            !client.p2p_mut().has_pending_outbound(0) &&
-                            let Some(mut datum) = data.pop()
+                        if let Some(peer) = r_peer &&
+                            !client.p2p_mut().has_pending_outbound(peer.index()) &&
+                            let Some(datum) = data.last_mut()
                         {
-                            let now = Instant::now().0;
-                            datum[..8].copy_from_slice(&now.to_le_bytes());
-                            let mut prefix = [0u8; 10];
-                            let prefix_len =
-                                silver_common::encode_varint(datum.len() as u64, &mut prefix)
-                                    .unwrap();
-                            let mut reservation =
-                                match producer.reserve(prefix_len + datum.len(), true) {
-                                    Some(r) => r,
-                                    None => {
-                                        println!("failed to reserve");
-                                        continue;
-                                    }
-                                };
-                            reservation.write_all(&prefix[..prefix_len]).unwrap();
-                            match reservation.write(&datum.as_slice()) {
-                                Ok(x) if x == datum.len() => {}
-                                Ok(n) => {
-                                    println!("only wrote {n} of {}", datum.len());
-                                    continue;
-                                }
-                                Err(e) => {
-                                    println!("failed to write {e:}");
-                                    continue;
-                                }
-                            };
-                            let msg = GossipMsgOut {
-                                peer_id: PeerConnectionId::new(0, 0),
-                                tcache: reservation.read(),
-                                traffic: GossipTraffic::CONTROL,
-                            };
-                            match client.enqueue_gossip(msg, std::time::Instant::now()) {
-                                SendResult::Ok => {}
-                                other => {
-                                    println!("send failed! {other:?}");
-                                }
+                            datum[..8].copy_from_slice(&Instant::now().0.to_le_bytes());
+                            if support::enqueue(&mut client, &mut producer, peer, datum) {
+                                data.pop();
                             }
-                        };
+                        }
                     }
-                    running.store(false, Ordering::Relaxed);
+                    drop(server);
+                    assert_eq!(count, total);
                     let p10 = h.value_at_quantile(0.1);
                     let p50 = h.value_at_quantile(0.5);
                     let p99 = h.value_at_quantile(0.99);
 
                     println!("{count}: p10: {p10}, p50: {p50}, p99: {p99}");
-                    handle.join().unwrap();
                 },
                 criterion_batch_size,
             );

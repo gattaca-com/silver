@@ -52,12 +52,14 @@ fn defer_before_signatures_then_revalidate_each_on_import() {
     let bad = from_peer(gossip_msg(&mut gossip, &forged, TOPIC), 1, 0);
     let good = from_peer(gossip_msg(&mut gossip, &valid, TOPIC), 2, 0);
     adapter.consume(|_: PeerEvent, _| {});
+    adapter.consume(|_: silver_common::RelayRejected, _| {});
     tile.on_gossip(bad, &mut adapter.producers);
     tile.on_gossip(good, &mut adapter.producers);
     tile.flush_aggregates(&mut adapter.producers);
     assert!(tile.sig_batch.is_empty(), "unknown roots must contribute no BLS work");
     assert!(!tile.seen_aggregators.contains(slot / SLOTS_PER_EPOCH, 0));
     adapter.consume(|_: PeerEvent, _| panic!("premature gossip verdict"));
+    adapter.consume(|_: silver_common::RelayRejected, _| panic!("parked ticket rejected"));
 
     tile.fork_choice.on_block(BlockImport { slot, ..anchor_child(root, tile.last_applied) });
     tile.retry_pending_aggregates(&root, &mut adapter.producers);
@@ -65,35 +67,33 @@ fn defer_before_signatures_then_revalidate_each_on_import() {
     let mut relayed = vec![];
     adapter.consume(|event: PeerEvent, _| match event {
         PeerEvent::P2pGossipInvalidMsg { p2p_peer, .. } => rejected.push(p2p_peer),
-        PeerEvent::SendGossip { ssz, .. } => relayed.push(ssz),
+        PeerEvent::SendGossip { ssz, protobuf, .. } => relayed.push((ssz, protobuf.ticket)),
         _ => {}
     });
     assert_eq!(rejected, [bad.stream_id.peer()]);
-    assert_eq!(relayed, [good.ssz]);
+    assert_eq!(relayed, [(good.ssz, good.protobuf.unwrap().ticket)]);
+    let mut returned = vec![];
+    adapter.consume(|silver_common::RelayRejected(ticket), _| returned.push(ticket));
+    assert_eq!(returned, [bad.protobuf.unwrap().ticket]);
     assert!(tile.seen_aggregators.contains(slot / SLOTS_PER_EPOCH, 0));
     assert!(tile.pending_aggregates.take(&root).is_none());
     assert_eq!(voted_weight(&mut tile, root), MAX_EFFECTIVE_BALANCE);
 }
 
 #[test]
-fn expired_relay_copy_does_not_prevent_validation_on_import() {
+fn missing_relay_ticket_does_not_prevent_validation_on_import() {
     let (mut tile, mut gossip, _, _spine, mut adapter) = tile_with_producers(31);
     seed_tile_with_keys(&mut tile, 128, 0);
     let root = [0x42; 32];
     let valid = build_agg_for_vi0_voting(&tile, root);
     let slot = SignedAggregateAndProofView::agg_slot(&valid);
-    let msg = gossip_msg(&mut gossip, &valid, TOPIC);
+    let msg = NewGossipMsg { protobuf: None, ..gossip_msg(&mut gossip, &valid, TOPIC) };
     adapter.consume(|_: PeerEvent, _| {});
     tile.on_gossip(msg, &mut adapter.producers);
     tile.flush_aggregates(&mut adapter.producers);
-    for _ in 0..20 {
-        let next = tcache_write(&mut gossip.frames, &[0; 1 << 16]);
-        drop(tile.reader.acquire_in::<routes::ControlGossip>(next));
-        tile.reader.free();
-    }
     tile.fork_choice.on_block(BlockImport { slot, ..anchor_child(root, tile.last_applied) });
     tile.retry_pending_aggregates(&root, &mut adapter.producers);
-    adapter.consume(|_: PeerEvent, _| panic!("expired relay copy produced a verdict"));
+    adapter.consume(|_: PeerEvent, _| panic!("missing relay ticket produced a verdict"));
     assert!(tile.seen_aggregators.contains(slot / SLOTS_PER_EPOCH, 0));
     assert_eq!(voted_weight(&mut tile, root), MAX_EFFECTIVE_BALANCE);
 }
@@ -126,6 +126,7 @@ fn queued_reads_do_not_pin_the_cache_and_expired_reads_are_skipped() {
     let valid = build_agg_for_vi0_voting(&tile, root);
     let slot = SignedAggregateAndProofView::agg_slot(&valid);
     let old = gossip_msg(&mut gossip, &valid, TOPIC);
+    adapter.consume(|_: silver_common::RelayRejected, _| {});
     tile.on_gossip(old, &mut adapter.producers);
     tile.flush_aggregates(&mut adapter.producers);
     let filler = vec![0; TEST_RING_BYTES / 16];
@@ -138,6 +139,9 @@ fn queued_reads_do_not_pin_the_cache_and_expired_reads_are_skipped() {
     adapter.consume(|_: PeerEvent, _| {});
     tile.retry_pending_aggregates(&root, &mut adapter.producers);
     adapter.consume(|_: PeerEvent, _| panic!("stale read produced a verdict"));
+    let mut returned = vec![];
+    adapter.consume(|silver_common::RelayRejected(ticket), _| returned.push(ticket));
+    assert_eq!(returned, [old.protobuf.unwrap().ticket]);
     assert!(tile.pending_aggregates.take(&root).is_none());
     assert!(!tile.seen_aggregators.contains(slot / SLOTS_PER_EPOCH, 0));
 }

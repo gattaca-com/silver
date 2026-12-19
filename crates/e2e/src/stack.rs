@@ -8,16 +8,16 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr, UdpSocket},
     sync::{Arc, atomic::AtomicUsize},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use flux::{spine::SpineAdapter, tile::Tile};
+use flux::{spine::SpineAdapter, tile::Tile, timing::Nanos};
 use quinn_proto::Endpoint;
 use silver_beacon_state_data::SpecConfig;
 use silver_common::{
-    Enr, GossipBlock, GossipTopic, Identify, Keypair, PeerId, ProtoIdentify, SilverSpine, TCache,
-    TCacheId, TCacheProducer, TCacheTable, TConsumer, TProducer, TReadMode, routes,
-    ssz_view::METADATA_SIZE, test_util::TestReader, typed,
+    Enr, GossipBlock, GossipTopic, GossipTraffic, Identify, Keypair, PeerConnectionId, PeerEvent,
+    PeerId, ProtoIdentify, RelayFrame, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheTable,
+    TConsumer, TProducer, TReadMode, routes, ssz_view::METADATA_SIZE, test_util::TestReader, typed,
 };
 use silver_config::{DiscoveryConfig, ScoreParams, SyncingConfig};
 use silver_control::{Controller, sync_engine::SyncEngine};
@@ -28,8 +28,12 @@ use silver_network::{
     create_server_config,
 };
 use silver_peer::PeerManager;
+use silver_relay_pool::{GossipWriter, Retained};
 
-use crate::Stats;
+use crate::{
+    Stats,
+    inject::{InjectError, publish_payload},
+};
 
 /// How much space each dedicated TCache gets.
 const TCACHE_SIZE: usize = 1 << 25;
@@ -58,10 +62,8 @@ pub struct PublisherStack {
     pub network_adapter: SpineAdapter<SilverSpine>,
     pub controller_adapter: SpineAdapter<SilverSpine>,
     pub injector_adapter: SpineAdapter<SilverSpine>,
-    /// Producer into the publisher's dedicated "mcache" TCache — harness
-    /// writes snappy-ready protobuf RPC frames here to get a `TCacheRead`
-    /// which is then referenced by an outbound `GossipMsgOut`.
-    pub mcache_producer: TProducer,
+    /// The last synthetic publication stays claimable for duplicate sends.
+    last_publish: Option<(RelayFrame, GossipTraffic, Retained)>,
     /// Producer for inbound RPC payload bytes (the network tile reserves
     /// here as it decompresses chunks; the resulting `TCacheRead` rides
     /// inside `RpcResponse::BeaconBlock`/`DataColumnSidecar`). Exposed for
@@ -120,17 +122,66 @@ pub struct EchoNetworkHalf {
     _keep_alive: StackKeepAlive,
 }
 
-/// Compression-side half of a split `EchoStack`: gossip handler + ssz
-/// consumer + stats. The network half writes raw bytes to the gossip-in
-/// TCache; this half reads them, decodes/decompresses, emits
-/// `GossipBlock` onto the spine.
+/// The controller on the network thread decompresses the message and
+/// publishes a `GossipBlock`. This half reads its SSZ, returns the pending
+/// relay ticket, and records receipt.
 pub struct EchoCompressionHalf {
     pub stats_adapter: SpineAdapter<SilverSpine>,
     pub ssz_consumer: TestReader,
     pub stats: Stats,
 }
 
+/// This echo has no BeaconState validator. Return each received ticket on
+/// the normal rejection queue so later traffic can reuse the same capacity.
+fn drain_echo_stats(
+    adapter: &mut SpineAdapter<SilverSpine>,
+    consumer: &mut TestReader,
+    stats: &mut Stats,
+) {
+    adapter.consume(|GossipBlock(msg), producers| {
+        silver_log::debug!("new gossip!");
+        if let Some(frame) = msg.protobuf {
+            frame.discard(producers);
+        } else {
+            // The SSZ validation path remains available under relay pressure.
+            stats.relay_misses += 1;
+        }
+        let _ = stats.receive_ns.record(msg.recv_ts.elapsed_saturating().0);
+        let now = Instant::now();
+        stats.gossip_received += 1;
+        stats.first_seen_at.get_or_insert(now);
+        stats.last_seen_at = Some(now);
+        let acquired = consumer.acquire(msg.ssz);
+        if let Ok((bytes, _)) = acquired.buffer() {
+            stats.gossip_decompressed_bytes += bytes.len() as u64;
+            if let Some(stamp) = bytes.first_chunk::<8>() {
+                // Unstamped synthetic data may encode a time in the future.
+                let sent = Nanos(u64::from_le_bytes(*stamp));
+                let _ = stats.latency_ns.record(sent.elapsed_saturating().0);
+            }
+        }
+    });
+    consumer.free();
+    adapter.consume::<PeerEvent, _>(|event, _| {
+        if let PeerEvent::P2pGossipInvalidMsg { .. } = event {
+            stats.invalid_msgs += 1;
+        }
+    });
+}
+
+impl EchoCompressionHalf {
+    /// Record received blocks and return their pending relay tickets to
+    /// Control.
+    pub fn drain_stats(&mut self) {
+        drain_echo_stats(&mut self.stats_adapter, &mut self.ssz_consumer, &mut self.stats);
+    }
+}
+
 impl EchoStack {
+    pub(crate) fn drain_stats(&mut self) {
+        drain_echo_stats(&mut self.stats_adapter, &mut self.ssz_consumer, &mut self.stats);
+    }
+
     /// Move the network/controller and the compression tile onto separate
     /// ownerships so callers can spawn each on its own thread. Spine
     /// queues are lock-free MPMC, so cross-thread is safe.
@@ -169,8 +220,6 @@ struct StackKeepAlive {
     // Publisher-side dummy RPC caches.
     rpc_in_consumer: Option<TConsumer>,
     rpc_out_producer: Option<TProducer>,
-    // Gossip-out reader — alive on publisher side.
-    gossip_out_ra: Option<TestReader>,
 }
 
 /// A port read back from a port-0 bind is free again before the stack binds
@@ -232,6 +281,36 @@ fn gossip_domain(fork_digest_hex: &str) -> Option<silver_common::GossipDomain> {
 }
 
 impl PublisherStack {
+    /// Publish one synthetic message through the same pool as the controller.
+    pub fn publish(
+        &mut self,
+        peer_id: PeerConnectionId,
+        topic: GossipTopic,
+        wire_topic: &str,
+        snappy_data: &[u8],
+    ) -> Result<(), InjectError> {
+        let writer = self.controller.gossip_writer_mut();
+        writer.reclaim();
+        let (len, encode) = publish_payload(wire_topic, snappy_data);
+        let frame = writer.stage_local(len, u64::MAX, encode).map_err(InjectError::Refused)?;
+        let owner = writer.approve(frame.ticket).expect("fresh local frame");
+        let traffic = GossipTraffic::of(topic);
+        if let Some((_, _, old)) = self.last_publish.replace((frame, traffic, owner)) {
+            // A replacement may race a previous send still waiting on the spine.
+            writer.retire(old);
+        }
+        self.injector_adapter.produce(frame.send(peer_id, traffic));
+        writer.finish_pass(self.injector_adapter.producers.p2p_send.queue.count());
+        Ok(())
+    }
+
+    /// Send the same bytes again without allocating or encoding another frame.
+    pub fn republish_last(&mut self, peer_id: PeerConnectionId) -> bool {
+        let Some((frame, traffic, _)) = &self.last_publish else { return false };
+        self.injector_adapter.produce(frame.send(peer_id, *traffic));
+        true
+    }
+
     pub fn new(
         base_dir: &std::path::Path,
         path_suffix: &str,
@@ -259,13 +338,6 @@ impl PublisherStack {
         let gossip_in_consumer =
             TestReader::single(gossip_in_producer.cache_ref(), "e2e", TReadMode::Sliding).ok();
 
-        // gossip_out: network reads outbound bytes from here via its reader.
-        // The publisher's mcache TCache IS the gossip_out source — same cache.
-        let mcache_producer = TCache::producer(TCacheId::ControlGossip, TCACHE_SIZE);
-        let gossip_out_ra =
-            TestReader::single(mcache_producer.cache_ref(), "e2e", TReadMode::Sliding)
-                .expect("random_access");
-
         // rpc_in: network writes inbound RPC payload bytes here; tests
         // (multipart-RPC) read via `rpc_in_ra`. Regular consumer also
         // attached for keep-alive.
@@ -285,16 +357,15 @@ impl PublisherStack {
         let cluster_in_producer = TCache::producer(TCacheId::ClusterInbound, 1 << 12);
         let cluster_out_producer = TCache::producer(TCacheId::ClusterOutbound, 1 << 12);
 
-        // Dummies the controller and gossip handler read from or write to.
+        // The publisher never validates inbound gossip.
         let ssz_producer = TCache::producer(TCacheId::ControlProcessing, 32);
-        let protobuf_producer = TCache::producer(TCacheId::ControlGossip, 32);
+        let writer = GossipWriter::new(TCACHE_SIZE);
 
         let network_tcaches = TCacheTable::from_iter(
-            [&mcache_producer, &rpc_out_producer, &control_rpc_producer, &cluster_out_producer]
+            [&rpc_out_producer, &control_rpc_producer, &cluster_out_producer]
                 .map(|p| p.cache_ref()),
         );
-        let gossip_tcaches =
-            TCacheTable::from_iter([gossip_in_producer.cache_ref(), protobuf_producer.cache_ref()]);
+        let gossip_tcaches = TCacheTable::from_iter([gossip_in_producer.cache_ref()]);
         let rpc_columns_producer = TCache::producer(TCacheId::RpcColumns, TCACHE_SIZE);
         let controller_tcaches = TCacheTable::from_iter(
             [&rpc_in_producer, &rpc_columns_producer, &cluster_in_producer]
@@ -339,8 +410,10 @@ impl PublisherStack {
             InboundLimits::default(),
             TolerantCubicConfig::default(),
             BacklogMarks::default(),
-        );
-        let mut network = NetworkTile::new(disc_addr, discovery, addr, p2p, context)
+        )
+        .with_relay_pool(writer.deliveries());
+        let mut spine = SilverSpine::new_with_base_dir(base_dir, Some(path_suffix));
+        let mut network = NetworkTile::new(disc_addr, discovery, addr, p2p, context, &spine)
             .map_err(std::io::Error::other)?;
         network.open_tcaches().map_err(std::io::Error::other)?;
 
@@ -360,7 +433,7 @@ impl PublisherStack {
             GossipHandler::new(
                 gossip_tcaches,
                 ssz_producer,
-                protobuf_producer,
+                writer,
                 boot_domain,
                 Duration::from_secs(12),
                 128,
@@ -379,7 +452,6 @@ impl PublisherStack {
         controller.open_tcaches().map_err(std::io::Error::other)?;
 
         // Spine + per-tile adapters.
-        let mut spine = SilverSpine::new_with_base_dir(base_dir, Some(path_suffix));
         let mut network_adapter = SpineAdapter::connect_tile(&network, &mut spine);
         network.on_attach(&mut network_adapter);
         let mut controller_adapter = SpineAdapter::connect_tile(&controller, &mut spine);
@@ -396,7 +468,7 @@ impl PublisherStack {
             network_adapter,
             controller_adapter,
             injector_adapter,
-            mcache_producer,
+            last_publish: None,
             rpc_in_ra,
             rpc_out_producer,
             _keep_alive: StackKeepAlive {
@@ -404,7 +476,6 @@ impl PublisherStack {
                 gossip_in_consumer,
                 rpc_in_consumer,
                 rpc_out_producer: None,
-                gossip_out_ra: Some(gossip_out_ra),
             },
         })
     }
@@ -430,10 +501,7 @@ impl EchoStack {
         let ssz_consumer = TestReader::single(ssz_producer.cache_ref(), "e2e", TReadMode::Sliding)
             .expect("consumer");
 
-        // Protobuf mcache: compression writes; network reads via its reader
-        // when re-forwarding. Not exercised in one-way test but wiring must
-        // exist.
-        let protobuf_producer = TCache::producer(TCacheId::ControlGossip, TCACHE_SIZE);
+        let writer = GossipWriter::new(TCACHE_SIZE);
 
         // RPC caches: dummy.
         let rpc_in_producer = TCache::producer(TCacheId::NetworkProcessing, TCACHE_SIZE);
@@ -448,11 +516,10 @@ impl EchoStack {
         let ctl_rpc_producer = TCache::producer(TCacheId::NetworkProcessing, 32);
 
         let network_tcaches = TCacheTable::from_iter(
-            [&protobuf_producer, &rpc_out_producer, &control_rpc_producer, &cluster_out_producer]
+            [&rpc_out_producer, &control_rpc_producer, &cluster_out_producer]
                 .map(|p| p.cache_ref()),
         );
-        let gossip_tcaches =
-            TCacheTable::from_iter([gossip_in_producer.cache_ref(), protobuf_producer.cache_ref()]);
+        let gossip_tcaches = TCacheTable::from_iter([gossip_in_producer.cache_ref()]);
         let controller_tcaches = TCacheTable::from_iter(
             [&ctl_rpc_producer, &cluster_in_producer].map(|p| p.cache_ref()).into_iter().chain([
                 TCache::producer(TCacheId::BoundaryProcessing, 32).cache_ref(),
@@ -494,15 +561,17 @@ impl EchoStack {
             InboundLimits::default(),
             TolerantCubicConfig::default(),
             BacklogMarks::default(),
-        );
-        let mut network = NetworkTile::new(disc_addr, discovery, addr, p2p, context)
+        )
+        .with_relay_pool(writer.deliveries());
+        let mut spine = SilverSpine::new_with_base_dir(base_dir, Some(path_suffix));
+        let mut network = NetworkTile::new(disc_addr, discovery, addr, p2p, context, &spine)
             .map_err(std::io::Error::other)?;
         network.open_tcaches().map_err(std::io::Error::other)?;
 
         let compression = GossipHandler::new(
             gossip_tcaches,
             ssz_producer,
-            protobuf_producer,
+            writer,
             boot_domain,
             Duration::from_secs(12),
             128,
@@ -533,7 +602,6 @@ impl EchoStack {
         .map_err(std::io::Error::other)?;
         controller.open_tcaches().map_err(std::io::Error::other)?;
 
-        let mut spine = SilverSpine::new_with_base_dir(base_dir, Some(path_suffix));
         let mut network_adapter = SpineAdapter::connect_tile(&network, &mut spine);
         network.on_attach(&mut network_adapter);
         let mut controller_adapter = SpineAdapter::connect_tile(&controller, &mut spine);
@@ -543,6 +611,7 @@ impl EchoStack {
         let stats_tile = StatsSink;
         let mut stats_adapter = SpineAdapter::connect_tile(&stats_tile, &mut spine);
         stats_adapter.subscribe_broadcast::<GossipBlock>();
+        stats_adapter.subscribe_broadcast::<PeerEvent>();
 
         Ok(Self {
             addr,
@@ -562,7 +631,6 @@ impl EchoStack {
                 gossip_in_consumer: None,
                 rpc_in_consumer,
                 rpc_out_producer: Some(rpc_out_producer),
-                gossip_out_ra: None,
             },
         })
     }
@@ -573,6 +641,38 @@ mod tests {
     use silver_common::test_util::ShmemDir;
 
     use super::*;
+
+    #[test]
+    fn relay_exhaustion_preserves_echo_validation_and_recovers() {
+        let mut harness = crate::TwoStackHarness::new("abcd1234").unwrap();
+        harness.connect();
+        let timeout = Duration::from_secs(5);
+        assert!(harness.spin_until(|h| h.is_connected(), timeout));
+
+        // Fill exactly the echo's inbound budget in legal frame sizes.
+        let pending = std::array::from_fn::<_, 4, _>(|_| {
+            harness
+                .echo
+                .controller
+                .gossip_writer_mut()
+                .stage_inbound(TCACHE_SIZE / 4, u64::MAX, |_| {})
+                .unwrap()
+        });
+        harness.publish_synthetic(GossipTopic::BeaconBlock, &[1; 512]).unwrap();
+        assert!(harness.spin_until(|h| h.echo.stats.gossip_received == 1, timeout));
+        assert_eq!(harness.echo.stats.relay_misses, 1);
+        assert_eq!(harness.echo.stats.gossip_decompressed_bytes, 512);
+
+        for frame in pending {
+            assert!(harness.echo.controller.gossip_writer_mut().reject(frame.ticket));
+        }
+        harness.publish_synthetic(GossipTopic::BeaconBlock, &[2; 512]).unwrap();
+        assert!(harness.spin_until(|h| h.echo.stats.gossip_received == 2, timeout));
+        assert_eq!(harness.echo.stats.relay_misses, 1);
+        assert_eq!(harness.echo.stats.gossip_decompressed_bytes, 1024);
+        harness.spin_once();
+        assert_eq!(harness.echo.controller.gossip_writer_mut().expire_pending(u64::MAX), 0);
+    }
 
     #[test]
     fn occupied_port_is_addr_in_use() {

@@ -6,7 +6,6 @@ use std::{
 use fxhash::FxHashMap;
 use silver_common::{
     DataColumnsEvent, ForkName, GossipTopic, P2pSend, PeerConnectionId, PeerEvent, SyncNeed,
-    TProducer,
     cell_store::{AssemblyRequest, CellStoreConfig, ColumnAvailability, PartialColumnsMode},
 };
 use silver_gossip::{ColumnGroupKey, PartialMetadataReceived, PartsMetadata};
@@ -290,12 +289,12 @@ impl PartialExchange {
                 if partial_cells.is_some() {
                     ControlCounters::PartialFramesDropped.inc();
                 }
-                // Only inspect the descriptor's sequence: its TCache bytes may
+                // Only inspect the send ID. The descriptor bytes may
                 // already have expired. One failure resets this peer's batch.
                 if self
                     .peer_exchanges
                     .get_mut(&peer_id)
-                    .is_some_and(|peer| peer.dropped(frame.read().seq()))
+                    .is_some_and(|peer| peer.dropped(frame.seq()))
                 {
                     self.retry_peer(peer_id, now);
                 }
@@ -331,13 +330,26 @@ impl PartialExchange {
         }
     }
 
+    /// Queue loss can hide the drop for any outstanding batch. Preserve
+    /// negotiated limits and retry from the most recent remote requirements.
+    pub fn retry_unconfirmed(&mut self, now: Instant) {
+        self.retry_matching(None, now);
+    }
+
     fn retry_peer(&mut self, peer: PeerConnectionId, now: Instant) {
-        self.headers.retry_peer(peer);
-        if let Some(exchange) = self.peer_exchanges.get_mut(&peer) {
-            exchange.reset_sends();
-        }
+        self.retry_matching(Some(peer), now);
+    }
+
+    // A lap can affect multiple peers. Visit the exchange and header maps
+    // once each, without allocating a temporary list of peer IDs.
+    fn retry_matching(&mut self, peer: Option<PeerConnectionId>, now: Instant) {
+        let affected = |id: PeerConnectionId| match peer {
+            Some(peer) => id == peer,
+            None => self.peer_exchanges.get(&id).is_some_and(PeerExchange::has_sends),
+        };
+        self.headers.retry_matching(affected);
         for (key, exchange) in &mut self.exchanges {
-            if key.peer != peer {
+            if !affected(key.peer) {
                 continue;
             }
             // Preserve the latest remote requests, but no longer assume our
@@ -349,6 +361,15 @@ impl PartialExchange {
             if !exchange.scheduled {
                 exchange.scheduled = true;
                 self.ready.push_back(*key);
+            }
+        }
+        if let Some(peer) = peer {
+            if let Some(exchange) = self.peer_exchanges.get_mut(&peer) {
+                exchange.reset_sends();
+            }
+        } else {
+            for exchange in self.peer_exchanges.values_mut() {
+                exchange.reset_sends();
             }
         }
     }
@@ -396,9 +417,9 @@ impl PartialExchange {
         &mut self,
         ingress: &CellIngress,
         peers: &PeerManager,
-        producer: &mut TProducer,
+        producer: &mut silver_relay_pool::GossipWriter,
         now: Instant,
-        emit: &mut impl FnMut(P2pSend),
+        emit: &mut impl FnMut(&mut silver_relay_pool::GossipWriter, P2pSend),
         recover: &mut impl FnMut(SyncNeed),
     ) -> bool {
         let mut did_work = false;
@@ -480,7 +501,7 @@ impl PartialExchange {
                         continue;
                     }
                 };
-            let seq = frame.read().seq();
+            let seq = frame.seq();
             budget.record(seq, bytes);
             exchange.sent |= rows;
             exchange.advertised = Some(column.available);
@@ -495,7 +516,7 @@ impl PartialExchange {
                 self.headers.sent(key.peer, key.group);
             }
             ControlCounters::PartialFramesQueued.inc();
-            emit(P2pSend::SegmentedGossip {
+            emit(producer, P2pSend::SegmentedGossip {
                 peer_id: key.peer,
                 frame,
                 traffic: key.group.traffic(),
@@ -513,9 +534,9 @@ impl PartialExchange {
         &mut self,
         ingress: &CellIngress,
         peers: &PeerManager,
-        producer: &mut TProducer,
+        producer: &mut silver_relay_pool::GossipWriter,
         now: Instant,
-        emit: &mut impl FnMut(P2pSend),
+        emit: &mut impl FnMut(&mut silver_relay_pool::GossipWriter, P2pSend),
         recover: &mut impl FnMut(SyncNeed),
     ) {
         let heartbeat = now >= self.next_heartbeat;
@@ -553,9 +574,9 @@ impl PartialExchange {
         &mut self,
         slot: u64,
         peers: &PeerManager,
-        producer: &mut TProducer,
+        producer: &mut silver_relay_pool::GossipWriter,
         now: Instant,
-        emit: &mut impl FnMut(P2pSend),
+        emit: &mut impl FnMut(&mut silver_relay_pool::GossipWriter, P2pSend),
     ) {
         for (key, exchange) in self
             .exchanges
@@ -591,8 +612,8 @@ impl PartialExchange {
             if let Ok(Some((frame, bytes))) =
                 response.write(producer, now + RETRY, budget.remaining_bytes())
             {
-                budget.record(frame.read().seq(), bytes);
-                emit(P2pSend::SegmentedGossip {
+                budget.record(frame.seq(), bytes);
+                emit(producer, P2pSend::SegmentedGossip {
                     peer_id: key.peer,
                     frame,
                     traffic: key.group.traffic(),

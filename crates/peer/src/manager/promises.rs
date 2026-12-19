@@ -7,8 +7,8 @@ use std::{collections::hash_map::Entry, time::Instant};
 
 use flux_profiler::timed;
 use silver_common::{
-    GossipMsgOut, GossipOffer, GossipTopic, GossipTraffic, LOCAL_GOSSIP_STREAM_ID, MessageId,
-    Nanos, P2pSend, PeerConnectionId, PeerControl, PeerId, SelfBuiltGossip, TCacheRead,
+    GossipOffer, GossipTopic, GossipTraffic, LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos,
+    PeerConnectionId, PeerControl, PeerId, RelayFrame, SelfBuiltGossip,
 };
 
 use super::PeerManager;
@@ -194,7 +194,7 @@ impl PeerManager {
         &mut self,
         conn: PeerConnectionId,
         hash: MessageId,
-        tcache: TCacheRead,
+        frame: RelayFrame,
         traffic: GossipTraffic,
         emit: &mut impl FnMut(PeerControl),
     ) {
@@ -216,11 +216,7 @@ impl PeerManager {
         if let Some(slot) = traffic.topic_slot() {
             GossipFlowCounters::iwant_served(slot);
         }
-        emit(PeerControl::P2pSend(P2pSend::Gossip(GossipMsgOut {
-            peer_id: conn,
-            tcache,
-            traffic,
-        })));
+        emit(PeerControl::P2pSend(frame.send(conn, traffic)));
     }
 
     /// Peer sent us an IDONTWANT - store the message id in the peer message
@@ -288,7 +284,7 @@ impl PeerManager {
         topic: GossipTopic,
         msg_hash: MessageId,
         recv_ts: Nanos,
-        idontwant: Option<TCacheRead>,
+        idontwant: Option<RelayFrame>,
         emit: &mut impl FnMut(PeerControl),
     ) {
         crate::counters::GossipTopicCounters::recv(topic);
@@ -339,7 +335,7 @@ impl PeerManager {
         &self,
         topic: GossipTopic,
         sender: PeerConnectionId,
-        idontwant: TCacheRead,
+        idontwant: RelayFrame,
         emit: &mut impl FnMut(PeerControl),
     ) {
         let Some(meshes) = self.mesh.get(&topic) else {
@@ -355,11 +351,7 @@ impl PeerManager {
             if peer.gossip_gate_score() < self.params.gossip_threshold {
                 continue;
             }
-            emit(PeerControl::P2pSend(P2pSend::Gossip(GossipMsgOut {
-                peer_id: *conn,
-                tcache: idontwant,
-                traffic: GossipTraffic::IDONTWANT,
-            })));
+            emit(PeerControl::P2pSend(idontwant.send(*conn, GossipTraffic::IDONTWANT)));
         }
     }
 
@@ -372,7 +364,7 @@ impl PeerManager {
         &mut self,
         topic: GossipTopic,
         digest: [u8; 4],
-        protobuf: TCacheRead,
+        protobuf: RelayFrame,
         partial_serving: bool,
         emit: &mut impl FnMut(PeerControl),
     ) {
@@ -403,11 +395,7 @@ impl PeerManager {
             if !eligible(conn) {
                 continue;
             }
-            emit(PeerControl::P2pSend(P2pSend::Gossip(GossipMsgOut {
-                peer_id: *conn,
-                tcache: protobuf,
-                traffic: GossipTraffic::IHAVE,
-            })));
+            emit(PeerControl::P2pSend(protobuf.send(*conn, GossipTraffic::IHAVE)));
             emitted += 1;
         }
         self.subscribers.rotate_left(digest, topic, visited);
@@ -421,7 +409,7 @@ impl PeerManager {
         msg_hash: MessageId,
         topic: GossipTopic,
         digest: [u8; 4],
-        tcache: TCacheRead,
+        frame: RelayFrame,
         partial_serving: bool,
         emit: &mut impl FnMut(PeerControl),
     ) {
@@ -455,16 +443,12 @@ impl PeerManager {
             }
             peer_state.topic_stats.entry(topic).or_default().fanout_sent += 1;
             crate::counters::GossipTopicCounters::sent(topic);
-            emit(PeerControl::P2pSend(P2pSend::Gossip(GossipMsgOut {
-                peer_id: *peer,
-                tcache,
-                traffic: GossipTraffic::of(topic),
-            })));
+            emit(PeerControl::P2pSend(frame.send(*peer, GossipTraffic::of(topic))));
         }
 
         let d = self.params.d as usize;
         if sender == LOCAL_GOSSIP_STREAM_ID.peer() && mesh_len < d {
-            self.fan_out_to_subscribers(msg_hash, topic, digest, tcache, d - mesh_len, emit);
+            self.fan_out_to_subscribers(msg_hash, topic, digest, frame, d - mesh_len, emit);
         }
     }
 
@@ -474,7 +458,7 @@ impl PeerManager {
         msg_hash: MessageId,
         topic: GossipTopic,
         digest: [u8; 4],
-        tcache: TCacheRead,
+        frame: RelayFrame,
         count: usize,
         emit: &mut impl FnMut(PeerControl),
     ) {
@@ -489,11 +473,7 @@ impl PeerManager {
         });
         for &peer_id in subscribers.take(count) {
             crate::counters::GossipTopicCounters::sent(topic);
-            emit(PeerControl::P2pSend(P2pSend::Gossip(GossipMsgOut {
-                peer_id,
-                tcache,
-                traffic: GossipTraffic::of(topic),
-            })));
+            emit(PeerControl::P2pSend(frame.send(peer_id, GossipTraffic::of(topic))));
         }
     }
 
@@ -540,7 +520,8 @@ mod tests {
     use std::{io::Write as _, time::Duration};
 
     use silver_common::{
-        PeerEvent, SszCache, StreamProtocol, SyncUpdate, TCache, TCacheId, TCacheProducer,
+        GossipMsgOut, P2pSend, PeerEvent, SszCache, StreamProtocol, SyncUpdate, TCacheId,
+        TCacheProducer,
     };
     use silver_config::ScoreParams;
 
@@ -571,7 +552,6 @@ mod tests {
     fn mk_tcache_read() -> silver_common::TCacheRead {
         let mut producer = silver_common::TCache::producer(TCacheId::NetworkIngress, 1 << 14);
         let mut reservation = producer.reserve(64, true).unwrap();
-        use std::io::Write as _;
         reservation.write_all(&[0u8; 64]).unwrap();
         reservation.read()
     }
@@ -592,14 +572,10 @@ mod tests {
             &mut |event| cap.0.push(event),
         );
 
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 14);
-        let payload = b"column".as_slice();
-        let mut reservation = producer.reserve(payload.len(), true).unwrap();
-        reservation.write_all(payload).unwrap();
         let built = SelfBuiltGossip {
             msg_id: MessageId { id: [7; 20] },
             domain: test_domain(),
-            protobuf: reservation.read(),
+            protobuf: relay_frame(1),
         };
 
         for (target, should_publish) in [
@@ -614,15 +590,13 @@ mod tests {
                 .iter()
                 .filter_map(|event| match event {
                     PeerControl::P2pSend(P2pSend::Gossip(GossipMsgOut {
-                        peer_id, tcache, ..
-                    })) if *peer_id == connection_id(1) => {
-                        Some(producer.read_buffer(*tcache).unwrap())
-                    }
+                        peer_id, frame, ..
+                    })) if *peer_id == connection_id(1) => Some(frame.ticket),
                     _ => None,
                 })
                 .collect();
             if should_publish {
-                assert_eq!(sent, [payload], "while {target:?}");
+                assert_eq!(sent, [built.protobuf.ticket], "while {target:?}");
             } else {
                 assert!(sent.is_empty());
             }
@@ -811,9 +785,8 @@ mod tests {
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         let peer = connection_id(1);
         connect(&mut mgr, &mut cap, peer, 1, now);
-        let frame =
-            GossipMsgOut { peer_id: peer, tcache: mk_tcache_read(), traffic: GossipTraffic::IWANT };
-        let seq = frame.tcache.seq();
+        let frame = relay_frame(1);
+        let seq = frame.seq();
         let ids = [1, 2].map(|i| MessageId { id: [i; 20] });
         mgr.offer(peer, 1, &ids[..1], now, |_| Some(seq));
         mgr.offer(peer, 1, &ids[1..], now, |_| Some(seq + 1));
@@ -821,7 +794,7 @@ mod tests {
             PeerEvent::P2pOutboundMessageDropped {
                 p2p_peer: peer,
                 protocol: StreamProtocol::GossipSub,
-                msg: P2pSend::Gossip(frame),
+                msg: frame.send(peer, GossipTraffic::IWANT),
             },
             now,
             &mut |_| {},
@@ -832,6 +805,36 @@ mod tests {
         mgr.heartbeat(deadline, deadline);
         written(&mut mgr, peer, seq + 1, deadline);
         assert_eq!(mgr.peers[&peer].behaviour_penalty, 0.0);
+        assert!(mgr.promises.is_empty());
+        assert!(mgr.peers[&peer].iwants.is_empty());
+    }
+
+    #[test]
+    fn stale_iwant_drop_and_write_cannot_retire_or_arm_a_reused_slot() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let peer = connection_id(1);
+        connect(&mut mgr, &mut cap, peer, 1, now);
+        let id = MessageId { id: [7; 20] };
+        let old = relay_frame(1);
+        let retry = relay_frame(2);
+        let dropped = |frame: RelayFrame| PeerEvent::P2pOutboundMessageDropped {
+            p2p_peer: peer,
+            protocol: StreamProtocol::GossipSub,
+            msg: frame.send(peer, GossipTraffic::IWANT),
+        };
+        mgr.offer(peer, 1, &[id], now, |_| Some(old.seq()));
+        mgr.handle_event(dropped(old), now, &mut |_| {});
+        assert!(mgr.promises.is_empty());
+
+        mgr.offer(peer, 1, &[id], now, |_| Some(retry.seq()));
+        mgr.handle_event(dropped(old), now, &mut |_| {});
+        written(&mut mgr, peer, old.seq(), now);
+        assert_eq!(mgr.promises[&id], [(peer, retry.seq())]);
+        assert!(!mgr.peers[&peer].iwants[&retry.seq()].written);
+        written(&mut mgr, peer, retry.seq(), now);
+        assert!(mgr.peers[&peer].iwants[&retry.seq()].written);
+        mgr.handle_event(dropped(retry), now, &mut |_| {});
         assert!(mgr.promises.is_empty());
         assert!(mgr.peers[&peer].iwants.is_empty());
     }
@@ -977,7 +980,7 @@ mod tests {
                 topic,
                 msg_hash: hash,
                 recv_ts: first_seen,
-                idontwant: Some(mk_tcache_read()),
+                idontwant: Some(relay_frame(1)),
             },
             now,
             &mut |event| cap.0.push(event),
@@ -1038,7 +1041,7 @@ mod tests {
                 topic: GossipTopic::BeaconBlock,
                 msg_hash: hash,
                 recv_ts: Nanos::now(),
-                idontwant: Some(mk_tcache_read()),
+                idontwant: Some(relay_frame(1)),
             },
             now,
             &mut |c| cap.0.push(c),
@@ -1088,7 +1091,7 @@ mod tests {
                 topic: GossipTopic::BeaconBlock,
                 msg_hash: hash,
                 recv_ts: Nanos::now(),
-                idontwant: Some(mk_tcache_read()),
+                idontwant: Some(relay_frame(1)),
             },
             now,
             &mut |c| cap.0.push(c),
@@ -1142,7 +1145,7 @@ mod tests {
                 digest: [0; 4],
                 topic: GossipTopic::BeaconBlock,
                 msg_count: 2,
-                protobuf: mk_tcache_read(),
+                protobuf: relay_frame(1),
             },
             now,
             &mut |c| cap.0.push(c),
@@ -1210,7 +1213,7 @@ mod tests {
                 digest: [0; 4],
                 topic: GossipTopic::BeaconBlock,
                 msg_count: 1,
-                protobuf: mk_tcache_read(),
+                protobuf: relay_frame(1),
             },
             now + Duration::from_millis(20),
             &mut |c| cap.0.push(c),
@@ -1242,7 +1245,7 @@ mod tests {
                 topic,
                 msg_hash: MessageId { id: [11u8; 20] },
                 recv_ts: Nanos::from_secs(10),
-                idontwant: Some(mk_tcache_read()),
+                idontwant: Some(relay_frame(1)),
             },
             now,
             &mut |c| cap.0.push(c),
@@ -1266,16 +1269,9 @@ mod tests {
 
     #[test]
     fn iwant_request_above_threshold_emits_forward() {
-        use silver_common::{TCache, TCacheRead};
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
-
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 14);
-        let mut reservation = producer.reserve(64, true).unwrap();
-        use std::io::Write as _;
-        reservation.write_all(&[0u8; 64]).unwrap();
-        let tcache: TCacheRead = reservation.read();
 
         cap.0.clear();
         let hash = silver_common::MessageId { id: [3u8; 20] };
@@ -1283,7 +1279,7 @@ mod tests {
             PeerEvent::P2pGossipWant {
                 p2p_peer: connection_id(1),
                 hash,
-                tcache,
+                frame: relay_frame(1),
                 traffic: GossipTraffic::CONTROL,
             },
             now,
@@ -1302,7 +1298,6 @@ mod tests {
 
     #[test]
     fn iwant_request_below_threshold_drops() {
-        use silver_common::{TCache, TCacheRead};
         let now = Instant::now();
         let mut params = ScoreParams::default();
         params.gossip_threshold = -1.0;
@@ -1320,19 +1315,13 @@ mod tests {
         mgr.run_tick(now + Duration::from_millis(10), &mut |c| cap.0.push(c));
         assert!(mgr.score(connection_id(1)).unwrap() < -1.0);
 
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 14);
-        let mut reservation = producer.reserve(64, true).unwrap();
-        use std::io::Write as _;
-        reservation.write_all(&[0u8; 64]).unwrap();
-        let tcache: TCacheRead = reservation.read();
-
         cap.0.clear();
         let hash = silver_common::MessageId { id: [4u8; 20] };
         mgr.handle_event(
             PeerEvent::P2pGossipWant {
                 p2p_peer: connection_id(1),
                 hash,
-                tcache,
+                frame: relay_frame(1),
                 traffic: GossipTraffic::CONTROL,
             },
             now + Duration::from_millis(20),
@@ -1382,7 +1371,7 @@ mod tests {
                     PeerEvent::P2pGossipWant {
                         p2p_peer: connection_id(1),
                         hash: wanted,
-                        tcache: mk_tcache_read(),
+                        frame: relay_frame(1),
                         traffic: GossipTraffic::CONTROL,
                     },
                     now,
@@ -1451,7 +1440,7 @@ mod tests {
                 topic: GossipTopic::BeaconBlock,
                 msg_hash: hash,
                 recv_ts: Nanos::now(),
-                idontwant: Some(mk_tcache_read()),
+                idontwant: Some(relay_frame(1)),
             },
             now,
             &mut |c| cap.0.push(c),
@@ -1528,7 +1517,7 @@ mod tests {
                 topic: GossipTopic::BeaconBlock,
                 msg_hash: hash,
                 recv_ts: Nanos::now(),
-                idontwant: Some(mk_tcache_read()),
+                idontwant: Some(relay_frame(1)),
             },
             now + Duration::from_millis(20),
             &mut |c| cap.0.push(c),
@@ -1596,7 +1585,7 @@ mod tests {
                 ssz_cache: silver_common::SszCache::Gossip,
                 msg_hash: hash,
                 recv_ts: silver_common::Nanos::now(),
-                protobuf: mk_tcache_read(),
+                protobuf: relay_frame(1),
                 ssz: mk_tcache_read(),
             },
             now,
@@ -1653,7 +1642,7 @@ mod tests {
                 ssz_cache: silver_common::SszCache::Gossip,
                 msg_hash: silver_common::MessageId { id: [0xCD; 20] },
                 recv_ts: silver_common::Nanos::now(),
-                protobuf: mk_tcache_read(),
+                protobuf: relay_frame(1),
                 ssz: mk_tcache_read(),
             },
             now,
@@ -1719,7 +1708,7 @@ mod tests {
                 ssz_cache: silver_common::SszCache::DataColumns,
                 msg_hash: silver_common::MessageId { id: [0xCD; 20] },
                 recv_ts: silver_common::Nanos::now(),
-                protobuf: mk_tcache_read(),
+                protobuf: relay_frame(1),
                 ssz: mk_tcache_read(),
             },
             now,
@@ -1784,7 +1773,7 @@ mod tests {
             ssz_cache: SszCache::DataColumns,
             msg_hash: MessageId { id: [0xcd; 20] },
             recv_ts: Nanos::now(),
-            protobuf: mk_tcache_read(),
+            protobuf: relay_frame(1),
             ssz: mk_tcache_read(),
         };
         for (servable, expected) in [(true, vec![2, 3]), (false, vec![1, 2, 3])] {
@@ -1844,7 +1833,7 @@ mod tests {
                     ssz_cache: SszCache::Gossip,
                     msg_hash: MessageId { id: [0xEF; 20] },
                     recv_ts: Nanos::now(),
-                    protobuf: mk_tcache_read(),
+                    protobuf: relay_frame(1),
                     ssz: mk_tcache_read(),
                 },
                 now,

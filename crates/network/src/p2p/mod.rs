@@ -160,6 +160,7 @@ pub struct P2p {
     /// The ingress eviction the peers were told of, for one pass.
     announced_eviction: Option<u64>,
     peer_pass: PeerPass,
+    relays: Option<silver_relay_pool::GossipDeliveries>,
 }
 
 /// A peer's due state changes only through a mutation of it or its wake
@@ -227,6 +228,7 @@ impl P2p {
             congestion,
             backlog_marks,
             announced_eviction: None,
+            relays: None,
             peer_pass: PeerPass { touched: true, dirty: false, next_wake: None },
         }
     }
@@ -579,26 +581,29 @@ impl P2p {
         did_work
     }
 
-    pub fn enqueue_gossip(
-        &mut self,
-        msg: GossipMsgOut,
-        context: &mut Context,
-        now: Instant,
-    ) -> SendResult {
+    /// Attach the Network side of Control's pool before processing sends.
+    pub fn with_relay_pool(mut self, deliveries: silver_relay_pool::GossipDeliveries) -> Self {
+        self.relays = Some(deliveries);
+        self
+    }
+
+    pub(crate) fn gossip_deliveries(&self) -> Option<&silver_relay_pool::GossipDeliveries> {
+        self.relays.as_ref()
+    }
+
+    /// Claim once for this peer after checking its connection generation.
+    pub fn enqueue_gossip(&mut self, msg: GossipMsgOut, now: Instant) -> SendResult {
         self.peer_pass.touched = true;
         let Some(peer) = peer_by_connection_mut(&mut self.peers, msg.peer_id) else {
             return SendResult::UnknownPeer;
         };
-        let result = match context
-            .reader
-            .acquire_strict_in::<routes::ControlGossip>(msg.into())
-            .map(typed::Pin::into_inner)
-        {
-            Some(acquired) => {
-                peer.send_gossip(acquired, msg.traffic, &mut self.rpc_codec_pool, now)
-            }
-            None => SendResult::Dropped(None),
+        let Some(claim) = self.relays.as_ref().and_then(|pool| pool.claim_owner(msg.frame.ticket))
+        else {
+            NetworkCounters::GossipMsgSkipped.inc();
+            return SendResult::Dropped(Some(P2pSend::Gossip(msg)));
         };
+        let result =
+            peer.send_gossip(claim, msg.frame.seq(), msg.traffic, &mut self.rpc_codec_pool, now);
         result.map_dropped(|dropped| {
             dropped.map_or(P2pSend::Gossip(msg), |old| old.into_message(msg.peer_id))
         })
@@ -617,6 +622,7 @@ impl P2p {
         let result = match peer_by_connection_mut(&mut self.peers, peer_id) {
             Some(peer) => peer.send_segmented_gossip(
                 frame,
+                self.relays.as_ref(),
                 traffic,
                 partial_cells,
                 context,

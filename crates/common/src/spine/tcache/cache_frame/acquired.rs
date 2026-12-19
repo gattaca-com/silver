@@ -82,7 +82,7 @@ impl AcquiredCacheFrame {
         let read = AcquiredRead {
             consumer: consumer.as_ptr(),
             read: unsafe { consumer.as_ref() }.descriptor(segment.seq),
-            acquired: self.view.read.acquired,
+            acquired: self.view.acquired,
         };
         self.next += 1;
         read

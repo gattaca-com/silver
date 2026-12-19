@@ -50,7 +50,7 @@ fn serving_and_drop_recovery_allocate_nothing_after_construction() {
                 &rig.peers,
                 &mut rig.output,
                 rig.now,
-                &mut |_| panic!("unexpected withdrawal"),
+                &mut |_, _| panic!("unexpected withdrawal"),
                 &mut |_| panic!("send-only mode cannot request recovery"),
             );
             rig.exchange.spin(
@@ -58,7 +58,7 @@ fn serving_and_drop_recovery_allocate_nothing_after_construction() {
                 &rig.peers,
                 &mut rig.output,
                 rig.now,
-                &mut |send| {
+                &mut |_, send| {
                     let P2pSend::SegmentedGossip { frame: next, .. } = send else {
                         panic!("unexpected send")
                     };
@@ -93,7 +93,7 @@ fn acquisition_completion_and_full_recovery_allocate_nothing_after_construction(
                 &rig.peers,
                 &mut rig.output,
                 rig.now,
-                &mut |_| {},
+                &mut |_, _| {},
                 &mut |_| recoveries += 1,
             );
             rig.exchange.spin(
@@ -101,7 +101,7 @@ fn acquisition_completion_and_full_recovery_allocate_nothing_after_construction(
                 &rig.peers,
                 &mut rig.output,
                 rig.now,
-                &mut |_| {},
+                &mut |_, _| {},
                 &mut |_| recoveries += 1,
             );
             rig.complete(0);

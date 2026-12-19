@@ -5,8 +5,9 @@ use buffa::{
 };
 use silver_common::{
     Error, GossipDomain, GossipOffer, GossipTopic, MESSAGE_ID_LEN, MessageId, P2pStreamId,
-    PeerEvent, TCacheProducer, TCacheRead, TProducer, cell_store::PartialColumnsMode,
+    PeerEvent, RelayFrame, cell_store::PartialColumnsMode,
 };
+use silver_relay_pool::GossipWriter;
 
 use crate::{
     GossipHandlerEvent, GossipTx, SpinEvent,
@@ -156,11 +157,11 @@ pub(super) fn handle_iwants<'a>(
                 continue;
             };
 
-            if let Some((tcache, traffic)) = mcache.get(&hash) {
+            if let Some((frame, traffic)) = mcache.get(&hash) {
                 emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipWant {
                     p2p_peer: stream_id.peer(),
                     hash,
-                    tcache,
+                    frame,
                     traffic,
                 }));
             } else {
@@ -233,13 +234,14 @@ pub(super) fn handle_ihaves<'a, I, F>(
 }
 
 /// Encode an `RPC { control: ControlMessage { ihave: [ ControlIHave { topic_id,
-/// message_ids } ] } }` frame directly into a TCache reservation. Single copy
-/// per `MessageId` (via `encode_bytes`'s `put_slice`), no intermediate heap.
+/// message_ids } ] } }` frame directly into a transient pool reservation.
+/// Single copy per `MessageId` (via `encode_bytes`'s `put_slice`), no
+/// intermediate heap.
 pub(crate) fn copy_ihaves_to_protobuf_output<'a>(
-    producer: &mut TProducer,
+    producer: &mut GossipWriter,
     topic: &str,
     message_ids: impl ExactSizeIterator<Item = &'a MessageId>,
-) -> Result<TCacheRead, Error> {
+) -> Result<RelayFrame, Error> {
     // Fields 1..=15 encode as 1-byte tags (varint < 128).
     // RPC.control = field 3, ControlMessage.ihave = field 1,
     // ControlIHave.topic_id = field 1, ControlIHave.message_ids = field 2.
@@ -254,167 +256,128 @@ pub(crate) fn copy_ihaves_to_protobuf_output<'a>(
     let rpc_len = TAG_LEN + varint_len(control_inner_len as u64) + control_inner_len;
     let total = varint_len(rpc_len as u64) + rpc_len;
 
-    let mut reservation = producer.reserve(total, true).ok_or(Error::BufferTooSmall)?;
-    let out = producer.reservation_buffer(&mut reservation)?;
-    // `&mut [u8]` implements `BufMut` and advances in-place on each put.
-    let mut cursor: &mut [u8] = &mut out[..total];
+    producer
+        .write_with(total, |out| {
+            // `&mut [u8]` implements `BufMut` and advances in-place on each put.
+            let mut cursor: &mut [u8] = &mut out[..total];
 
-    encode_varint(rpc_len as u64, &mut cursor);
+            encode_varint(rpc_len as u64, &mut cursor);
 
-    // RPC.control (field 3, LD).
-    Tag::new(3, WireType::LengthDelimited).encode(&mut cursor);
-    encode_varint(control_inner_len as u64, &mut cursor);
+            // RPC.control (field 3, LD).
+            Tag::new(3, WireType::LengthDelimited).encode(&mut cursor);
+            encode_varint(control_inner_len as u64, &mut cursor);
 
-    // ControlMessage.ihave (field 1, LD) — single ControlIHave entry.
-    Tag::new(1, WireType::LengthDelimited).encode(&mut cursor);
-    encode_varint(ihave_inner_len as u64, &mut cursor);
+            // ControlMessage.ihave (field 1, LD) — single ControlIHave entry.
+            Tag::new(1, WireType::LengthDelimited).encode(&mut cursor);
+            encode_varint(ihave_inner_len as u64, &mut cursor);
 
-    // ControlIHave.topic_id (field 1, string).
-    Tag::new(1, WireType::LengthDelimited).encode(&mut cursor);
-    encode_string(topic, &mut cursor);
+            // ControlIHave.topic_id (field 1, string).
+            Tag::new(1, WireType::LengthDelimited).encode(&mut cursor);
+            encode_string(topic, &mut cursor);
 
-    // ControlIHave.message_ids (field 2, bytes, repeated).
-    for id in message_ids {
-        Tag::new(2, WireType::LengthDelimited).encode(&mut cursor);
-        encode_bytes(&id[..], &mut cursor);
-    }
-
-    reservation.increment_offset(total);
-    Ok(reservation.read())
+            // ControlIHave.message_ids (field 2, bytes, repeated).
+            for id in message_ids {
+                Tag::new(2, WireType::LengthDelimited).encode(&mut cursor);
+                encode_bytes(&id[..], &mut cursor);
+            }
+        })
+        .map_err(|_| Error::BufferTooSmall)
 }
 
 /// Encode an `RPC { control: ControlMessage { iwant: [ ControlIWant {
-/// message_ids } ] } }` frame directly into a TCache reservation. No
+/// message_ids } ] } }` frame directly into a transient pool reservation. No
 /// topic_id field (IWANT is not topic-scoped).
 pub fn copy_iwants_to_protobuf_output<'a>(
-    producer: &mut TProducer,
+    producer: &mut GossipWriter,
     message_ids: impl ExactSizeIterator<Item = &'a MessageId>,
-) -> Result<TCacheRead, Error> {
-    // RPC.control = field 3, ControlMessage.iwant = field 2,
-    // ControlIWant.message_ids = field 1. All ≤ 15 → 1-byte tags.
-    const TAG_LEN: usize = 1;
-    let message_ids = message_ids.take(MAX_WANT_IDS);
-    let (id_count, _) = message_ids.size_hint();
-    let ids_len = id_count * (TAG_LEN + varint_len(MESSAGE_ID_LEN as u64) + MESSAGE_ID_LEN);
-    let iwant_inner_len = ids_len;
-    let control_inner_len = TAG_LEN + varint_len(iwant_inner_len as u64) + iwant_inner_len;
-    let rpc_len = TAG_LEN + varint_len(control_inner_len as u64) + control_inner_len;
-    let total = varint_len(rpc_len as u64) + rpc_len;
-
-    let mut reservation = producer.reserve(total, true).ok_or(Error::BufferTooSmall)?;
-    let out = producer.reservation_buffer(&mut reservation)?;
-    let mut cursor: &mut [u8] = &mut out[..total];
-
-    encode_varint(rpc_len as u64, &mut cursor);
-
-    // RPC.control (field 3, LD).
-    Tag::new(3, WireType::LengthDelimited).encode(&mut cursor);
-    encode_varint(control_inner_len as u64, &mut cursor);
-
-    // ControlMessage.iwant (field 2, LD) — single ControlIWant entry.
-    Tag::new(2, WireType::LengthDelimited).encode(&mut cursor);
-    encode_varint(iwant_inner_len as u64, &mut cursor);
-
-    // ControlIWant.message_ids (field 1, bytes, repeated).
-    for id in message_ids {
-        Tag::new(1, WireType::LengthDelimited).encode(&mut cursor);
-        encode_bytes(&id[..], &mut cursor);
-    }
-
-    reservation.increment_offset(total);
-    Ok(reservation.read())
+) -> Result<RelayFrame, Error> {
+    encode_control_ids(producer, message_ids, /* ControlMessage.iwant */ 2)
 }
 
-/// Encode an `RPC { control: ControlMessage { idontwant: [ ControlIDontWant
-/// { message_ids } ] } }` frame directly into a TCache reservation. IDONTWANT
-/// is not topic-scoped.
+/// Encode an IDONTWANT frame into a transient pool reservation.
 pub(crate) fn copy_idontwants_to_protobuf_output<'a>(
-    producer: &mut TProducer,
+    producer: &mut GossipWriter,
     message_ids: impl ExactSizeIterator<Item = &'a MessageId>,
-) -> Result<TCacheRead, Error> {
-    // RPC.control = field 3, ControlMessage.idontwant = field 5,
-    // ControlIDontWant.message_ids = field 1. All ≤ 15 → 1-byte tags.
+) -> Result<RelayFrame, Error> {
+    encode_control_ids(producer, message_ids, /* ControlMessage.idontwant */ 5)
+}
+
+fn encode_control_ids<'a>(
+    producer: &mut GossipWriter,
+    message_ids: impl ExactSizeIterator<Item = &'a MessageId>,
+    cm_field: u32,
+) -> Result<RelayFrame, Error> {
+    // Both control types repeat message_ids in field 1. Each tag fits in one byte.
     const TAG_LEN: usize = 1;
     let message_ids = message_ids.take(MAX_WANT_IDS);
-    let (id_count, _) = message_ids.size_hint();
-    let ids_len = id_count * (TAG_LEN + varint_len(MESSAGE_ID_LEN as u64) + MESSAGE_ID_LEN);
-    let idontwant_inner_len = ids_len;
-    let control_inner_len = TAG_LEN + varint_len(idontwant_inner_len as u64) + idontwant_inner_len;
+    let ids_len =
+        message_ids.len() * (TAG_LEN + varint_len(MESSAGE_ID_LEN as u64) + MESSAGE_ID_LEN);
+    let control_inner_len = TAG_LEN + varint_len(ids_len as u64) + ids_len;
     let rpc_len = TAG_LEN + varint_len(control_inner_len as u64) + control_inner_len;
     let total = varint_len(rpc_len as u64) + rpc_len;
 
-    let mut reservation = producer.reserve(total, true).ok_or(Error::BufferTooSmall)?;
-    let out = producer.reservation_buffer(&mut reservation)?;
-    let mut cursor: &mut [u8] = &mut out[..total];
-
-    encode_varint(rpc_len as u64, &mut cursor);
-
-    // RPC.control (field 3, LD).
-    Tag::new(3, WireType::LengthDelimited).encode(&mut cursor);
-    encode_varint(control_inner_len as u64, &mut cursor);
-
-    // ControlMessage.idontwant (field 5, LD) — single ControlIDontWant entry.
-    Tag::new(5, WireType::LengthDelimited).encode(&mut cursor);
-    encode_varint(idontwant_inner_len as u64, &mut cursor);
-
-    // ControlIDontWant.message_ids (field 1, bytes, repeated).
-    for id in message_ids {
-        Tag::new(1, WireType::LengthDelimited).encode(&mut cursor);
-        encode_bytes(&id[..], &mut cursor);
-    }
-
-    reservation.increment_offset(total);
-    Ok(reservation.read())
+    producer
+        .write_with(total, |mut cursor| {
+            encode_varint(rpc_len as u64, &mut cursor);
+            Tag::new(3, WireType::LengthDelimited).encode(&mut cursor);
+            encode_varint(control_inner_len as u64, &mut cursor);
+            Tag::new(cm_field, WireType::LengthDelimited).encode(&mut cursor);
+            encode_varint(ids_len as u64, &mut cursor);
+            for id in message_ids {
+                Tag::new(1, WireType::LengthDelimited).encode(&mut cursor);
+                encode_bytes(&id[..], &mut cursor);
+            }
+        })
+        .map_err(|_| Error::BufferTooSmall)
 }
 
 /// Encode an `RPC { subscriptions: [SubOpts { subscribe = true, topic_id }*] }`
 /// frame — one entry per topic. `topics` are wire-form strings (the result
 /// of `GossipTopic::to_wire`).
 pub fn copy_subscribes_to_protobuf_output(
-    producer: &mut TProducer,
+    producer: &mut GossipWriter,
     topics: &[&str],
-) -> Result<TCacheRead, Error> {
+) -> Result<RelayFrame, Error> {
     copy_subscriptions(producer, topics, PartialColumnsMode::Off)
 }
 
 pub(crate) fn copy_subscriptions(
-    producer: &mut TProducer,
+    producer: &mut GossipWriter,
     topics: &[&str],
     mode: PartialColumnsMode,
-) -> Result<TCacheRead, Error> {
+) -> Result<RelayFrame, Error> {
     encode_sub_opts(producer, topics, true, mode)
 }
 
 /// As `copy_subscribes_to_protobuf_output` but with `subscribe = false`
 /// in every entry.
 pub fn copy_unsubscribes_to_protobuf_output(
-    producer: &mut TProducer,
+    producer: &mut GossipWriter,
     topics: &[&str],
-) -> Result<TCacheRead, Error> {
+) -> Result<RelayFrame, Error> {
     encode_sub_opts(producer, topics, false, PartialColumnsMode::Off)
 }
 
 /// Subscribe / unsubscribe share wire shape; only the bool differs.
 fn encode_sub_opts(
-    producer: &mut TProducer,
+    producer: &mut GossipWriter,
     topics: &[&str],
     subscribe: bool,
     mode: PartialColumnsMode,
-) -> Result<TCacheRead, Error> {
+) -> Result<RelayFrame, Error> {
     let partial = mode.supports_sending().then_some(mode);
     let rpc_len: usize = topics.iter().map(|topic| sub_opts_len(topic, partial)).sum();
     let total = varint_len(rpc_len as u64) + rpc_len;
 
-    let mut reservation = producer.reserve(total, true).ok_or(Error::BufferTooSmall)?;
-    let out = producer.reservation_buffer(&mut reservation)?;
-    let mut cursor: &mut [u8] = &mut out[..total];
-    encode_varint(rpc_len as u64, &mut cursor);
-    for topic in topics {
-        write_sub_opts(&mut cursor, topic, subscribe, partial);
-    }
-
-    reservation.increment_offset(total);
-    Ok(reservation.read())
+    producer
+        .write_with(total, |out| {
+            let mut cursor: &mut [u8] = &mut out[..total];
+            encode_varint(rpc_len as u64, &mut cursor);
+            for topic in topics {
+                write_sub_opts(&mut cursor, topic, subscribe, partial);
+            }
+        })
+        .map_err(|_| Error::BufferTooSmall)
 }
 
 /// Appends one `RPC.subscriptions` entry subscribing to `topic`, carrying the
@@ -432,16 +395,16 @@ pub(crate) fn append_subscription(
 
 /// Copies an already encoded RPC frame into the publish tcache, prepending
 /// its varint length prefix.
-pub(crate) fn copy_encoded(producer: &mut TProducer, frame: &[u8]) -> Result<TCacheRead, Error> {
+pub(crate) fn copy_encoded(producer: &mut GossipWriter, frame: &[u8]) -> Result<RelayFrame, Error> {
     let rpc_len = frame.len();
     let total = varint_len(rpc_len as u64) + rpc_len;
-    let mut reservation = producer.reserve(total, true).ok_or(Error::BufferTooSmall)?;
-    let out = producer.reservation_buffer(&mut reservation)?;
-    let mut cursor: &mut [u8] = &mut out[..total];
-    encode_varint(rpc_len as u64, &mut cursor);
-    cursor.copy_from_slice(frame);
-    reservation.increment_offset(total);
-    Ok(reservation.read())
+    producer
+        .write_with(total, |out| {
+            let mut cursor: &mut [u8] = &mut out[..total];
+            encode_varint(rpc_len as u64, &mut cursor);
+            cursor.copy_from_slice(frame);
+        })
+        .map_err(|_| Error::BufferTooSmall)
 }
 
 // RPC.subscriptions = field 1 (LD, repeated SubOpts).
@@ -489,9 +452,9 @@ fn write_sub_opts(
 /// Encode `RPC { control: ControlMessage { graft: [ControlGraft { topic_id }*]
 /// } }`.
 pub fn copy_grafts_to_protobuf_output(
-    producer: &mut TProducer,
+    producer: &mut GossipWriter,
     topics: &[&str],
-) -> Result<TCacheRead, Error> {
+) -> Result<RelayFrame, Error> {
     encode_control_topics(producer, topics, /* ControlMessage.graft */ 3, None)
 }
 
@@ -502,10 +465,10 @@ pub fn copy_grafts_to_protobuf_output(
 /// hints (`ControlPrune.peers`, field 2) stay omitted — peer-exchange isn't
 /// wired up and most clients (e.g. Lighthouse) don't send peer records.
 pub fn copy_prunes_to_protobuf_output(
-    producer: &mut TProducer,
+    producer: &mut GossipWriter,
     topics: &[&str],
     backoff_seconds: Option<u64>,
-) -> Result<TCacheRead, Error> {
+) -> Result<RelayFrame, Error> {
     encode_control_topics(producer, topics, /* ControlMessage.prune */ 4, backoff_seconds)
 }
 
@@ -514,11 +477,11 @@ pub fn copy_prunes_to_protobuf_output(
 /// `ControlMessage` whose field number distinguishes them. `backoff` is
 /// prune-only (field 3, varint seconds).
 fn encode_control_topics(
-    producer: &mut TProducer,
+    producer: &mut GossipWriter,
     topics: &[&str],
     cm_field: u32,
     backoff_seconds: Option<u64>,
-) -> Result<TCacheRead, Error> {
+) -> Result<RelayFrame, Error> {
     // RPC.control = field 3 (LD), ControlMessage.{graft|prune} = field 3|4
     // (LD, repeated), {ControlGraft|ControlPrune}.topic_id = field 1
     // (string), ControlPrune.backoff = field 3 (varint). All field numbers
@@ -536,33 +499,32 @@ fn encode_control_topics(
     let rpc_len = TAG_LEN + varint_len(cm_inner as u64) + cm_inner;
     let total = varint_len(rpc_len as u64) + rpc_len;
 
-    let mut reservation = producer.reserve(total, true).ok_or(Error::BufferTooSmall)?;
-    let out = producer.reservation_buffer(&mut reservation)?;
-    let mut cursor: &mut [u8] = &mut out[..total];
+    producer
+        .write_with(total, |out| {
+            let mut cursor: &mut [u8] = &mut out[..total];
 
-    encode_varint(rpc_len as u64, &mut cursor);
+            encode_varint(rpc_len as u64, &mut cursor);
 
-    // RPC.control (field 3, LD).
-    Tag::new(3, WireType::LengthDelimited).encode(&mut cursor);
-    encode_varint(cm_inner as u64, &mut cursor);
+            // RPC.control (field 3, LD).
+            Tag::new(3, WireType::LengthDelimited).encode(&mut cursor);
+            encode_varint(cm_inner as u64, &mut cursor);
 
-    for topic in topics {
-        let entry = TAG_LEN + string_encoded_len(topic) + backoff_len;
-        // ControlMessage.{graft|prune} (LD, repeated).
-        Tag::new(cm_field, WireType::LengthDelimited).encode(&mut cursor);
-        encode_varint(entry as u64, &mut cursor);
-        // ControlGraft|ControlPrune.topic_id (field 1, string).
-        Tag::new(1, WireType::LengthDelimited).encode(&mut cursor);
-        encode_string(topic, &mut cursor);
-        if let Some(backoff) = backoff_seconds {
-            // ControlPrune.backoff (field 3, varint seconds).
-            Tag::new(3, WireType::Varint).encode(&mut cursor);
-            encode_varint(backoff, &mut cursor);
-        }
-    }
-
-    reservation.increment_offset(total);
-    Ok(reservation.read())
+            for topic in topics {
+                let entry = TAG_LEN + string_encoded_len(topic) + backoff_len;
+                // ControlMessage.{graft|prune} (LD, repeated).
+                Tag::new(cm_field, WireType::LengthDelimited).encode(&mut cursor);
+                encode_varint(entry as u64, &mut cursor);
+                // ControlGraft|ControlPrune.topic_id (field 1, string).
+                Tag::new(1, WireType::LengthDelimited).encode(&mut cursor);
+                encode_string(topic, &mut cursor);
+                if let Some(backoff) = backoff_seconds {
+                    // ControlPrune.backoff (field 3, varint seconds).
+                    Tag::new(3, WireType::Varint).encode(&mut cursor);
+                    encode_varint(backoff, &mut cursor);
+                }
+            }
+        })
+        .map_err(|_| Error::BufferTooSmall)
 }
 
 fn gossip_topic(
@@ -598,9 +560,7 @@ fn message_id(
 #[cfg(test)]
 mod tests {
     use buffa::{MessageView, encoding::decode_varint};
-    use silver_common::{
-        GossipDomain, PeerConnectionId, TCache, TCacheId, TReadMode, test_util::TestReader,
-    };
+    use silver_common::{GossipDomain, PeerConnectionId, RelayFrame, TProducer};
 
     use super::*;
     use crate::generated::RPCView;
@@ -636,11 +596,9 @@ mod tests {
         assert!(!logs.contains("[42,"));
     }
 
-    fn read_bytes(tc: TCacheRead, producer: &silver_common::TProducer) -> Vec<u8> {
-        let mut consumer =
-            TestReader::single(producer.cache_ref(), "test", TReadMode::SlidingManualFree).unwrap();
-        let read = consumer.acquire(tc);
-        let (mut bytes, _) = read.buffer().unwrap();
+    fn read_bytes(frame: RelayFrame, producer: &GossipWriter) -> Vec<u8> {
+        let read = producer.deliveries().claim(frame.ticket).expect("published control frame");
+        let mut bytes = read.as_ref();
         let len = decode_varint(&mut bytes).unwrap() as usize;
         assert_eq!(bytes.len(), len);
         bytes.to_vec()
@@ -686,7 +644,8 @@ mod tests {
         use crate::field_budget::rpc_within_field_budget;
 
         let ids = vec![MessageId::default(); MAX_RPC_FIELDS as usize + 1];
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 20);
+        // Each list fits the 512 KiB control budget individually.
+        let mut producer = GossipWriter::new(1 << 22);
 
         let read = copy_ihaves_to_protobuf_output(&mut producer, "t", ids.iter()).unwrap();
         let frame = read_bytes(read, &producer);
@@ -695,6 +654,8 @@ mod tests {
         let ihave = rpc.control.as_option().unwrap().ihave.iter().next().unwrap();
         assert_eq!(ihave.message_ids.len(), MAX_IHAVE_IDS);
 
+        producer.finish_pass(0);
+        producer.reclaim();
         let read = copy_iwants_to_protobuf_output(&mut producer, ids.iter()).unwrap();
         let frame = read_bytes(read, &producer);
         assert!(rpc_within_field_budget(&frame));
@@ -702,8 +663,31 @@ mod tests {
         let iwant = rpc.control.as_option().unwrap().iwant.iter().next().unwrap();
         assert_eq!(iwant.message_ids.len(), MAX_WANT_IDS);
 
+        producer.finish_pass(0);
+        producer.reclaim();
         let read = copy_idontwants_to_protobuf_output(&mut producer, ids.iter()).unwrap();
         assert!(rpc_within_field_budget(&read_bytes(read, &producer)));
+    }
+
+    #[test]
+    fn control_frames_retire_after_the_pass_and_live_claims_keep_their_bytes() {
+        let mut writer = GossipWriter::new(1 << 16);
+        let deliveries = writer.deliveries();
+        let id = MessageId::default();
+        let first = copy_iwants_to_protobuf_output(&mut writer, [&id].into_iter()).unwrap();
+        let second = copy_grafts_to_protobuf_output(&mut writer, &["beacon_block"]).unwrap();
+        assert!(first.seq() < second.seq());
+        let held = deliveries.claim(first.ticket).expect("IWANT claimed before retirement");
+        let expected = held.to_vec();
+        assert!(deliveries.claim(second.ticket).is_some());
+
+        writer.finish_pass(0);
+        writer.reclaim();
+        assert!(deliveries.claim(first.ticket).is_none());
+        assert!(deliveries.claim(second.ticket).is_none());
+        let next = copy_prunes_to_protobuf_output(&mut writer, &["beacon_block"], None).unwrap();
+        assert!(next.seq() > second.seq());
+        assert_eq!(held.as_ref(), expected.as_slice());
     }
 
     /// Charge all IDs to the budget. Only request IDs we could recognise.
@@ -754,7 +738,7 @@ mod tests {
             silver_common::StreamProtocol::GossipSub,
             true,
         );
-        let producer = TCache::producer(TCacheId::ControlGossip, 1 << 16);
+        let producer = GossipWriter::new(1 << 16);
 
         let mut iwant = None;
         let mut tx = GossipTx::new(producer);
@@ -788,7 +772,7 @@ mod tests {
             (iwant.peer_id, iwant.traffic),
             (stream_id.peer(), silver_common::GossipTraffic::IWANT)
         );
-        let frame = read_bytes(iwant.tcache, &tx.writer);
+        let frame = read_bytes(iwant.frame, &tx.writer);
         let rpc = RPCView::decode_view(&frame).unwrap();
         let sent = rpc.control.as_option().unwrap().iwant.iter().next().unwrap();
         let sent: Vec<_> = sent.message_ids.iter().map(|id| id.to_vec()).collect();
@@ -861,7 +845,7 @@ mod tests {
 
     #[test]
     fn subscribes_round_trip() {
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 14);
+        let mut producer = GossipWriter::new(1 << 14);
         let topics = ["beacon_block", "voluntary_exit"];
         let topic_refs: Vec<&str> = topics.iter().copied().collect();
         let tc = copy_subscribes_to_protobuf_output(&mut producer, &topic_refs).unwrap();
@@ -880,7 +864,7 @@ mod tests {
 
     #[test]
     fn send_only_subscription_advertises_sending_without_requesting() {
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 14);
+        let mut producer = GossipWriter::new(1 << 14);
         let read = copy_subscriptions(
             &mut producer,
             &["/eth2/00000000/data_column_sidecar_3/ssz_snappy"],
@@ -896,7 +880,7 @@ mod tests {
 
     #[test]
     fn requesting_subscription_always_advertises_support_for_sending() {
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 14);
+        let mut producer = GossipWriter::new(1 << 14);
         let read = copy_subscriptions(
             &mut producer,
             &["/eth2/00000000/data_column_sidecar_3/ssz_snappy"],
@@ -913,10 +897,10 @@ mod tests {
     /// The cached frame is the per-call encoding, concatenated, with partial
     /// options only where asked for; copying it out yields the same bytes.
     #[test]
-    fn appended_subscriptions_match_the_tcache_encoding() {
+    fn appended_subscriptions_match_the_pooled_encoding() {
         const BLOCK: &str = "/eth2/00000000/beacon_block/ssz_snappy";
         const COLUMN: &str = "/eth2/00000000/data_column_sidecar_3/ssz_snappy";
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 14);
+        let mut producer = GossipWriter::new(1 << 14);
         let mode = PartialColumnsMode::Enabled;
         let block = copy_subscriptions(&mut producer, &[BLOCK], PartialColumnsMode::Off).unwrap();
         let block = read_bytes(block, &producer);
@@ -936,7 +920,7 @@ mod tests {
 
     #[test]
     fn unsubscribes_round_trip() {
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 14);
+        let mut producer = GossipWriter::new(1 << 14);
         let topic_refs: Vec<&str> = vec!["beacon_block"];
         let tc = copy_unsubscribes_to_protobuf_output(&mut producer, &topic_refs).unwrap();
 
@@ -950,7 +934,7 @@ mod tests {
 
     #[test]
     fn grafts_round_trip() {
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 14);
+        let mut producer = GossipWriter::new(1 << 14);
         let topic_refs: Vec<&str> = vec!["beacon_block", "sync_committee_3"];
         let tc = copy_grafts_to_protobuf_output(&mut producer, &topic_refs).unwrap();
 
@@ -967,7 +951,7 @@ mod tests {
 
     #[test]
     fn prunes_round_trip() {
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 14);
+        let mut producer = GossipWriter::new(1 << 14);
         let topic_refs: Vec<&str> = vec!["data_column_sidecar_42"];
         let tc = copy_prunes_to_protobuf_output(&mut producer, &topic_refs, None).unwrap();
 
@@ -985,7 +969,7 @@ mod tests {
     /// re-GRAFTs early is penalised against this value.
     #[test]
     fn prunes_carry_backoff() {
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 14);
+        let mut producer = GossipWriter::new(1 << 14);
         let topic_refs: Vec<&str> = vec!["beacon_attestation_7"];
         let tc = copy_prunes_to_protobuf_output(&mut producer, &topic_refs, Some(960)).unwrap();
 

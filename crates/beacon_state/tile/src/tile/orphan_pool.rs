@@ -152,7 +152,7 @@ impl BeaconStateTile {
             Unblocked::Ready(Pending { read, meta }) => {
                 let replayed = match meta.arrival {
                     BlockArrival::Gossip(g) => {
-                        let relay = self.retry_relay(&g);
+                        let relay = Self::pin_relay(&g, producers);
                         self.handle_pinned_gossip(read, g, relay.as_ref(), pre_verified, producers)
                     }
                     BlockArrival::Rpc(stream_id) => {
@@ -164,7 +164,14 @@ impl BeaconStateTile {
                 }
                 meta
             }
-            Unblocked::Lost(meta) => meta,
+            Unblocked::Lost(meta) => {
+                if let BlockArrival::Gossip(g) = meta.arrival &&
+                    let Some(frame) = g.protobuf
+                {
+                    frame.discard(producers);
+                }
+                meta
+            }
         };
         silver_log::warn!(
             block = hex32(&meta.root),
@@ -180,12 +187,12 @@ impl BeaconStateTile {
         block: Pending<BlockArrival, BlockPin>,
         data: &[u8],
         producers: &mut Producers,
-    ) {
+    ) -> bool {
         let (Feedback::RequestParent { parent_root, block_root, scheduled } |
         Feedback::AwaitParentPayload { parent_root, block_root, scheduled }) = feedback
         else {
             debug_assert!(false, "park_block: unexpected feedback {feedback:?}");
-            return;
+            return false;
         };
         let slot = SignedBeaconBlockView::slot(data);
         let proposer_index = SignedBeaconBlockView::proposer_index(data);
@@ -198,7 +205,7 @@ impl BeaconStateTile {
                 proposer_index,
                 "gossip orphan equivocates a held block; dropping orphan"
             );
-            return;
+            return false;
         }
 
         let block_source = block.meta.source();
@@ -218,6 +225,7 @@ impl BeaconStateTile {
                 producers,
             );
         }
+        parked
     }
 
     pub(super) fn emit_block_received(
@@ -288,12 +296,14 @@ impl BeaconStateTile {
             Feedback::AlreadySeen |
             Feedback::TooOld |
             Feedback::Future => {}
-            _ => self.park_block(
-                feedback,
-                Pending { read: acquired.clone(), meta: BlockArrival::Rpc(sender) },
-                data,
-                producers,
-            ),
+            _ => {
+                self.park_block(
+                    feedback,
+                    Pending { read: acquired.clone(), meta: BlockArrival::Rpc(sender) },
+                    data,
+                    producers,
+                );
+            }
         }
         true
     }

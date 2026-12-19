@@ -4,6 +4,7 @@ pub use cluster_admin::*;
 use flux::{communication::ShmemData, spine::SpineQueue, spine_derive::from_spine, tile::TileInfo};
 pub use gossip_queues::*;
 pub use messages::*;
+pub use relay::*;
 pub use stream_id::{LOCAL_GOSSIP_STREAM_ID, P2pStreamId};
 pub use stream_protocol::{
     ALL_PROTOCOLS, MULTISTREAM_V1, REJECT_RESPONSE, RPC_PROTOCOLS, StreamProtocol,
@@ -15,6 +16,7 @@ use crate::cell_store::{CellStoreEvent, RetentionEvent};
 mod cluster_admin;
 mod gossip_queues;
 mod messages;
+mod relay;
 mod stream_id;
 mod stream_protocol;
 pub(crate) mod tcache;
@@ -56,6 +58,9 @@ pub struct SilverSpine {
     pub gossip_payload_votes: SpineQueue<GossipPayloadVote>,
     #[queue(size(4096))]
     pub gossip_sync_messages: SpineQueue<GossipSyncMessage>,
+    /// Terminal validator skips. Loss is bounded by the pending relay deadline.
+    #[queue(size(2usize.pow(15)))]
+    pub relay_rejected: SpineQueue<RelayRejected>,
     /// P2p send messages.
     #[queue(size(2usize.pow(19)))]
     pub p2p_send: SpineQueue<P2pSend>,

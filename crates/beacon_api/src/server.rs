@@ -2887,7 +2887,7 @@ mod tests {
             ssz_cache: SszCache::Gossip,
             msg_hash: MessageId { id: [0; 20] },
             recv_ts: Nanos::now(),
-            protobuf: ssz,
+            protobuf: silver_common::RelayTicket { instance: 0, index: 0, serial: 0 }.into(),
             ssz,
         }
     }

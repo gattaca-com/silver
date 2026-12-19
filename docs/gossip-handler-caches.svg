@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1180" height="934" viewBox="0 0 1180 934" role="img" aria-labelledby="title desc">
   <title id="title">GossipHandler decoding, deduplication and cache writes</title>
-  <desc id="desc">GossipHandler reads a protobuf RPC from NetworkIngress. For each admitted publication it checks the compressed bytes for duplicates, decompresses into ControlProcessing or ControlSlot, and checks the canonical message ID. A duplicate stops processing. For a new ID it tries to write the original compressed payload into a relay frame in ControlGossip. Validators receive the SSZ handle and optional relay handle on the queue for that message kind. When Control receives SendGossip after validation, its mcache indexes the relay frame by message ID.</desc>
+  <desc id="desc">GossipHandler reads a protobuf RPC from NetworkIngress. For each admitted publication it checks the compressed bytes for duplicates, decompresses into ControlProcessing or ControlSlot, and checks the canonical message ID. A duplicate stops processing. For a new ID it tries to write the original compressed payload into a relay frame in the relay pool. Validators receive the SSZ handle and optional relay ticket on the queue for that message kind. When Control receives SendGossip after validation, its mcache indexes the relay frame by message ID.</desc>
   <defs>
     <marker id="blue-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#2264a5"/></marker>
     <marker id="green-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#157157"/></marker>
@@ -77,9 +77,9 @@
   <text x="72" y="614" class="body">Wrap the original Snappy bytes and wire topic in a fresh,</text>
   <text x="72" y="635" class="body">length-prefixed protobuf RPC with one publish entry.</text>
   <rect x="720" y="564" width="408" height="80" rx="7" class="relay"/>
-  <text x="740" y="591" class="name">ControlGossip</text>
-  <text x="740" y="614" class="body">Holds the encoded frame for relay. If the cache</text>
-  <text x="740" y="635" class="body">is full, SSZ validation continues without this handle.</text>
+  <text x="740" y="591" class="name">Inbound relay pool</text>
+  <text x="740" y="614" class="body">Stores the encoded frame. If the pool</text>
+  <text x="740" y="635" class="body">is full, validation continues without a ticket.</text>
   <path d="M310 538V562" class="flow"/>
   <path d="M569 612H718" class="accepted"/>
   <text x="644" y="602" class="edge">write frame</text>
@@ -87,11 +87,11 @@
   <rect x="52" y="671" width="516" height="80" rx="7" class="step"/>
   <text x="72" y="698" class="name">Publish NewGossipMsg</text>
   <text x="72" y="721" class="body">Flush the SSZ reservation. Send its handle and cache tag,</text>
-  <text x="72" y="742" class="body">the message ID and the optional relay-frame handle.</text>
+  <text x="72" y="742" class="body">the message ID and the optional relay ticket.</text>
   <rect x="720" y="671" width="408" height="80" rx="7" class="step"/>
   <text x="740" y="698" class="name">Beacon State or Data Columns</text>
   <text x="740" y="721" class="body">Validate the SSZ for the topic. Acceptance with a</text>
-  <text x="740" y="742" class="body">relay handle produces PeerEvent::SendGossip.</text>
+  <text x="740" y="742" class="body">relay ticket produces PeerEvent::SendGossip.</text>
   <path d="M310 645V669" class="flow"/>
   <path d="M569 719H718" class="flow"/>
   <text x="644" y="709" class="edge">Kind queue</text>
@@ -100,6 +100,6 @@
   <text x="813" y="787" class="edge">SendGossip to Control</text>
   <rect x="52" y="812" width="1076" height="91" rx="7" class="relay"/>
   <text x="72" y="842" class="name">GossipHandler.mcache · MessageCache</text>
-  <text x="72" y="866" class="body">Control indexes the accepted message ID with an acquired read of the existing ControlGossip frame and its traffic class.</text>
-  <text x="72" y="889" class="body">Recent IDs are grouped by topic and fork for IHAVE announcements. An IWANT lookup returns the frame handle for that ID.</text>
+  <text x="72" y="866" class="body">Control retains the original allocation and indexes it by message ID with its traffic class.</text>
+  <text x="72" y="889" class="body">Recent IDs are grouped by topic and fork for IHAVE announcements. An IWANT lookup returns the ticket for that ID.</text>
 </svg>

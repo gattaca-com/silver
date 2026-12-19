@@ -8,8 +8,7 @@ use flux::timing::Nanos;
 use silver_common::{
     BroadcastValidation, Error, GossipDomain, GossipTopic, MAX_GOSSIP_COMPRESSED_PAYLOAD_SIZE,
     MAX_GOSSIP_FRAME_SIZE, MessageId, NewGossipMsg, P2pStreamId, PeerEvent, SszCache,
-    TCacheProducer, TCacheRead, TProducer, TReservation, msg_id_invalid_snappy,
-    msg_id_valid_snappy,
+    TCacheProducer, TProducer, TReservation, msg_id_invalid_snappy, msg_id_valid_snappy,
 };
 
 use crate::{
@@ -182,32 +181,36 @@ where
     // A full relay cache only costs the relay: the message is still processed
     // and stays deduplicated, so other peers' copies count as duplicates
     // rather than retrying the copy.
-    let mcache_read =
-        match copy_compressed_to_protobuf_output(&mut out.tx.writer, snappy_data, topic_string) {
-            Ok(read) => Some(read),
-            Err(Error::BufferTooSmall) => {
-                silver_log::error!(?stream_id, ?topic, "gossip relay cache full; not relaying");
-                None
+    let mcache_read = match out.tx.stage_relay(snappy_data, topic_string) {
+        Ok(read) => Some(read),
+        Err(Error::BufferTooSmall) => {
+            silver_log::error!(?stream_id, ?topic, "gossip relay cache full; not relaying");
+            None
+        }
+        Err(e) => {
+            publish.abort(reservation);
+            silver_log::error!(?e, "failed to write incoming gossip protobuf");
+            let hash = msg_id_invalid_snappy(topic_string, snappy_data);
+            if dedup_cache.insert(fast_id, hash) {
+                silver_log::warn!(?stream_id, ?topic, ?e, "gossip rejected: bad snappy frame");
+                out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidMsg {
+                    rejection: None,
+                    p2p_peer: stream_id.peer(),
+                    topic,
+                    hash,
+                }));
             }
-            Err(e) => {
-                publish.abort(reservation);
-                silver_log::error!(?e, "failed to write incoming gossip protobuf");
-                let hash = msg_id_invalid_snappy(topic_string, snappy_data);
-                if dedup_cache.insert(fast_id, hash) {
-                    silver_log::warn!(?stream_id, ?topic, ?e, "gossip rejected: bad snappy frame");
-                    out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidMsg {
-                        rejection: None,
-                        p2p_peer: stream_id.peer(),
-                        topic,
-                        hash,
-                    }));
-                }
-                return Err(e);
-            }
-        };
+            return Err(e);
+        }
+    };
 
     // Flush the reservation matching the gossip message available downstream.
-    reservation.flush()?;
+    if let Err(err) = reservation.flush() {
+        if let Some(frame) = mcache_read {
+            out.tx.writer.reject(frame.ticket);
+        }
+        return Err(err.into());
+    }
     let ssz_read = reservation.read();
 
     admission.published(kind, None);
@@ -264,11 +267,10 @@ fn decompress_to_reservation(
     Ok(msg_id)
 }
 
-pub(crate) fn copy_compressed_to_protobuf_output(
-    producer: &mut TProducer,
-    snappy_data: &[u8],
-    topic: &str,
-) -> Result<TCacheRead, Error> {
+pub(crate) fn protobuf_frame<'a>(
+    snappy_data: &'a [u8],
+    topic: &'a str,
+) -> Result<(usize, impl FnOnce(&mut [u8]) + 'a), Error> {
     validate_compressed_payload_size(snappy_data.len())?;
 
     // Fields 1..=15 encode as 1-byte tags (varint < 128).
@@ -283,26 +285,18 @@ pub(crate) fn copy_compressed_to_protobuf_output(
     }
     let total = varint_len(rpc_len as u64) + rpc_len;
 
-    let mut reservation = producer.reserve(total, true).ok_or(Error::BufferTooSmall)?;
-    let out = producer.reservation_buffer(&mut reservation)?;
-    // `&mut [u8]` implements `BufMut` and advances in-place on each put,
-    // giving a single copy of `snappy_data` into the reservation via the
-    // `put_slice` inside `encode_bytes`.
-    let mut cursor: &mut [u8] = &mut out[..total];
+    Ok((total, move |mut cursor: &mut [u8]| {
+        encode_varint(rpc_len as u64, &mut cursor);
 
-    encode_varint(rpc_len as u64, &mut cursor);
+        Tag::new(2, WireType::LengthDelimited).encode(&mut cursor); // RPC.publish
+        encode_varint(inner_len as u64, &mut cursor);
 
-    Tag::new(2, WireType::LengthDelimited).encode(&mut cursor); // RPC.publish
-    encode_varint(inner_len as u64, &mut cursor);
+        Tag::new(2, WireType::LengthDelimited).encode(&mut cursor); // Message.data
+        encode_bytes(snappy_data, &mut cursor);
 
-    Tag::new(2, WireType::LengthDelimited).encode(&mut cursor); // Message.data
-    encode_bytes(snappy_data, &mut cursor);
-
-    Tag::new(4, WireType::LengthDelimited).encode(&mut cursor); // Message.topic
-    encode_string(topic, &mut cursor);
-
-    reservation.increment_offset(total);
-    Ok(reservation.read())
+        Tag::new(4, WireType::LengthDelimited).encode(&mut cursor); // Message.topic
+        encode_string(topic, &mut cursor);
+    }))
 }
 
 fn validate_compressed_payload_size(len: usize) -> Result<(), Error> {
@@ -329,6 +323,7 @@ mod tests {
         ForkName, PeerConnectionId, StreamProtocol, TCache, TCacheId, TReadMode, encode_varint,
         test_util::TestReader,
     };
+    use silver_relay_pool::GossipWriter;
 
     use super::*;
     use crate::handler::ActiveDomains;
@@ -393,7 +388,7 @@ mod tests {
         let compressed = snap::raw::Encoder::new()
             .compress_vec(&vec![1; topic.min_uncompressed_size()])
             .unwrap();
-        let mut tx = GossipTx::new(TCache::producer(TCacheId::ControlGossip, 1 << 16));
+        let mut tx = GossipTx::new(GossipWriter::new(1 << 16));
         tx.set_subscriptions([(topic, [0; 4])]);
         let mut ssz = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
         let mut dedup = DedupCache::default();
@@ -430,7 +425,7 @@ mod tests {
         let mut corrupt = snappy_length_prefix(topic.min_uncompressed_size() + 64);
         corrupt.extend_from_slice(&[0xFF; 16]);
         let mut ssz = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let mut protobuf = GossipTx::new(TCache::producer(TCacheId::NetworkIngress, 1 << 16));
+        let mut protobuf = GossipTx::new(GossipWriter::new(1 << 16));
         protobuf.set_subscriptions([(topic, [0; 4])]);
         let stream = P2pStreamId::new(PEER_A, 3, StreamProtocol::GossipSubV13, true);
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
@@ -475,7 +470,7 @@ mod tests {
             .compress_vec(&vec![1; topic.min_uncompressed_size()])
             .unwrap();
         let mut ssz = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
-        let mut tx = GossipTx::new(TCache::producer(TCacheId::ControlGossip, 1 << 16));
+        let mut tx = GossipTx::new(GossipWriter::new(1 << 16));
         let mut dedup = DedupCache::default();
 
         let mut deliver = |tx: &mut GossipTx, ssz: &mut TProducer| {
@@ -519,7 +514,7 @@ mod tests {
             reservation.flush().unwrap();
         }
         let mut ssz = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let mut protobuf = GossipTx::new(TCache::producer(TCacheId::NetworkIngress, 1 << 16));
+        let mut protobuf = GossipTx::new(GossipWriter::new(1 << 16));
         let topic = GossipTopic::DataColumnSidecar(0);
         protobuf.set_subscriptions([(topic, [0; 4])]);
         let bytes = vec![0x33; topic.min_uncompressed_size() + 2048 + 96];
@@ -556,7 +551,7 @@ mod tests {
     fn rejected_bodies_return_their_ssz_reservation() {
         let mut ssz = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
         let _held = Box::new(TestReader::single(ssz.cache_ref(), "", TReadMode::Strict).unwrap());
-        let mut protobuf = GossipTx::new(TCache::producer(TCacheId::NetworkIngress, 1 << 16));
+        let mut protobuf = GossipTx::new(GossipWriter::new(1 << 16));
         let topic = GossipTopic::DataColumnSidecar(0);
         protobuf.set_subscriptions([(topic, [0; 4])]);
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], ForkName::Fulu)));
@@ -605,19 +600,23 @@ mod tests {
         assert_eq!(ssz.read_buffer(message.ssz).unwrap(), bytes);
     }
 
-    /// A full relay cache costs only the relay: the message is processed and
-    /// its arrival reported, without a relay copy or IDONTWANT, and another
-    /// peer's copy of it is a duplicate rather than a retry.
+    /// The SSZ and arrival survive either pool filling up. An inbound frame
+    /// can still get an IDONTWANT when relay admission is exhausted.
     #[test]
     fn full_relay_cache_still_processes_the_message() {
-        let mut relay = TCache::producer(TCacheId::ControlGossip, 1 << 16);
-        let _sending =
-            Box::new(TestReader::single(relay.cache_ref(), "", TReadMode::Strict).unwrap());
-        for size in [1024, 8] {
-            while let Some(mut reservation) = relay.reserve(size, true) {
-                reservation.buffer().unwrap().fill(0);
-                reservation.flush().unwrap();
-            }
+        for (inbound_full, controls_full) in [(true, false), (false, true), (true, true)] {
+            check_relay_pressure(inbound_full, controls_full);
+        }
+    }
+
+    fn check_relay_pressure(inbound_full: bool, controls_full: bool) {
+        const CAPACITY: usize = 1 << 16;
+        let mut relay = GossipWriter::new(CAPACITY);
+        if inbound_full {
+            relay.stage_inbound(CAPACITY, u64::MAX, |_| {}).unwrap();
+        }
+        if controls_full {
+            relay.write_with(CAPACITY / 8, |_| {}).unwrap();
         }
         let mut ssz = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
         let topic = GossipTopic::DataColumnSidecar(0);
@@ -661,20 +660,27 @@ mod tests {
         let [
             GossipHandlerEvent::NewGossip(message),
             GossipHandlerEvent::PeerEvent(PeerEvent::NewGossip {
-                p2p_peer: PEER_A,
-                idontwant: None,
-                ..
+                p2p_peer: PEER_A, idontwant, ..
             }),
         ] = first.as_slice()
         else {
             panic!("expected the message and its arrival, got {} events", first.len());
         };
-        assert_eq!(message.protobuf, None, "nothing to relay from");
+        assert_eq!(message.protobuf.is_none(), inbound_full);
+        assert_eq!(idontwant.is_none(), controls_full);
 
         let second = deliver(PEER_B);
         assert!(matches!(second.as_slice(), [GossipHandlerEvent::PeerEvent(
             PeerEvent::GossipDuplicate { p2p_peer: PEER_B, .. }
         )]));
         assert_eq!(ssz.read_buffer(message.ssz).unwrap(), bytes);
+        let deliveries = relay.writer.deliveries();
+        if let Some(frame) = idontwant {
+            assert!(deliveries.claim(frame.ticket).is_some());
+        }
+        if let Some(frame) = message.protobuf {
+            assert!(deliveries.claim(frame.ticket).is_none(), "relay awaits approval");
+            assert!(relay.writer.reject(frame.ticket));
+        }
     }
 }

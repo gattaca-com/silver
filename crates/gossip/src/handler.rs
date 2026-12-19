@@ -12,10 +12,11 @@ use silver_common::{
     BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn, GossipOffer,
     GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
     MAX_ROUTABLE_GOSSIP_DOMAINS, MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId,
-    PeerEvent, PeerId, RpcOffence, RpcSeverity, SelfBuiltGossip, SilverSpine, SilverSpineProducers,
-    StreamProtocol, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer,
-    cell_store::PartialColumnsMode, msg_id_valid_snappy, routes, typed,
+    PeerEvent, PeerId, RelayFrame, RelayRejected, RpcOffence, RpcSeverity, SelfBuiltGossip,
+    SilverSpine, SilverSpineProducers, StreamProtocol, TCacheError, TCacheProducer, TCacheRead,
+    TCacheTable, TProducer, cell_store::PartialColumnsMode, msg_id_valid_snappy, routes, typed,
 };
+use silver_relay_pool::GossipWriter;
 
 use crate::{
     ColumnIngress, GossipHandlerEvent, GossipTx, PartialInbound, PartialMetadataReceived,
@@ -29,22 +30,17 @@ use crate::{
     field_budget::rpc_within_field_budget,
     generated::RPCView,
     mcache::MessageCache,
-    message::{copy_compressed_to_protobuf_output, handle_incoming},
+    message::handle_incoming,
     publish_budget::{Admission, PublishBudget},
     topic_preview,
 };
 
 const MAX_FRAMES_PER_PASS: usize = 256;
 
-/// Reads incoming gossip protobuf messages (sequential consumer):
-/// - handles control messages and emits spine messages
-/// - deduplicates individual gossip messages
-///   - decompresses individual messages and writes SSZ to downstream TCache
-///   - copies individual message snappy to message cache TCache wrapped in
-///     protobuf ready for sending
-///   - produces `NewGossipMsg` on spine for downstream consumers
-///  - periodically generates new IHAVE messages
-///    - produces `NewIHaveMsg`s on spine
+/// Handles control traffic, duplicate detection and periodic IHAVE
+/// advertisements. Each new publication has a decompressed SSZ read for
+/// validation and an optional encoded relay in the configured
+/// relay pool. Only approved relays enter the rotating message cache.
 pub struct GossipHandler {
     incoming_gossip_publish: TProducer,
     domains: ActiveDomains,
@@ -67,7 +63,6 @@ pub struct GossipHandler {
     disconnect_order: VecDeque<(PeerConnectionId, NetworkInstant)>,
     processed_through: Instant,
 
-    // Last: the mcache's acquired reads point into it.
     reader: typed::Reader<routes::Gossip>,
 }
 
@@ -116,7 +111,7 @@ impl GossipHandler {
     pub fn new(
         tcaches: TCacheTable,
         ssz_gossip_publish: TProducer,
-        protobuf_gossip_publish: TProducer,
+        protobuf_gossip_publish: GossipWriter,
         domain: Option<GossipDomain>,
         slot_duration: Duration,
         validator_count: usize,
@@ -207,7 +202,7 @@ impl GossipHandler {
     }
 
     /// Publish an already-validated message that did not arrive over gossip
-    /// on `topic`: compress, wrap as protobuf into the outgoing tcache,
+    /// on `topic`: compress, wrap as protobuf into the local pool,
     /// register with dedup + mcache (so gossip copies dedupe and IWANTs can
     /// be served). Returns `None` when a gossip copy was already seen, or
     /// pre-Status (no fork digest yet).
@@ -248,11 +243,15 @@ impl GossipHandler {
         if !self.dedup_cache.insert(fast_hash, msg_id) {
             return None;
         }
-        let read =
-            copy_compressed_to_protobuf_output(&mut self.tx.writer, &self.snap_scratch[..n], &wire)
-                .inspect_err(|e| silver_log::error!(?e, ?topic, "publish protobuf write failed"))
-                .ok()?;
-        self.mcache.insert(msg_id, topic, domain, read, &mut self.reader)?;
+        let read = match self.tx.stage_local(&self.snap_scratch[..n], &wire) {
+            Ok(read) => read,
+            Err(e) => {
+                self.dedup_cache.remove(fast_hash, &msg_id);
+                silver_log::error!(?e, ?topic, "publish protobuf write failed");
+                return None;
+            }
+        };
+        self.mcache_insert(msg_id, topic, domain, read).expect("fresh local publication");
         Some(SelfBuiltGossip { msg_id, domain, protobuf: read })
     }
 
@@ -319,20 +318,20 @@ impl GossipHandler {
 
         // From here onward a network duplicate must not race this local
         // candidate into Beacon State first. Roll the entry back if either
-        // TCache message cannot be completed.
+        // message cannot be completed.
         let inserted =
             fast_hash.is_some_and(|fast_hash| self.dedup_cache.insert(fast_hash, msg_id));
-        let protobuf =
-            match copy_compressed_to_protobuf_output(&mut self.tx.writer, compressed, &wire) {
-                Ok(protobuf) => protobuf,
-                Err(error) => {
-                    if inserted {
-                        self.dedup_cache.remove(fast_hash.unwrap(), &msg_id);
-                    }
-                    return Err(error);
+        let protobuf = match self.tx.stage_local(compressed, &wire) {
+            Ok(protobuf) => protobuf,
+            Err(error) => {
+                if inserted {
+                    self.dedup_cache.remove(fast_hash.unwrap(), &msg_id);
                 }
-            };
+                return Err(error);
+            }
+        };
         if let Err(error) = ssz_reservation.map_or(Ok(()), |mut reservation| reservation.flush()) {
+            self.tx.writer.reject(protobuf.ticket);
             if inserted {
                 self.dedup_cache.remove(fast_hash.unwrap(), &msg_id);
             }
@@ -379,7 +378,7 @@ impl GossipHandler {
     pub fn loop_start(&mut self) {
         self.admission.loop_start();
         self.incoming_gossip_publish.loop_start();
-        self.tx.writer.loop_start();
+        self.tx.writer.reclaim();
     }
 
     pub fn current_domain(&self) -> Option<GossipDomain> {
@@ -391,9 +390,13 @@ impl GossipHandler {
         id: MessageId,
         topic: GossipTopic,
         domain: GossipDomain,
-        protobuf: TCacheRead,
-    ) -> Option<TCacheRead> {
-        self.mcache.insert(id, topic, domain, protobuf, &mut self.reader)
+        protobuf: RelayFrame,
+    ) -> Option<RelayFrame> {
+        let retained = self.tx.writer.approve(protobuf.ticket)?;
+        if let Some(previous) = self.mcache.remember(id, topic, domain, retained) {
+            self.tx.writer.retire(previous);
+        }
+        Some(protobuf)
     }
 
     pub fn set_partial_columns_mode(&mut self, mode: PartialColumnsMode) {
@@ -422,7 +425,11 @@ impl GossipHandler {
     {
         let now = Instant::now();
         self.dedup_cache.maybe_rotate(now);
-        self.mcache.maybe_rotate(now);
+        self.mcache.maybe_rotate(now, |frame| self.tx.writer.retire(frame));
+        adapter.consume_n(1024, |RelayRejected(ticket), _| {
+            self.tx.writer.reject(ticket);
+        });
+        self.tx.writer.expire_pending(Nanos::now().0);
         {
             let mut out =
                 Dispatch::new(&mut self.tx, data_columns.as_deref_mut(), |event, tx, columns| {
@@ -777,22 +784,24 @@ mod tests {
         let mut spine = Box::new(SilverSpine::new_with_base_dir(dir.path(), None));
         let mut adapter = SpineAdapter::connect_tile(&Receiver, &mut spine);
         adapter.subscribe_broadcast::<GossipMsgIn>();
+        adapter.subscribe_broadcast::<RelayRejected>();
         let mut incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 20);
-        let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 16);
+        const CAPACITY: usize = 1 << 16;
+        let writer = GossipWriter::new(CAPACITY);
         let mut handler = GossipHandler::new(
-            TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
+            TCacheTable::from_iter([incoming.cache_ref()]),
             TCache::producer(TCacheId::ControlProcessing, 1 << 16),
-            protobuf,
+            writer,
             None,
             Duration::from_secs(12),
             128,
         )
         .unwrap();
         handler.open_tcaches().unwrap();
-        let relay_size = handler.tx.writer.cache_ref().max_payload_len();
-        handler.tx.writer.write_with(relay_size, |_| {}).unwrap();
+        let full = handler.tx.writer.stage_inbound(CAPACITY, u64::MAX, |_| {}).unwrap();
         handler.loop_start();
-        assert!(handler.tx.writer.reserve(1, false).is_none());
+        assert!(handler.tx.writer.stage_inbound(1, u64::MAX, |_| {}).is_err());
+        adapter.produce(RelayRejected(full.ticket));
 
         // Each closed connection's final frame follows a pass of live traffic.
         let live = PeerConnectionId::new(2, 1);
@@ -835,7 +844,11 @@ mod tests {
         assert_eq!(spin(&mut handler), MAX_FRAMES_PER_PASS - 1);
         assert!(!handler.disconnected.contains(&PEER));
         assert!(handler.disconnected.contains(&next));
-        assert!(handler.tx.writer.reserve(1, false).is_some());
+        // Negative verdicts return the entire inbound budget while gossip_in is
+        // backlogged.
+        let replacement = handler.tx.writer.stage_inbound(CAPACITY, u64::MAX, |_| {}).unwrap();
+        assert!(!handler.tx.writer.reject(full.ticket));
+        assert!(handler.tx.writer.reject(replacement.ticket));
         let before_drain = Instant::now();
         assert_eq!(spin(&mut handler), 0);
         assert!(handler.processed_through() >= before_drain);
@@ -887,13 +900,12 @@ mod tests {
     fn delayed_publications_keep_their_fork_and_digest_domain() {
         let old = GossipDomain::new([1; 4], ForkName::Fulu);
         let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 16);
-        let mut output =
-            Box::new(TestReader::single(protobuf.cache_ref(), "", TReadMode::Sliding).unwrap());
+        let writer = GossipWriter::new(1 << 16);
+        let output = writer.deliveries();
         let mut handler = GossipHandler::new(
-            TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
+            TCacheTable::from_iter([incoming.cache_ref()]),
             TCache::producer(TCacheId::ControlProcessing, 1 << 16),
-            protobuf,
+            writer,
             Some(old),
             Duration::from_secs(12),
             128,
@@ -915,8 +927,8 @@ mod tests {
             handler.set_domains(current, None);
             let bytes = [index as u8; 20];
             let built = handler.publish_in_domain(topic, old, &bytes).unwrap();
-            let read = output.acquire(built.protobuf);
-            let mut buf = read.buffer().unwrap().0;
+            let read = output.claim(built.protobuf.ticket).expect("validated publication");
+            let mut buf = read.as_ref();
             let len = buffa::encoding::decode_varint(&mut buf).unwrap() as usize;
             assert_eq!(buf.len(), len);
             let rpc = RPCView::decode_view(buf).unwrap();
@@ -931,13 +943,12 @@ mod tests {
     #[test]
     fn new_connection_gets_every_subscription_in_one_frame() {
         let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 16);
-        let mut output =
-            Box::new(TestReader::single(protobuf.cache_ref(), "", TReadMode::Sliding).unwrap());
+        let writer = GossipWriter::new(1 << 16);
+        let output = writer.deliveries();
         let mut handler = GossipHandler::new(
-            TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
+            TCacheTable::from_iter([incoming.cache_ref()]),
             TCache::producer(TCacheId::ControlProcessing, 1 << 16),
-            protobuf,
+            writer,
             None,
             Duration::from_secs(12),
             128,
@@ -956,14 +967,17 @@ mod tests {
             (column, [1; 4]),
         ]);
 
-        let Some(GossipMsgOut { peer_id: PEER, tcache, .. }) =
+        let Some(GossipMsgOut { peer_id: PEER, frame, .. }) =
             handler.tx.encode_peer_control(announce)
         else {
             panic!("expected a single frame to the subscribing peer")
         };
 
-        let read = output.acquire(tcache);
-        let mut buf = read.buffer().unwrap().0;
+        // Rebuilding the announcement must leave already queued bytes intact.
+        handler.set_subscriptions([]);
+        assert!(handler.tx.encode_peer_control(announce).is_none());
+        let read = output.claim(frame.ticket).expect("queued announcement");
+        let mut buf = read.as_ref();
         let len = buffa::encoding::decode_varint(&mut buf).unwrap() as usize;
         assert_eq!(buf.len(), len);
         let rpc = RPCView::decode_view(buf).unwrap();
@@ -1009,8 +1023,93 @@ mod tests {
         assert_eq!(tracker.first_rpc(&downgraded, || true), None);
     }
 
+    fn local_handler(incoming: &TProducer, ssz: TProducer, writer: GossipWriter) -> GossipHandler {
+        let mut handler = GossipHandler::new(
+            TCacheTable::from_iter([incoming.cache_ref()]),
+            ssz,
+            writer,
+            Some(GossipDomain::new([1, 2, 3, 4], ForkName::Fulu)),
+            Duration::from_secs(12),
+            128,
+        )
+        .unwrap();
+        handler.open_tcaches().unwrap();
+        handler
+    }
+
     #[test]
-    fn local_injection_uses_inbound_tcaches_without_precaching() {
+    fn full_local_pool_allows_api_and_validated_retries_after_reclamation() {
+        const CAPACITY: usize = 1 << 12;
+        let incoming = TCache::producer(TCacheId::NetworkIngress, CAPACITY);
+        let mut writer = GossipWriter::new(CAPACITY);
+        let inbound = writer.stage_inbound(CAPACITY, u64::MAX, |_| {}).unwrap();
+        let local = writer.stage_local(7 * CAPACITY / 8, u64::MAX, |_| {}).unwrap();
+        let ssz = TCache::producer(TCacheId::ControlProcessing, CAPACITY);
+        let mut handler = local_handler(&incoming, ssz, writer);
+        let domain = handler.current_domain().unwrap();
+
+        let topic = GossipTopic::BeaconAttestation(7);
+        let wire = topic.to_wire("01020304");
+        let api = [1; SINGLE_ATT_SIZE];
+        let validated = [2; SINGLE_ATT_SIZE];
+        let api_id = msg_id_valid_snappy(&wire, &api);
+        let validated_id = msg_id_valid_snappy(&wire, &validated);
+        let inject = |handler: &mut GossipHandler| {
+            handler.inject_local(topic, &api, None, BroadcastValidation::Gossip, Nanos::now())
+        };
+
+        assert!(matches!(inject(&mut handler), Err(Error::BufferTooSmall)));
+        assert!(handler.publish_in_domain(topic, domain, &validated).is_none());
+        for id in [api_id, validated_id] {
+            assert!(!handler.dedup_cache.has(&id));
+            assert!(!handler.mcache.has(&id));
+        }
+
+        // A still-full inbound pool cannot prevent either local retry.
+        assert!(handler.tx.writer.reject(local.ticket));
+        let submitted = inject(&mut handler).unwrap().expect("local retry");
+        assert_eq!(submitted.msg_hash, api_id);
+        assert!(handler.tx.writer.reject(submitted.protobuf.unwrap().ticket));
+        let built = handler.publish_in_domain(topic, domain, &validated).expect("validated retry");
+        assert_eq!(built.msg_id, validated_id);
+        assert!(handler.mcache.has(&validated_id));
+        assert!(handler.tx.writer.deliveries().claim(built.protobuf.ticket).is_some());
+        assert!(handler.tx.writer.reject(inbound.ticket));
+    }
+
+    #[test]
+    fn full_ssz_ring_preserves_relay_budget_and_accepts_external_ssz() {
+        const CAPACITY: usize = 1 << 12;
+        let incoming = TCache::producer(TCacheId::NetworkIngress, CAPACITY);
+        let mut ssz = TCache::producer(TCacheId::ControlProcessing, CAPACITY);
+        let _held = TestReader::single(ssz.cache_ref(), "full_ssz", TReadMode::Strict).unwrap();
+        ssz.write_with(ssz.cache_ref().max_payload_len(), |_| {}).unwrap();
+        let mut handler = local_handler(&incoming, ssz, GossipWriter::new(CAPACITY));
+        let topic = GossipTopic::BeaconAttestation(7);
+        let payload = [42; SINGLE_ATT_SIZE];
+        let id = msg_id_valid_snappy(&topic.to_wire("01020304"), &payload);
+        let inject = |handler: &mut GossipHandler, read| {
+            handler.inject_local(topic, &payload, read, BroadcastValidation::Gossip, Nanos::now())
+        };
+        assert!(matches!(inject(&mut handler, None), Err(Error::BufferTooSmall)));
+        assert!(!handler.dedup_cache.has(&id));
+        let writer = &mut handler.tx.writer;
+        writer.reclaim();
+        let inbound = writer.stage_inbound(CAPACITY, u64::MAX, |_| {}).unwrap();
+        let local = writer.stage_local(7 * CAPACITY / 8, u64::MAX, |_| {}).unwrap();
+        assert!(writer.reject(local.ticket));
+        assert!(writer.reject(inbound.ticket));
+
+        let mut external = TCache::producer(TCacheId::BoundaryProcessing, CAPACITY);
+        let read = external.write_with(payload.len(), |buf| buf.copy_from_slice(&payload)).unwrap();
+        let submitted = inject(&mut handler, Some(read)).unwrap().expect("external SSZ retry");
+        assert_eq!(submitted.ssz, read);
+        assert_eq!(submitted.msg_hash, id);
+        assert!(handler.tx.writer.reject(submitted.protobuf.unwrap().ticket));
+    }
+
+    #[test]
+    fn local_injection_keeps_the_pooled_frame_private_until_approval() {
         let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 12);
 
         let ssz_producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
@@ -1020,24 +1119,10 @@ mod tests {
             TReadMode::Sliding,
         )
         .expect("ssz consumer");
-        let protobuf_producer = TCache::producer(TCacheId::ControlGossip, 1 << 12);
-        let mut protobuf_consumer = TestReader::single(
-            protobuf_producer.cache_ref(),
-            "inject_local_protobuf_test",
-            TReadMode::Sliding,
-        )
-        .expect("protobuf consumer");
+        let writer = GossipWriter::new(1 << 12);
+        let output = writer.deliveries();
 
-        let mut handler = GossipHandler::new(
-            TCacheTable::from_iter([incoming.cache_ref(), protobuf_producer.cache_ref()]),
-            ssz_producer,
-            protobuf_producer,
-            Some(GossipDomain::new([1, 2, 3, 4], silver_common::ForkName::Fulu)),
-            Duration::from_secs(12),
-            128,
-        )
-        .expect("gossip handler");
-        handler.open_tcaches().unwrap();
+        let mut handler = local_handler(&incoming, ssz_producer, writer);
         let topic = GossipTopic::BeaconAttestation(7);
         let ssz = [42; SINGLE_ATT_SIZE];
 
@@ -1050,7 +1135,7 @@ mod tests {
         assert_eq!(message.topic, topic);
         assert_eq!(ssz_consumer.acquire(message.ssz).buffer().unwrap().0, ssz);
         let protobuf = message.protobuf.expect("local gossip has a relay copy");
-        assert!(!protobuf_consumer.acquire(protobuf).buffer().unwrap().0.is_empty());
+        assert!(output.claim(protobuf.ticket).is_none());
         assert!(handler.dedup_cache.has(&msg_id));
         assert!(!handler.mcache.has(&msg_id));
 
@@ -1060,7 +1145,13 @@ mod tests {
             .expect("duplicate message");
         assert_eq!(duplicate.msg_hash, msg_id);
 
-        handler.mcache_insert(msg_id, topic, message.domain, protobuf);
+        let other = duplicate.protobuf.expect("independent duplicate submission");
+        assert_ne!(other.ticket, protobuf.ticket);
+        assert!(handler.tx.writer.reject(other.ticket));
+        assert_eq!(handler.mcache_insert(msg_id, topic, message.domain, protobuf), Some(protobuf));
         assert!(handler.mcache.has(&msg_id));
+        assert!(!output.claim(protobuf.ticket).expect("approved local frame").is_empty());
+        assert!(handler.mcache_insert(msg_id, topic, message.domain, other).is_none());
+        assert!(output.claim(protobuf.ticket).is_some());
     }
 }

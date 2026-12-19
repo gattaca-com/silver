@@ -3,7 +3,7 @@ use std::sync::atomic::{Ordering, fence};
 use flux::{Timer, timing::Nanos, type_hash_derive::TypeHash};
 
 use crate::{
-    GossipMsgOut, TCacheError, TCacheId, TCacheRef,
+    TCacheError, TCacheId, TCacheRef,
     spine::tcache::{
         IDLE_INTERVAL_NS, PRODUCER_EMITTER, TCacheCounters, bounds::Bounds, lag_threshold,
     },
@@ -53,12 +53,6 @@ impl PartialEq for TCacheRead {
 }
 
 impl Eq for TCacheRead {}
-
-impl From<GossipMsgOut> for TCacheRead {
-    fn from(value: GossipMsgOut) -> Self {
-        value.tcache
-    }
-}
 
 /// Tailing consumer. Reads all messages in a TCache, in order.
 #[derive(Debug)]

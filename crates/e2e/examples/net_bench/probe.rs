@@ -3,8 +3,9 @@
 //! frame and can be read or patched without decompression.
 
 use buffa::encoding::{decode_varint, encode_varint, varint_len};
-use silver_common::{P2pStreamId, TCacheProducer, TCacheRead, TProducer};
-use silver_e2e::inject::{InjectError, build_publish_frame};
+use silver_common::{P2pStreamId, RelayFrame};
+use silver_e2e::inject::{InjectError, build_local_frame, build_publish_frame};
+use silver_relay_pool::GossipWriter;
 
 pub const PROBE_LEN: usize = 3 * size_of::<u64>();
 const SEQ: usize = 0;
@@ -56,10 +57,10 @@ impl ProbeEncoder {
 
     pub fn publish(
         &mut self,
-        outbound: &mut TProducer,
+        outbound: &mut GossipWriter,
         seq: u64,
         scheduled_ns: u64,
-    ) -> Result<TCacheRead, InjectError> {
+    ) -> Result<RelayFrame, InjectError> {
         let payload = &mut self.snappy[self.payload_at..];
         payload[SEQ..SEQ + 8].copy_from_slice(&seq.to_le_bytes());
         payload[SCHEDULED..SCHEDULED + 8].copy_from_slice(&scheduled_ns.to_le_bytes());
@@ -88,21 +89,18 @@ impl<'a> InboundFrame<'a> {
     /// Copies the RPC body into `outbound` with the turnaround field set.
     pub fn echo(
         &self,
-        outbound: &mut TProducer,
+        outbound: &mut GossipWriter,
         turnaround_ns: u64,
-    ) -> Result<TCacheRead, InjectError> {
+    ) -> Result<RelayFrame, InjectError> {
         let rpc_len = self.rpc.len();
         let prefix_len = buffa::encoding::varint_len(rpc_len as u64);
         let total = prefix_len + rpc_len;
-        let mut reservation = outbound.reserve(total, true).ok_or(InjectError::ReserveFailed)?;
-        let out = &mut outbound.reservation_buffer(&mut reservation)?[..total];
-        let mut cursor: &mut [u8] = out;
-        buffa::encoding::encode_varint(rpc_len as u64, &mut cursor);
-        cursor.copy_from_slice(self.rpc);
-        let at = self.payload_at + TURNAROUND;
-        cursor[at..at + 8].copy_from_slice(&turnaround_ns.to_le_bytes());
-        reservation.increment_offset(total);
-        Ok(reservation.read())
+        build_local_frame(outbound, total, |mut cursor| {
+            encode_varint(rpc_len as u64, &mut cursor);
+            cursor.copy_from_slice(self.rpc);
+            let at = self.payload_at + TURNAROUND;
+            cursor[at..at + 8].copy_from_slice(&turnaround_ns.to_le_bytes());
+        })
     }
 }
 
@@ -135,22 +133,49 @@ fn probe_offset(rpc: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use silver_common::{TCache, TCacheId, TReadMode, test_util::TestReader};
-
     use super::*;
+
+    // GossipReadState consumes the wire prefix and prepends the stream id.
+    fn ingress(mut wire: &[u8]) -> Vec<u8> {
+        let len = decode_varint(&mut wire).unwrap();
+        assert_eq!(len, wire.len() as u64);
+        let mut frame = vec![0; size_of::<P2pStreamId>()];
+        frame.extend_from_slice(wire);
+        frame
+    }
+
+    #[test]
+    fn publishing_and_echoing_use_local_capacity_until_network_finishes_the_batch() {
+        // Each frame exceeds the full 1 KiB control budget.
+        let mut writer = GossipWriter::new(8 << 10);
+        let deliveries = writer.deliveries();
+        let mut encoder = ProbeEncoder::new(2048, "/eth2/abcd1234/beacon_block/ssz_snappy".into());
+        let publish = encoder.publish(&mut writer, 1, 2).unwrap();
+        let bytes = deliveries.claim(publish.ticket).unwrap();
+        let incoming = ingress(&bytes);
+        let echo = InboundFrame::parse(&incoming).unwrap().echo(&mut writer, 3).unwrap();
+        assert_eq!(publish.ticket.instance, echo.ticket.instance);
+        assert_eq!(writer.next_seq(), 0, "no control IDs consumed");
+        writer.finish_pass(2);
+        deliveries.complete_through(1);
+        writer.reclaim();
+        let reply = deliveries.claim(echo.ticket).expect("second send still queued");
+        deliveries.complete_through(2);
+        writer.reclaim();
+        assert!(deliveries.claim(publish.ticket).is_none());
+        assert!(deliveries.claim(echo.ticket).is_none());
+        assert_eq!(InboundFrame::parse(&ingress(&reply)).unwrap().probe().turnaround_ns, 3);
+    }
 
     #[test]
     fn frames_round_trip_and_echo_patches_only_the_turnaround() {
         for payload_size in [PROBE_LEN, 59, 60, 300, 70_000] {
-            let mut outbound = TCache::producer(TCacheId::ControlGossip, 1 << 20);
-            let mut reader =
-                TestReader::single(outbound.cache_ref(), "test", TReadMode::Sliding).unwrap();
+            let mut outbound = GossipWriter::new(1 << 23);
+            let reader = outbound.deliveries();
             let mut encoder = ProbeEncoder::new(payload_size, "/eth2/abcd1234/x/ssz_snappy".into());
             let read = encoder.publish(&mut outbound, 7, 1234).unwrap();
-            let acquired = reader.acquire(read);
-            let (rpc, _) = acquired.buffer().unwrap();
-            let mut frame = vec![0; size_of::<P2pStreamId>()];
-            frame.extend_from_slice(rpc);
+            let acquired = reader.claim_owner(read.ticket).unwrap();
+            let frame = ingress(acquired.as_ref());
 
             let inbound = InboundFrame::parse(&frame).unwrap();
             let probe = inbound.probe();
@@ -159,10 +184,8 @@ mod tests {
             assert_eq!(data.len(), payload_size);
 
             let echoed = inbound.echo(&mut outbound, 99).unwrap();
-            let acquired = reader.acquire(echoed);
-            let (rpc, _) = acquired.buffer().unwrap();
-            let mut frame = vec![0; size_of::<P2pStreamId>()];
-            frame.extend_from_slice(rpc);
+            let acquired = reader.claim_owner(echoed.ticket).unwrap();
+            let frame = ingress(acquired.as_ref());
             let probe = InboundFrame::parse(&frame).unwrap().probe();
             assert_eq!((probe.seq, probe.scheduled_ns, probe.turnaround_ns), (7, 1234, 99));
         }

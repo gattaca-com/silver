@@ -3,8 +3,8 @@ use std::{cell::Cell, ptr::NonNull, time::Instant};
 use bytes::Bytes;
 use fxhash::FxHashMap;
 use silver_common::{
-    AcquiredCacheFrame, AcquiredCacheSegment, AcquiredRange, CacheFrameView, GossipMsgOut,
-    GossipTraffic, P2pSend, PeerConnectionId, TRead,
+    AcquiredCacheFrame, AcquiredCacheSegment, CacheFrameView, GossipMsgOut, GossipTraffic, P2pSend,
+    PeerConnectionId, RelayFrame,
 };
 
 use super::{Leased, leased::OutboundLeaseWheel};
@@ -18,25 +18,26 @@ const PEER_FRAME_SHARE_DIVISOR: usize = 8;
 
 #[derive(Debug)]
 pub(crate) enum OutboundGossip {
-    Contiguous(Leased<TRead>, GossipTraffic),
+    Contiguous(Leased<silver_relay_pool::Claim>, u64, GossipTraffic),
     Segmented(SegmentedFrame, GossipTraffic),
 }
 
 impl OutboundGossip {
-    /// The message's bytes on its stream. Zero for a read gone stale, which
-    /// is skipped at its write.
+    /// Encoded bytes on the stream.
     pub(crate) fn wire_len(&self) -> usize {
         match self {
-            Self::Contiguous(read, _) => read.len().unwrap_or(0),
+            Self::Contiguous(claim, ..) => claim.as_ref().len(),
             Self::Segmented(frame, _) => frame.wire_len(),
         }
     }
 
     pub(crate) fn into_message(self, peer_id: PeerConnectionId) -> P2pSend {
         match self {
-            Self::Contiguous(read, traffic) => {
-                P2pSend::Gossip(GossipMsgOut { peer_id, tcache: read.to_read(), traffic })
-            }
+            Self::Contiguous(claim, seq, traffic) => P2pSend::Gossip(GossipMsgOut {
+                peer_id,
+                frame: RelayFrame { ticket: claim.ticket(), seq },
+                traffic,
+            }),
             Self::Segmented(frame, traffic) => P2pSend::SegmentedGossip {
                 peer_id,
                 frame: frame.segments.reference(),
@@ -162,7 +163,10 @@ impl SegmentedWriter {
             self.current = match segments.take_next()? {
                 AcquiredCacheSegment::Framing(range) => {
                     if self.descriptor.is_empty() {
-                        self.descriptor = budget.owner(segments.child(segments.descriptor_range()));
+                        self.descriptor = match segments.pooled_descriptor() {
+                            Some(bytes) => budget.owner(segments.child(bytes)),
+                            None => budget.owner(segments.child(segments.descriptor_range()?)),
+                        };
                     }
                     self.descriptor.slice(range)
                 }
@@ -203,10 +207,10 @@ struct FrameBudget {
 unsafe impl Send for FrameBudget {}
 
 impl FrameBudget {
-    fn owner(&mut self, data: Leased<AcquiredRange>) -> Bytes {
-        assert!(self.owners > 0 && data.len() <= self.bytes);
+    fn owner<T: AsRef<[u8]> + Send + 'static>(&mut self, data: Leased<T>) -> Bytes {
+        assert!(self.owners > 0 && data.as_ref().len() <= self.bytes);
         self.owners -= 1;
-        self.bytes -= data.len();
+        self.bytes -= data.as_ref().len();
         let owner = SegmentOwner { data, limits: self.limits };
         NetworkCounters::CacheSegmentedOwnerAllocations.inc();
         Bytes::from_owner(owner)
@@ -228,26 +232,26 @@ impl Drop for FrameBudget {
     }
 }
 
-struct SegmentOwner {
-    data: Leased<AcquiredRange>,
+struct SegmentOwner<T: AsRef<[u8]>> {
+    data: Leased<T>,
     limits: NonNull<SegmentedGossipLimits>,
 }
 
 // Bytes requires Send. Creation and destruction remain on NetworkTile,
 // whose boxed limits outlive every peer's Quinn connection.
-unsafe impl Send for SegmentOwner {}
+unsafe impl<T: AsRef<[u8]> + Send> Send for SegmentOwner<T> {}
 
-impl AsRef<[u8]> for SegmentOwner {
+impl<T: AsRef<[u8]>> AsRef<[u8]> for SegmentOwner<T> {
     fn as_ref(&self) -> &[u8] {
         self.data.as_ref()
     }
 }
 
-impl Drop for SegmentOwner {
+impl<T: AsRef<[u8]>> Drop for SegmentOwner<T> {
     fn drop(&mut self) {
         let limits = unsafe { self.limits.as_ref() };
         limits.owners.set(limits.owners.get() - 1);
-        limits.retained_bytes.set(limits.retained_bytes.get() - self.data.len());
+        limits.retained_bytes.set(limits.retained_bytes.get() - self.data.as_ref().len());
     }
 }
 

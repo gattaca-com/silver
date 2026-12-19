@@ -6,7 +6,7 @@ use buffa::{
     types::{encode_bytes, encode_string, string_encoded_len},
 };
 use silver_common::{
-    CacheFrameError, CacheFrameRef, CacheSegment, TProducer,
+    CacheFrameError, CacheFrameRef, CacheFrameWriter, CacheSegment,
     ssz_view::{
         BYTES_PER_CELL, BYTES_PER_KZG_PROOF,
         partial_column::{PartialSidecarPlan, parts_metadata_len, write_parts_metadata},
@@ -84,7 +84,7 @@ impl PartialFrame<'_> {
     /// row order; counts and lengths must match the plan.
     pub fn write(
         &self,
-        producer: &mut TProducer,
+        producer: &mut impl CacheFrameWriter,
         cells: impl ExactSizeIterator<Item = CacheSegment> + Clone,
         proofs: impl ExactSizeIterator<Item = CacheSegment> + Clone,
         expires: Instant,
@@ -355,7 +355,7 @@ mod tests {
 
     fn reassemble(frame: CacheFrameRef, consumer: &mut Reader<Network>, now: Instant) -> Vec<u8> {
         let view = frame.acquire(consumer, now).unwrap();
-        let descriptor = view.descriptor_range();
+        let descriptor = view.descriptor_range().unwrap();
         let mut wire = Vec::new();
         for segment in view.segments() {
             if let Some(range) = segment.framing_range() {

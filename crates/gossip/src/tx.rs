@@ -1,15 +1,16 @@
 use fxhash::FxHashMap;
 use silver_common::{
-    GOSSIP_TOPIC_COUNTER_SLOTS, GossipMsgOut, GossipOffer, GossipTopic, GossipTraffic,
-    PeerConnectionId, PeerControl, TProducer, cell_store::PartialColumnsMode,
+    Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipMsgOut, GossipOffer, GossipTopic, GossipTraffic,
+    Nanos, PeerConnectionId, PeerControl, RelayFrame, cell_store::PartialColumnsMode,
 };
+use silver_relay_pool::{GossipWriter, Refused};
 
 use crate::control;
 
 /// Outbound gossip state that can be reborrowed while an inbound RPC is being
 /// decoded.
 pub struct GossipTx {
-    pub writer: TProducer,
+    pub writer: GossipWriter,
     pub(crate) partial_columns: PartialColumnsMode,
     /// The SUBSCRIBE frame announcing our topics, encoded once per change.
     subscriptions_frame: Vec<u8>,
@@ -17,13 +18,37 @@ pub struct GossipTx {
 }
 
 impl GossipTx {
-    pub(crate) fn new(writer: TProducer) -> Self {
+    pub(crate) fn new(writer: GossipWriter) -> Self {
         Self {
             writer,
             partial_columns: PartialColumnsMode::Off,
             subscriptions_frame: Vec::new(),
             subscriptions: FxHashMap::default(),
         }
+    }
+
+    pub(crate) fn stage_relay(&mut self, snappy: &[u8], topic: &str) -> Result<RelayFrame, Error> {
+        self.stage(snappy, topic, false)
+    }
+
+    pub(crate) fn stage_local(&mut self, snappy: &[u8], topic: &str) -> Result<RelayFrame, Error> {
+        self.stage(snappy, topic, true)
+    }
+
+    fn stage(&mut self, snappy: &[u8], topic: &str, local: bool) -> Result<RelayFrame, Error> {
+        let (len, encode) = crate::message::protobuf_frame(snappy, topic)?;
+        // Recover abandoned validation after 60s independently of API response
+        // timeouts.
+        let deadline = Nanos::now().0.saturating_add(60_000_000_000);
+        if local {
+            self.writer.stage_local(len, deadline, encode)
+        } else {
+            self.writer.stage_inbound(len, deadline, encode)
+        }
+        .map_err(|err| match err {
+            Refused::InvalidLength => Error::GossipFrameTooLarge,
+            _ => Error::BufferTooSmall,
+        })
     }
 
     pub(crate) fn set_subscriptions(
@@ -59,16 +84,16 @@ impl GossipTx {
         if offers.is_empty() || offers.len() > control::MAX_WANT_IDS {
             return None;
         }
-        let tcache = control::copy_iwants_to_protobuf_output(
+        let frame = control::copy_iwants_to_protobuf_output(
             &mut self.writer,
             offers.iter().map(|offer| &offer.id),
         )
         .ok()?;
-        Some(GossipMsgOut { peer_id, tcache, traffic: GossipTraffic::IWANT })
+        Some(GossipMsgOut { peer_id, frame, traffic: GossipTraffic::IWANT })
     }
 
     pub fn encode_peer_control(&mut self, peer_control: PeerControl) -> Option<GossipMsgOut> {
-        let (peer_id, tcache) = match peer_control {
+        let (peer_id, frame) = match peer_control {
             PeerControl::P2pGossipSubscribe { p2p_connection, topic, digest, .. } => {
                 let wire = topic.to_wire(&hex::encode(digest));
                 let mode = if matches!(topic, GossipTopic::DataColumnSidecar(_)) {
@@ -76,52 +101,52 @@ impl GossipTx {
                 } else {
                     PartialColumnsMode::Off
                 };
-                let tcache = control::copy_subscriptions(&mut self.writer, &[&wire], mode).ok()?;
+                let frame = control::copy_subscriptions(&mut self.writer, &[&wire], mode).ok()?;
                 silver_log::debug!(?p2p_connection, ?topic, "Emit new gossip subscribe");
-                (p2p_connection, tcache)
+                (p2p_connection, frame)
             }
             PeerControl::P2pGossipAnnounceSubscriptions { p2p_connection } => {
                 if self.subscriptions_frame.is_empty() {
                     return None;
                 }
-                let tcache = control::copy_encoded(&mut self.writer, &self.subscriptions_frame)
+                let frame = control::copy_encoded(&mut self.writer, &self.subscriptions_frame)
                     .inspect_err(|e| {
                         silver_log::warn!(?p2p_connection, ?e, "subscriptions frame not sent")
                     })
                     .ok()?;
                 silver_log::debug!(?p2p_connection, "Emit gossip subscriptions");
-                (p2p_connection, tcache)
+                (p2p_connection, frame)
             }
             PeerControl::P2pGossipUnsubscribe { p2p_connection, topic, digest, .. } => {
                 let wire = topic.to_wire(&hex::encode(digest));
-                let tcache =
+                let frame =
                     control::copy_unsubscribes_to_protobuf_output(&mut self.writer, &[&wire])
                         .ok()?;
                 silver_log::debug!(?p2p_connection, ?topic, "Emit new gossip unsubscribe");
-                (p2p_connection, tcache)
+                (p2p_connection, frame)
             }
             PeerControl::P2pGossipGraft { p2p_connection, topic, digest, .. } => {
                 let wire = topic.to_wire(&hex::encode(digest));
-                let tcache =
+                let frame =
                     control::copy_grafts_to_protobuf_output(&mut self.writer, &[&wire]).ok()?;
                 silver_log::debug!(?p2p_connection, ?topic, "Emit new gossip graft");
-                (p2p_connection, tcache)
+                (p2p_connection, frame)
             }
             PeerControl::P2pGossipPrune {
                 p2p_connection, topic, digest, backoff_seconds, ..
             } => {
                 let wire = topic.to_wire(&hex::encode(digest));
-                let tcache = control::copy_prunes_to_protobuf_output(
+                let frame = control::copy_prunes_to_protobuf_output(
                     &mut self.writer,
                     &[&wire],
                     backoff_seconds,
                 )
                 .ok()?;
                 silver_log::debug!(?p2p_connection, ?topic, "Emit new gossip prune");
-                (p2p_connection, tcache)
+                (p2p_connection, frame)
             }
             _ => return None,
         };
-        Some(GossipMsgOut { peer_id, tcache, traffic: GossipTraffic::CONTROL })
+        Some(GossipMsgOut { peer_id, frame, traffic: GossipTraffic::CONTROL })
     }
 }

@@ -166,11 +166,11 @@ impl Sender {
                 if scheduled > now {
                     break;
                 }
-                let Ok(tcache) = self.encoder.publish(node.outbound(), seq, scheduled) else {
+                let Ok(frame) = self.encoder.publish(node.outbound(), seq, scheduled) else {
                     self.publish_failures += 1;
                     break;
                 };
-                node.send(connections[(seq % count as u64) as usize], tcache);
+                node.send(connections[(seq % count as u64) as usize], frame);
                 if seq >= self.warmup_probes {
                     self.sent += 1;
                     self.send_lag.record(now - scheduled);
@@ -178,6 +178,7 @@ impl Sender {
                 seq += 1;
                 burst += 1;
             }
+            node.finish_pass();
         }
 
         let expected = self.total_probes - self.warmup_probes;
@@ -264,7 +265,7 @@ impl Echo {
                 let now = Nanos::now().0;
                 let turnaround = now.saturating_sub(inbound.committed_ns);
                 match inbound.frame.echo(outbound, turnaround) {
-                    Ok(tcache) => replies.push((inbound.connection, tcache)),
+                    Ok(frame) => replies.push((inbound.connection, frame)),
                     Err(_) => self.echo_failures += 1,
                 }
                 last_rx = now;
@@ -277,9 +278,10 @@ impl Echo {
                 }
             });
             self.echoed += replies.len() as u64;
-            for (connection, tcache) in replies.drain(..) {
-                node.send(connection, tcache);
+            for (connection, frame) in replies.drain(..) {
+                node.send(connection, frame);
             }
+            node.finish_pass();
         }
 
         let window_s = self.window.map_or(0.0, |(first, last)| (last - first) as f64 / 1e9);

@@ -211,6 +211,10 @@
   .flow-col h3 { font-size: 13px; margin: 0; grid-column: 1 / -1; }
   .flow-side { min-width: 0; }
   .flow-side > .flow-detail:first-child { margin-top: 0; }
+  @media (max-width: 600px) {
+    .flow-col { grid-template-columns: minmax(0, 1fr); }
+    .flow-side { overflow-x: auto; }
+  }
   .flow-unselected { align-self: stretch; display: flex; align-items: center; justify-content: center; color: var(--muted); background: var(--line); opacity: 0.5; border-radius: 4px; }
   .flow .p2p.selected path:not(.hit) { stroke: var(--series-2); }
   .flow .edge.selected .spot { stroke: var(--fg); stroke-width: 3; }

@@ -44,6 +44,13 @@ fn publisher_echo_one_way() {
     let got_all =
         harness.spin_until(|h| h.echo.stats.gossip_received as usize >= N, Duration::from_secs(5));
 
+    // Control consumes the stats sink's final rejections on the next pass.
+    harness.spin_once();
+    assert_eq!(
+        harness.echo.controller.gossip_writer_mut().expire_pending(u64::MAX),
+        0,
+        "completed echo frames must not wait for deadline reclamation"
+    );
     let stats = harness.echo.stats;
     assert!(
         got_all,
@@ -51,6 +58,7 @@ fn publisher_echo_one_way() {
         stats.gossip_received, stats.invalid_msgs
     );
     assert_eq!(stats.invalid_msgs, 0, "unexpected invalid msgs on echo side");
+    assert_eq!(stats.relay_misses, 0, "unexpected relay refusal during paced delivery");
 }
 
 #[test]
@@ -71,7 +79,15 @@ fn republish_after_slot_reuse_targets_the_current_connection() {
     let closed = PeerEvent::P2pDisconnect { p2p_peer: first, peer_id };
     harness.publisher.injector_adapter.produce(connected(first));
     harness.spin_once();
+    harness.publisher.injector_adapter.consume(|_: P2pSend, _| {});
     harness.publish_synthetic(GossipTopic::BeaconBlock, &[1; 512]).unwrap();
+    let mut original = None;
+    harness.publisher.injector_adapter.consume(|send: P2pSend, _| {
+        if let P2pSend::Gossip(msg) = send {
+            assert!(original.replace(msg.frame).is_none());
+        }
+    });
+    let original = original.expect("synthetic publication");
     harness.publisher.injector_adapter.produce(closed);
     harness.spin_once();
     assert!(!harness.republish_last());
@@ -84,8 +100,20 @@ fn republish_after_slot_reuse_targets_the_current_connection() {
     let mut recipients = Vec::new();
     harness.publisher.injector_adapter.consume(|send: P2pSend, _| {
         if let P2pSend::Gossip(msg) = send {
+            assert_eq!(msg.frame, original, "replay must reuse the retained publication");
             recipients.push(msg.peer_id);
         }
     });
     assert_eq!(recipients, [next]);
+
+    // Replace the replayed publication before Network gets a turn. The
+    // queued replay can still claim it, and that claim outlives retirement.
+    harness.publish_synthetic(GossipTopic::BeaconBlock, &[2; 512]).unwrap();
+    let deliveries = harness.publisher.controller.gossip_writer_mut().deliveries();
+    let held = deliveries.claim_owner(original.ticket).expect("queued replay is still live");
+    let bytes = held.as_ref().to_vec();
+    harness.spin_once();
+    harness.publisher.controller.gossip_writer_mut().reclaim();
+    assert!(deliveries.claim_owner(original.ticket).is_none());
+    assert_eq!(held.as_ref(), bytes.as_slice());
 }

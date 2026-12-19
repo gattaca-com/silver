@@ -1,5 +1,4 @@
 use std::{
-    io::Write,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -13,15 +12,18 @@ use pprof::criterion::{Output, PProfProfiler};
 use quinn_proto::{Endpoint, EndpointConfig};
 use rand::{Rng, RngCore, SeedableRng};
 use silver_common::{
-    GossipMsgOut, GossipTraffic, Keypair, P2pStreamId, PeerConnectionId, TCache, TCacheId,
-    TCacheProducer, TCacheTable, typed,
+    GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME, Keypair, P2pStreamId, TCache, TCacheId, TCacheProducer,
+    TCacheTable, typed,
 };
 use silver_discovery::Discovery;
 use silver_network::{
     BacklogMarks, Context, InboundLimits, NetEvent, NetworkTileEvent, NetworkTileInner, P2p,
-    SendResult, TolerantCubicConfig,
+    TolerantCubicConfig,
 };
+use silver_relay_pool::GossipWriter;
 use tracing_subscriber::filter::LevelFilter;
+
+mod support;
 
 const BATCH_SIZE: usize = 8192 * 10;
 
@@ -47,7 +49,6 @@ pub fn broadcast(c: &mut Criterion) {
                     || {
                         let gi_producer = TCache::producer(TCacheId::NetworkIngress, 2 << 24);
                         let mut gi_consumer = gi_producer.cache_ref().consumer("bench").unwrap();
-                        let go_producer = TCache::producer(TCacheId::ControlGossip, 32);
                         let rpc_in = TCache::producer(TCacheId::NetworkProcessing, 32);
                         let rpc_out = TCache::producer(TCacheId::StorageDelivery, 32);
                         let control_rpc = TCache::producer(TCacheId::ControlRpc, 32);
@@ -56,8 +57,7 @@ pub fn broadcast(c: &mut Criterion) {
                         let cluster_in = TCache::producer(TCacheId::ClusterInbound, 32);
                         let cluster_out = TCache::producer(TCacheId::ClusterOutbound, 32);
                         let tcaches = TCacheTable::from_iter(
-                            [&go_producer, &rpc_out, &control_rpc, &cluster_out]
-                                .map(|p| p.cache_ref()),
+                            [&rpc_out, &control_rpc, &cluster_out].map(|p| p.cache_ref()),
                         );
 
                         let (mut server_tile, server_id) = {
@@ -113,14 +113,21 @@ pub fn broadcast(c: &mut Criterion) {
 
                         let server_handle = std::thread::spawn(move || {
                             let mut recv = 0;
+                            let deadline = Instant::now() + Duration::from_secs(60);
                             loop {
+                                assert!(Instant::now() < deadline, "stalled after {recv} bytes");
+                                server_tile.context_mut().loop_start();
                                 server_tile.spin(&mut |_: NetworkTileEvent| {});
                                 while let Ok((read, _)) = gi_consumer.read() {
-                                    recv += read.len() - size_of::<P2pStreamId>();
+                                    let payload = &read[size_of::<P2pStreamId>()..];
+                                    if payload != &GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME[1..] {
+                                        recv += payload.len();
+                                    }
                                     gi_consumer.free();
                                 }
 
-                                if recv == (total * i) {
+                                assert!(recv <= total * i, "duplicate deliveries");
+                                if recv == total * i {
                                     silver_log::info!("server completed");
                                     break;
                                 }
@@ -129,7 +136,7 @@ pub fn broadcast(c: &mut Criterion) {
 
                         let mut clients = vec![];
                         for n in 0..i {
-                            let data = data.clone();
+                            let mut data = data.clone();
 
                             let secret = secp256k1::SecretKey::new(&mut rng);
                             let key_bytes: [u8; 32] = secret.secret_bytes();
@@ -142,8 +149,7 @@ pub fn broadcast(c: &mut Criterion) {
                             );
 
                             let gi_producer = TCache::producer(TCacheId::NetworkIngress, 32);
-                            let mut go_producer =
-                                TCache::producer(TCacheId::ControlGossip, 2 << 28);
+                            let go_producer = GossipWriter::new(support::CLIENT_BUDGET);
                             let rpc_in = TCache::producer(TCacheId::NetworkProcessing, 32);
                             let rpc_out = TCache::producer(TCacheId::StorageDelivery, 32);
                             let control_rpc = TCache::producer(TCacheId::ControlRpc, 32);
@@ -151,8 +157,7 @@ pub fn broadcast(c: &mut Criterion) {
                             let cluster_in = TCache::producer(TCacheId::ClusterInbound, 32);
                             let cluster_out = TCache::producer(TCacheId::ClusterOutbound, 32);
                             let tcaches = TCacheTable::from_iter(
-                                [&go_producer, &rpc_out, &control_rpc, &cluster_out]
-                                    .map(|p| p.cache_ref()),
+                                [&rpc_out, &control_rpc, &cluster_out].map(|p| p.cache_ref()),
                             );
 
                             let context = Context {
@@ -176,7 +181,8 @@ pub fn broadcast(c: &mut Criterion) {
                                 InboundLimits::UNLIMITED,
                                 TolerantCubicConfig::default(),
                                 BacklogMarks::default(),
-                            );
+                            )
+                            .with_relay_pool(go_producer.deliveries());
                             p2p.connect(
                                 server_id.clone(),
                                 "127.0.0.1:20001".parse().unwrap(),
@@ -194,27 +200,10 @@ pub fn broadcast(c: &mut Criterion) {
                             .unwrap();
                             tile.context_mut().open_tcaches().unwrap();
 
-                            // stage msgs
-                            let mut msgs = vec![];
-                            for datum in &data {
-                                let mut prefix = [0u8; 10];
-                                let prefix_len =
-                                    silver_common::encode_varint(datum.len() as u64, &mut prefix)
-                                        .unwrap();
-                                let mut reservation =
-                                    go_producer.reserve(prefix_len + datum.len(), true).unwrap();
-                                reservation.write_all(&prefix[..prefix_len]).unwrap();
-                                reservation.write_all(datum.as_slice()).unwrap();
-
-                                msgs.push(GossipMsgOut {
-                                    peer_id: PeerConnectionId::new(0, 0),
-                                    tcache: reservation.read(),
-                                    traffic: GossipTraffic::CONTROL,
-                                });
-                            }
-                            msgs.reverse();
-
-                            clients.push((tile, msgs));
+                            // Encode on enqueue so the 81,920-message batch
+                            // can exceed the bounded descriptor table.
+                            data.reverse();
+                            clients.push((tile, go_producer, data));
                         }
 
                         std::thread::sleep(Duration::from_millis(200));
@@ -222,39 +211,39 @@ pub fn broadcast(c: &mut Criterion) {
                     },
                     |(handle, clients)| {
                         let run = Arc::new(AtomicBool::new(true));
-                        for (mut client, mut msgs) in clients {
+                        let mut workers = Vec::new();
+                        for (mut client, mut writer, mut msgs) in clients {
                             let run = run.clone();
-                            thread::spawn(move || {
+                            workers.push(thread::spawn(move || {
+                                let mut remote = None;
                                 while run.load(Ordering::Relaxed) {
-                                    let mut r_peer = None;
-                                    client.spin(&mut |evt| match evt {
-                                        NetworkTileEvent::P2pNet(net_event) => match net_event {
-                                            NetEvent::PeerConnected { peer, .. } => {
-                                                r_peer.replace(peer);
-                                            }
-                                            _ => {}
-                                        },
-                                        NetworkTileEvent::Discovery(_) => {}
+                                    client.context_mut().loop_start();
+                                    client.spin(&mut |evt| {
+                                        if let NetworkTileEvent::P2pNet(NetEvent::PeerConnected {
+                                            peer,
+                                            ..
+                                        }) = evt
+                                        {
+                                            remote = Some(peer.connection);
+                                        }
                                     });
-                                    if client.p2p_mut().pending(0) < 1000 &&
-                                        let Some(msg) = msgs.last()
+                                    if let Some(peer) = remote &&
+                                        client.p2p_mut().pending(peer.index()) < 1000 &&
+                                        let Some(payload) = msgs.last() &&
+                                        support::enqueue(&mut client, &mut writer, peer, payload)
                                     {
-                                        let result = client.enqueue_gossip(*msg, Instant::now());
-                                        if matches!(result, SendResult::Ok) {
-                                            msgs.pop();
-                                            //println!("enqueue_gossip failed:
-                                            // {result:?}");
-                                        };
+                                        msgs.pop();
                                     }
                                 }
-                            });
+                            }));
                         }
 
-                        while !handle.is_finished() {
-                            std::thread::sleep(Duration::from_micros(100));
-                        }
-                        handle.join().unwrap();
+                        let result = handle.join();
                         run.store(false, Ordering::Relaxed);
+                        for worker in workers {
+                            worker.join().unwrap();
+                        }
+                        result.unwrap();
                     },
                     criterion_batch_size,
                 );
