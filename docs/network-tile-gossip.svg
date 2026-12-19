@@ -66,7 +66,7 @@
   <text x="124" y="587" class="body">On completion the reader emits NetEvent::Gossip.</text>
   <rect x="618" y="517" width="459" height="79" rx="6" class="box"/>
   <text x="639" y="543" class="component">Peer’s outbound gossip stream queue</text>
-  <text x="639" y="567" class="body">Acquire the TCache data and queue the frame on the</text>
+  <text x="639" y="567" class="body">Claim the pooled frame and queue it on the</text>
   <text x="639" y="587" class="body">peer’s existing outbound stream, or open one first.</text>
   <path d="M334 488V515" class="in"/>
   <path d="M844 516V489" class="out"/>

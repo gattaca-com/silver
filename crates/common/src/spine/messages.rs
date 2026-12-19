@@ -10,6 +10,7 @@ use silver_beacon_state_data::{
     ShufflingId,
 };
 
+use super::RelayFrame;
 use crate::{
     CacheFrameRef, DataKind, Enr, ForkName, GossipDomain, GossipTopic, GossipTraffic, Identify,
     LOCAL_GOSSIP_STREAM_ID, MessageId, Origin, P2pStreamId, PayloadFrame, PeerConnectionId, PeerId,
@@ -34,13 +35,12 @@ use crate::{
     typed::{Accepts, Cache, Pin, Producer, Read, Reader},
 };
 
-/// Consumed by network tile. Gossip message indicated by `tcache` will be sent
-/// to specified peer.
+/// Network claims the pooled frame for delivery to one peer.
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub struct GossipMsgOut {
     pub peer_id: PeerConnectionId,
-    pub tcache: TCacheRead,
+    pub frame: RelayFrame,
     pub traffic: GossipTraffic,
 }
 
@@ -50,7 +50,7 @@ pub struct GossipMsgOut {
 pub struct SelfBuiltGossip {
     pub msg_id: MessageId,
     pub domain: GossipDomain,
-    pub protobuf: TCacheRead,
+    pub protobuf: RelayFrame,
 }
 
 /// An advertised ID and the wire subscription needed to observe its reply.
@@ -434,8 +434,8 @@ pub struct GossipRejection {
     pub slot: u64,
 }
 
-/// Decoded network or local message for Beacon State or Columns. Each
-/// topic queue carries independent SSZ and relay reclamation floors.
+/// Decoded network or local message for Beacon State or Columns. Queue floors
+/// govern SSZ. Pool tickets use individual verdicts.
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub struct NewGossipMsg {
@@ -455,12 +455,10 @@ pub struct NewGossipMsg {
     pub recv_ts: Nanos,
     /// Decompressed message SSZ
     pub ssz: TCacheRead,
-    /// Protobuf-wrapped Snappy payload, either retained from network ingress
-    /// or constructed for a local message.
-    /// The validator pins this frame and forwards a fresh read on approval.
-    /// `None` when the relay cache was full at receipt: the message is still
-    /// processed here, but not relayed.
-    pub protobuf: Option<TCacheRead>,
+    /// Control wraps the compressed payload once for relay. The deciding
+    /// validator forwards the same ticket on approval.
+    /// When allocation fails, `None` still permits SSZ validation.
+    pub protobuf: Option<RelayFrame>,
 }
 
 impl NewGossipMsg {
@@ -823,7 +821,7 @@ pub enum PeerEvent {
         drain_ms: u32,
     },
     /// QUIC accepted the full IWANT frame. The sequence identifies its
-    /// ControlGossip reservation even after the frame itself is gone.
+    /// send even after the frame itself is gone.
     P2pIWantWritten {
         p2p_peer: PeerConnectionId,
         seq: u64,
@@ -863,7 +861,7 @@ pub enum PeerEvent {
     P2pGossipWant {
         p2p_peer: PeerConnectionId,
         hash: MessageId,
-        tcache: TCacheRead,
+        frame: RelayFrame,
         traffic: GossipTraffic,
     },
     P2pGossipDontWant {
@@ -931,7 +929,7 @@ pub enum PeerEvent {
         topic: GossipTopic,
         msg_hash: MessageId,
         recv_ts: Nanos,
-        idontwant: Option<TCacheRead>,
+        idontwant: Option<RelayFrame>,
     },
     /// Compression tile has prepared a batched IHAVE frame for `topic`.
     /// Peer manager fans it out to non-mesh subscribers with acceptable score.
@@ -939,7 +937,7 @@ pub enum PeerEvent {
         topic: GossipTopic,
         digest: [u8; 4],
         msg_count: usize,
-        protobuf: TCacheRead,
+        protobuf: RelayFrame,
     },
     /// Emitted in order to trigger sending of a gossip message.
     /// Peer manager will generate select peers to send to.
@@ -951,7 +949,7 @@ pub enum PeerEvent {
         ssz_cache: SszCache,
         msg_hash: MessageId,
         recv_ts: Nanos,
-        protobuf: TCacheRead,
+        protobuf: RelayFrame,
         /// Handle to the relayed object's decompressed SSZ bytes.
         ssz: TCacheRead,
     },

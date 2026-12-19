@@ -6,6 +6,7 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
+silver_relay_pool.workspace = true
 buffa.workspace = true
 bytes.workspace = true
 flux.workspace = true
@@ -25,6 +26,7 @@ flux-disk.workspace = true
 
 
 [dev-dependencies]
+snap.workspace = true
 silver_columns.workspace = true
 silver_common = { workspace = true, features = ["test-util"] }
 silver_config.workspace = true

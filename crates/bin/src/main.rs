@@ -36,6 +36,7 @@ use silver_network::{
     BacklogMarks, ClusterNodes, Context, InboundLimits, NetworkTile, P2p, TolerantCubicConfig,
 };
 use silver_peer::PeerManager;
+use silver_relay_pool::GossipWriter;
 use silver_storage::tile::StorageTile;
 
 use crate::{
@@ -152,8 +153,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         TCache::producer(TCacheId::NetworkIngress, config.incoming_gossip_tcache_size());
     let control_processing_producer =
         TCache::producer(TCacheId::ControlProcessing, config.incoming_gossip_ssz_tcache_size());
-    let control_gossip_producer =
-        TCache::producer(TCacheId::ControlGossip, config.outgoing_gossip_tcache_size());
     let network_processing_producer =
         TCache::producer(TCacheId::NetworkProcessing, config.incoming_rpc_tcache_size());
     let rpc_columns_producer = TCache::producer(TCacheId::RpcColumns, RPC_COLUMNS_BYTES);
@@ -288,7 +287,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let tcaches = TCacheTable::from_iter([
         network_ingress_producer.cache_ref(),
         control_processing_producer.cache_ref(),
-        control_gossip_producer.cache_ref(),
         network_processing_producer.cache_ref(),
         rpc_columns_producer.cache_ref(),
         boundary_processing_producer.cache_ref(),
@@ -313,15 +311,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         reader: typed::Reader::new(tcaches),
     };
     p2p_context.assert_ingress_capacity();
-    let network_tile = NetworkTile::new(discv5_addr, discv5, p2p_addr, p2p_endpoint, p2p_context)?;
 
     let checkpoint = boot_checkpoint.decompose(&chain_config.spec);
     let validator_count = checkpoint.state().validators.finalized().validator_count();
     let spine_config = silver_common::SilverSpineConfig::for_validators(validator_count);
+    let gossip_writer = GossipWriter::for_validators(config.gossip_pool_size(), validator_count);
+    let p2p_endpoint = p2p_endpoint.with_relay_pool(gossip_writer.deliveries());
     let gossip_handler = GossipHandler::new(
         tcaches,
         control_processing_producer,
-        control_gossip_producer,
+        gossip_writer,
         Some(silver_common::GossipDomain::new(fork_digest, spec.fork_at_slot(boot_wall_slot))),
         Duration::from_millis(spec.slot_duration_ms()),
         validator_count,
@@ -440,6 +439,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         tile
     };
 
+    let spine = SilverSpine::new_with_config(None, spine_config);
+    let network_tile =
+        NetworkTile::new(discv5_addr, discv5, p2p_addr, p2p_endpoint, p2p_context, &spine)?;
     let tiles = Tiles {
         network: network_tile,
         control: control_tile,
@@ -448,7 +450,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         storage: storage_tile,
         api: application_boundary_tile,
     };
-    SilverSpine::new_with_config(None, spine_config).start(None, None, |spine| {
+    spine.start(None, None, |spine| {
         tiles.attach(tile_cores, spine);
         // `start` pinned this thread to the CPU set's last core. Moved only
         // now: tile threads inherit its scheduling policy.

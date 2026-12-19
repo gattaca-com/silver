@@ -821,10 +821,8 @@ mod tests {
         let (mut tile, _, _, mut ring) =
             empty_tile_with_producers(directory.path().to_str().unwrap());
         let mut table = *tile.reader.table();
-        // The Columns reader also opens the gossip and handoff rings.
-        let gossip = TCache::producer(TCacheId::ControlGossip, 1 << 16);
+        // The Columns reader also opens the handoff ring.
         let handoff = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 16);
-        table.set(gossip.cache_ref());
         table.set(handoff.cache_ref());
         let mut columns = Reader::<routes::Columns>::new(table);
         columns.open().unwrap();

@@ -316,7 +316,7 @@ fn send_gossip(topic: GossipTopic, byte: u8, ssz: TCacheRead) -> PeerEvent {
         msg_hash: MessageId { id: [byte; 20] },
         recv_ts: Nanos::now(),
         // The boundary does not read protobuf, so no encoded payload is needed.
-        protobuf: ssz,
+        protobuf: silver_common::RelayTicket { instance: 0, index: 0, serial: 0 }.into(),
         ssz,
     }
 }

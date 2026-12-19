@@ -13,6 +13,7 @@ fxhash.workspace = true
 hex.workspace = true
 silver_common.workspace = true
 silver_log.workspace = true
+silver_relay_pool.workspace = true
 snap.workspace = true
 
 

@@ -6,7 +6,7 @@ use std::{
 };
 
 use flux::{
-    spine::{SpineAdapter, SpineProducers},
+    spine::{FluxSpine, SpineAdapter, SpineProducers},
     tile::Tile,
 };
 use flux_profiler::timed;
@@ -88,6 +88,49 @@ impl GossipIngress {
     }
 }
 
+// Flux's timed SpineConsumer::consume hides both slot epochs and laps.
+// Preserve its per-producer timer names and the unknown-producer slot while
+// using the epoch-aware read until Flux exposes both in one operation.
+struct SendTimers {
+    base_dir: std::path::PathBuf,
+    tile_info: flux::communication::ShmemData<flux::tile::TileInfo>,
+    timers: Box<[Option<flux::Timer>]>,
+}
+
+impl SendTimers {
+    fn new(spine: &SilverSpine) -> Self {
+        Self {
+            base_dir: spine.base_dir().to_owned(),
+            tile_info: spine.tile_info.clone(),
+            timers: vec![None; 256].into_boxed_slice(),
+        }
+    }
+
+    fn start(&mut self, tile_id: u16) -> &mut flux::Timer {
+        let slot = usize::from(tile_id).min(255);
+        let timer = self.timers[slot].get_or_insert_with(|| {
+            let producer = if slot == 255 {
+                "unknown-producer".to_owned()
+            } else {
+                self.tile_info
+                    .tiles
+                    .get(slot)
+                    .filter(|name| !name.is_empty())
+                    .map_or_else(|| format!("producer-{slot}"), ToString::to_string)
+            };
+            let consumer = flux::utils::short_typename::<NetworkTile>();
+            let message = flux::utils::short_typename::<P2pSend>();
+            flux::Timer::new_with_base_dir(
+                &self.base_dir,
+                SilverSpine::app_name(),
+                format!("{consumer}-{producer}-{message}"),
+            )
+        });
+        timer.start();
+        timer
+    }
+}
+
 pub struct NetworkTile {
     inner: NetworkTileInner<DiscV5>,
     last_peer_stats: Instant,
@@ -95,6 +138,7 @@ pub struct NetworkTile {
     last_fork_epoch: Option<u64>,
     cluster_send_failures: ClusterSendFailures,
     gossip_ingress: GossipIngress,
+    send_timers: SendTimers,
 }
 
 impl NetworkTile {
@@ -104,6 +148,7 @@ impl NetworkTile {
         p2p_addr: SocketAddr,
         p2p_endpoint: P2p,
         p2p_context: Context,
+        spine: &SilverSpine,
     ) -> Result<Self, Error> {
         let inner =
             NetworkTileInner::new(p2p_addr, p2p_endpoint, p2p_context, discv5_addr, discv5)?;
@@ -114,6 +159,7 @@ impl NetworkTile {
             last_fork_epoch: None,
             cluster_send_failures: ClusterSendFailures::default(),
             gossip_ingress: GossipIngress::default(),
+            send_timers: SendTimers::new(spine),
         })
     }
 
@@ -348,6 +394,7 @@ impl NetworkTile {
         let mut rpcs = 0;
         let mut gossips = 0;
         self.inner.send_drained = false;
+        let mut processed = None;
 
         let now = Instant::now();
 
@@ -356,76 +403,123 @@ impl NetworkTile {
                 break;
             }
 
-            if !adapter.consume_one(|msg: P2pSend, producers| {
-                let result = match msg {
-                    P2pSend::Gossip(gossip_msg_out) => {
-                        gossips += 1;
-                        silver_log::debug!(peer=?gossip_msg_out.peer_id, "send gossip");
-                        self.inner.enqueue_gossip(gossip_msg_out, now)
-                    },
-                    P2pSend::SegmentedGossip { peer_id, frame, traffic, partial_cells } => {
-                        gossips += 1;
-                        self.inner.p2p_endpoint.enqueue_segmented_gossip(
-                            peer_id, frame, traffic, partial_cells, &mut self.inner.context, now,
+            // A producer count includes in-progress writes. Only a consumed
+            // slot epoch or an explicit lap gives an authoritative position.
+            let (msg, producer_id, end) =
+                match adapter.consumers.p2p_send.inner.try_consume_with_epoch() {
+                    Ok((message, pos, version)) => {
+                        *adapter.producers.timestamp_mut().ingestion_t_mut() =
+                            message.ingestion_time();
+                        (
+                            message.into_data(),
+                            message.tile_id(),
+                            adapter.producers.p2p_send.queue.count_at(pos, version) + 1,
                         )
                     }
-                    P2pSend::Identify(peer) => {
-                        self.inner.p2p_endpoint.enqueue_identify(peer)
+                    Err(flux::communication::ReadError::Empty) => {
+                        self.inner.send_drained = true;
+                        break;
                     }
-                    P2pSend::Rpc(rpc_outbound) => {
-                        rpcs += 1;
-                        self.inner.enqueue_rpc_out(rpc_outbound)
-                    }
-                    P2pSend::CancelRpc { peer, protocol, application_id } => {
-                        self.inner.p2p_endpoint.cancel_rpc(peer, protocol, application_id);
-                        producers.produce(PeerEvent::P2pRpcCancelled { peer, protocol, application_id });
-                        return;
-                    }
-                };
-                let dropped = match result {
-                    SendResult::Ok => None,
-                    SendResult::Dropped(Some(msg)) => Some(msg),
-                    SendResult::Dropped(None) => {
-                        silver_log::error!(
-                            peer = ?msg.peer_id(),
-                            protocol = ?msg.protocol(),
-                            "endpoint dropped a message without identifying it"
-                        );
-                        None
-                    }
-                    SendResult::StreamCreationError | SendResult::StreamGone => {
-                        producers.produce(PeerEvent::P2pCannotCreateStream {
-                            p2p_peer: msg.peer_id(),
-                            protocol: msg.protocol(),
-                            stream_gone: matches!(result, SendResult::StreamGone),
-                        });
-                        Some(msg)
-                    }
-                    SendResult::ConnectionClosing => {
-                        silver_log::debug!(
-                            peer = ?msg.peer_id(),
-                            protocol = ?msg.protocol(),
-                            "send refused: connection closing"
-                        );
-                        Some(msg)
-                    }
-                    SendResult::UnknownPeer => {
-                        // Can happen if peer has disconnected.
-                        silver_log::debug!(peer=?msg.peer_id(), protocol=?msg.protocol(), "Tried to send to unknown peer");
-                        Some(msg)
+                    Err(flux::communication::ReadError::SpedPast) => {
+                        // Resume at the overwritten slot, including when the last
+                        // lost send has no successor from Control. Never signal a
+                        // successful write for any skipped message.
+                        if let Some(end) = adapter.consumers.p2p_send.inner.resync() {
+                            if let Some(deliveries) = self.inner.p2p_endpoint.gossip_deliveries() {
+                                deliveries.report_gap();
+                            }
+                            silver_log::warn!(end, "Network overrun on p2p_send");
+                            processed = Some(end);
+                        }
+                        adapter.mark_work();
+                        break;
                     }
                 };
-                if let Some(msg) = dropped {
-                    producers.produce(PeerEvent::P2pOutboundMessageDropped {
+            adapter.mark_work();
+            let producers = &mut adapter.producers;
+
+            let timer = self.send_timers.start(producer_id);
+            let result = match msg {
+                P2pSend::Gossip(gossip_msg_out) => {
+                    gossips += 1;
+                    silver_log::debug!(peer=?gossip_msg_out.peer_id, "send gossip");
+                    self.inner.enqueue_gossip(gossip_msg_out, now)
+                }
+                P2pSend::SegmentedGossip { peer_id, frame, traffic, partial_cells } => {
+                    gossips += 1;
+                    self.inner.p2p_endpoint.enqueue_segmented_gossip(
+                        peer_id,
+                        frame,
+                        traffic,
+                        partial_cells,
+                        &mut self.inner.context,
+                        now,
+                    )
+                }
+                P2pSend::Identify(peer) => self.inner.p2p_endpoint.enqueue_identify(peer),
+                P2pSend::Rpc(rpc_outbound) => {
+                    rpcs += 1;
+                    self.inner.enqueue_rpc_out(rpc_outbound)
+                }
+                P2pSend::CancelRpc { peer, protocol, application_id } => {
+                    self.inner.p2p_endpoint.cancel_rpc(peer, protocol, application_id);
+                    producers.produce(PeerEvent::P2pRpcCancelled {
+                        peer,
+                        protocol,
+                        application_id,
+                    });
+                    SendResult::Ok
+                }
+            };
+            let dropped = match result {
+                SendResult::Ok => None,
+                SendResult::Dropped(Some(msg)) => Some(msg),
+                SendResult::Dropped(None) => {
+                    silver_log::error!(
+                        peer = ?msg.peer_id(),
+                        protocol = ?msg.protocol(),
+                        "endpoint dropped a message without identifying it"
+                    );
+                    None
+                }
+                SendResult::StreamCreationError | SendResult::StreamGone => {
+                    producers.produce(PeerEvent::P2pCannotCreateStream {
                         p2p_peer: msg.peer_id(),
                         protocol: msg.protocol(),
-                        msg,
+                        stream_gone: matches!(result, SendResult::StreamGone),
                     });
+                    Some(msg)
                 }
-            }) {
-                self.inner.send_drained = true;
-                break;
+                SendResult::ConnectionClosing => {
+                    silver_log::debug!(
+                        peer = ?msg.peer_id(),
+                        protocol = ?msg.protocol(),
+                        "send refused: connection closing"
+                    );
+                    Some(msg)
+                }
+                SendResult::UnknownPeer => {
+                    // Can happen if peer has disconnected.
+                    silver_log::debug!(peer=?msg.peer_id(), protocol=?msg.protocol(), "Tried to send to unknown peer");
+                    Some(msg)
+                }
             };
+            if let Some(msg) = dropped {
+                producers.produce(PeerEvent::P2pOutboundMessageDropped {
+                    p2p_peer: msg.peer_id(),
+                    protocol: msg.protocol(),
+                    msg,
+                });
+            }
+            timer.record_processing_and_latency_from(producers.timestamp().ingestion_t.into());
+            processed = Some(end);
+        }
+        // Claims or explicit refusals precede the release store that lets Control
+        // retire owners.
+        if let Some(end) = processed &&
+            let Some(deliveries) = self.inner.p2p_endpoint.gossip_deliveries()
+        {
+            deliveries.complete_through(end);
         }
     }
 }
@@ -444,6 +538,7 @@ impl NetworkTile {
 
 impl Tile<SilverSpine> for NetworkTile {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
+        adapter.subscribe_broadcast::<P2pSend>();
         adapter.subscribe_broadcast::<BeaconStateEvent>();
         // Control sends the cluster members once, possibly before this tile's
         // first read.
@@ -545,7 +640,7 @@ where
     }
 
     pub fn enqueue_gossip(&mut self, msg: GossipMsgOut, now: Instant) -> SendResult {
-        self.p2p_endpoint.enqueue_gossip(msg, &mut self.context, now)
+        self.p2p_endpoint.enqueue_gossip(msg, now)
     }
 
     pub fn enqueue_rpc_out(&mut self, msg: RpcOutbound) -> SendResult {

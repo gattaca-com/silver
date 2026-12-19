@@ -76,7 +76,7 @@ pub(crate) struct PeerState {
     pub application_score: f64, // P5
     pub behaviour_penalty: f64, // P7, quadratic over threshold
 
-    // Each key is the frame's sequence in ControlGossip.
+    // The key is Control's send sequence. A recycled pool slot cannot identify an IWANT.
     pub iwants: FxHashMap<u64, Iwant>,
 
     // Per-heartbeat rate-limit counters; reset every `heartbeat_interval`.

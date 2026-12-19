@@ -11,7 +11,6 @@ caches!(
     NetworkProcessing,
     ClusterInbound,
     ControlProcessing,
-    ControlGossip,
     ControlRpc,
     ClusterOutbound,
     ControlSlot,
@@ -36,7 +35,6 @@ cache_set!(ValidatedCaches = ColumnCaches | ControlSlot);
 cache_set!(StoredColumns = ValidatedCaches | ProposedColumns);
 
 reader!(BeaconState as BeaconState {
-    ControlGossip, Sliding, forward, [];
     ControlProcessing, Sliding, forward, [];
     NetworkProcessing, Sliding, forward, [];
     BoundaryProcessing, Sliding, forward, [Control];
@@ -46,7 +44,6 @@ reader!(BeaconState as BeaconState {
 reader!(Columns as Columns {
     ControlProcessing, Sliding, forward, [BeaconState];
     NetworkProcessing, Sliding, forward, [BeaconState];
-    ControlGossip, Sliding, forward, [];
     BeaconStateHandoff, Sliding, forward, [];
     RpcColumns, Sliding, forward, [];
     BoundaryProcessing, Sliding, "dc_boundary_processing", [Control, BeaconState];
@@ -73,7 +70,6 @@ reader!(Control as Control {
 
 reader!(Gossip as Control {
     NetworkIngress, Sliding, "gossip_network_ingress", [];
-    ControlGossip, SlidingManualFree, forward, [BeaconState, Columns];
 });
 
 reader!(Backfill {
@@ -91,7 +87,6 @@ reader!(Persist {
 });
 
 reader!(Network {
-    ControlGossip, Strict, "p2p_control_gossip", [Gossip];
     ControlRpc, Sliding, "p2p_control_rpc", [];
     StorageDelivery, Sliding, "p2p_storage_delivery", [];
     ClusterOutbound, Strict, "network_cluster_outbound", [];
@@ -117,7 +112,6 @@ impl Reader<Gossip> {
     /// relay approvals on peer_events independently of the frame limit.
     pub fn free_after_ingress(&mut self, drained: bool) {
         self.inner.consumer(NetworkIngress::ID).pass(drained);
-        self.inner.consumer(ControlGossip::ID).pass(true);
     }
 }
 
@@ -157,34 +151,6 @@ mod tests {
         assert_eq!(align_of::<BlockPin>(), align_of::<TRead>());
         assert_ne!(Read::<RpcColumns>::TYPE_HASH, Read::<RpcColumns, Columns>::TYPE_HASH);
         assert_ne!(InboundResponse::TYPE_HASH, OutboundResponse::TYPE_HASH);
-    }
-
-    #[test]
-    fn network_follows_relay_stamps_while_sends_remain_backlogged() {
-        let mut caches = TCacheId::ALL.map(|id| TCache::producer(id, 1 << 18));
-        let table = TCacheTable::from_iter(caches.iter().map(TCacheProducer::cache_ref));
-        let mut columns = Reader::<Columns>::new(table);
-        let mut control = Reader::<Gossip>::new(table);
-        let mut network = Reader::<Network>::new(table);
-        columns.open().unwrap();
-        control.open().unwrap();
-        network.open().unwrap();
-        let relay = &mut caches[ControlGossip::ID as usize];
-        for _ in 0..24 {
-            let frame = relay.write_with(1 << 15, |b| b[0] = 42).unwrap();
-            relay.loop_start();
-            let column = columns.acquire(Read::<ControlGossip>::produced(frame));
-            let cached = control.acquire(column.to_read());
-            drop(column);
-            // Network receives control frames directly and all approved
-            // sidecars through the message cache. It never drains here.
-            network.discard(frame);
-            assert_eq!(network.acquire(cached.to_read()).buffer().unwrap().0[0], 42);
-            drop(cached);
-            columns.free();
-            control.free();
-            network.free_undrained();
-        }
     }
 
     #[test]

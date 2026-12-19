@@ -120,7 +120,6 @@ pub struct Harness {
     tile_adapter: SpineAdapter<SilverSpine>,
     inj_adapter: SpineAdapter<SilverSpine>,
     gossip_in_producer: TProducer,
-    relay_producer: TProducer,
     rpc_in_producer: TProducer,
     // Kept alive to back the tile's replay consumer; unused by these tests.
     _replay_in_producer: TProducer,
@@ -298,16 +297,9 @@ impl Harness {
         let rpc_in_producer = TCache::producer(TCacheId::NetworkProcessing, RPC_RING_BYTES);
         let engine_resp_producer = TCache::producer(TCacheId::BoundaryProcessing, 1 << 24);
         let replay_in_producer = TCache::producer(TCacheId::StorageDelivery, 1 << 24);
-        let relay_producer = TCache::producer(TCacheId::ControlGossip, 1 << 16);
         let tcaches = TCacheTable::from_iter(
-            [
-                &gossip_in_producer,
-                &rpc_in_producer,
-                &engine_resp_producer,
-                &replay_in_producer,
-                &relay_producer,
-            ]
-            .map(|p| p.cache_ref()),
+            [&gossip_in_producer, &rpc_in_producer, &engine_resp_producer, &replay_in_producer]
+                .map(|p| p.cache_ref()),
         );
 
         let mut tile = build_tile(ticker, tcaches);
@@ -333,7 +325,6 @@ impl Harness {
             tile_adapter,
             inj_adapter,
             gossip_in_producer,
-            relay_producer,
             rpc_in_producer,
             _replay_in_producer: replay_in_producer,
             outbound_log: Vec::new(),
@@ -396,7 +387,7 @@ impl Harness {
             buf[..len].copy_from_slice(ssz)
         });
         // The harness observes relay requests without decoding their frames.
-        let frame = Self::inj_reserve(&mut self.relay_producer, 1, |buf| buf[0] = 1);
+        let frame = silver_common::RelayTicket { instance: 1, serial: tcache.seq() + 1, index: 0 };
         self.inj_adapter.producers.produce_gossip(NewGossipMsg {
             gossip_peer: null_stream_id().peer(),
             stream_id: null_stream_id(),
@@ -406,7 +397,7 @@ impl Harness {
             msg_hash: MessageId { id: [0u8; 20] },
             recv_ts: Nanos(0),
             ssz: tcache,
-            protobuf: Some(frame),
+            protobuf: Some(frame.into()),
             validation: silver_common::BroadcastValidation::Gossip,
         });
     }

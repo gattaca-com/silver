@@ -176,7 +176,6 @@ struct ColumnsRig {
 impl ColumnsRig {
     fn new(beacon: &BeaconStateTile, spec: SpecConfig) -> Self {
         let gossip = TCache::producer(TCacheId::ControlProcessing, 1 << 24);
-        let frames = TCache::producer(TCacheId::ControlGossip, 1 << 16);
         let rpc = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
         let engine = TCache::producer(TCacheId::BoundaryProcessing, 1 << 16);
         let handoff = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 16);
@@ -184,7 +183,7 @@ impl ColumnsRig {
         let ticker = SlotTicker::new(0, &spec, Duration::from_secs(4));
         let mut tile = DataColumnsTile::new(
             TCacheTable::from_iter(
-                [&gossip, &frames, &rpc, &engine, &handoff, &rpc_columns].map(|p| p.cache_ref()),
+                [&gossip, &rpc, &engine, &handoff, &rpc_columns].map(|p| p.cache_ref()),
             ),
             beacon.reader(),
             u128::MAX,

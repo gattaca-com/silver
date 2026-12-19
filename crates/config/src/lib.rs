@@ -206,8 +206,10 @@ pub struct Config {
     syncing: SyncingConfig,
     #[serde(default = "default_usize::<67108864>")] // 2 << 25
     incoming_gossip_tcache_size: usize,
-    #[serde(default = "default_usize::<134217728>")] // 2 << 26
-    outgoing_gossip_tcache_size: usize,
+    /// Per-budget bytes. One budget for inbound and another for local and
+    /// control.
+    #[serde(default = "default_usize::<134217728>", alias = "outgoing_gossip_tcache_size")]
+    gossip_pool_size: usize,
     /// Decompressed gossip SSZ. Parks handles too — see below, at tip volumes.
     #[serde(default = "default_usize::<67108864>")] // 2 << 25
     incoming_gossip_ssz_tcache_size: usize,
@@ -321,6 +323,12 @@ impl Config {
 
     fn from_toml(text: &str, overrides: Overrides) -> Result<Self, Error> {
         let mut config: Self = toml::from_str(text)?;
+        if config.gossip_pool_size < silver_common::MIN_GOSSIP_POOL_SIZE {
+            return Err(Error::ConfigError(format!(
+                "gossip_pool_size must be at least {} bytes",
+                silver_common::MIN_GOSSIP_POOL_SIZE
+            )));
+        }
         if config.gossip_max_bytes_per_second == 0 {
             return Err(Error::ConfigError("gossip_max_bytes_per_second must be positive".into()));
         }
@@ -521,8 +529,8 @@ impl Config {
         self.incoming_gossip_tcache_size
     }
 
-    pub fn outgoing_gossip_tcache_size(&self) -> usize {
-        self.outgoing_gossip_tcache_size
+    pub fn gossip_pool_size(&self) -> usize {
+        self.gossip_pool_size
     }
 
     pub fn incoming_gossip_ssz_tcache_size(&self) -> usize {
@@ -766,6 +774,17 @@ mod tests {
         for text in ["gossip_backlog_high_ms = 0", "gossip_backlog_low_ms = 101"] {
             assert!(Config::from_toml(text, Overrides::default()).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn gossip_budgets_accept_the_legacy_setting_and_require_room_for_controls() {
+        let parse = |text: &str| Config::from_toml(text, Overrides::default());
+        assert_eq!(parse("").unwrap().gossip_pool_size(), 128 << 20);
+        for key in ["outgoing_gossip_tcache_size", "gossip_pool_size"] {
+            assert_eq!(parse(&format!("{key} = 1024")).unwrap().gossip_pool_size(), 1024);
+            assert!(parse(&format!("{key} = 1023")).is_err());
+        }
+        assert!(parse("gossip_pool_size = 1024\noutgoing_gossip_tcache_size = 2048").is_err());
     }
 
     #[test]

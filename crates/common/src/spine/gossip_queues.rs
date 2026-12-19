@@ -56,7 +56,6 @@ macro_rules! gossip_queues {
                     debug_assert_eq!(msg.topic.kind(), Some(self));
                     let queue = self as u8 + 1;
                     msg.ssz = msg.ssz.on_queue(queue);
-                    msg.protobuf = msg.protobuf.map(|read| read.on_queue(queue));
                     remaining -= 1;
                     handle(msg, producers);
                 };
