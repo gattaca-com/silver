@@ -138,10 +138,10 @@ impl PeerManager {
 
 #[cfg(test)]
 mod tests {
-    use silver_common::{MessageId, TCache, TCacheId, TCacheProducer};
+    use silver_common::MessageId;
 
     use super::*;
-    use crate::manager::fixture::{connect, connection_id, fixture};
+    use crate::manager::fixture::{connect, connection_id, fixture, relay_frame};
 
     #[test]
     fn full_and_partial_deliveries_share_credit_and_reordered_invalid_cells_cannot_multiply_penalties()
@@ -153,14 +153,12 @@ mod tests {
         let root = [7; 32];
         manager.on_column_verdict(connection_id(1), root, 3, Nanos(1), true, now);
         manager.on_column_verdict(connection_id(1), root, 3, Nanos(2), true, now);
-        let mut cache = TCache::producer(TCacheId::NetworkIngress, 1 << 14);
-        let idontwant = cache.reserve(1, false).unwrap().descriptor();
         manager.on_new_gossip(
             connection_id(1),
             topic,
             MessageId { id: [0; 20] },
             Nanos(3),
-            Some(idontwant),
+            Some(relay_frame(1)),
             &mut |_| {},
         );
         assert_eq!(manager.peers[&connection_id(1)].topic_stats[&topic].first_deliveries, 1.0);

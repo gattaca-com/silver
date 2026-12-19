@@ -77,5 +77,5 @@
   <text x="884" y="537" text-anchor="end" class="small">SendGossip for accepted, relayable messages</text>
 
   <path d="M76 729H1104" stroke="#d4dde5"/>
-  <text x="76" y="754" class="small">Between tiles, SilverSpine queues carry messages and TCache handles to payload bytes. Dashed arrows show peer management.</text>
+  <text x="76" y="754" class="small">SilverSpine queues carry messages, SSZ handles and non-owning relay tickets. Dashed arrows show peer management.</text>
 </svg>

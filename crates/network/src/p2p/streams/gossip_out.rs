@@ -7,7 +7,7 @@ use silver_common::{
 };
 
 use crate::{
-    NetEvent, NetworkCounters,
+    NetEvent,
     p2p::{
         quic::{OutboundGossip, SegmentedWriter},
         streams::{StreamError, StreamIo},
@@ -81,22 +81,13 @@ impl GossipWriteState {
             }
             Self::Idle => match io.gossip_next() {
                 Some(message) => {
-                    let len = match &message {
-                        OutboundGossip::Contiguous(message, _) => message.len()?,
-                        OutboundGossip::Segmented(frame, _) => frame.wire_len(),
-                    };
+                    let len = message.wire_len();
                     if len > MAX_GOSSIP_FRAME_SIZE {
                         return Err(StreamError::GossipFrameTooLarge);
                     }
                     Ok(Spin::Next(match message {
-                        OutboundGossip::Contiguous(message, traffic) => {
-                            let seq = message.seq();
-                            let Some(r_offset) = message.into_offset(0) else {
-                                silver_log::error!(?p2p_id, "stale tcache read @ {seq}, skipping");
-                                NetworkCounters::GossipMsgSkipped.inc();
-                                return Ok(Spin::Next(Self::Idle));
-                            };
-                            Self::Writing { chunk: Bytes::from_owner(r_offset), traffic, seq }
+                        OutboundGossip::Contiguous(claim, seq, traffic) => {
+                            Self::Writing { seq, traffic, chunk: Bytes::from_owner(claim) }
                         }
                         OutboundGossip::Segmented(frame, traffic) => {
                             Self::WritingSegments(frame.into_writer(), traffic)
@@ -136,13 +127,11 @@ impl GossipWriteState {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::{array, io::Write as _, net::SocketAddr, time::Instant};
+    use std::{array, net::SocketAddr, time::Instant};
 
     use quinn_proto::StreamId;
-    use silver_common::{
-        PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheProducer, TProducer, TRead,
-        TReadMode, test_util::TestReader,
-    };
+    use silver_common::{PeerConnectionId, StreamProtocol, TRead};
+    use silver_relay_pool::{Claim, RelayPool};
 
     use super::*;
     use crate::p2p::{
@@ -219,30 +208,24 @@ pub(crate) mod tests {
         }
     }
 
-    /// The read holds a raw pointer to its consumer, and the consumer one to
-    /// the producer's cache: box the consumer so its address survives the
-    /// return, and order the tuple so the consumer drops before the producer.
-    fn queued_msg(name: &'static str) -> (Box<TestReader>, TProducer, TRead) {
-        let mut producer = TCache::producer(TCacheId::ControlGossip, 1 << 16);
-        let mut consumer = Box::new(
-            TestReader::single(producer.cache_ref(), name, TReadMode::SlidingManualFree).unwrap(),
-        );
-        let mut reservation = producer.reserve(100, true).unwrap();
-        reservation.write_all(&[0xaa; 100]).unwrap();
-        reservation.flush().unwrap();
-        let read = consumer.acquire(reservation.read());
-        (consumer, producer, read)
+    /// Only the delivery owner survives. Neither retirement nor pool teardown
+    /// may invalidate an in-flight send.
+    pub(crate) fn claim(payload: &[u8]) -> Claim {
+        let mut pool = RelayPool::new(1024, 1);
+        let ticket = pool.write_with(payload.len(), |buf| buf.copy_from_slice(payload)).unwrap();
+        let _retained = pool.approve(ticket).unwrap();
+        pool.deliveries().claim_owner(ticket).unwrap()
     }
 
     #[test]
     fn blocked_write_keeps_enqueue_lease() {
         let p2p_id =
             P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, false);
-        let (_consumer, _producer, msg) = queued_msg("test_gossip_wstall");
+        let msg = claim(&[0xaa; 100]);
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
         let mut io = MockIo::new(
-            OutboundGossip::Contiguous(wheel.leased(msg, now), GossipTraffic::CONTROL),
+            OutboundGossip::Contiguous(wheel.leased(msg, now), 0, GossipTraffic::CONTROL),
             0,
         );
 
@@ -258,12 +241,13 @@ pub(crate) mod tests {
     #[test]
     fn iwant_reports_its_sequence_only_after_the_last_byte() {
         let id = P2pStreamId::new(PeerConnectionId::new(1, 3), 4, StreamProtocol::GossipSub, false);
-        let (_consumer, _producer, msg) = queued_msg("test_iwant_written");
-        let seq = msg.seq();
+        let msg = claim(&[0xaa; 100]);
+        // Send IDs are independent of per-pool ticket serials.
+        let seq = 12345;
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
         let mut io = MockIo::new(
-            OutboundGossip::Contiguous(wheel.leased(msg, now), GossipTraffic::IWANT),
+            OutboundGossip::Contiguous(wheel.leased(msg, now), seq, GossipTraffic::IWANT),
             99,
         );
         let state =
@@ -279,11 +263,11 @@ pub(crate) mod tests {
     fn completed_write_keeps_lease_until_quinn_owner_drops() {
         let p2p_id =
             P2pStreamId::new(PeerConnectionId::new(0, 0), 4, StreamProtocol::GossipSub, false);
-        let (_consumer, _producer, msg) = queued_msg("test_gossip_wprogress");
+        let msg = claim(&[0xaa; 100]);
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
         let mut io = MockIo::new(
-            OutboundGossip::Contiguous(wheel.leased(msg, now), GossipTraffic::CONTROL),
+            OutboundGossip::Contiguous(wheel.leased(msg, now), 0, GossipTraffic::CONTROL),
             usize::MAX,
         );
 
@@ -301,11 +285,11 @@ pub(crate) mod tests {
     /// survives blocked partial writes.
     #[test]
     fn announcing_writes_extensions_frame_before_gossip() {
-        let (_consumer, _producer, msg) = queued_msg("test_gossip_announce");
+        let msg = claim(&[0xaa; 100]);
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
         let mut io = MockIo::new(
-            OutboundGossip::Contiguous(wheel.leased(msg, now), GossipTraffic::CONTROL),
+            OutboundGossip::Contiguous(wheel.leased(msg, now), 0, GossipTraffic::CONTROL),
             2,
         );
         let p2p_id =
@@ -322,23 +306,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn strict_partial_write_resumes_at_offset_and_pins_bytes_until_last_ack_owner_drops() {
+    fn pooled_partial_write_resumes_at_offset_and_pins_bytes_until_last_ack_owner_drops() {
         const CAPACITY: usize = 1 << 18;
         const CHURN_BYTES: usize = 8 * 1024;
 
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, CAPACITY);
-        let mut consumer =
-            Box::new(TestReader::single(producer.cache_ref(), "", TReadMode::Strict).unwrap());
+        let mut pool = RelayPool::new(CAPACITY, 64);
         let payload: [u8; 513] = array::from_fn(|i| i as u8);
-        let mut reservation = producer.reserve(payload.len(), true).unwrap();
-        reservation.write_all(&payload).unwrap();
-        let read = reservation.read();
-        let message = consumer.acquire_strict(read).unwrap();
-        let payload_ptr = message.buffer().unwrap().0.as_ptr();
+        let ticket = pool.write_with(payload.len(), |buf| buf.copy_from_slice(&payload)).unwrap();
+        let retained = pool.approve(ticket).unwrap();
+        let message = pool.deliveries().claim_owner(ticket).unwrap();
+        let payload_ptr = message.as_ref().as_ptr();
+        drop(retained);
+        assert!(pool.deliveries().claim(ticket).is_none());
         let now = Instant::now();
         let wheel = Box::new(OutboundLeaseWheel::new(now));
         let mut io = MockIo::new(
-            OutboundGossip::Contiguous(wheel.leased(message, now), GossipTraffic::CONTROL),
+            OutboundGossip::Contiguous(wheel.leased(message, now), 0, GossipTraffic::CONTROL),
             17,
         );
         let p2p_id =
@@ -361,17 +344,17 @@ pub(crate) mod tests {
         assert_eq!(io.retained.len(), 1);
         assert_eq!(wheel.active_count(), 1);
 
-        let mut produced = 0;
-        loop {
-            producer.loop_start();
-            let Some(mut reservation) = producer.reserve(CHURN_BYTES, true) else { break };
-            reservation.buffer().unwrap().fill(0xee);
-            reservation.increment_offset(CHURN_BYTES);
-            drop(consumer.acquire_strict(reservation.read()).unwrap());
-            produced += 1;
-            assert!(produced <= CAPACITY / CHURN_BYTES, "overwrote a pinned send");
+        // Reuse unrelated space for several laps while the send is blocked.
+        for _ in 0..4 * CAPACITY / CHURN_BYTES {
+            let other = pool.write_with(CHURN_BYTES, |buf| buf.fill(0xee)).unwrap();
+            drop(pool.approve(other).unwrap());
         }
-        assert!(produced > 0);
+        // Fill all remaining bytes so a premature release becomes observable.
+        while pool.largest_free() > 0 {
+            let len = CHURN_BYTES.min(pool.largest_free());
+            pool.write_with(len, |buf| buf.fill(0xee)).unwrap();
+        }
+        assert_eq!(pool.used(), CAPACITY);
 
         io.budget = 31;
         for _ in 0..payload.len().div_ceil(io.budget) {
@@ -395,14 +378,14 @@ pub(crate) mod tests {
         let clone = ack_held.clone();
         io.retained.clear();
         assert_eq!(wheel.active_count(), 1);
-        assert!(producer.reserve(CHURN_BYTES, true).is_none());
+        assert!(pool.reserve(payload.len()).is_err());
         drop(ack_held);
         assert_eq!(clone.as_ref(), &payload[3..17]);
         assert_eq!(wheel.active_count(), 1);
-        assert!(producer.reserve(CHURN_BYTES, true).is_none());
+        assert!(pool.reserve(payload.len()).is_err());
         drop(clone);
         assert_eq!(wheel.active_count(), 0);
-        consumer.free();
-        assert!(producer.reserve(CHURN_BYTES, true).is_some());
+        let replacement = pool.reserve(payload.len()).unwrap();
+        assert_eq!(replacement.as_ref().as_ptr(), payload_ptr);
     }
 }

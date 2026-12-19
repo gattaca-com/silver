@@ -1,0 +1,27 @@
+[package]
+name = "silver_relay_pool"
+description = "In-process storage for independently retained Silver relay frames"
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+rand.workspace = true
+bytes.workspace = true
+silver_common.workspace = true
+
+[dev-dependencies]
+silver_common = { workspace = true, features = ["test-util"] }
+criterion.workspace = true
+mimalloc.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[[bench]]
+name = "relay"
+harness = false
+
+[lints]
+workspace = true

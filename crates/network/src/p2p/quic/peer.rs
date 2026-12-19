@@ -317,18 +317,18 @@ impl Peer {
 
     pub(crate) fn send_gossip(
         &mut self,
-        msg: TRead,
+        claim: silver_relay_pool::Claim,
+        seq: u64,
         traffic: GossipTraffic,
         rpc_codec_pool: &mut RpcCodecPool,
         now: Instant,
     ) -> SendResult<OutboundGossip> {
-        if self.connection.is_closed() {
+        if self.connection.is_closed() || self.check_outbound_delivery_timeout(now, rpc_codec_pool)
+        {
             return SendResult::ConnectionClosing;
         }
-        if self.check_outbound_delivery_timeout(now, rpc_codec_pool) {
-            return SendResult::ConnectionClosing;
-        }
-        let msg = OutboundGossip::Contiguous(self.outbound_lease_wheel.leased(msg, now), traffic);
+        let msg =
+            OutboundGossip::Contiguous(self.outbound_lease_wheel.leased(claim, now), seq, traffic);
         self.queue_gossip(msg, now)
     }
 
@@ -336,6 +336,7 @@ impl Peer {
     pub(crate) fn send_segmented_gossip(
         &mut self,
         frame: CacheFrameRef,
+        deliveries: Option<&silver_relay_pool::GossipDeliveries>,
         traffic: GossipTraffic,
         partial_cells: Option<u8>,
         context: &mut Context,
@@ -349,9 +350,12 @@ impl Peer {
         if self.check_outbound_delivery_timeout(now, rpc_codec_pool) {
             return SendResult::ConnectionClosing;
         }
-        let acquired = frame.acquire(&mut context.reader, now).ok().and_then(|view| {
-            limits.acquire(view, context, &self.outbound_lease_wheel, self.id.connection, now)
-        });
+        let acquired = frame
+            .acquire_with(&mut context.reader, now, |ticket| deliveries?.claim(ticket))
+            .ok()
+            .and_then(|view| {
+                limits.acquire(view, context, &self.outbound_lease_wheel, self.id.connection, now)
+            });
         let Some(mut acquired) = acquired else {
             crate::NetworkCounters::CacheSegmentedRejected.inc();
             return SendResult::Dropped(None);
@@ -1716,6 +1720,7 @@ mod tests {
         TCacheId, TCacheProducer, TCacheTable, TConsumer, TProducer, TReadMode, routes,
         test_util::follow_producer_floor, typed,
     };
+    use silver_relay_pool::GossipWriter;
 
     use super::*;
     use crate::{
@@ -1860,17 +1865,15 @@ mod tests {
         assert_eq!(wheel.active_count(), 0);
     }
 
-    /// Per-peer test plumbing. Owns the four tcaches plus the `Context`
-    /// passed into `Peer::spin`.
+    /// Owns the pools, tcaches and context used by this peer.
     struct PeerHarness {
         context: Context,
         rpc_codec_pool: RpcCodecPool,
         /// Tail-reads inbound gossip frames (the network's `gossip_producer`
         /// writes here).
         gossip_in_consumer: TConsumer,
-        /// Test enqueues outbound gossip payloads here. The network's
-        /// reader reads via random access.
-        gossip_out_producer: TProducer,
+        /// Encodes outbound controls and segmented descriptors for Network.
+        gossip_out_producer: GossipWriter,
         rpc_out_producer: TProducer,
         cluster_out_producer: TProducer,
         columns: TProducer,
@@ -1887,21 +1890,15 @@ mod tests {
         fn with_cluster_size(cluster_bytes: usize) -> Self {
             let gossip_in_p = TCache::producer(TCacheId::NetworkIngress, TCACHE_BYTES);
             let gossip_in_c = gossip_in_p.cache_ref().consumer("peer_gossip_in").unwrap();
-            let gossip_out_p = TCache::producer(TCacheId::ControlGossip, TCACHE_BYTES);
             let rpc_in_p = TCache::producer(TCacheId::NetworkProcessing, TCACHE_BYTES);
             let rpc_out_producer = TCache::producer(TCacheId::StorageDelivery, TCACHE_BYTES);
             let cluster_in = TCache::producer(TCacheId::ClusterInbound, cluster_bytes);
             let cluster_out_producer = TCache::producer(TCacheId::ClusterOutbound, cluster_bytes);
             let columns = TCache::producer(TCacheId::ControlSlot, 1 << 16);
             let tcaches = TCacheTable::from_iter(
-                [&gossip_out_p, &rpc_out_producer, &cluster_out_producer, &columns]
-                    .map(|p| p.cache_ref()),
+                [&rpc_out_producer, &cluster_out_producer, &columns].map(|p| p.cache_ref()),
             );
             let mut reader = typed::Reader::<routes::Network>::new(tcaches);
-            reader
-                .dynamic()
-                .open(TCacheId::ControlGossip, "peer_gossip_out", TReadMode::SlidingManualFree)
-                .unwrap();
             reader
                 .dynamic()
                 .open(TCacheId::StorageDelivery, "peer_rpc_out", TReadMode::SlidingManualFree)
@@ -1925,7 +1922,7 @@ mod tests {
                 },
                 rpc_codec_pool: RpcCodecPool::default(),
                 gossip_in_consumer: gossip_in_c,
-                gossip_out_producer: gossip_out_p,
+                gossip_out_producer: GossipWriter::new(1 << 20),
                 rpc_out_producer,
                 cluster_out_producer,
                 columns,
@@ -1938,27 +1935,32 @@ mod tests {
             self.context.reader.dynamic().open(id, "", mode).unwrap();
         }
 
-        /// Stage `payload` for outbound delivery on `stream_id`. Reserves
-        /// space in the gossip-out tcache, copies the payload, then queues
-        /// the `TCacheRead` so the gossip-out state machine can pick it up.
-        fn send_gossip(&mut self, _stream_id: P2pStreamId, payload: &[u8], peer: &mut Peer) {
+        fn encode_gossip(&mut self, payload: &[u8]) -> silver_common::RelayFrame {
             let mut prefix = [0u8; 10];
             let prefix_len = silver_common::encode_varint(payload.len() as u64, &mut prefix)
                 .expect("varint encode");
-            let mut res = self
-                .gossip_out_producer
-                .reserve(prefix_len + payload.len(), true)
-                .expect("tcache full");
-            res.write_all(&prefix[..prefix_len]).unwrap();
-            res.write_all(payload).unwrap();
-            assert!(res.is_committed());
-            let read = self.context.reader.dynamic().acquire(res.read());
-            peer.send_gossip(
-                read,
-                GossipTraffic::CONTROL,
-                &mut self.rpc_codec_pool,
-                Instant::now(),
-            );
+            self.gossip_out_producer
+                .write_with(prefix_len + payload.len(), |buf| {
+                    buf[..prefix_len].copy_from_slice(&prefix[..prefix_len]);
+                    buf[prefix_len..].copy_from_slice(payload);
+                })
+                .expect("gossip pool full")
+        }
+
+        fn send_gossip(&mut self, _stream_id: P2pStreamId, payload: &[u8], peer: &mut Peer) {
+            let frame = self.encode_gossip(payload);
+            let claim = self.gossip_out_producer.deliveries().claim_owner(frame.ticket).unwrap();
+            assert!(matches!(
+                peer.send_gossip(
+                    claim,
+                    frame.seq(),
+                    GossipTraffic::CONTROL,
+                    &mut self.rpc_codec_pool,
+                    Instant::now(),
+                ),
+                SendResult::Ok
+            ));
+            self.gossip_out_producer.finish_pass(0);
         }
 
         fn send_cluster(&mut self, payload: &[u8], peer: &mut Peer) -> SendResult {
@@ -2602,6 +2604,152 @@ mod tests {
         assert_eq!(received, &want);
     }
 
+    #[test]
+    fn relay_survives_retirement_until_quinn_ack() {
+        use silver_relay_pool::RelayPool;
+
+        let mut client = PeerHarness::new();
+        let mut server = PeerHarness::new();
+        let mut pair = PeerPair::new();
+        let mut pool = RelayPool::new(128, 1);
+        let deliveries = pool.deliveries();
+        let ticket = pool.write_with(5, |buf| buf.copy_from_slice(b"\x04ping")).unwrap();
+        let retained = pool.approve(ticket).unwrap();
+        let claim = deliveries.claim_owner(ticket).unwrap();
+        let now = Instant::now();
+        assert!(matches!(
+            pair.client_peer.send_gossip(
+                claim,
+                0,
+                GossipTraffic::of(silver_common::GossipTopic::BeaconBlock),
+                &mut client.rpc_codec_pool,
+                now,
+            ),
+            SendResult::Ok
+        ));
+        drop(retained);
+        assert!(deliveries.claim(ticket).is_none());
+        assert!(pool.reserve(5).is_err());
+        assert_eq!(pair.client_peer.outbound_lease_wheel.active_count(), 1);
+
+        let want = [&GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME[1..], b"ping"].concat();
+        wait_for(&mut pair, &mut client, &mut server, 200, |_, s| {
+            s.received.values().any(|bytes| bytes.len() >= want.len())
+        });
+        assert_eq!(server.received.values().next().unwrap(), &want);
+        let now = Instant::now();
+        for i in 0..200 {
+            if pair.client_peer.outbound_lease_wheel.active_count() == 0 {
+                break;
+            }
+            pair.step(
+                now + Duration::from_millis(i),
+                &mut client,
+                &mut server,
+                &mut |_| {},
+                &mut |_| {},
+            );
+        }
+        assert_eq!(pair.client_peer.outbound_lease_wheel.active_count(), 0);
+        pool.reclaim();
+        assert_eq!(pool.used(), 0);
+        let next = pool.write_with(5, |buf| buf.fill(7)).unwrap();
+        let _retained = pool.approve(next).unwrap();
+        assert!(deliveries.claim(ticket).is_none());
+        assert_eq!(&deliveries.claim(next).unwrap()[..], &[7; 5]);
+    }
+
+    #[test]
+    fn approved_local_and_control_survive_retirement_before_quinn_writes() {
+        let mut client = PeerHarness::new();
+        let mut server = PeerHarness::new();
+        let mut pair = PeerPair::new();
+        let deliveries = client.gossip_out_producer.deliveries();
+        let local = client
+            .gossip_out_producer
+            .stage_local(6, u64::MAX, |buf| buf.copy_from_slice(b"\x05local"))
+            .unwrap();
+        assert!(deliveries.claim(local.ticket).is_none());
+        let retained = client.gossip_out_producer.approve(local.ticket).unwrap();
+        let control = client.encode_gossip(b"control");
+        // Rotate the local entry out of mcache in the same pass as both
+        // sends. Simulate one unrelated queue item ahead of the batch.
+        client.gossip_out_producer.retire(retained);
+        client.gossip_out_producer.finish_pass(3);
+        deliveries.complete_through(1);
+        client.gossip_out_producer.reclaim();
+        let now = Instant::now();
+        for (frame, traffic) in [
+            (local, GossipTraffic::of(silver_common::GossipTopic::BeaconBlock)),
+            (control, GossipTraffic::CONTROL),
+        ] {
+            let claim = deliveries.claim_owner(frame.ticket).unwrap();
+            assert!(matches!(
+                pair.client_peer.send_gossip(
+                    claim,
+                    frame.seq(),
+                    traffic,
+                    &mut client.rpc_codec_pool,
+                    now,
+                ),
+                SendResult::Ok
+            ));
+        }
+        deliveries.complete_through(3);
+        client.gossip_out_producer.reclaim();
+        assert!(deliveries.claim(local.ticket).is_none());
+        assert!(deliveries.claim(control.ticket).is_none());
+        assert_eq!(pair.client_peer.outbound_lease_wheel.active_count(), 2);
+        let expected = announced(b"localcontrol");
+        wait_for(&mut pair, &mut client, &mut server, 200, |_, s| {
+            s.received.values().any(|bytes| bytes.len() >= expected.len())
+        });
+        assert_eq!(server.received.values().next().unwrap(), &expected);
+    }
+
+    #[test]
+    fn endpoint_eviction_reports_pooled_local_and_control_frames_and_rejects_stale_sends() {
+        let mut h = PeerHarness::new();
+        let pair = PeerPair::new();
+        let handle = pair.client_peer.handle;
+        let peer_id = pair.client_peer.id.connection;
+        let mut endpoint = pair.into_client().with_relay_pool(h.gossip_out_producer.deliveries());
+        let peer = endpoint.peers.get_mut(&handle).unwrap();
+        let stream = peer.open_stream(StreamProtocol::GossipSubV13).unwrap();
+        peer.outbound_gossip = Some(stream);
+        peer.streams.get_mut(&stream).unwrap().out_buffer =
+            OutboundBuffer::Gossip(TrackedOutBuffer::new(1));
+
+        let frame = h.gossip_out_producer.stage_local(5, u64::MAX, |buf| buf.fill(3)).unwrap();
+        let retained = h.gossip_out_producer.approve(frame.ticket).unwrap();
+        let traffic = GossipTraffic::of(silver_common::GossipTopic::BeaconBlock);
+        let local = GossipMsgOut { peer_id, frame, traffic };
+        let now = Instant::now();
+        assert!(matches!(endpoint.enqueue_gossip(local, now), SendResult::Ok));
+        drop(retained);
+        let control = GossipMsgOut {
+            peer_id,
+            frame: h.encode_gossip(b"control"),
+            traffic: GossipTraffic::CONTROL,
+        };
+        assert!(matches!(endpoint.enqueue_gossip(control, now),
+            SendResult::Dropped(Some(P2pSend::Gossip(old)))
+                if old.frame.ticket == frame.ticket && old.traffic == traffic));
+
+        let next = h.gossip_out_producer.stage_local(5, u64::MAX, |buf| buf.fill(7)).unwrap();
+        let _retained = h.gossip_out_producer.approve(next.ticket).unwrap();
+        assert_eq!(next.ticket.index, frame.ticket.index, "exercise descriptor reuse");
+        assert_ne!(next.ticket, frame.ticket);
+        assert!(matches!(endpoint.enqueue_gossip(local, now),
+            SendResult::Dropped(Some(P2pSend::Gossip(old))) if old.frame.ticket == frame.ticket));
+        assert!(matches!(
+            endpoint.enqueue_gossip(GossipMsgOut { frame: next, ..local }, now),
+            SendResult::Dropped(Some(P2pSend::Gossip(old)))
+                if old.frame.ticket == control.frame.ticket && old.frame.seq() == control.frame.seq()
+        ));
+        assert_eq!(endpoint.peers[&handle].outbound_lease_wheel.active_count(), 1);
+    }
+
     /// Closing drops stream state (and the queued acquires in its buffers)
     /// immediately on both ends — locally at `shutdown`, remotely on
     /// `ConnectionLost` — instead of holding it until the drained reap, and
@@ -2628,12 +2776,12 @@ mod tests {
         pair.client_peer.shutdown(now, &mut client_h.rpc_codec_pool);
         assert!(pair.client_peer.streams.is_empty(), "local close drops streams at once");
         assert!(pair.client_peer.outbound_gossip.is_none());
-        let mut res = client_h.gossip_out_producer.reserve(4, true).unwrap();
-        res.write_all(b"late").unwrap();
-        let late = client_h.context.reader.dynamic().acquire(res.read());
+        let frame = client_h.encode_gossip(b"late");
+        let late = client_h.gossip_out_producer.deliveries().claim_owner(frame.ticket).unwrap();
         assert!(matches!(
             pair.client_peer.send_gossip(
                 late,
+                frame.seq(),
                 GossipTraffic::CONTROL,
                 &mut client_h.rpc_codec_pool,
                 Instant::now()
@@ -3146,15 +3294,14 @@ mod tests {
         assert_eq!(
             pair.client_peer.outbound_lease_wheel.active_count(),
             0,
-            "the sender's ACK must release its tracked tcache owner"
+            "the sender's ACK must release its tracked pool owner"
         );
     }
 
     #[test]
-    fn segmented_rpc_crosses_quinn_and_releases_owners_after_ack() {
+    fn pooled_segmented_rpc_crosses_quinn_and_releases_owners_after_ack() {
         let mut client_h = PeerHarness::new();
         let mut server_h = PeerHarness::new();
-        client_h.reopen(TCacheId::ControlGossip, TReadMode::Strict);
         client_h
             .context
             .reader
@@ -3186,6 +3333,7 @@ mod tests {
         assert!(matches!(
             pair.client_peer.send_segmented_gossip(
                 frame,
+                Some(&client_h.gossip_out_producer.deliveries()),
                 GossipTraffic::CONTROL,
                 None,
                 &mut client_h.context,
@@ -3195,13 +3343,19 @@ mod tests {
             ),
             SendResult::Ok
         ));
+        // Network has the descriptor and source pins. Retire the writer's
+        // transient owner before Quinn has consumed any of the segments.
+        client_h.gossip_out_producer.finish_pass(0);
         client_h.columns.retain_from(client_h.columns.next_seq());
         client_h.columns.loop_start();
         follow_producer_floor(client_h.context.reader.dynamic());
-        wait_for(&mut pair, &mut client_h, &mut server_h, 200, |_, s| !s.received.is_empty());
-        let wire: Vec<_> = server_h.received.values().flatten().copied().collect();
-        let mut expected = vec![0x1a, 4, 0x32, 2, 0x50, 1];
+        let mut expected =
+            silver_common::GOSSIP_PARTIAL_EXTENSIONS_ANNOUNCEMENT_FRAME[1..].to_vec();
         expected.extend_from_slice(payload);
+        wait_for(&mut pair, &mut client_h, &mut server_h, 200, |_, s| {
+            s.received.values().any(|bytes| bytes.len() >= expected.len())
+        });
+        let wire: Vec<_> = server_h.received.values().flatten().copied().collect();
         assert_eq!(wire, expected);
         let now = Instant::now();
         for i in 0..200 {
@@ -3222,7 +3376,6 @@ mod tests {
     #[test]
     fn segmented_queue_overflow_drops_only_whole_unstarted_frames() {
         let mut h = PeerHarness::new();
-        h.reopen(TCacheId::ControlGossip, TReadMode::Strict);
         // Two frames per peer: the queued one and its evicting successor.
         let mut limits = Box::new(SegmentedGossipLimits::new(16));
         let mut pair = PeerPair::new();
@@ -3237,6 +3390,7 @@ mod tests {
         assert!(matches!(
             peer.send_segmented_gossip(
                 frame,
+                Some(&h.gossip_out_producer.deliveries()),
                 GossipTraffic::CONTROL,
                 None,
                 &mut h.context,
@@ -3261,6 +3415,7 @@ mod tests {
             .unwrap();
             let result = peer.send_segmented_gossip(
                 frame,
+                Some(&h.gossip_out_producer.deliveries()),
                 GossipTraffic::CONTROL,
                 None,
                 &mut h.context,
@@ -3279,7 +3434,7 @@ mod tests {
                 else {
                     panic!("expected a segmented message");
                 };
-                assert_eq!(dropped.read().seq(), previous.read().seq());
+                assert_eq!(dropped.seq(), previous.seq());
             }
             assert_eq!(peer.outbound_lease_wheel.active_count(), 1);
             previous = frame;
@@ -3293,12 +3448,11 @@ mod tests {
         use silver_common::{ClusterMsgOut, RpcRequest, RpcRequestOutbound};
 
         let mut h = PeerHarness::new();
-        h.reopen(TCacheId::ControlGossip, TReadMode::Strict);
         let pair = PeerPair::new();
         let remote = pair.client_peer.id().clone();
         let live = remote.connection;
         let stale = PeerConnectionId::new(live.index(), live.generation().wrapping_sub(1));
-        let mut endpoint = pair.into_client();
+        let mut endpoint = pair.into_client().with_relay_pool(h.gossip_out_producer.deliveries());
         let now = Instant::now();
         let frame = CacheFrameRef::write(
             &mut h.gossip_out_producer,
@@ -3308,12 +3462,12 @@ mod tests {
         )
         .unwrap();
 
-        let msg =
-            GossipMsgOut { peer_id: stale, tcache: frame.read(), traffic: GossipTraffic::CONTROL };
-        assert!(matches!(
-            endpoint.enqueue_gossip(msg, &mut h.context, now),
-            SendResult::UnknownPeer
-        ));
+        let msg = GossipMsgOut {
+            peer_id: stale,
+            frame: h.encode_gossip(b"x"),
+            traffic: GossipTraffic::CONTROL,
+        };
+        assert!(matches!(endpoint.enqueue_gossip(msg, now), SendResult::UnknownPeer));
         assert!(matches!(
             endpoint.enqueue_segmented_gossip(stale, frame, msg.traffic, None, &mut h.context, now),
             SendResult::UnknownPeer
@@ -3354,27 +3508,21 @@ mod tests {
     #[test]
     fn endpoint_gossip_overflow_returns_the_evicted_variant_and_descriptor() {
         let mut h = PeerHarness::new();
-        h.reopen(TCacheId::ControlGossip, TReadMode::Strict);
         let pair = PeerPair::new();
         let handle = pair.client_peer.handle;
-        let mut endpoint = pair.into_client();
+        let mut endpoint = pair.into_client().with_relay_pool(h.gossip_out_producer.deliveries());
         let peer = endpoint.peers.get_mut(&handle).unwrap();
         let stream = peer.open_stream(StreamProtocol::GossipSubV13).unwrap();
         peer.outbound_gossip = Some(stream);
         peer.streams.get_mut(&stream).unwrap().out_buffer =
             OutboundBuffer::Gossip(TrackedOutBuffer::new(1));
 
-        let mut reservation = h.gossip_out_producer.reserve(5, true).unwrap();
-        reservation.write_all(b"first").unwrap();
         let first = GossipMsgOut {
             peer_id: PeerConnectionId::new(handle.0, 0),
-            tcache: reservation.read(),
-            traffic: GossipTraffic::CONTROL,
+            frame: h.encode_gossip(b"first"),
+            traffic: GossipTraffic::IWANT,
         };
-        assert!(matches!(
-            endpoint.enqueue_gossip(first, &mut h.context, Instant::now()),
-            SendResult::Ok
-        ));
+        assert!(matches!(endpoint.enqueue_gossip(first, Instant::now()), SendResult::Ok));
 
         let expires = Instant::now() + Duration::from_secs(1);
         let frame = CacheFrameRef::write(
@@ -3397,27 +3545,28 @@ mod tests {
             panic!("expected the evicted contiguous message");
         };
         assert_eq!(dropped.peer_id, PeerConnectionId::new(handle.0, 0));
-        assert_eq!(dropped.tcache.seq(), first.tcache.seq());
+        assert_eq!(dropped.frame.ticket, first.frame.ticket);
+        assert_eq!(dropped.frame.seq(), first.frame.seq());
+        assert_eq!(dropped.traffic, GossipTraffic::IWANT);
 
-        let mut reservation = h.gossip_out_producer.reserve(5, true).unwrap();
-        reservation.write_all(b"third").unwrap();
         let third = GossipMsgOut {
             peer_id: PeerConnectionId::new(handle.0, 0),
-            tcache: reservation.read(),
+            frame: h.encode_gossip(b"third"),
             traffic: GossipTraffic::CONTROL,
         };
+        assert!(first.frame.seq() < frame.seq() && frame.seq() < third.frame.seq());
         let SendResult::Dropped(Some(P2pSend::SegmentedGossip {
             peer_id,
             frame: dropped,
             partial_cells,
             ..
-        })) = endpoint.enqueue_gossip(third, &mut h.context, Instant::now())
+        })) = endpoint.enqueue_gossip(third, Instant::now())
         else {
             panic!("expected the evicted segmented message");
         };
         assert_eq!(peer_id, PeerConnectionId::new(handle.0, 0));
         assert_eq!(partial_cells, Some(7));
-        assert_eq!(dropped.read().seq(), frame.read().seq());
+        assert_eq!(dropped.seq(), frame.seq());
         assert!(matches!(
             dropped.acquire(&mut h.context.reader, expires),
             Err(CacheFrameError::Expired)
@@ -3434,7 +3583,8 @@ mod tests {
         else {
             panic!("expected the replacement message to remain queued");
         };
-        assert_eq!(queued.tcache.seq(), third.tcache.seq());
+        assert_eq!(queued.frame.ticket, third.frame.ticket);
+        assert_eq!(queued.frame.seq(), third.frame.seq());
         assert!(buffer.is_empty());
         assert_eq!(peer.outbound_lease_wheel.active_count(), 0);
     }
@@ -3442,25 +3592,27 @@ mod tests {
     #[test]
     fn endpoint_rejected_gossip_returns_the_attempted_message() {
         let mut h = PeerHarness::new();
-        h.reopen(TCacheId::ControlGossip, TReadMode::Strict);
         let pair = PeerPair::new();
         let handle = pair.client_peer.handle;
-        let mut endpoint = pair.into_client();
+        let mut endpoint = pair.into_client().with_relay_pool(h.gossip_out_producer.deliveries());
 
-        let mut reservation = h.gossip_out_producer.reserve(5, false).unwrap();
-        reservation.write_all(b"first").unwrap();
+        let pending = h
+            .gossip_out_producer
+            .stage_local(5, u64::MAX, |buf| buf.copy_from_slice(b"first"))
+            .unwrap();
         let msg = GossipMsgOut {
             peer_id: PeerConnectionId::new(handle.0, 0),
-            tcache: reservation.descriptor(),
-            traffic: GossipTraffic::CONTROL,
+            frame: pending,
+            traffic: GossipTraffic::of(silver_common::GossipTopic::BeaconBlock),
         };
         let SendResult::Dropped(Some(P2pSend::Gossip(dropped))) =
-            endpoint.enqueue_gossip(msg, &mut h.context, Instant::now())
+            endpoint.enqueue_gossip(msg, Instant::now())
         else {
-            panic!("expected rejection of the incomplete message");
+            panic!("expected rejection before local approval");
         };
         assert_eq!(dropped.peer_id, PeerConnectionId::new(handle.0, 0));
-        assert_eq!(dropped.tcache.seq(), msg.tcache.seq());
+        assert_eq!(dropped.frame.ticket, msg.frame.ticket);
+        assert_eq!(dropped.frame.seq(), msg.frame.seq());
 
         let frame = CacheFrameRef::write(
             &mut h.gossip_out_producer,
@@ -3487,7 +3639,7 @@ mod tests {
         };
         assert_eq!(peer_id, PeerConnectionId::new(handle.0, 0));
         assert_eq!(partial_cells, Some(3));
-        assert_eq!(dropped.read().seq(), frame.read().seq());
+        assert_eq!(dropped.seq(), frame.seq());
         assert!(endpoint.peers[&handle].outbound_gossip.is_none());
         assert_eq!(endpoint.peers[&handle].outbound_lease_wheel.active_count(), 0);
     }
@@ -3868,20 +4020,14 @@ mod tests {
         client_h.send_gossip(sid, b"warm", &mut pair.client_peer);
         wait_for(pair, client_h, server_h, 200, |_, s| !s.received.is_empty());
 
-        let payload = vec![fill_byte; 4096];
-        let mut prefix = [0u8; 10];
-        let prefix_len = silver_common::encode_varint(payload.len() as u64, &mut prefix).unwrap();
-        let mut res =
-            client_h.gossip_out_producer.reserve(prefix_len + payload.len(), true).unwrap();
-        res.write_all(&prefix[..prefix_len]).unwrap();
-        res.write_all(&payload).unwrap();
-        let frame_ref = res.read();
-
+        let frame = client_h.encode_gossip(&[fill_byte; 4096]);
+        let deliveries = client_h.gossip_out_producer.deliveries();
         let mut ep_cb = |h, e| pair.client_ep.handle_event(h, e);
         for _ in 0..80 {
-            let read = client_h.context.reader.dynamic().acquire(frame_ref);
+            let claim = deliveries.claim_owner(frame.ticket).unwrap();
             pair.client_peer.send_gossip(
-                read,
+                claim,
+                frame.seq(),
                 GossipTraffic::CONTROL,
                 &mut client_h.rpc_codec_pool,
                 t0,

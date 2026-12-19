@@ -324,18 +324,17 @@ fn parked_blocks_keep_their_source_and_relay_when_admitted() {
 }
 
 #[test]
-fn parked_block_imports_after_its_relay_copy_expires() {
+fn parked_block_imports_without_a_relay_ticket() {
     let (pre_ssz, first) = sanity_fixture("attestation");
     let second = sanity_file("attestation", "blocks_1.ssz_snappy");
     let mut rig = BlockPublications::new(&pre_ssz, &second, SyncUpdate::Following);
-    rig.on_gossip(&second);
+    let msg = NewGossipMsg {
+        protobuf: None,
+        ..gossip_msg(&mut rig.gossip, &second, GossipTopic::BeaconBlock)
+    };
+    rig.tile.on_gossip(msg, &mut rig.adapter.producers);
     let parked = rig.drain();
     let child = parked.receipts()[0].block_root;
-    for _ in 0..20 {
-        let read = tcache_write(&mut rig.gossip.frames, &[0; 1 << 16]);
-        rig.tile.reader.discard(read);
-        rig.tile.reader.free();
-    }
     rig.on_gossip(&first);
     let released = rig.drain();
     assert_eq!(released.relays(), [fulu_relayed(&first)]);

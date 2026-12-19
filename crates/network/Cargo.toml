@@ -22,6 +22,7 @@ ring.workspace = true
 secp256k1.workspace = true
 rustls.workspace = true
 silver_common.workspace = true
+silver_relay_pool.workspace = true
 silver_discovery.workspace = true
 snap.workspace = true
 thiserror.workspace = true

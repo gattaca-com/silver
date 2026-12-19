@@ -10,7 +10,7 @@ use std::{
 
 pub use cache_frame::{
     AcquiredCacheFrame, AcquiredCacheSegment, CacheFrameError, CacheFrameRef, CacheFrameSegment,
-    CacheFrameView, CacheSegment, MAX_CACHE_SEGMENTS,
+    CacheFrameView, CacheFrameWriter, CacheSegment, MAX_CACHE_SEGMENTS,
 };
 pub use consumer::{
     AcquiredRange, AcquiredRead, AcquiredWithOffset, Consumer, RandomAccessConsumer, TCacheRead,

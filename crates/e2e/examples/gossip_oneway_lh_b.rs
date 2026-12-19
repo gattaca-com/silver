@@ -40,8 +40,7 @@ use std::{
 use flux::{tile::Tile, timing::Nanos};
 use rand::RngCore;
 use silver_common::{
-    GossipBlock, GossipTopic, NewGossipMsg, PeerConnectionId, PeerControl, PeerEvent, PeerId,
-    test_util::{ShmemDir, TestReader},
+    GossipTopic, PeerConnectionId, PeerControl, PeerEvent, PeerId, test_util::ShmemDir,
 };
 use silver_e2e::{
     EchoCompressionHalf, EchoNetworkHalf, EchoStack, LhGossipClient, Stats, keypair_from_seed,
@@ -155,6 +154,7 @@ fn main() {
     println!("elapsed:       {:.3}s (incl. drain)", elapsed.as_secs_f64());
     println!("sent:          {sent}");
     println!("received:      {}", stats.gossip_received);
+    println!("relay misses:  {}", stats.relay_misses);
     println!("invalid:       {}", stats.invalid_msgs);
     println!("throughput:    {:.1} msg/s received", stats.gossip_received as f64 / publish_window);
     let h = &stats.latency_ns;
@@ -172,7 +172,7 @@ fn main() {
 /// one-shot SUBSCRIBE injection: on first observed `P2pNewConnection`,
 /// produces `PeerControl::P2pGossipSubscribe` onto the spine — the
 /// `GossipHandler` (on the compression thread) consumes it, encodes the
-/// SubOpts frame into the protobuf cache, and emits `P2pSend::Gossip`
+/// SubOpts frame into the relay pool, and emits `P2pSend::Gossip`
 /// back to the network for transmission.
 fn network_thread(mut net: EchoNetworkHalf, compression_done: Arc<AtomicBool>) {
     let mut subscribed = false;
@@ -210,7 +210,7 @@ fn compression_thread(
 ) {
     let mut drain_deadline: Option<Instant> = None;
     loop {
-        drain_compression_stats(&mut comp);
+        comp.drain_stats();
         if publisher_done.load(Ordering::Acquire) {
             let expected = expected_count.load(Ordering::Acquire);
             if expected != 0 && comp.stats.gossip_received >= expected {
@@ -224,36 +224,6 @@ fn compression_thread(
     }
     compression_done.store(true, Ordering::Release);
     stats_tx.send(comp.stats).expect("send stats");
-}
-
-fn drain_compression_stats(c: &mut EchoCompressionHalf) {
-    let stats = &mut c.stats;
-    let consumer = &mut c.ssz_consumer;
-    c.stats_adapter.consume(|GossipBlock(new_msg), _p| {
-        let _ = stats.receive_ns.record(new_msg.recv_ts.elapsed_saturating().0);
-        let now_wall = Instant::now();
-        stats.gossip_received += 1;
-        stats.first_seen_at.get_or_insert(now_wall);
-        stats.last_seen_at = Some(now_wall);
-        record_latency(consumer, &new_msg, stats);
-    });
-    consumer.free();
-    c.stats_adapter.consume::<PeerEvent, _>(|event, _p| {
-        if let PeerEvent::P2pGossipInvalidMsg { .. } = event {
-            stats.invalid_msgs += 1;
-        }
-    });
-}
-
-fn record_latency(consumer: &mut TestReader, msg: &NewGossipMsg, stats: &mut Stats) {
-    let acquired = consumer.acquire(msg.ssz);
-    if let Ok((bytes, _)) = acquired.buffer() {
-        stats.gossip_decompressed_bytes += bytes.len() as u64;
-        if bytes.len() >= 8 {
-            let sent_ns = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
-            let _ = stats.latency_ns.record(Nanos(sent_ns).elapsed_saturating().0);
-        }
-    }
 }
 
 fn loopback_ephemeral() -> io::Result<SocketAddr> {

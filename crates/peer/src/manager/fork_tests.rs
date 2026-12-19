@@ -1,8 +1,7 @@
 use std::time::{Duration, Instant};
 
 use silver_common::{
-    ForkName, GossipDomain, GossipTopic, P2pSend, PeerControl, PeerEvent, PeerStatus, TCache,
-    TCacheId, TCacheProducer,
+    ForkName, GossipDomain, GossipTopic, P2pSend, PeerControl, PeerEvent, PeerStatus,
 };
 use silver_config::ScoreParams;
 
@@ -184,10 +183,7 @@ fn mesh_refill_and_ihave_use_exact_domain_subscriptions() {
     assert_eq!(manager.mesh[&TOPIC].get(NEW).unwrap().peers, [connection_id(2)]);
     // Peer 1 is meshed only on OLD, so it remains eligible for NEW's IHAVE.
     manager.on_subscribe(connection_id(1), TOPIC, NEW, now, &mut |_| {});
-    let mut cache = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-    let mut reservation = cache.reserve(1, false).unwrap();
-    let protobuf = reservation.descriptor();
-    reservation.increment_offset(1);
+    let protobuf = relay_frame(1);
     captured.0.clear();
     manager.on_outbound_ihave(TOPIC, NEW, protobuf, false, &mut |event| captured.0.push(event));
     assert!(

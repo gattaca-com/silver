@@ -7,7 +7,6 @@ pub enum TCacheId {
     NetworkProcessing,
     ClusterInbound,
     ControlProcessing,
-    ControlGossip,
     ControlRpc,
     ClusterOutbound,
     ControlSlot,
@@ -19,13 +18,12 @@ pub enum TCacheId {
 }
 
 impl TCacheId {
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 12;
     pub const ALL: [Self; Self::COUNT] = [
         Self::NetworkIngress,
         Self::NetworkProcessing,
         Self::ClusterInbound,
         Self::ControlProcessing,
-        Self::ControlGossip,
         Self::ControlRpc,
         Self::ClusterOutbound,
         Self::ControlSlot,
@@ -47,7 +45,6 @@ impl TCacheId {
             Self::NetworkProcessing => "network_processing",
             Self::ClusterInbound => "cluster_inbound",
             Self::ControlProcessing => "control_processing",
-            Self::ControlGossip => "control_gossip",
             Self::ControlRpc => "control_rpc",
             Self::ClusterOutbound => "cluster_outbound",
             Self::ControlSlot => "control_slot",

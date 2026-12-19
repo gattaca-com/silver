@@ -452,7 +452,6 @@ impl BeaconStateTile {
             }
         }
         self.reader.split_queues::<routes::ControlProcessing>(None, queues);
-        self.reader.split_queues::<routes::ControlGossip>(None, queues);
         // Submitted attestations and payloads are copied to ControlProcessing.
         let boundary = queues &
             !(GossipKind::BeaconAttestation.queue_bit() |
@@ -1081,7 +1080,7 @@ impl BeaconStateTile {
                 head_slot = tile.head_state_slot(),
                 "gossip dropped: BeaconState in Syncing mode"
             );
-            tile.discard_gossip(&m);
+            tile.discard_gossip(&m, producers);
             Self::local_verdict(&m, Feedback::Ignore, producers);
         });
     }
@@ -1216,7 +1215,7 @@ impl BeaconStateTile {
     /// later operation can observe their effects.
     fn on_gossip(&mut self, m: NewGossipMsg, producers: &mut Producers) {
         if self.gossip_bans.contains(&m) {
-            self.discard_gossip(&m);
+            self.discard_gossip(&m, producers);
             return;
         }
         match m.topic {

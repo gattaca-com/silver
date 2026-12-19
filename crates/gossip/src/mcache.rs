@@ -5,33 +5,23 @@ use std::{
 };
 
 use silver_common::{
-    GossipDomain, GossipTopic, GossipTraffic, MessageId, MessageIdHashState, TCacheRead, Wheel,
-    routes::{ControlGossip, Gossip},
-    typed::{Pin, Reader},
+    GossipDomain, GossipTopic, GossipTraffic, MessageId, MessageIdHashState, RelayFrame, Wheel,
 };
+use silver_relay_pool::Retained;
 
-/// Another rotating bucket cache. Each bucket optionally maps a message id to
-/// TCacheRead. This cache maintains a tail of the TCache containing the cached
-/// messages.
 const ROTATION_INTERVAL: Duration = Duration::from_millis(700);
 const BUCKETS: usize = 12;
 const IHAVE_BUCKETS: usize = 3;
 const MAX_IHAVES_PER_TOPIC: usize = 500;
 const IHAVE_GENERATION_INTERVAL: Duration = Duration::from_millis(700);
 
-#[derive(Clone)]
+#[derive(Default)]
 struct Bucket {
-    messages: HashMap<MessageId, (Pin<ControlGossip, Gossip>, GossipTraffic), MessageIdHashState>,
+    messages: HashMap<MessageId, (Retained, GossipTraffic), MessageIdHashState>,
     ihaves: HashMap<(GossipTopic, GossipDomain), Vec<MessageId>>,
-    tcache_min_seq: u64,
 }
 
-impl Default for Bucket {
-    fn default() -> Self {
-        Self { messages: Default::default(), ihaves: Default::default(), tcache_min_seq: u64::MAX }
-    }
-}
-
+/// A rotating bucket owns a frame until the last opportunity to serve IWANT.
 pub(crate) struct MessageCache {
     buckets: Box<[Bucket]>,
     history: Wheel<MessageId, Instant, 64>, // last 64 * 700ms cached messages = ~45seconds
@@ -43,7 +33,7 @@ pub(crate) struct MessageCache {
 impl MessageCache {
     pub(crate) fn new() -> Self {
         Self {
-            buckets: vec![Bucket::default(); BUCKETS].into_boxed_slice(),
+            buckets: (0..BUCKETS).map(|_| Bucket::default()).collect(),
             history: Wheel::new(ROTATION_INTERVAL),
             current_bucket: 0,
             last_rotation: Instant::now(),
@@ -51,35 +41,24 @@ impl MessageCache {
         }
     }
 
-    pub(crate) fn insert(
+    pub(crate) fn remember(
         &mut self,
         id: MessageId,
         topic: GossipTopic,
         domain: GossipDomain,
-        tcache: TCacheRead,
-        consumer: &mut Reader<Gossip>,
-    ) -> Option<TCacheRead> {
-        let acquired = consumer.acquire_if_live_in::<ControlGossip>(tcache)?;
-        let forwarded = acquired.to_read().into_untyped();
+        frame: Retained,
+    ) -> Option<Retained> {
         let bucket = &mut self.buckets[self.current_bucket];
 
         // TODO could have a preallocated ring of max ihaves per gossip topic.
         bucket.ihaves.entry((topic, domain)).and_modify(|v| v.push(id)).or_insert_with(|| vec![id]);
-        bucket.tcache_min_seq = bucket.tcache_min_seq.min(acquired.seq());
-        bucket.messages.insert(id, (acquired, GossipTraffic::of(topic)));
+        let replaced = bucket.messages.insert(id, (frame, GossipTraffic::of(topic)));
         self.history.insert(id, Instant::now());
-        Some(forwarded)
+        replaced.map(|(owner, _)| owner)
     }
 
     pub(crate) fn has(&self, id: &MessageId) -> bool {
         self.buckets.iter().any(|b| b.messages.contains_key(id))
-    }
-
-    pub(crate) fn get(&self, id: &MessageId) -> Option<(TCacheRead, GossipTraffic)> {
-        self.buckets
-            .iter()
-            .find_map(|b| b.messages.get(id).filter(|(pin, _)| pin.is_live()))
-            .map(|(read, traffic)| (read.to_read().into_untyped(), *traffic))
     }
 
     pub(crate) fn history(&self, id: &MessageId) -> Option<&Instant> {
@@ -107,19 +86,26 @@ impl MessageCache {
         }
     }
 
-    pub(crate) fn maybe_rotate(&mut self, now: Instant) {
-        if self.last_rotation.elapsed() > ROTATION_INTERVAL {
+    pub(crate) fn maybe_rotate(&mut self, now: Instant, mut retire: impl FnMut(Retained)) {
+        if now.saturating_duration_since(self.last_rotation) >= ROTATION_INTERVAL {
             self.current_bucket = (self.current_bucket + 1) % BUCKETS;
 
-            // oldest bucket has the min TCache seq
             let bucket = &mut self.buckets[self.current_bucket];
-            bucket.tcache_min_seq = u64::MAX;
-            bucket.messages.clear();
+            for (_, (owner, _)) in bucket.messages.drain() {
+                retire(owner);
+            }
             bucket.ihaves.clear();
 
             self.last_rotation = now;
             self.history.maybe_rotate(now);
         }
+    }
+
+    pub(crate) fn get(&self, id: &MessageId) -> Option<(RelayFrame, GossipTraffic)> {
+        self.buckets.iter().find_map(|b| {
+            let (cached, traffic) = b.messages.get(id)?;
+            Some((cached.ticket().into(), *traffic))
+        })
     }
 }
 
@@ -184,121 +170,67 @@ impl<'a> ExactSizeIterator for IHaveIterator<'a> {}
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-
-    use silver_common::{ForkName, MessageId, TCache, TCacheId, TCacheProducer, TReadMode};
-
-    const TEST_DOMAIN: GossipDomain = GossipDomain::new([0; 4], ForkName::Fulu);
+    use silver_common::{ForkName, MessageId};
+    use silver_relay_pool::GossipWriter;
 
     use super::*;
 
-    // Bound last, the cache drops first: its acquired reads point at the
-    // consumer.
-    fn mk_mcache() -> (silver_common::TProducer, Reader<Gossip>, MessageCache) {
-        let producer = TCache::producer(TCacheId::ControlGossip, 1 << 14);
-        let consumer = silver_common::test_util::reader(
-            producer.cache_ref(),
-            "test",
-            TReadMode::SlidingManualFree,
-        )
-        .unwrap();
-        (producer, consumer, MessageCache::new())
-    }
+    const TEST_DOMAIN: GossipDomain = GossipDomain::new([0; 4], ForkName::Fulu);
 
-    fn mk_tcache_read(producer: &mut silver_common::TProducer) -> TCacheRead {
-        let mut reservation = producer.reserve(64, true).unwrap();
-        reservation.write_all(&[0u8; 64]).unwrap();
-        reservation.read()
+    fn publication(writer: &mut GossipWriter) -> Retained {
+        let frame = writer.stage_inbound(128, u64::MAX, |out| out.fill(42)).unwrap();
+        writer.approve(frame.ticket).unwrap()
     }
 
     #[test]
-    fn delayed_approval_then_fanout_and_iwant_use_successive_owners() {
-        use silver_common::{TCacheTable, TileId, routes, test_util::TestReader};
-
-        let mut relay = TCache::producer(TCacheId::ControlGossip, 1 << 18);
-        let ingress = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
-        let table = TCacheTable::from_iter([ingress.cache_ref(), relay.cache_ref()]);
-        let mut state = Reader::<routes::BeaconState>::new(table);
-        state
-            .dynamic()
-            .open_forwarder(TileId::BeaconState, TCacheId::ControlGossip, TReadMode::Sliding)
-            .unwrap();
-        let mut control = Reader::<Gossip>::new(table);
-        control.open().unwrap();
-        let mut network =
-            TestReader::single(relay.cache_ref(), "network", TReadMode::Strict).unwrap();
-        network.declare(TCacheId::ControlGossip, &[TileId::Control]);
+    fn queued_iwant_survives_replacement_rotation_and_a_delayed_lease() {
+        let mut writer = GossipWriter::new(1024);
+        let network = writer.deliveries();
         let mut cache = MessageCache::new();
         let id = MessageId { id: [1; 20] };
-        let copy = relay.write_with(40_000, |buf| buf.fill(42)).unwrap();
-        let pin = state.acquire_if_live_in::<ControlGossip>(copy).unwrap();
-        for _ in 0..4 {
-            let next = relay.write_with(40_000, |_| {}).unwrap();
-            relay.loop_start();
-            drop(state.acquire_in::<ControlGossip>(next));
-            state.free();
-            control.free();
-            network.free();
-        }
-        let approved = pin.to_read().into_untyped();
-        drop(pin);
-        // State releases its pin before Control consumes the queued approval.
-        for _ in 0..3 {
-            state.free();
-            control.free_undrained();
-            network.free();
-        }
-        let fanout = cache
-            .insert(id, GossipTopic::BeaconBlock, TEST_DOMAIN, approved, &mut control)
+        cache.remember(id, GossipTopic::BeaconBlock, TEST_DOMAIN, publication(&mut writer));
+        let first = cache.get(&id).unwrap().0;
+        let old = cache
+            .remember(id, GossipTopic::BeaconBlock, TEST_DOMAIN, publication(&mut writer))
             .unwrap();
-        for _ in 0..3 {
-            control.free();
-            network.free_undrained();
-        }
-        assert_eq!(network.acquire_strict(fanout).unwrap().buffer().unwrap().0[0], 42);
-        network.free();
-        let (iwant, _) = cache.get(&id).unwrap();
-        assert_eq!(network.acquire_strict(iwant).unwrap().buffer().unwrap().0[0], 42);
-        assert!(relay.reserve(1 << 16, false).is_none());
+        writer.retire(old);
+        writer.finish_pass(1);
+        let last = cache.get(&id).unwrap().0;
         for _ in 0..BUCKETS {
-            force_rotate(&mut cache);
+            cache.maybe_rotate(cache.last_rotation + ROTATION_INTERVAL, |frame| {
+                writer.retire(frame)
+            });
         }
-        for _ in 0..5 {
-            control.free();
-            network.free();
-        }
-        assert!(relay.reserve(1 << 16, false).is_some());
-        assert!(
-            cache
-                .insert(id, GossipTopic::BeaconBlock, TEST_DOMAIN, approved, &mut control)
-                .is_none()
-        );
+        writer.finish_pass(3);
         assert!(!cache.has(&id));
-        assert_eq!(cache.get_ihaves(GossipTopic::BeaconBlock, TEST_DOMAIN).len(), 0);
-    }
-
-    #[test]
-    fn serve_iwant() {
-        let (mut producer, mut consumer, mut mcache) = mk_mcache();
-        let id = MessageId { id: [1u8; 20] };
-        let tc = mk_tcache_read(&mut producer);
-        mcache.insert(id, GossipTopic::BeaconBlock, TEST_DOMAIN, tc, &mut consumer);
-        assert!(matches!(mcache.get(&id), Some(_)));
+        let held = network.claim(first.ticket).unwrap();
+        network.complete_through(2);
+        writer.reclaim();
+        assert!(network.claim(first.ticket).is_none());
+        assert!(network.claim(last.ticket).is_some());
+        network.complete_through(3);
+        writer.reclaim();
+        assert!(network.claim(last.ticket).is_none());
+        assert_eq!(&held[..], &[42; 128]);
+        assert!(writer.stage_inbound(1024, 0, |_| {}).is_err());
+        drop(held);
+        writer.stage_inbound(1024, 0, |_| {}).unwrap();
     }
 
     fn force_rotate(mcache: &mut MessageCache) {
         mcache.last_rotation -= ROTATION_INTERVAL * 2;
-        mcache.maybe_rotate(Instant::now());
+        mcache.maybe_rotate(Instant::now(), drop);
     }
 
     #[test]
     fn ihaves_cover_three_most_recent_buckets() {
-        let (mut producer, mut consumer, mut mcache) = mk_mcache();
+        let mut writer = GossipWriter::new(1024);
+        let mut mcache = MessageCache::new();
 
         let ids: Vec<_> = (1u8..=4).map(|b| MessageId { id: [b; 20] }).collect();
         for (i, id) in ids.iter().enumerate() {
-            let tc = mk_tcache_read(&mut producer);
-            mcache.insert(*id, GossipTopic::BeaconBlock, TEST_DOMAIN, tc, &mut consumer);
+            let tc = publication(&mut writer);
+            mcache.remember(*id, GossipTopic::BeaconBlock, TEST_DOMAIN, tc);
             if i < ids.len() - 1 {
                 force_rotate(&mut mcache);
             }
@@ -314,7 +246,7 @@ mod tests {
 
     #[test]
     fn serve_iwant_unknown_for_missing_id() {
-        let (_producer, _consumer, mcache) = mk_mcache();
+        let mcache = MessageCache::new();
         let id = MessageId { id: [2u8; 20] };
         assert!(matches!(mcache.get(&id), None));
     }

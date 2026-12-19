@@ -200,11 +200,10 @@ pub(super) mod tests {
                 kind.subscribe(&mut adapter);
             }
             let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 12);
-            let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 12);
             let mut gossip = GossipHandler::new(
-                TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
+                TCacheTable::from_iter([incoming.cache_ref()]),
                 TCache::producer(TCacheId::ControlProcessing, 1 << 12),
-                protobuf,
+                silver_relay_pool::GossipWriter::new(1 << 16),
                 Some(silver_common::GossipDomain::new([1, 2, 3, 4], silver_common::ForkName::Fulu)),
                 Duration::from_secs(12),
                 128,
