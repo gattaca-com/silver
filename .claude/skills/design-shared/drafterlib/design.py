@@ -78,14 +78,13 @@ SCHEMAS = {
     },
 }
 PART = {"name": str, "purpose": str}
-HIGHER = {"name": str, "home": str}
 VIEW_SCHEMA = {
-    "view": str, "kind": set(SCHEMAS), "caption": str, "aria": str, "folder?": str,
+    "view": str, "kind": set(SCHEMAS), "caption": str, "aria": str, "folders?": [str],
     # A diff doc's view carries its decisions (`LEVEL/DECISION`); a current-design doc's view says what it shows (`CURRENT/LINES`).
     # A drift doc's view adds what differs from the agreed design (`DRIFT/*`), and the decisions that touch it (`IMPL/DECISIONS`).
-    # `parts` is the list under the picture: what a box is for (`DOC/PARTS`). `higher` names the boxes that live at a higher level (`LEVEL/OWNER`).
-    "lines": ({"problem?": str, "decision?": str, "pairs?": [{"problem": str, "decision": str}], "expected": str, "goals": [int], "parts?": [PART], "higher?": [HIGHER]},
-              {"shows": str, "drift?": str, "parts?": [PART], "higher?": [HIGHER], "closed?": [{"reason": str, "names": [str]}],
+    # `parts` is the list under the picture: what a box is for (`DOC/PARTS`).
+    "lines": ({"problem?": str, "decision?": str, "pairs?": [{"problem": str, "decision": str}], "expected": str, "goals": [int], "parts?": [PART]},
+              {"shows": str, "drift?": str, "parts?": [PART], "closed?": [{"reason": str, "names": [str]}],
                "decisions?": [{"id": str, "decided": str, "why": str, "instead": str, "at": str}]}),
     "picture": dict, "code?": str,
 }

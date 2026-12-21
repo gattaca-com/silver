@@ -162,6 +162,38 @@ class Pipeline(unittest.TestCase):
         self.assertIn("prints a summary", self.texts())
 
 
+class PipelineAbove(unittest.TestCase):
+    """A second shared component whose asking steps interleave with the first sits above the steps."""
+
+    def build(self, keep_reads):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        shutil.copytree(HERE / "pipeline", folder, dirs_exist_ok=True)
+        path = folder / "batch.design.yaml"
+        data = yaml.safe_load(path.read_text())
+        links = data["inside"]["Batch/run"]["links"]
+        if not keep_reads:
+            links[:] = [link for link in links if link["to"] not in ("jobs", "User")]
+            data["problems"][-1]["changes"] = [c for c in data["problems"][-1]["changes"] if c not in ("Load > jobs", "Report > User")]
+        links.append({"from": "Report", "to": "Fixer", "via": "fix", "carries": "a failure", "answer": "a fix", "signature": "claude -p: one failure"})
+        data["problems"][-1]["changes"].append("Report > Fixer")
+        path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+        run = subprocess.run([sys.executable, str(DRAFTER), "build", str(folder / "batch"), "--no-png"], capture_output=True, text=True)
+        self.assertNotIn("Traceback", run.stderr)
+        return run, folder
+
+    def test_the_second_shared_component_sits_above_the_steps(self):
+        run, folder = self.build(keep_reads=False)
+        svg = ET.parse(folder / "batch.v1.L1-BATCH.svg").getroot()
+        y = {"".join(t.itertext()).strip(): float(t.get("y")) for t in svg.iter("{http://www.w3.org/2000/svg}text")}
+        self.assertLess(y["Fixer"], y["Load"], run.stdout)
+        self.assertGreater(y["Checker"], y["Load"], run.stdout)
+
+    def test_a_box_above_needs_the_space_files_take(self):
+        run, _ = self.build(keep_reads=True)
+        self.assertIn("PIPELINE/FIT: Fixer: only one shared component fits above the steps, and only with no file or printout there", run.stdout + run.stderr)
+
+
 class Folders(unittest.TestCase):
     """A component starts at its folder's owner and rises past each caller outside it (`LEVEL/OWNER`): Pricer sits in Planner's folder, Estimator in Pricer's."""
 
@@ -194,8 +226,7 @@ class Folders(unittest.TestCase):
         _, folder = self.build()
         spec = self.spec(folder, "L1-PLANNER")
         self.assertEqual({n["name"]: n.get("home") for n in spec["picture"]["nodes"]}, {"Pricer": None, "tool": "L0"})
-        self.assertEqual(spec["lines"]["higher"], [{"name": "tool", "home": "L0"}])
-        self.assertEqual(spec["folder"], "shop/plan")
+        self.assertEqual(spec["folders"], ["shop/plan"])
         self.assertEqual(spec["caption"], "L1 · `Planner` · in system")
         self.assertIn("**Lives higher.** tool: opens at L0.", (folder / "shop.v1.md").read_text())
         self.assertNotIn("home", str(self.spec(folder, "L2-PRICER")["picture"]["nodes"]))
@@ -234,6 +265,213 @@ class Folders(unittest.TestCase):
         run, _ = self.build(lambda data: data["system"].update(change=[{"id": "Estimator", "under": "Pricer/price"}]))
         self.assertIn("REFUSED DESIGN/OWNER under Pricer/price", run.stdout)
 
+    def diff(self, edit):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        shutil.copytree(HERE / "folders", folder, dirs_exist_ok=True)
+        dfile = DesignFile(folder / "shop.design.yaml")
+        edit(dfile.data)
+        dfile.over_base()
+        return DiffDesign(dfile.facts, dfile.notes, folder / "shop", dfile)
+
+    @staticmethod
+    def views(folder):
+        return yaml.safe_load((folder / "shop.doc.yaml").read_text())["views"]
+
+    @staticmethod
+    def second_mode(data, mode="review", step="Look"):
+        data["inside"].setdefault("Planner", {}).setdefault("add", []).append({"id": mode, "kind": "part", "form": "mode", "role": "looks at a plan", "purpose": "Looks at one plan again."})
+        data["inside"][f"Planner/{mode}"] = {"add": [{"id": step, "kind": "part", "form": "step", "guard": "deterministic", "role": "one plan", "purpose": "Reads one plan."}]}
+        data["problems"].append({"id": f"P{len(data['problems']) + 1}", "goal": ["G1"], "problem": "x.", "decision": "y.", "changes": [f"Planner/{mode}", step]})
+
+    def test_a_box_in_a_mode_view_opens_one_level_below_it(self):
+        run, folder = self.build(self.second_mode)
+        self.assertEqual(self.views(folder), ["L0", "L1-PLANNER", "L2-PLAN", "L3-PRICER"], run.stdout)
+        self.assertIn("P1 home: Planner/plan/Pricer/price → L3-PRICER", run.stdout)
+        self.assertIn("Pricer", [n["name"] for n in self.spec(folder, "L2-PLAN")["picture"]["nodes"]])
+
+    def test_two_modes_of_one_name_take_their_owners_names(self):
+        def two_runs(data):
+            self.second_mode(data, "run", "Go")
+            data["problems"][-1]["changes"] = ["Go"]
+            data["problems"][1]["changes"] += ["Planner/run", "Shipper", "Shipper/run", "stop", "Halt"]
+            data["system"]["add"].append({"id": "Shipper", "kind": "process", "form": "agent", "folder": "shop/ship", "role": "ships each plan", "purpose": "Sends each plan out."})
+            data["inside"]["Shipper"] = {"add": [{"id": "run", "kind": "part", "form": "mode", "role": "ships", "purpose": "Ships one plan."},
+                                                 {"id": "stop", "kind": "part", "form": "mode", "role": "stops", "purpose": "Stops a shipment."}]}
+            data["inside"]["Shipper/run"] = {"add": [{"id": "Send", "kind": "part", "form": "step", "guard": "deterministic", "role": "one plan", "purpose": "Sends one plan."}]}
+            data["inside"]["Shipper/stop"] = {"add": [{"id": "Halt", "kind": "part", "form": "step", "guard": "deterministic", "role": "one plan", "purpose": "Halts one plan."}]}
+            data["problems"].append({"id": "P9", "goal": ["G1"], "problem": "x.", "decision": "y.", "changes": ["Send"]})
+        run, folder = self.build(two_runs)
+        self.assertIn("L2-PLANNER-RUN", self.views(folder), run.stdout)
+        self.assertIn("L2-SHIPPER-RUN", self.views(folder), run.stdout)
+
+    def test_a_part_no_pipeline_of_its_owner_asks_rises(self):
+        def unasked(data):
+            data["inside"]["Pricer/price"]["links"] = []
+            data["problems"][0]["changes"].remove("Price > Estimator")
+        run, folder = self.build(unasked)
+        self.assertIn("WARN LEVEL/OWNER Estimator: drawn at L0, its folder says L2, because no pipeline of Pricer asks it. Move its folder up.", run.stdout)
+        self.assertIn("Estimator", [a["name"] for a in self.spec(folder, "L0")["picture"]["areas"]])
+
+    def test_an_under_no_pipeline_of_its_owner_asks_is_refused(self):
+        def under(data):
+            data["system"]["change"] = [{"id": "Estimator", "under": "Planner"}]
+            data["problems"][0]["changes"].append("Estimator")
+        run, _ = self.build(under)
+        self.assertEqual(run.returncode, 2, run.stdout)
+        self.assertIn("REFUSED LEVEL/OWNER Estimator: `under: Planner`, but no pipeline of Planner asks it, so no view draws it; drop the `under`", run.stdout)
+
+    def test_an_owner_with_no_steps_draws_nothing_it_owns(self):
+        def kit(data):
+            data["system"]["add"] += [{"id": "Kit", "kind": "process", "form": "agent", "folder": "shop/kit", "role": "keeps parts", "purpose": "Holds the parts of a plan."},
+                                      {"id": "Part", "kind": "process", "form": "program", "folder": "shop/kit/part", "role": "checks a part", "purpose": "Checks one part."}]
+            data["inside"]["Part"] = {"add": [{"id": "go", "kind": "part", "form": "mode", "role": "one check", "purpose": "Checks one part."}]}
+            data["inside"]["Part/go"] = {"add": [{"id": "Check", "kind": "part", "form": "step", "guard": "deterministic", "role": "one part", "purpose": "Checks one part."}]}
+            data["problems"][1]["changes"] += ["Kit", "Part", "go"]
+            data["problems"].append({"id": "P3", "goal": ["G1"], "problem": "x.", "decision": "y.", "changes": ["Check"]})
+        run, folder = self.build(kit)
+        self.assertIn("WARN LEVEL/OWNER Part: drawn at L0, its folder says L1, because no pipeline of Kit asks it. Move its folder up.", run.stdout)
+        self.assertIn("P3 home: Part/go → L1-PART", run.stdout)
+        self.assertIn("Part", [a["name"] for a in self.spec(folder, "L0")["picture"]["areas"]])
+
+    def test_a_brief_needs_a_folder(self):
+        run, _ = self.build(lambda data: data["system"]["add"][0].update(brief="auditor.md"))
+        self.assertEqual(run.returncode, 2, run.stdout)
+        self.assertIn("REFUSED DESIGN/FOLDER Auditor: a `brief` needs the `folder` it sits in", run.stdout)
+
+    def test_an_under_naming_a_removed_component_is_refused(self):
+        def gone(data):
+            data["system"]["change"] = [{"id": "Estimator", "under": "Pricer"}]
+            data["system"]["remove"] = [{"id": "Pricer"}]
+            data["problems"][0]["changes"] += ["Estimator", "Pricer"]
+        run, _ = self.build(gone)
+        self.assertEqual(run.returncode, 2, run.stdout)
+        self.assertIn("REFUSED DESIGN/OWNER under Pricer: names no component", run.stdout)
+
+    def test_removing_a_folder_owner_is_refused(self):
+        def gone(data):
+            data["system"]["remove"] = [{"id": "Planner"}]
+            data["problems"][0]["changes"].append("Planner")
+        run, _ = self.build(gone)
+        self.assertEqual(run.returncode, 2, run.stdout)
+        self.assertIn("REFUSED DESIGN/FOLDER Pricer: shop/plan is no root and no component's folder", run.stdout)
+
+    def test_one_component_owns_each_folder(self):
+        run, _ = self.build(lambda data: data["system"]["add"][0].update(folder="shop/plan"))
+        self.assertEqual(run.returncode, 2, run.stdout)
+        self.assertIn("REFUSED DESIGN/FOLDER Auditor: Planner owns shop/plan already", run.stdout)
+
+    def test_a_folder_sits_in_a_known_root_or_a_component_folder(self):
+        run, _ = self.build(lambda data: data["system"]["add"][0].update(folder="shpo/audit"))
+        self.assertIn("REFUSED DESIGN/FOLDER Auditor: shpo is no known root (kit, shop); fix the folder", run.stdout)
+        run, _ = self.build(lambda data: data["system"]["add"][0].update(folder="shop/none/audit"))
+        self.assertIn("REFUSED DESIGN/FOLDER Auditor: shop/none is no root and no component's folder", run.stdout)
+
+    def test_a_lift_warning_prints_when_the_drawing_stops_the_build(self):
+        def agent_asks(data):
+            data["system"]["links"].append({"from": "Agent", "to": "Estimator", "via": "estimate now", "carries": "one line", "answer": "a price", "signature": "claude -p: one line"})
+            data["problems"][1]["changes"].append("Agent > Estimator")
+        run, _ = self.build(agent_asks)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("WARN LEVEL/OWNER Estimator: drawn at L0, its folder says L2, because Agent calls it. Move its folder up.", run.stdout)
+
+    def test_a_caller_that_rises_lifts_what_it_calls(self):
+        def chain(data):
+            data["system"]["links"] += [{"from": "Agent", "to": "Estimator", "via": "estimate now", "carries": "one line", "signature": "claude -p: one line"},
+                                        {"from": "Estimator", "to": "Pricer", "via": "price again", "carries": "a line", "signature": "pricer price"}]
+        cut = self.diff(chain)
+        self.assertIsNone(cut.owners.of["process:Pricer"])
+        self.assertIn("LEVEL/OWNER Pricer: drawn at L0, its folder says L1, because Estimator calls it. Move its folder up.", cut.owners.warnings)
+
+    def test_a_lift_warning_counts_the_level_its_folder_gives(self):
+        def both(data):
+            data["system"]["links"] += [{"from": "Agent", "to": "Estimator", "via": "estimate now", "carries": "one line", "signature": "claude -p: one line"},
+                                        {"from": "Agent", "to": "Pricer", "via": "price now", "carries": "a plan", "signature": "pricer price"}]
+        cut = self.diff(both)
+        self.assertIn("LEVEL/OWNER Estimator: drawn at L0, its folder says L2, because Agent calls it. Move its folder up.", cut.owners.warnings)
+
+    def test_an_under_inside_itself_is_refused(self):
+        def loop(data):
+            data["system"]["change"] = [{"id": "Planner", "under": "Estimator"}]
+            data["problems"][0]["changes"].append("Planner")
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        shutil.copytree(HERE / "folders", folder, dirs_exist_ok=True)
+        path = folder / "shop.design.yaml"
+        data = yaml.safe_load(path.read_text())
+        loop(data)
+        path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+        run = subprocess.run([sys.executable, str(DRAFTER), "build", str(folder / "shop"), "--no-png"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 2, run.stdout)
+        self.assertIn("REFUSED LEVEL/OWNER Planner: `under: Estimator` puts it inside itself; drop the `under`", run.stdout)
+
+    def test_a_file_between_two_parts_that_share_a_line_is_not_drawn_again(self):
+        def plans(data):
+            data["system"]["add"].append({"id": "plans", "kind": "store", "form": "file", "path": "plans/<id>.md", "role": "holds plans", "purpose": "One plan per file."})
+            data["system"]["links"] += [{"from": "Agent", "to": "plans", "signature": "plans/<id>.md"},
+                                        {"from": "Planner", "to": "plans", "kind": "read", "signature": "plans/<id>.md"}]
+            data["problems"][1]["changes"] += ["plans", "Agent > plans", "Planner > plans"]
+        run, folder = self.build(plans)
+        self.assertIn("`plans` from `Agent` to `Planner`: the two already share a line", (folder / "shop.design.md").read_text())
+        flows = self.spec(folder, "L0")["picture"]["flow"]
+        self.assertEqual(sum(1 for flow in flows if {flow["from"], flow["to"]} == {"Agent", "Planner"}), 1)
+
+
+class Flows(unittest.TestCase):
+    """A diff over an agent whose `Flow` rows run its modes: `diff`, then `show`; `implement` from `Brief`, `Drift` or `Send`."""
+
+    def build(self, edit=None):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        shutil.copytree(HERE / "flows", folder, dirs_exist_ok=True)
+        path = folder / "agent.design.yaml"
+        data = yaml.safe_load(path.read_text())
+        if edit:
+            edit(data)
+        path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+        run = subprocess.run([sys.executable, str(DRAFTER), "build", str(folder / "agent"), "--no-png"], capture_output=True, text=True)
+        self.assertNotIn("Traceback", run.stderr)
+        self.assertNotEqual(run.returncode, 2, run.stdout)
+        return run, folder
+
+    def test_a_user_asks_a_mode_with_no_area_left_of_it(self):
+        _, folder = self.build()
+        picture = yaml.safe_load((folder / "agent.L1-AGENT.view.yaml").read_text())["picture"]
+        place = {a["name"]: (a["row"], a["col"]) for a in picture["areas"]}
+        asked = {i["to"] for i in picture["in"]}
+        self.assertIn("implement", asked)
+        for name in asked:
+            self.assertFalse([other for other, (row, col) in place.items() if row == place[name][0] and col < place[name][1]], name)
+
+    def test_a_flow_row_naming_a_removed_step_enters_at_the_first_step_left(self):
+        def gone(data):
+            data["inside"]["Agent/diff"]["remove"] = [{"id": "Change"}]
+            data["problems"][0]["changes"].append("Change")
+        run, _ = self.build(gone)
+        self.assertIn("P1 home: Agent/diff → L2-DIFF", run.stdout)
+
+    def test_a_removed_mode_leaves_its_flow_rows(self):
+        def gone(data):
+            data["inside"]["Agent"] = {"remove": [{"id": "show"}]}
+            data["problems"][0]["changes"].append("show")
+        run, _ = self.build(gone)
+        self.assertIn("P1 home: Agent → L1-AGENT", run.stdout)
+
+    def test_a_mode_left_with_no_steps_builds(self):
+        def empty(data):
+            data["inside"]["Agent/show"] = {"remove": [{"id": step} for step in ("Render", "Look", "Read", "Reply")]}
+            data["problems"][0]["changes"] += ["Render", "Look", "Read", "Reply"]
+        run, _ = self.build(empty)
+        self.assertIn("P1 home: Agent → L1-AGENT", run.stdout)
+
+    def test_a_new_step_a_user_event_enters_takes_its_own_guard(self):
+        def entered(data):
+            data["inside"]["Agent/diff"]["add"] = [{"id": "Ask", "kind": "part", "form": "step", "guard": "agent-only · FLOW/DISCUSS · user", "role": "asks once", "purpose": "Asks the user once."}]
+            data["inside"]["Agent/diff"]["links"] = [{"from": "User", "to": "Ask", "via": "diff", "signature": "the user says diff"}]
+            data["problems"][0]["changes"] += ["Ask", "User > Ask"]
+        _, folder = self.build(entered)
+        self.assertIn("| User | Ask | `diff` | — | — | proposed | agent-only · FLOW/DISCUSS · user |", (folder / "agent.design.md").read_text())
+
 
 class ExtractFolders(unittest.TestCase):
     """`draw-from-code` reads a sub-folder that holds `<folder>.md` as one component, with its folder, its one skill and its agents."""
@@ -257,6 +495,19 @@ class ExtractFolders(unittest.TestCase):
         self.assertEqual({k: facts.nodes["process:Scout"].get(k) for k in ("folder", "brief")}, {"folder": "shop/plan", "brief": "scout.md"})
         self.assertEqual(facts.nodes["part:Planner.run"]["owner"], "process:Planner")
         self.assertIn(("part:Planner.run.Split", "process:pricer", "channel:pricer price"), [(e["from"], e["to"], e.get("via")) for e in facts.edges])
+
+
+    def test_an_agent_with_no_brief_file_owns_no_folder(self):
+        from drafterlib.extract_skill import extract
+        root = Path(tempfile.mkdtemp()) / "shop"
+        self.addCleanup(shutil.rmtree, root.parent)
+        (root / "plan").mkdir(parents=True)
+        (root / "SKILL.md").write_text("# shop\n\n## Where agents remain\n\n| Agent | Count | For | Gets | Returns |\n| --- | --- | --- | --- | --- |\n| Agent | 1 | the reply | — | — |\n")
+        (root / "plan" / "plan.md").write_text("# Planner\n\n1. **Split.** Split the order.\n"
+                                               "\n## Where agents remain\n\n| Agent | Count | For | Gets | Returns |\n| --- | --- | --- | --- | --- |\n| Helper | 1 | a look | `look` | `notes` |\n")
+        facts = extract([root, HERE.parent])
+        self.assertNotIn("folder", facts.nodes["process:Helper"])
+        self.assertEqual(facts.nodes["process:Planner"]["folder"], "shop/plan")
 
 
 if __name__ == "__main__":

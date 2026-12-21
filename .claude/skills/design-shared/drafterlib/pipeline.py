@@ -70,8 +70,7 @@ class PipelineView:
             self.askers[item["to"]].append(item)
         self.over = self.overlapping()
         for item in p["asks"]:
-            step = self.by_step[item["from"]]
-            (step.top if item["to"] in self.over else step.under).append(id(item))
+            self.side(item).append(id(item))
         for step in (s for s in self.steps if s.exit):
             step.under.append("exit")           # rightmost, so its label runs right of every ask line
         files = {r["from"] for r in p["reads"]}

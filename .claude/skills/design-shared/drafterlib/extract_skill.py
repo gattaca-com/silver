@@ -174,14 +174,23 @@ def extract(roots):
     rules = Rules(roots)
 
     agents, channels = {}, {}
-    for root, skill in skills:
-        for line, row in skill.get("Where agents remain", []):
-            if row["Count"].strip() != "0" and row["Agent"] not in agents:
-                agents[row["Agent"]] = facts.node(f"process:{row['Agent']}", "process", row["Agent"], where(root, f"SKILL.md:{line}"),
-                                                  text=" ".join(row.values()), form="agent", folder=root.name)
+
+    def read_agents(rows, source_of, folder, sub=None):
+        """Each agents-table row with a count, as an agent and the channel it gets and returns on.
+        In a sub-folder, an agent whose brief file is there sits in that folder; one with no brief file there gets no folder."""
+        for line, row in (r for r in rows if r[1]["Count"].strip() != "0"):
+            if row["Agent"] not in agents:
+                agents[row["Agent"]] = facts.node(f"process:{row['Agent']}", "process", row["Agent"], source_of(line), text=" ".join(row.values()), form="agent",
+                                                  **({} if sub else {"folder": folder}))
+            linked = [m for cell in row.values() for m in re.findall(r"\]\(([^)/]+\.md)\)", cell)] + [f"{row['Agent'].lower()}.md"]
+            if sub and (brief := next((m for m in linked if (sub / m).exists()), None)):
+                facts.nodes[agents[row["Agent"]]].update(folder=folder, brief=brief)
             gets, returns = unlink(row.get("Gets", "")), unlink(row.get("Returns", ""))
             if gets not in ("", "—") and returns not in ("", "—"):
                 channels.setdefault(row["Agent"].lower(), (agents[row["Agent"]], f"channel:{gets}", f"channel:{returns}"))
+
+    for root, skill in skills:
+        read_agents(skill.get("Where agents remain", []), lambda line, root=root: where(root, f"SKILL.md:{line}"), root.name)
     caller = next(iter(agents.values()))
 
     home = next(root for root in roots if (root / "drafterlib" / "cli.py").exists())
@@ -210,31 +219,26 @@ def extract(roots):
             if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module and (home / "drafterlib" / f"{node.module}.py").exists():
                 facts.edge(f"part:design-drafter.{path.name}", f"part:design-drafter.{node.module}.py", "call", at(f"drafterlib/{path.name}:{node.lineno}"))
 
-    programs, folders = {"design-drafter": drafter}, []
-    for root in roots:
-        for sub in sorted((d for d in root.rglob("*") if d.is_dir() and (d / f"{d.name}.md").exists()), key=lambda d: len(d.parts)):
-            entry, rel = sub / f"{sub.name}.md", sub.relative_to(root.parent).as_posix()
-            title = next((line[2:].strip() for line in entry.read_text().splitlines() if line.startswith("# ")), sub.name)
-            program = next((p.name for p in sorted(sub.iterdir()) if p.is_file() and not p.suffix and os.access(p, os.X_OK)), None)
-            name = program or title
-            if f"process:{name}" not in facts.nodes:
-                facts.node(f"process:{name}", "process", name, f"{rel}/{entry.name}:1", text=entry.read_text(), form="program" if program else "agent")
-            facts.nodes[f"process:{name}"]["folder"] = rel
-            if program:
-                programs[name] = f"process:{name}"
-            for line, row in tables(entry).get("Where agents remain", []):
-                if row["Count"].strip() == "0":
-                    continue
-                if row["Agent"] not in agents:
-                    agents[row["Agent"]] = facts.node(f"process:{row['Agent']}", "process", row["Agent"], f"{rel}/{entry.name}:{line}",
-                                                      text=" ".join(row.values()), form="agent")
-                linked = [m for cell in row.values() for m in re.findall(r"\]\(([^)/]+\.md)\)", cell)] + [f"{row['Agent'].lower()}.md"]
-                brief = next((m for m in linked if (sub / m).exists()), None)
-                facts.nodes[agents[row["Agent"]]].update(folder=rel, **({"brief": brief} if brief else {}))
-                gets, returns = unlink(row.get("Gets", "")), unlink(row.get("Returns", ""))
-                if gets not in ("", "—") and returns not in ("", "—"):
-                    channels.setdefault(row["Agent"].lower(), (agents[row["Agent"]], f"channel:{gets}", f"channel:{returns}"))
-            folders.append((f"process:{name}", sub, entry, rel))
+    def read_folders():
+        """`LEVEL/OWNER`: each sub-folder that holds `<folder>.md`, as one component with its folder; an executable there makes it a program."""
+        found = []
+        for root in roots:
+            for sub in sorted((d for d in root.rglob("*") if d.is_dir() and (d / f"{d.name}.md").exists()), key=lambda d: len(d.parts)):
+                entry, rel = sub / f"{sub.name}.md", sub.relative_to(root.parent).as_posix()
+                title = next((line[2:].strip() for line in entry.read_text().splitlines() if line.startswith("# ")), sub.name)
+                program = next((p.name for p in sorted(sub.iterdir()) if p.is_file() and not p.suffix and os.access(p, os.X_OK)), None)
+                name = program or title
+                if f"process:{name}" not in facts.nodes:
+                    facts.node(f"process:{name}", "process", name, f"{rel}/{entry.name}:1", text=entry.read_text(), form="program" if program else "agent")
+                facts.nodes[f"process:{name}"]["folder"] = rel
+                if program:
+                    programs[name] = f"process:{name}"
+                read_agents(tables(entry).get("Where agents remain", []), lambda line, at=f"{rel}/{entry.name}": f"{at}:{line}", rel, sub)
+                found.append((f"process:{name}", sub, entry, rel))
+        return found
+
+    programs = {"design-drafter": drafter}
+    folders = read_folders()
     command = re.compile(COMMAND.format(programs="|".join(map(re.escape, programs))))
 
     writers, reads, problems = {}, [], []

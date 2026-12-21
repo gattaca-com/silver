@@ -104,11 +104,9 @@ def cut(design):
         print("\n".join(f"  REFUSED {error}" for error in errors))
         raise Refusal("DESIGN", f"{len(errors)} refusals above; fix {dfile.path.name}, then build")
     drawn = DiffDesign(dfile.facts, dfile.notes, design.dir / design.name, dfile)
-    refuse_owners(drawn, f"fix {dfile.path.name}, then build")
+    report_owners(drawn, f"fix {dfile.path.name}, then build")
     views = drawn.write()
     print(f"design {dfile.path.name}: {len(dfile.items)} changes, {len(dfile.problems)} Problems → {', '.join(views)}")
-    for line in drawn.owners.warnings:
-        print(f"  WARN {line}")
     for id, (chain, view) in drawn.homes.items():
         print(f"  {id} home: {'/'.join(drawn.node(x)['name'] for x in chain) or 'system'} → {view}")
     for line in drawn.folds:
@@ -121,8 +119,11 @@ def cut(design):
     return len(set(missing))
 
 
-def refuse_owners(cut, fix):
-    """`LEVEL/OWNER`: an `under` a caller sits outside of, or an owner inside the component it owns, stops the build."""
+def report_owners(cut, fix):
+    """`LEVEL/OWNER`: each warning prints before anything is drawn, so a build the drawing stops still says why a box moved.
+    A refusal stops the build."""
+    for line in cut.owners.warnings:
+        print(f"  WARN {line}")
     if cut.owners.refusals:
         print("\n".join(f"  REFUSED {line}" for line in cut.owners.refusals))
         raise Refusal("LEVEL/OWNER", f"{len(cut.owners.refusals)} refusals above; {fix}")
@@ -347,12 +348,10 @@ def build_current(root, prefix, also, accept, no_png, strict=True):
     if accept:
         notes.accept(facts)
     cut = CurrentDesign(facts, notes, prefix)
-    refuse_owners(cut, "move the folders, then draw again")
+    report_owners(cut, "move the folders, then draw again")
     views = cut.write()
     notes.write()
     print(f"current {len(facts.nodes)} nodes, {len(facts.edges)} edges → {', '.join(views)}")
-    for line in cut.owners.warnings:
-        print(f"  WARN {line}")
     for line in cut.folds:
         print(f"  FOLD {line}")
     for line in facts.problems:

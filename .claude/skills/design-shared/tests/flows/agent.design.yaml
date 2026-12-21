@@ -1,0 +1,17 @@
+title: 'agent: the Cut step words its doc · layered design'
+base: base.facts.yaml
+goals:
+  G1: {title: words, source: '#4', problem: A reviewer could not tell what the Cut step draws., decision: The Cut step says it draws the doc.}
+system: {}
+inside:
+  Agent/diff:
+    change:
+    - {id: Cut, role: draws the doc}
+problems:
+- {id: P1, goal: [G1], problem: The Cut step has no words., decision: The Cut step says it draws the doc., changes: [Cut]}
+prs:
+- {id: 1, problems: [P1], purpose: a worded Cut step}
+decisions: []
+open: []
+versions:
+- {v: 1, why: the Cut step had no words}
