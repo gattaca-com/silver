@@ -65,6 +65,13 @@ class Facts:
         folder = node.get("folder", "")
         return (folder if node.get("brief") else folder.rpartition("/")[0]) or None
 
+    def nearest_owned(self, id, owned):
+        """The nearest folder up from a component's own that is in `owned`; a folder no component owns only groups others."""
+        folder = self.parent_folder(id)
+        while folder and folder not in owned:
+            folder = folder.rpartition("/")[0]
+        return folder or None
+
     def roots(self, ids=None):
         return sorted({self.nodes[id]["folder"].split("/")[0] for id in (self.nodes if ids is None else ids) if self.nodes[id].get("folder")})
 
@@ -217,6 +224,7 @@ class DesignFile:
         self.path = Path(path)
         self.data = yaml.safe_load(self.path.read_text()) or {} if self.path.exists() else {}
         self.missing, self.errors, self.items, self.removed, self.slots, self.links = [], [], {}, [], {}, []
+        self.placed = set()         # the components whose `folder` or `brief` the delta writes
 
     @property
     def version(self):
@@ -291,7 +299,8 @@ class DesignFile:
     def merge(self, facts, notes):
         """Apply the delta: adds, then changes, links and removes, so a link may name a part any section adds."""
         self.facts, self.notes = facts, notes
-        roots, owned, owners = facts.roots(), {facts.owned_folder(id) for id in facts.nodes}, {}
+        folders = {facts.owned_folder(id) for id in facts.nodes} - {None}
+        roots, homes, owners = facts.roots(), {id: facts.nearest_owned(id, folders) for id, n in facts.nodes.items() if n["kind"] == "process"}, {}
         for path, delta in self.sections():
             owner = self.resolve(path) if path else None
             if path and not owner:
@@ -314,7 +323,7 @@ class DesignFile:
                 for entry in delta.get("remove") or []:
                     self.remove(entry, owners[path])
         self.resolve_unders()
-        self.check_folders(roots, owned)
+        self.check_folders(roots, homes)
         return self
 
     def resolve_unders(self):
@@ -325,23 +334,23 @@ class DesignFile:
                 node.pop("under")
                 self.fail("DESIGN/OWNER", f"under {path}: names no component of the base facts or the delta; `under` names a component, never a skill")
 
-    def check_folders(self, roots, owned_before):
-        """`DESIGN/FOLDER`: one component owns each folder below a root, and a folder the delta writes or empties sits in a known root
-        or in a component's folder. A base folder no component owns only groups others, as `draw-from-code` reads it."""
-        f, owned = self.facts, {}
+    def check_folders(self, roots, homes):
+        """`DESIGN/FOLDER`: one component owns each folder below a root. A folder the delta writes sits in a known root or in a component's folder,
+        and a base component's nearest owned folder (`homes`) keeps its owner. A folder no component owns only groups others."""
+        f, owner_of = self.facts, {}
         processes = [id for id, n in f.nodes.items() if n["kind"] == "process"]
         for id, folder in ((id, f.owned_folder(id)) for id in processes):
-            if folder in owned:
-                self.fail("DESIGN/FOLDER", f"{f.name(id)}: {owned[folder]} owns {folder} already; give one of them a `brief` or its own folder")
+            if folder in owner_of:
+                self.fail("DESIGN/FOLDER", f"{f.name(id)}: {owner_of[folder]} owns {folder} already; give one of them a `brief` or its own folder")
             elif folder:
-                owned[folder] = f.name(id)
+                owner_of[folder] = f.name(id)
         for id in processes:
-            node, parent = f.nodes[id], f.parent_folder(id)
+            node, parent = f.nodes[id], f.parent_folder(id) if id in self.placed else homes.get(id)
             if node.get("brief") and not node.get("folder"):
                 self.fail("DESIGN/FOLDER", f"{node['name']}: a `brief` needs the `folder` it sits in")
             elif node.get("folder") and roots and f.roots([id])[0] not in roots:
                 self.fail("DESIGN/FOLDER", f"{node['name']}: {f.roots([id])[0]} is no known root ({', '.join(roots)}); fix the folder")
-            elif parent and "/" in parent and parent not in owned and (node.get("status") == "proposed" or parent in owned_before):
+            elif parent and "/" in parent and parent not in owner_of:
                 self.fail("DESIGN/FOLDER", f"{node['name']}: {parent} is no root and no component's folder; add the component that owns it, or move the folder")
 
     def add(self, entry, owner):
@@ -362,11 +371,11 @@ class DesignFile:
         self.claimable(name, owner, id)
         self.word(entry, id)
 
-    @staticmethod
-    def place(node, fields):
+    def place(self, node, fields):
         """A component's folder keys, and its `under` as written, which `resolve_unders` turns into an id."""
         if node["kind"] == "process":
             node.update({key: str(fields[key]).strip("/") for key in FOLDER_KEYS + ("under",) if fields.get(key)})
+            self.placed |= {node["id"]} if any(fields.get(key) for key in FOLDER_KEYS) else set()
 
     def order(self, owner, after, id):
         """A new step's place: right after `after`, which hands over to it instead of its old next step; else last."""

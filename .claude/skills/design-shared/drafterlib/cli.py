@@ -106,6 +106,7 @@ def cut(design):
     drawn = DiffDesign(dfile.facts, dfile.notes, design.dir / design.name, dfile)
     report_owners(drawn, f"fix {dfile.path.name}, then build")
     views = drawn.write()
+    print("".join(f"  WARN {line}\n" for line in drawn.folded), end="")
     print(f"design {dfile.path.name}: {len(dfile.items)} changes, {len(dfile.problems)} Problems → {', '.join(views)}")
     for id, (chain, view) in drawn.homes.items():
         print(f"  {id} home: {'/'.join(drawn.node(x)['name'] for x in chain) or 'system'} → {view}")
@@ -350,6 +351,7 @@ def build_current(root, prefix, also, accept, no_png, strict=True):
     cut = CurrentDesign(facts, notes, prefix)
     report_owners(cut, "move the folders, then draw again")
     views = cut.write()
+    print("".join(f"  WARN {line}\n" for line in cut.folded), end="")
     notes.write()
     print(f"current {len(facts.nodes)} nodes, {len(facts.edges)} edges → {', '.join(views)}")
     for line in cut.folds:

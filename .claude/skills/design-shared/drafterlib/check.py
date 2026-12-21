@@ -1111,9 +1111,9 @@ def check_carry(report, spec, zoom):
     else:
         pairs = [(f["from"], f["to"]) for f in p.get("flow", []) if "to" in f] + [(i["external"], i["to"]) for i in p["in"] if "external" in i]
     named = named_ends(spec["picture"])
-    if spec["kind"] == "pipeline":          # a pipeline draws whom its steps ask as boxes, and never who runs it
+    if spec["kind"] == "pipeline" or spec.get("folders"):          # a pipeline, or any view of a folder component, never draws who runs it
         pairs = [(a, b) for a, b in pairs if plain(a).strip() == plain(box).strip()]
-        named |= {plain(n["name"]).strip() for n in spec["picture"]["nodes"]}
+        named |= {plain(n["name"]).strip() for n in spec["picture"].get("nodes", [])}
     others = {plain(b if plain(a).strip() == plain(box).strip() else a).strip() for a, b in pairs if plain(box).strip() in (plain(a).strip(), plain(b).strip())}
     for name in sorted(others - named):
         report.fail(f"LEVEL/CARRY {spec['view']}: L0 joins {plain(box).strip()} and {name}, and this view names {name} at no line's end; "

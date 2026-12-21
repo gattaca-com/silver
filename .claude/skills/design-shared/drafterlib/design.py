@@ -139,10 +139,9 @@ def box_names(spec):
     return list(dict.fromkeys(names + [o["name"] for o in p.get("owners", [])]))
 
 
-def asked_ends(spec):
-    """The components a step view names at the far end of its steps' calls: it draws a component its steps ask no other way."""
-    p = spec["picture"]
-    return [plain(o["far"].split("→")[-1]).strip() for o in p.get("out", []) if p.get("layout") == "steps" and "→" in o.get("far", "")]
+def far_ends(spec):
+    """The names a view gives at the far end of its outgoing lines; a step view draws a component its steps ask no other way."""
+    return [plain(o["far"].split("→")[-1]).strip() for o in spec["picture"].get("out", []) if "→" in o.get("far", "")]
 
 
 def component_boxes(spec):
@@ -155,7 +154,7 @@ def component_boxes(spec):
 
 class Zoom:
     """`DOC/ZOOM`: which view opens which box. A view opens the box its caption names, drawn in a view of a higher level,
-    or named at a call's far end in a step view when no view draws it as a box."""
+    or named at a line's far end when no view draws it as a box."""
 
     def __init__(self, specs):
         self.up, self.down = {}, {spec["view"]: {} for spec in specs}
@@ -168,7 +167,7 @@ class Zoom:
                 continue
             hint = fold(parts[2]).removeprefix("in ") if len(parts) > 2 else ""
             holders = [(other, name) for other in specs if level(other) < level(spec) for name in box_names(other) if fold(name) == fold(parts[1])]
-            holders = holders or [(other, name) for other in specs if level(other) < level(spec) for name in asked_ends(other) if fold(name) == fold(parts[1])]
+            holders = holders or [(other, name) for other in specs if level(other) < level(spec) for name in far_ends(other) if fold(name) == fold(parts[1])]
             named = [h for h in holders if len(segments[h[0]["view"]]) > 1 and fold(segments[h[0]["view"]][1]) == hint]
             if holders:
                 parent, box = (named or holders)[-1]
