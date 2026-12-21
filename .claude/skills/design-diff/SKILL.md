@@ -10,7 +10,7 @@ A diff is drawn with the tool and drawing rules it shares with [design-current](
 When a current design of the same code exists, the diff starts from its inventory.
 
 The doc can go into a pull request as it is. Every goal opens with what the reviewer saw go wrong today.
-Each Problem is drawn at its home, the lowest owner of all its changes. A level with no home is never drawn for context.
+Each Problem is drawn at its home, the lowest owner of all its changes. The views between L0 and a home are drawn too, so no level is skipped.
 
 ## Flow
 

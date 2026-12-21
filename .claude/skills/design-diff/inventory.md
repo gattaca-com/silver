@@ -14,8 +14,8 @@ goals:                       # GOAL/*; one row each in the doc's goals table
   G1: {title: size, source: "pq-silver#93", problem: "What the reviewer saw. What it costs.", decision: "What the design does. The gain, with a number."}
 system:                      # parts with a system kind: process (agent, program), external, store (file, tree)
   add:
-    - {id: Planner, kind: process, form: agent, role: splits the design into pieces, purpose: "One sentence of at most 20 words."}
-    - {id: Estimator, kind: process, form: agent, under: Planner, role: prices one piece, purpose: "…"}   # drawn in Planner's view, not at L0
+    - {id: Planner, kind: process, form: agent, folder: design-diff/planner, role: splits the design into pieces, purpose: "One sentence of at most 20 words."}
+    - {id: Estimator, kind: process, form: agent, folder: design-diff/planner, brief: estimator.md, role: prices one piece, purpose: "…"}   # owned by Planner, drawn in its view
     - {id: work plan, kind: store, form: file, path: <design>.plan.yaml, role: "…", purpose: "…"}
   links:
     - {from: Planner, to: work plan, kind: write, signature: "pieces[<id>]: {owner, files, budget}"}
@@ -56,7 +56,9 @@ versions:
 | `passes` | on a program's step, what it hands the next step, drawn on the arrow between them |
 | `exit` | on a program's step, the flag that ends the run after it, such as `--grader-only` |
 | `copies` | on a link to an agent, how many copies run and how many at once, such as `1 per goal, 6 at once` |
-| `under` | on a process under `system` (`add` or `change`), the component or mode that owns it, such as `Architect/run`; it is drawn in that owner's view, one level down, never at L0 |
+| `folder` | on a process, its folder from the skills directory, such as `design-diff/architect`; a component with no `brief` owns that folder |
+| `brief` | on a leaf agent, its one file in its owner's folder, such as `reader.md`; it opens no view |
+| `under` | on a process, the component that owns it, such as `Planner`, never a skill; only for a part with no folder, or a folder that cannot move yet |
 | `changes` | each item the Problem pays for: a part's `id`, a link as `A > B`, or `{id, what}` when two Problems share it |
 | `layers` | per drawn view, its `expected` line, and one to four `pairs` when no Problem is homed there |
 
@@ -65,11 +67,12 @@ A silver diff still has no cut. Write its inventory and view specs by hand, as b
 
 ## Design file rules
 
-`design-drafter build` refuses on the first three; `design-drafter check` fails the rest.
+`design-drafter build` refuses on the first four; `design-drafter check` fails the rest.
 
 - **[C] DESIGN/KIND.** A part with a system kind sits under `system`, any other under an owner path. Its `form` is one its kind allows.
 - **[C] DESIGN/OWNER.** Every owner path, link end and removed item names a part of the base or of the file.
 - **[C] DESIGN/PRECISE.** A `change` entry names at least one field it changes.
+- **[C] DESIGN/FOLDER.** One component per folder has no `brief`. A folder's parent is a root or a component's folder. An `under` holds every caller of its component (`LEVEL/OWNER`).
 - **[C] DESIGN/ONCE.** A part or a link is written once, at its deepest ends.
 - **[C] DESIGN/CLAIM.** Every added, changed or removed item is claimed by a Problem, and each claim names such an item.
 - **[C] DESIGN/SHARE.** Two Problems that claim one item each say what they change there, as `{id, what}`.
@@ -80,8 +83,9 @@ A silver diff still has no cut. Write its inventory and view specs by hand, as b
 
 ## How the cut reads it
 
-- A Problem's home is the lowest owner of all its changes. Its view is that owner's: `L2-<MODE>`, `L1-<PROCESS>`, or L0 for the system.
-- The doc draws one view per home, and L0 too when a link between components changes.
+- A Problem's home is the lowest owner of all its changes. Its view is `L<level>-<the box it opens>`, or L0 for the system.
+- The owners of a component come from its folder and its callers (`LEVEL/OWNER`). A component with one pipeline opens straight into it.
+- The doc draws one view per home, each view between L0 and a home, and L0 when a link between components changes.
 - A view shows the pair of each Problem homed there, or else its own `layers` pairs, then its `expected`.
 - An owner with a change inside, drawn as a box, gets an orange dashed outline, "changed inside".
 
