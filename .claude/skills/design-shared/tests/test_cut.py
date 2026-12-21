@@ -148,6 +148,33 @@ class GoalTexts(unittest.TestCase):
         self.assertEqual(run.returncode, 2)
         self.assertIn("GOAL/GRADED", run.stderr)
 
+    def test_a_design_with_no_goals_file_agrees(self):
+        folder = Cut.copy(self)
+        self.assertNotIn("GRADER NOT RUN", self.drafter(folder, "build", "--no-png").stdout)
+        self.drafter(folder, "explained")
+        self.assertEqual(self.drafter(folder, "agree").returncode, 0)
+
+    def test_a_build_before_the_first_goals_run_says_so_once_and_writes_no_text(self):
+        def strip(data):
+            data["goals"]["G1"] = {"source": "#1"}
+            for problem in data["problems"]:
+                del problem["problem"], problem["decision"]
+        folder = Cut.copy(self, strip)
+        run = self.drafter(folder, "build", "--no-png")
+        self.assertEqual(run.stdout.count("GOALS NOT RUN"), 1)
+        self.assertNotIn("MISSING goal", run.stdout)
+        self.assertNotIn("problem: ''", (folder / "tiny.design.yaml").read_text())
+
+    def test_a_problem_text_still_failing_is_passed_on_and_fails_no_build(self):
+        folder = self.texts(graded_problem="A user saw a bad file go out. It cost a day.")
+        path = folder / "tiny.goals.yaml"
+        data = yaml.safe_load(path.read_text())
+        data["problems"]["P2"]["problem"] = "The Tool takes no job, and a `Zorgon` waits."
+        path.write_text(yaml.safe_dump(data))
+        run = self.drafter(folder, "build", "--no-png")
+        self.assertIn("STILL FAILING GOAL/FIRST_USE", run.stdout)
+        self.assertNotEqual(run.returncode, 1)
+
 
 class Pipeline(unittest.TestCase):
     """A program's mode is drawn as a pipeline; the fixture's `Batch/run` has five steps."""

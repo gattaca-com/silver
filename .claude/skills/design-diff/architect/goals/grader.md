@@ -2,7 +2,7 @@
 
 The rules the grader follows when it grades the goals of a design diff. [goals.md](goals.md) says how the grader is tested.
 
-The grader judges how clear a goal is, not whether it is true. Whether the reader's picture matches the code is checked by the newcomer read ([reader.md](../reader.md)).
+The grader judges how clear a goal is, not whether it is true. The Writer drafts each goal from the code, so it is true when written.
 
 ## The reader
 

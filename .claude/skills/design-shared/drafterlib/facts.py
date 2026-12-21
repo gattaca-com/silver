@@ -225,7 +225,7 @@ class DesignFile:
         self.data = yaml.safe_load(self.path.read_text()) or {} if self.path.exists() else {}
         self.missing, self.errors, self.items, self.removed, self.slots, self.links = [], [], {}, [], {}, []
         self.texts = GoalTexts.beside(self.path)
-        self.unwritten = []         # goal and Problem texts `<design>.goals.yaml` lacks, which design-goals writes
+        self.unwritten = []         # goal and Problem texts, which design-goals writes in `<design>.goals.yaml`, never a slot here
         self.placed = set()         # the components whose `folder` or `brief` the delta writes
 
     @property
@@ -234,13 +234,11 @@ class DesignFile:
 
     @property
     def goals(self):
-        goals = self.data.get("goals") or {}
-        return goals if self.texts.data is None else self.texts.merged_goals(goals)
+        return self.texts.merged_goals(self.data.get("goals") or {})
 
     @property
     def problems(self):
-        problems = self.data.get("problems") or []
-        return problems if self.texts.data is None else self.texts.merged_problems(problems)
+        return self.texts.merged_problems(self.data.get("problems") or [])
 
     @property
     def layers(self):
@@ -506,19 +504,14 @@ class DesignFile:
                 self.slot(entry, "signature", self.name(entry))
         if not self.data.get("title"):
             self.slot(self.data, "title", "the doc")
-        texts = GoalTexts.FIELDS
         for (key, goal), merged in zip((self.data.get("goals") or {}).items(), self.goals.values()):
-            for field in ("title", "source", "problem", "decision"):
-                if self.texts.data is not None and field in texts["goals"]:
-                    self.unwritten += [f"goal {key} {field}"] if not merged.get(field) else []
-                elif not goal.get(field):
-                    self.slot(goal, field, f"goal {key}", "one or two words" if field == "title" else None)
+            if not goal.get("source"):
+                self.slot(goal, "source", f"goal {key}")
+            self.unwritten += [f"goal {key} {field}" for field in GoalTexts.GRADED if not merged.get(field)]
         for problem, merged in zip(self.data.get("problems") or [], self.problems):
-            for field in ("goal", "problem", "decision"):
-                if self.texts.data is not None and field in texts["problems"]:
-                    self.unwritten += [f"problem {problem.get('id')} {field}"] if not merged.get(field) else []
-                elif not problem.get(field):
-                    self.slot(problem, field, f"problem {problem.get('id')}")
+            if not problem.get("goal"):
+                self.slot(problem, "goal", f"problem {problem.get('id')}")
+            self.unwritten += [f"problem {problem.get('id')} {field}" for field in GoalTexts.FIELDS["problems"] if not merged.get(field)]
         layers = self.data["layers"] = self.layers
         for view in views:
             layer = layers[view] = layers.get(view) or {}

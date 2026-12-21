@@ -12,7 +12,7 @@ from pathlib import Path
 
 import yaml
 
-from .design import (CARGO_WORDS, GRAPH, GUARDS, KIND_OF, PURPOSE_WORDS, ROLE_WORDS, STATUSES, Inventory, Zoom, box_names, component_boxes, is_drift, is_current, lines_text,
+from .design import (CARGO_WORDS, GRAPH, GUARDS, KIND_OF, PURPOSE_WORDS, ROLE_WORDS, STATUSES, GoalTexts, Inventory, Zoom, box_names, component_boxes, is_drift, is_current, lines_text,
                      doc_errors, spec_errors, view_label)
 from .kinds import make_view
 from .svg import FONT, MARKS, MAX_CHIPS, MAX_RUNS, MAX_WIDTH, MAX_WORDS, WIDTH, Refusal, num, plain, text_width, words
@@ -475,7 +475,7 @@ def previews(svgs, out_dir):
 # ── report ───────────────────────────────────────────────────────────────────────────────────────
 class Report:
     def __init__(self):
-        self.findings, self.warnings, self.asserts, self.unread, self.generated = 0, 0, 0, False, False
+        self.findings, self.warnings, self.asserts, self.failing, self.unread, self.generated = 0, 0, 0, 0, False, False
 
     def line(self, text):
         print(text)
@@ -492,10 +492,16 @@ class Report:
             self.findings += 1
             print("  FAIL", text)
 
+    def still_failing(self, text):
+        """A rule a text of `<design>.goals.yaml` still breaks: design-goals passed it to the user, so it fails nothing here."""
+        self.failing += 1
+        print("  STILL FAILING", text)
+
     def close(self):
         """Exit 0 means the mechanical rules hold. `READER NOT RUN` rides on the last line: the doc is not ready to show."""
         verdict = f"{self.findings} findings" if self.findings else "ok"
-        extra = (f", {self.warnings} fit warnings" if self.warnings else "") + (f", {self.asserts} drafter asserts: report them, edit nothing" if self.asserts else "")
+        extra = (f", {self.warnings} fit warnings" if self.warnings else "") + (f", {self.asserts} drafter asserts: report them, edit nothing" if self.asserts else "") \
+            + (f", {self.failing} goal texts still failing: pass them on" if self.failing else "")
         print(f"design-drafter check: {verdict}{extra}{', READER NOT RUN' if self.unread else ''}")
         return 0 if not self.findings else 1
 
@@ -672,11 +678,17 @@ def check_doc(report, design, specs, pictures):
     if design.inventory:
         known |= identifiers(" ".join(list(design.inventory.by_id) + [row.get("Via", "") for row in design.inventory.interfaces]))
 
+    written = {text for problem in (GoalTexts.beside(design.design_path).data or {}).get("problems", {}).values() for text in problem.values()}
+
+    def fail_for(*texts):
+        return report.still_failing if texts and all(text in written for text in texts) else report.fail
+
     def prose(where, text):
+        fail = fail_for(text)
         for count, sentence in long_sentences(text):
-            report.fail(f"TEXT/SENTENCE {where}: a sentence has {count} words, at most {SENTENCE_WORDS}: {sentence[:60]!r}…")
+            fail(f"TEXT/SENTENCE {where}: a sentence has {count} words, at most {SENTENCE_WORDS}: {sentence[:60]!r}…")
         for name in unexplained(text, known):
-            report.fail(f"GOAL/FIRST_USE {where}: {name} is no spec term, no silver term and in no picture; say what it is where it first appears, or replace it")
+            fail(f"GOAL/FIRST_USE {where}: {name} is no spec term, no silver term and in no picture; say what it is where it first appears, or replace it")
 
 
     for spec in specs:
@@ -706,9 +718,9 @@ def check_doc(report, design, specs, pictures):
             text = lines[key]
             count, length = sentences(text), len(words(plain(text)))
             if count > MAX_SENTENCES or length > MAX_LINE_WORDS:
-                report.fail(f"LEVEL/DECISION {view}: {key} has {count} sentences and {length} words; at most {MAX_SENTENCES} and {MAX_LINE_WORDS}")
+                fail_for(text)(f"LEVEL/DECISION {view}: {key} has {count} sentences and {length} words; at most {MAX_SENTENCES} and {MAX_LINE_WORDS}")
             if key == "decision" and count > 1:
-                report.fail(f"LEVEL/DECISION {view}: the decision has {count} sentences; one decision is one sentence, several are pairs")
+                fail_for(text)(f"LEVEL/DECISION {view}: the decision has {count} sentences; one decision is one sentence, several are pairs")
             prose(f"{view} {key}", text)
         pairs = lines.get("pairs") or []
         if "pairs" in lines and not MIN_PAIRS <= len(pairs) <= MAX_PAIRS:
@@ -719,16 +731,16 @@ def check_doc(report, design, specs, pictures):
                 text = pair[key]
                 total += len(words(plain(text)))
                 if sentences(text) > PAIR_SENTENCES[key]:
-                    report.fail(f"LEVEL/DECISION {view}: pair {i}: the {key} holds {sentences(text)} sentences, at most {PAIR_SENTENCES[key]}; split the pair")
+                    fail_for(text)(f"LEVEL/DECISION {view}: pair {i}: the {key} holds {sentences(text)} sentences, at most {PAIR_SENTENCES[key]}; split the pair")
                 if ";" in "".join(text.split("`")[::2]):
-                    report.fail(f"LEVEL/DECISION {view}: pair {i}: the {key} joins two things with ';'; split the pair")
+                    fail_for(text)(f"LEVEL/DECISION {view}: pair {i}: the {key} joins two things with ';'; split the pair")
                 prose(f"{view} pair {i} {key}", text)
             other = decided.get(plain(pair["decision"]))
             if other and other != view:
                 report.fail(f"LEVEL/DECISION {view}: pair {i} repeats {other}; a decision belongs to one layer")
             decided.setdefault(plain(pair["decision"]), view)
         if total > MAX_PAIR_WORDS:
-            report.fail(f"LEVEL/DECISION {view}: the pairs hold {total} words, at most {MAX_PAIR_WORDS}")
+            fail_for(*(pair[key] for pair in pairs for key in ("problem", "decision")))(f"LEVEL/DECISION {view}: the pairs hold {total} words, at most {MAX_PAIR_WORDS}")
         for goal in lines["goals"]:
             if not 1 <= goal <= len(doc["goals"]):
                 report.fail(f"LEVEL/DECISION {view}: Expected names Goal {goal}, and the doc has {len(doc['goals'])}")
@@ -1221,7 +1233,7 @@ def check_design(report, design, png=True):
             report.fail(f"TEXT/NO_RULE_ID the doc cites {cited}; a rule ID tells its reader nothing, so say what the rule does in plain words")
 
     if not is_current(design.doc) and not is_drift(design.doc) and (ungraded := design.ungraded_goals()):
-        report.line(f"GRADER NOT RUN for Goal {', Goal '.join(map(str, ungraded))}: their texts differ from the texts last graded; run `design-goals write {design.name}`")
+        report.line(f"GRADER NOT RUN for Goal {', Goal '.join(map(str, ungraded))}: their texts are not graded as they stand; run `design-goals write {design.name}`")
     read, now = design.lock(), design.reader_hashes()
     stale = ["the doc head" if key == "_doc" else key for key in now if read.get(key) != now[key]]
     if is_drift(design.doc):

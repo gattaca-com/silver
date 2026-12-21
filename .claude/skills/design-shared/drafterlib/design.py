@@ -326,31 +326,55 @@ class GoalTexts:
     """`<design>.goals.yaml`: the goal and Problem texts design-goals writes, apart from the design file, and the grades of the goals.
 
     Each grade keeps the text it graded, so a goal edited since is ungraded (`GOAL/GRADED`).
+    A run saves after each of its stages; `stage` names the last one done, and only `save` ends a run.
     """
     FIELDS = {"goals": ("title", "problem", "decision", "gain"), "problems": ("problem", "decision")}
     GRADED = ("title", "problem", "decision")
+    DONE = "save"
 
-    def __init__(self, path):
+    def __init__(self, path, read=True):
         self.path = Path(path)
-        self.data = (yaml.safe_load(self.path.read_text()) or {}) if self.path.exists() else None
+        self.data = self.load() if read and self.path.exists() else None
 
     @classmethod
-    def beside(cls, design_path):
-        return cls(Path(design_path).with_name(Path(design_path).name.replace(".design.yaml", ".goals.yaml")))
+    def beside(cls, design_path, read=True):
+        return cls(Path(design_path).with_name(Path(design_path).name.replace(".design.yaml", ".goals.yaml")), read)
+
+    def load(self):
+        try:
+            data = yaml.safe_load(self.path.read_text()) or {}
+        except yaml.YAMLError as error:
+            raise Refusal("GOAL/GRADED", f"{self.path} is no YAML ({error}); run design-goals write again, which moves it aside")
+        shapes = [data] + [data.get(key) or {} for key in ("goals", "problems", "grades")] if isinstance(data, dict) else [data]
+        shapes += [entry for shape in shapes[1:] if isinstance(shape, dict) for entry in shape.values()]
+        if not all(isinstance(shape, dict) for shape in shapes):
+            raise Refusal("GOAL/GRADED", f"{self.path} is no goals file: each section and entry is a mapping; run design-goals write again, which moves it aside")
+        return data
 
     def merged_goals(self, goals):
         """The design file's goals, each with its texts laid over it."""
-        texts = self.data.get("goals") or {}
+        texts = (self.data or {}).get("goals") or {}
         return {key: {**goal, **{f: texts[key][f] for f in self.FIELDS["goals"] if (texts.get(key) or {}).get(f)}} for key, goal in goals.items()}
 
     def merged_problems(self, problems):
-        texts = self.data.get("problems") or {}
+        texts = (self.data or {}).get("problems") or {}
         return [{**p, **{f: texts[p.get("id")][f] for f in self.FIELDS["problems"] if (texts.get(p.get("id")) or {}).get(f)}} for p in problems]
 
     def ungraded(self, goals):
-        """The numbers of the goals whose title, problem and decision no grade holds."""
-        graded = [{f: g.get("graded", {}).get(f) for f in self.GRADED} for g in ((self.data or {}).get("grades") or {}).values()]
+        """The numbers of the goals whose title, problem and decision no grade holds; none when design-goals never ran, all while a run is unfinished."""
+        if self.data is None:
+            return []
+        if self.data.get("stage", self.DONE) != self.DONE:
+            return list(range(1, len(goals) + 1))
+        graded = [{f: g.get("graded", {}).get(f) for f in self.GRADED} for g in (self.data.get("grades") or {}).values()]
         return [n for n, goal in enumerate(goals, 1) if {f: goal.get(f) for f in self.GRADED} not in graded]
+
+    def save(self, stage, design, goals, problems, grades, questions, rewrites=None):
+        """Write the texts after `stage`; each grade gets the text of its goal, which is the text it graded."""
+        self.data = {"stage": stage, "design": design, "goals": goals, "problems": problems,
+                     "grades": {key: {**grade, "graded": {f: goals[key].get(f, "") for f in self.GRADED}} for key, grade in grades.items()},
+                     "questions": questions} | ({"rewrites": rewrites} if rewrites else {})
+        write_atomic(self.path, yaml.safe_dump(self.data, sort_keys=False, allow_unicode=True, width=200))
 
 
 class Design:
@@ -450,7 +474,7 @@ class Design:
 
     def ungraded_goals(self):
         """`GOAL/GRADED`: the goals of the doc whose current texts design-goals has not graded."""
-        return GoalTexts(self.dir / f"{self.name}.goals.yaml").ungraded(self.doc.get("goals") or [])
+        return GoalTexts.beside(self.design_path).ungraded(self.doc.get("goals") or [])
 
     def read_stale(self):
         """The views, and `_doc` for the head, whose newcomer read is not recorded in their current form (`READ/NEWCOMER`)."""

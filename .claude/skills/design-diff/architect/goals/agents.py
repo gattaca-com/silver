@@ -24,10 +24,24 @@ def grades(text):
     return found
 
 
+def blocks(reply):
+    """The Writer's reply, by the id of each `### <id>` heading."""
+    return dict(re.findall(r"^### (\S+).*?\n(.*?)(?=^### |\Z)", reply, re.S | re.M))
+
+
+def goals_table(rows):
+    """The Goals table the Grader sees, text only: one (heading, problem, decision) per goal."""
+    return "\n".join(f"{heading}\n\n| Side | Text |\n| --- | --- |\n| Problem | {problem} |\n| Decision | {decision} |\n" for heading, problem, decision in rows)
+
+
 def rule_sections(*names):
     """The sections of design-diff's rules.md that the Writer follows, such as `GOAL`."""
     text = RULES.read_text()
     return "".join(re.search(rf"^## {name}\b.*?(?=^## )", text, re.S | re.M)[0] for name in names)
+
+
+class AgentError(RuntimeError):
+    """A call that did not return a reply; the caller prints it as one line."""
 
 
 class Agents:
@@ -43,12 +57,18 @@ class Agents:
         tools = ["--tools", "Read,Grep,Glob", "--add-dir", *map(str, read)] if read else ["--tools", ""]
         command = [self.claude, "-p", "--model", self.model, "--no-session-persistence", *tools,
                    "--output-format", "json", "--strict-mcp-config", "--disable-slash-commands"]
-        run = subprocess.run(command, input=prompt, capture_output=True, text=True, cwd=self.home, timeout=1800)
+        try:
+            run = subprocess.run(command, input=prompt, capture_output=True, text=True, cwd=self.home, timeout=1800)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise AgentError(f"{self.claude} did not run: {error}")
         if run.returncode:
-            raise RuntimeError(f"{self.claude} exited {run.returncode}: {(run.stderr or run.stdout).strip()[:500]}")
-        reply = json.loads(run.stdout)
+            raise AgentError(f"{self.claude} exited {run.returncode}: {(run.stderr or run.stdout).strip()[:500]}")
+        try:
+            reply = json.loads(run.stdout)
+        except json.JSONDecodeError:
+            raise AgentError(f"{self.claude} replied with no JSON: {run.stdout[:500]}")
         if reply.get("is_error"):
-            raise RuntimeError(f"{self.claude} failed: {str(reply.get('result'))[:500]}")
+            raise AgentError(f"{self.claude} failed: {str(reply.get('result'))[:500]}")
         self.calls.append(reply)
         return reply["result"]
 

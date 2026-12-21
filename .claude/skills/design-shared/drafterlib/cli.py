@@ -115,8 +115,11 @@ def cut(design):
         dfile.write()
     for line in dict.fromkeys(missing):
         print(f"  MISSING {line}; write it in {dfile.path.name}")
-    for line in dfile.unwritten:
-        print(f"  MISSING {line}; run `design-goals write {design.name}`, which writes it in {dfile.texts.path.name}")
+    if dfile.unwritten and dfile.texts.data is None:
+        print(f"  GOALS NOT RUN: {len(dfile.unwritten)} goal and Problem texts wait for `design-goals write {design.name}`")
+    else:
+        for line in dfile.unwritten:
+            print(f"  MISSING {line}; run `design-goals write {design.name}`, which writes it in {dfile.texts.path.name}")
     return len(set(missing)) + len(dfile.unwritten)
 
 

@@ -45,7 +45,7 @@ The files sit beside design-current's files of one design, with the same `<desig
 | File | Role | Written by | Read by |
 | --- | --- | --- | --- |
 | `<design>.design.yaml` | the design file: the delta, Problems, layer lines, PRs, decisions, open questions, versions, goal sources | Design Architect | `design-drafter` |
-| `<design>.goals.yaml` | the goal and Problem texts, and the grades of the goals | Design Architect | `design-drafter` |
+| `<design>.goals.yaml` | the goal and Problem texts, and the grades of the goals, saved by design-goals | Design Architect | `design-drafter` |
 | `<design>.design.md` | the inventory: a record of the merged facts, with Problems, PRs, decisions and versions | `design-drafter build`, Design Architect | `design-drafter`, the user |
 | `<design>.doc.yaml` | title, goals, view order | `design-drafter build`, Design Architect | `design-drafter` |
 | `<design>.<view>.view.yaml` | one view: caption, problem/decision (or pairs), Expected, picture | `design-drafter build`, Design Architect | `design-drafter` |

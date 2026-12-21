@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
 
-from agents import Agents, grades, rule_sections
+from agents import Agents, blocks, goals_table, grades, rule_sections
 from report import Results
 
 HERE = Path(__file__).resolve().parent
@@ -53,10 +53,7 @@ class EvalData:
 
 def table(goals):
     """The Goals table a reviewer sees: text only, no scores, no reader notes."""
-    parts = []
-    for g in goals:
-        parts.append(f"### {g.id} · {g.title}\n\n| Side | Text |\n| --- | --- |\n| Problem | {g.problem} |\n| Decision | {g.decision} |\n")
-    return "\n".join(parts)
+    return goals_table((f"### {g.id} · {g.title}", g.problem, g.decision) for g in goals)
 
 
 def goals_file(goals):
@@ -85,10 +82,10 @@ class EvalAgents(Agents):
                   "Every fact comes from the pull request below, instead of a design file and its code.\n\n"
                   f"<rules>\n{rules}</rules>\n\n<pull-request>\n{view}</pull-request>\n\n<diff>\n{diff}</diff>\n\n<goals>\n{old}\n</goals>\n")
         reply = self.ask(prompt)
-        blocks = dict(re.findall(r"^### (\S+).*?\n(.*?)(?=^### |\Z)", reply, re.S | re.M))
+        found = blocks(reply)
         rewritten = []
         for g in goals:
-            sides = dict(re.findall(r"^(Problem|Decision): *(.+)$", blocks.get(g.id, ""), re.M))
+            sides = dict(re.findall(r"^(Problem|Decision): *(.+)$", found.get(g.id, ""), re.M))
             if set(sides) != {"Problem", "Decision"}:
                 raise RuntimeError(f"Writer reply for {g.id} has no Problem and Decision lines: {reply[:300]}")
             rewritten.append(Goal(g.id, g.title, g.pr, sides["Problem"].replace("|", "/"), sides["Decision"].replace("|", "/")))

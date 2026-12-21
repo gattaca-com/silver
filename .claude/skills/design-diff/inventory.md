@@ -61,7 +61,7 @@ versions:
 | `layers` | per drawn view, its `expected` line, and one to four `pairs` when no Problem is homed there |
 
 A word left empty is a `MISSING` slot. The build lists each with its format.
-Once `<design>.goals.yaml` exists, its texts win over any in the design file, and the build asks for none there: a text it lacks is `MISSING` until `design-goals write` runs.
+Goal and Problem texts are never slots here: `<design>.goals.yaml` holds them, and its texts win over any in the design file. Until it exists, the build prints `GOALS NOT RUN` once; then a text it lacks is `MISSING` until `design-goals write` runs.
 A silver diff still has no cut. Write its inventory and view specs by hand, as below.
 
 ## Goal texts: `<design>.goals.yaml`
@@ -69,6 +69,8 @@ A silver diff still has no cut. Write its inventory and view specs by hand, as b
 `design-goals write` writes it, and nobody edits it ([goals.md](architect/goals/goals.md)). `design-drafter build` merges its texts into the goals and Problems of the design file.
 
 ```yaml
+stage: save                  # the last stage done; a run saves after each, and only `save` ends it
+design: 035b33a98c71974b     # the design file a stopped run goes on from
 goals:
   G1: {title: size, problem: "What the reviewer saw. What it costs.", decision: "What the design does. The gain, with a number."}
   G2: {title: isolation, problem: "…", decision: "… An effect a person can observe.", gain: effect}
@@ -79,7 +81,9 @@ grades:                      # GOAL/GRADED: each grade keeps the text it graded
 questions: ["P1: the Writer's question, when a reason is missing"]
 ```
 
-A goal whose title, problem or decision differs from every `graded` text is ungraded: the build prints `GRADER NOT RUN`, and `design-drafter agree` refuses it.
+A goal whose title, problem or decision differs from every `graded` text is ungraded, and so is every goal while `stage` is not `save`. The build then prints `GRADER NOT RUN`, and `design-drafter agree` refuses it.
+A design with no such file, such as a silver diff or one agreed before design-goals, is never ungraded.
+A rule a saved Problem text still breaks prints as `STILL FAILING`, and fails no build.
 
 ## Design file rules
 
@@ -149,7 +153,7 @@ The implementer writes it while it codes, beside the inventory (`IMPL/DECISIONS`
 - decided: "`Version` treats a second removal of one part as done"
   why: "the design never says what removing a removed part does"
   instead: "refuse the second removal"
-  at: design-diff/diff.md:57
+  at: design-diff/architect/architect.md:44
   parts: [Version]            # inventory Ids, or code names the design lacks; an interface is `From → To via Via`
   views: [L2-DIFF]             # optional when `parts` places it
 ```

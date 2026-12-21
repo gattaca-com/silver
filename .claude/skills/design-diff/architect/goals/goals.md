@@ -2,14 +2,14 @@
 
 A program that writes every goal and Problem text of one design, apart from its structure. The Design Architect runs it once per version whose structure or goal sources changed.
 It reads the design file, and saves the texts and the goals' grades in `<design>.goals.yaml`. design-drafter merges that file at build (`GOAL/GRADED`).
-Run `design-goals write <design>`. Each step runs once, in this order.
+Run `design-goals write <design>`. Each step runs once, in this order, and the file is saved after each. A stopped run goes on from its last stage, while the design file is unchanged.
 
 1. **Draft.** Start one fresh Writer agent on the design file ([writer.md](writer.md)), with the `GOAL` and `LEVEL` rules of [rules.md](../../rules.md). It drafts every goal from its `source`, and every Problem, from the design file and the code. It may read files, and change none.
 2. **Check.** Run the `GOAL/*` checks of [rules.py](rules.py) over every text, and list each text that breaks one.
 3. **Grade.** Start one fresh Grader agent on the Goals table ([grader.md](grader.md)). It sees no design and no code, and grades each problem and decision from 1 to 10.
 4. **Rewrite.** Start one fresh Writer agent on each text that breaks a rule or graded below 7, with the rules it breaks and no grade.
-5. **Regrade.** Run the checks again, and start one fresh Grader agent on the rewritten goals. A goal that grades lower keeps its old text; so does a Problem that breaks more rules.
-6. **Save.** Write the texts and the last grades, each with the text it graded, to `<design>.goals.yaml`. Print each text still failing or below 7, and the Writer's questions, with no grade and no rule.
+5. **Regrade.** Run the checks again, and start one fresh Grader agent on the rewritten goals. Each text keeps the version that breaks fewer rules. At equal rules it keeps the one whose lower grade is higher, and the rewrite on a tie.
+6. **Save.** Write the texts and the last grades, each with the text it graded, to `<design>.goals.yaml`. Print each text still failing or below 7, the Writer's questions and how many rewrites it kept, with no grade and no rule. Then print the agent calls and their cost.
 
 ## Where agents remain
 
@@ -18,7 +18,7 @@ Run `design-goals write <design>`. Each step runs once, in this order.
 | Writer | 1 or 2 per run | every goal and Problem text, then the rewrites ([writer.md](writer.md)) | `draft` | `texts` |
 | Grader | 1 or 2 per run | the grades of the goals, from the Goals table alone ([grader.md](grader.md)) | `goals` | `grades` |
 
-Each agent is a fresh `claude -p`, started the same way by `evals.py` ([agents.py](agents.py)), so the evals test the calls this program makes.
+Each agent is a fresh `claude -p`, started the same way by `evals.py` ([agents.py](agents.py)), so the evals test the Grader call this program makes. The Writer here drafts from a design file, and no eval covers that.
 
 | File | Holds |
 | --- | --- |

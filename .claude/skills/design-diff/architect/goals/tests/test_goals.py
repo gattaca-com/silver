@@ -13,23 +13,28 @@ FIXTURE = HERE.parents[3] / "design-shared" / "tests" / "fixture"
 
 # A stand-in for `claude -p`. The Writer drafts plain texts and rewrites them as Rewritten texts.
 # The Grader gives 5 to a drafted goal, and 8 to a rewrite, or 4 when the file `lower` sits beside it.
+# Beside it, `vague` makes the draft's gain vague, `down` fails the Grader, and `drafted` fails a second Draft.
 FAKE = r'''#!/usr/bin/env python3
 import json, pathlib, re, sys
 prompt, out = sys.stdin.read(), []
+beside = lambda name: pathlib.Path(__file__).with_name(name).exists()
 if "Grade these goals" in prompt:
     assert ".design.yaml" not in prompt, "the Grader sees no design"
-    lower = pathlib.Path(__file__).with_name("lower").exists()
+    if beside("down"):
+        sys.exit(1)
+    lower = beside("lower")
     for goal, body in re.findall(r"### (\S+) · [^\n]*\n(.*?)(?=\n### |\Z)", prompt, re.S):
         out.append(f"### {goal} · t\n\n| Side | Text | Grade | Note |\n| --- | --- | --- | --- |")
         for side, text in re.findall(r"\| (Problem|Decision) \| (.*) \|", body):
             out.append(f"| {side} | {text} | {(4 if lower else 8) if 'Rewritten' in text else 5} | n |")
 elif "Draft every text" in prompt:
-    assert "--add-dir" in sys.argv and "GOAL/WHY" in prompt
-    out.append("### G1 · goal\nTitle: safety\nProblem: A user saw a bad file go out unchecked.\nDecision: Each run checks the file first. A bad file stops in 1 step.\nQuestion: Who saw it?")
+    assert "--add-dir" in sys.argv and "GOAL/WHY" in prompt and not beside("drafted")
+    gain = "stops early" if beside("vague") else "stops in 1 step"
+    out.append(f"### G1 · goal\nTitle: safety\nProblem: A user saw a bad file go out unchecked.\nDecision: Each run checks the file first. A bad file {gain}.\nQuestion: Who saw it?")
     for p in re.findall(r"^### (P\d+) · Problem", prompt, re.M):
         out.append(f"### {p} · Problem\nProblem: The Tool takes no job.\nDecision: A run reads each job.")
 elif "Rewrite each text" in prompt:
-    assert "| 5" not in prompt and "Breaks:" not in prompt, "the Writer sees no grade, and these drafts break no rule"
+    assert "| 5" not in prompt and ("Breaks:" in prompt) == beside("vague"), "the Writer sees no grade, and only a vague draft breaks a rule"
     for goal in re.findall(r"^### (\S+ · .*)$", prompt, re.M):
         out.append(f"### {goal}\nProblem: Rewritten problem.\nDecision: Rewritten decision. It stops in 1 step.")
 print(json.dumps({"result": "\n".join(out), "total_cost_usd": 0.1, "usage": {}}))
@@ -37,16 +42,20 @@ print(json.dumps({"result": "\n".join(out), "total_cost_usd": 0.1, "usage": {}})
 
 
 class Write(unittest.TestCase):
-    def write(self, lower=False):
+    def folder(self, beside):
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder)
         shutil.copytree(FIXTURE, folder, dirs_exist_ok=True)
         fake = folder / "claude"
         fake.write_text(FAKE)
         fake.chmod(0o755)
-        if lower:
-            (folder / "lower").touch()
-        run = subprocess.run([sys.executable, str(PROGRAM), "write", str(folder / "tiny"), "--claude", str(fake)], capture_output=True, text=True)
+        for name in beside:
+            (folder / name).touch()
+        return folder
+
+    def write(self, lower=False, beside=()):
+        folder = self.folder([*beside, *(["lower"] if lower else [])])
+        run = subprocess.run([sys.executable, str(PROGRAM), "write", str(folder / "tiny"), "--claude", str(folder / "claude")], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
         return run.stdout, yaml.safe_load((folder / "tiny.goals.yaml").read_text())
 
@@ -65,6 +74,24 @@ class Write(unittest.TestCase):
         self.assertEqual(saved["goals"]["G1"]["problem"], "A user saw a bad file go out unchecked.")
         self.assertEqual(saved["grades"]["G1"]["problem"], 5)
         self.assertIn("still failing: G1 · safety\n  problem: A user saw a bad file go out unchecked.", out)
+
+
+    def test_a_rewrite_that_fixes_a_rule_is_kept_though_it_grades_lower(self):
+        out, saved = self.write(lower=True, beside=["vague"])
+        self.assertEqual(saved["goals"]["G1"]["problem"], "Rewritten problem.")
+        self.assertEqual(saved["grades"]["G1"]["problem"], 4)
+
+    def test_a_stopped_run_goes_on_from_its_last_saved_stage(self):
+        folder = self.folder(["down"])
+        stopped = subprocess.run([sys.executable, str(PROGRAM), "write", str(folder / "tiny"), "--claude", str(folder / "claude")], capture_output=True, text=True)
+        self.assertEqual(stopped.returncode, 1)
+        self.assertNotIn("Traceback", stopped.stderr)
+        self.assertEqual(yaml.safe_load((folder / "tiny.goals.yaml").read_text())["stage"], "draft")
+        (folder / "down").unlink()
+        (folder / "drafted").touch()
+        run = subprocess.run([sys.executable, str(PROGRAM), "write", str(folder / "tiny"), "--claude", str(folder / "claude")], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(yaml.safe_load((folder / "tiny.goals.yaml").read_text())["goals"]["G1"]["problem"], "Rewritten problem.")
 
 
 if __name__ == "__main__":
