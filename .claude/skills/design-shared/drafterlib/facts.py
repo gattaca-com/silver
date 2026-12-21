@@ -299,8 +299,8 @@ class DesignFile:
     def merge(self, facts, notes):
         """Apply the delta: adds, then changes, links and removes, so a link may name a part any section adds."""
         self.facts, self.notes = facts, notes
-        folders = {facts.owned_folder(id) for id in facts.nodes} - {None}
-        roots, homes, owners = facts.roots(), {id: facts.nearest_owned(id, folders) for id, n in facts.nodes.items() if n["kind"] == "process"}, {}
+        folders = {facts.owned_folder(id) for id in facts.nodes}
+        roots, base_parents, owners = facts.roots(), {id: facts.nearest_owned(id, folders) for id, n in facts.nodes.items() if n["kind"] == "process"}, {}
         for path, delta in self.sections():
             owner = self.resolve(path) if path else None
             if path and not owner:
@@ -323,7 +323,7 @@ class DesignFile:
                 for entry in delta.get("remove") or []:
                     self.remove(entry, owners[path])
         self.resolve_unders()
-        self.check_folders(roots, homes)
+        self.check_folders(roots, base_parents)
         return self
 
     def resolve_unders(self):
@@ -334,9 +334,9 @@ class DesignFile:
                 node.pop("under")
                 self.fail("DESIGN/OWNER", f"under {path}: names no component of the base facts or the delta; `under` names a component, never a skill")
 
-    def check_folders(self, roots, homes):
+    def check_folders(self, roots, base_parents):
         """`DESIGN/FOLDER`: one component owns each folder below a root. A folder the delta writes sits in a known root or in a component's folder,
-        and a base component's nearest owned folder (`homes`) keeps its owner. A folder no component owns only groups others."""
+        and a base component's nearest owned folder (`base_parents`) keeps its owner. A folder no component owns only groups others."""
         f, owner_of = self.facts, {}
         processes = [id for id, n in f.nodes.items() if n["kind"] == "process"]
         for id, folder in ((id, f.owned_folder(id)) for id in processes):
@@ -345,7 +345,7 @@ class DesignFile:
             elif folder:
                 owner_of[folder] = f.name(id)
         for id in processes:
-            node, parent = f.nodes[id], f.parent_folder(id) if id in self.placed else homes.get(id)
+            node, parent = f.nodes[id], f.parent_folder(id) if id in self.placed else base_parents.get(id)
             if node.get("brief") and not node.get("folder"):
                 self.fail("DESIGN/FOLDER", f"{node['name']}: a `brief` needs the `folder` it sits in")
             elif node.get("folder") and roots and f.roots([id])[0] not in roots:

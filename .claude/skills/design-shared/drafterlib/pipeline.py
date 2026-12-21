@@ -113,8 +113,13 @@ class PipelineView:
             box, steps = self.nodes[name], [self.by_step[i["from"]] for i in self.askers[name]]
             box.x, box.y = min(s.x for s in steps), MARGIN
             box.w = max(max(s.right for s in steps) - box.x, box.natural_width)
-        title_w = text_width(self.title, "name") + 24 + text_width(p.get("label", ""), "kind")
-        self.frame_right = max(self.steps[-1].right + 16, MARGIN + 32 + title_w)
+        name_w, label_w = text_width(self.title, "name"), text_width(p.get("label", ""), "kind")
+        self.frame_right = max(self.steps[-1].right + 16, MARGIN + 32 + name_w + 24 + label_w)
+        self.title_x = self.free_x(MARGIN + 16, name_w, 4)
+        self.label_x = self.free_x(self.frame_right - 16 - label_w, label_w, -4)
+        if self.label_x < self.title_x + name_w + 16:      # a line pushed the title right and the label left onto it
+            self.label_x = self.free_x(self.title_x + name_w + 16, label_w, 4)
+            self.frame_right = max(self.frame_right, self.label_x + label_w + 16)
         self.frame_bottom = steps_bottom + (32 if any(s.exit for s in self.steps) else 16)
         for item in p["reads"]:
             box, step = self.nodes[item["from"]], self.by_step[item["to"]]
@@ -156,10 +161,9 @@ class PipelineView:
         s, p = self.svg, self.p
         proposed = self.design.proposed(p, p["mode"])
         s.rect("tileP" if proposed else "tile", MARGIN, self.frame_y, self.frame_right - MARGIN, self.frame_bottom - self.frame_y, 12)
-        s.text("name", self.free_x(MARGIN + 16, text_width(self.title, "name"), 4), self.frame_y + 20, self.title)
+        s.text("name", self.title_x, self.frame_y + 20, self.title)
         if p.get("label"):
-            w = text_width(p["label"], "kind")
-            s.text("kind", self.free_x(self.frame_right - 16 - w, w, -4), self.frame_y + 20, p["label"])
+            s.text("kind", self.label_x, self.frame_y + 20, p["label"])
         for step in self.steps:
             self.draw_box(step, "areaP" if step.proposed else "area")
         for box in self.nodes.values():

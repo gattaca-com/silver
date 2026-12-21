@@ -104,9 +104,7 @@ def cut(design):
         print("\n".join(f"  REFUSED {error}" for error in errors))
         raise Refusal("DESIGN", f"{len(errors)} refusals above; fix {dfile.path.name}, then build")
     drawn = DiffDesign(dfile.facts, dfile.notes, design.dir / design.name, dfile)
-    report_owners(drawn, f"fix {dfile.path.name}, then build")
-    views = drawn.write()
-    print("".join(f"  WARN {line}\n" for line in drawn.folded), end="")
+    views = write_views(drawn, f"fix {dfile.path.name}, then build")
     print(f"design {dfile.path.name}: {len(dfile.items)} changes, {len(dfile.problems)} Problems → {', '.join(views)}")
     for id, (chain, view) in drawn.homes.items():
         print(f"  {id} home: {'/'.join(drawn.node(x)['name'] for x in chain) or 'system'} → {view}")
@@ -120,14 +118,17 @@ def cut(design):
     return len(set(missing))
 
 
-def report_owners(cut, fix):
+def write_views(cut, fix):
     """`LEVEL/OWNER`: each warning prints before anything is drawn, so a build the drawing stops still says why a box moved.
-    A refusal stops the build."""
+    A refusal stops the build. An orphan only the drawing finds prints after it."""
     for line in cut.owners.warnings:
         print(f"  WARN {line}")
     if cut.owners.refusals:
         print("\n".join(f"  REFUSED {line}" for line in cut.owners.refusals))
         raise Refusal("LEVEL/OWNER", f"{len(cut.owners.refusals)} refusals above; {fix}")
+    views = cut.write()
+    print("".join(f"  WARN {line}\n" for line in cut.folded), end="")
+    return views
 
 
 def build(args):
@@ -349,9 +350,7 @@ def build_current(root, prefix, also, accept, no_png, strict=True):
     if accept:
         notes.accept(facts)
     cut = CurrentDesign(facts, notes, prefix)
-    report_owners(cut, "move the folders, then draw again")
-    views = cut.write()
-    print("".join(f"  WARN {line}\n" for line in cut.folded), end="")
+    views = write_views(cut, "move the folders, then draw again")
     notes.write()
     print(f"current {len(facts.nodes)} nodes, {len(facts.edges)} edges → {', '.join(views)}")
     for line in cut.folds:

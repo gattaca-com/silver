@@ -55,8 +55,8 @@ class StoreBox:
 class Owners:
     """`LEVEL/OWNER`: a component starts at its `under`, else at the component of its folder, else at the system.
     While a caller sits outside its owner, the owner goes up one. Only sends between components count, answers do not.
-    The first mode of the owner whose steps ask it draws it, as a box in a pipeline and as a line's far end in a step view.
-    A component no step of its owner asks is an orphan: no view draws its box, so none of its own views is drawn.
+    The first mode of the owner, in the modes' order, whose steps ask it draws it, as a box in a pipeline and as a line's far end in a step view.
+    A component no step of its owner asks is an orphan: no view of its owner draws its box, so none of its own views is drawn.
 
     An `under` never lifts: a caller outside it is a refusal. A lift, a component every caller sits below,
     and an orphan get a warning; a refused state gets none.
@@ -80,8 +80,9 @@ class Owners:
             a, b = self.component(e["from"]), self.component(e["to"])
             if b in self.start and a != b and not f.is_answer(e):
                 callers[b].add(a)
-                if f.nodes.get(mode := f.nodes[e["from"]].get("owner"), {}).get("form") == "mode":
-                    self.first_asking_mode[a].setdefault(b, mode)
+                asking = self.first_asking_mode[a]
+                if f.nodes.get(mode := f.nodes[e["from"]].get("owner"), {}).get("form") == "mode" and f.nodes[asking.get(b, mode)]["order"] >= f.nodes[mode]["order"]:
+                    asking[b] = mode
         self.lift([id for id in processes if not f.nodes[id].get("under")], callers)
         for id in processes:
             self.judge(id, {c for c in callers[id] if id not in self.chain(c)})
@@ -127,24 +128,35 @@ class Owners:
                 self.refusals.append(f"LEVEL/OWNER {name(id)}: `under: {name(owner)}`, but no step of {name(owner)} asks it, so no view draws it; drop the `under`")
             return
         lifted = sorted(name(c) for c in callers if not self.holds(owner, c))
-        holder = self.common(callers)
-        below = callers and holder and self.of[id] in [None] + self.chain(holder)[:-1]
-        named = ", ".join(f"{name(c)} (L{self.level(c)})" for c in sorted(callers, key=name))
-        there = f"Move its folder there{f', or write `under: {name(holder)}`' if self.asks(holder, id) else ''}." if below else ""
+        only = self.only_callers(id, callers)
         if not self.asks(self.of[id], id):
-            why = (f"{', '.join(lifted)} calls it from outside {name(owner)}, so it rises to {name(self.of[id])}, where no step asks it. Move its folder up." if lifted
-                   else f"no step of {name(self.of[id])} asks it, and only {named} call{'s' if len(callers) == 1 else ''} it. {there}" if below
-                   else f"no step of {name(self.of[id])} asks it.")
-            self.orphan(id, why)
+            self.orphan(id, self.orphan_reason(id, lifted, only))
         elif lifted:
             self.warnings.append(f"LEVEL/OWNER {name(id)}: drawn at L{self.level(id)}, its folder says L{self.level(id, self.start)}, "
                                  f"because {', '.join(lifted)} calls it. Move its folder up.")
-        elif below and all(self.level(c) > self.level(id) for c in callers):
-            self.warnings.append(f"LEVEL/OWNER {name(id)}: at L{self.level(id)}, but only {named} call{'s' if len(callers) == 1 else ''} it. {there}")
+        elif only and all(self.level(c) > self.level(id) for c in callers):
+            self.warnings.append(f"LEVEL/OWNER {name(id)}: at L{self.level(id)}, but {only}")
+
+    def only_callers(self, id, callers):
+        """The advice for a component every caller sits below: who calls it, and where its folder belongs. None when a caller sits beside it."""
+        name, holder = self.f.name, self.common(callers)
+        if not (callers and holder and self.of[id] in [None] + self.chain(holder)[:-1]):
+            return None
+        named = ", ".join(f"{name(c)} (L{self.level(c)})" for c in sorted(callers, key=name))
+        under = f", or write `under: {name(holder)}`" if self.asks(holder, id) else ""
+        return f"only {named} call{'s' if len(callers) == 1 else ''} it. Move its folder there{under}."
+
+    def orphan_reason(self, id, lifted, only):
+        name, owner = self.f.name, self.f.name(self.of[id])
+        if lifted:
+            return f"{', '.join(lifted)} calls it from outside {name(self.start[id])}, so it rises to {owner}, where no step asks it. Move its folder up."
+        return f"no step of {owner} asks it, and {only}" if only else f"no step of {owner} asks it. Have a step of {owner} ask it."
 
     def orphan(self, id, why):
         self.orphans[id] = why
-        self.warnings.append(f"LEVEL/OWNER {self.f.name(id)}: no view draws its box, so none of its views is drawn: {why}")
+        line = f"LEVEL/OWNER {self.f.name(id)}: no view of {self.f.name(self.of[id])} draws its box, so none of its views is drawn: {why}"
+        self.warnings.append(line)
+        return line
 
     def hidden(self, id):
         """A component that is an orphan, or sits inside one: no view above draws its box."""
@@ -418,7 +430,6 @@ class CurrentDesign:
         for id in sorted(processes - set(top), key=lambda id: (id in orange_ends, first_asked.get(id, [999]), name(id))):
             rows[row.get(id, 2)].append(id)
         place = {id: (k + 1, 1) for k, id in enumerate(top)} | {id: (k + 1, r) for r, ids in rows.items() for k, id in enumerate(ids)}
-        rest = rows[2]
         areas = [{"name": name(id), **({"label": self.label(f.nodes[id])} if self.label(f.nodes[id]) else {}), "col": col, "row": row,
                   **self.status(f.nodes[id]), **self.changed(id)} for id, (col, row) in place.items()]
         ins = [{"external": name(a), **({"label": self.label(f.nodes[a])} if self.label(f.nodes[a]) else {}), "to": name(b), **({"answered": True} if both else {})}
@@ -428,7 +439,7 @@ class CurrentDesign:
         handed = [box for box in self.store_boxes if box.writer not in processes and self.proposed(*[f.nodes[s] for s in box.stores])
                   and any(r in processes for r in box.readers)]      # a new file a person hands in: a box of its own, read by its readers
         for k, box in enumerate(handed):
-            areas.append({"name": box.name, "label": self.label(f.nodes[box.stores[0]]), "col": len(rest) + k + 1, "row": 2, "status": "proposed",
+            areas.append({"name": box.name, "label": self.label(f.nodes[box.stores[0]]), "col": len(rows[2]) + k + 1, "row": 2, "status": "proposed",
                           **({"role": self.box_role(box)} if self.box_role(box) else {})})
             flows += [{"from": name(r), "to": box.name, "label": "reads", "status": "proposed"} for r in box.readers if r in processes]
         legend = {key: self.vocab["legend"][key] for key in ("send", "answered")}
@@ -803,9 +814,15 @@ class CurrentDesign:
         return spec, left
 
     def edge_outs(self, process):
-        """`LEVEL/CARRY`: a program the agent itself calls is one line every one of its parts shares, drawn from the canvas's edge."""
-        f, outs = self.f, []
-        for e in (e for e in self.sends if e["from"] == process and e.get("via") and f.nodes[e["to"]].get("form") == "program"):
+        """`LEVEL/CARRY`: a program the agent itself calls, or one a step calls that the agent does not own, is one line every one of its parts shares,
+        drawn from the canvas's edge."""
+        f, outs, called = self.f, [], set()
+        steps = {s["id"] for m in self.modes[process] for s in f.children(m["id"])}
+        sends = [e for e in self.sends if e["from"] == process] + [e for e in self.sends if e["from"] in steps and self.owners.of.get(e["to"]) != process]
+        for e in (e for e in sends if e.get("via") and f.nodes[e["to"]].get("form") == "program"):
+            if e["from"] in steps and e["to"] in called:
+                continue
+            called.add(e["to"])
             target = f.nodes[e["to"]]
             item = {"queue": self.channel_name(e["via"]), "far": f"→ {target['name']}", "far_label": self.label(target)}
             if self.cargo(e["via"]):
@@ -853,7 +870,7 @@ class CurrentDesign:
             areas.append(area)
         request = [e for e in self.sends if e["to"] == process and f.nodes[e["from"]]["kind"] == "external"]
         left = [f"the request from {quote(f.name(request[0]['from']))}, which starts the first step of each mode (L2 views)"] if request else []
-        picture = {"tile": f.name(process), "label": self.label(f.nodes[process]), "areas": areas, "in": [], "flow": [], "out": [],
+        picture = {"tile": f.name(process), "label": self.label(f.nodes[process]), "areas": areas, "in": [], "flow": [], "out": self.edge_outs(process),
                    "legend": {"external": "person"}}
         spec = self.spec(view, "focus", self.caption(view, f.name(process), self.owners.name_of(process)), picture)
         self.handed = set()
@@ -1119,6 +1136,8 @@ class CurrentDesign:
         opens = {}          # view → the component whose box it opens or whose mode it draws
         self.group_stores()
         for process, modes in self.modes.items():
+            if self.owners.hidden(process):         # `NOTES/KEY`: no slot asks for a word in a view that is never drawn
+                continue
             if modes and process not in self.straight:
                 view = self.view_id(process)
                 self.specs[view], self.left[view] = self.modes_view(process, view)
@@ -1177,8 +1196,7 @@ class CurrentDesign:
         for id, owner in self.owners.of.items():
             mode = self.owners.holder(id)
             if mode != owner and mode not in self.piped and not self.owners.hidden(id) and self.f.name(id) not in far_ends(self.specs[self.view_id(mode)]):
-                self.owners.orphan(id, f"{self.view_id(mode)} folds the call that draws it.")
-                self.folded.append(self.owners.warnings[-1])
+                self.folded.append(self.owners.orphan(id, f"{self.view_id(mode)} folds the call that draws it. Split the step that asks it."))
 
     def place_folders(self, view, folders):
         if folders := [folder for folder in folders if folder]:
