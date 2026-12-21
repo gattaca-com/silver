@@ -81,7 +81,7 @@ grades:                      # GOAL/GRADED: each grade keeps the text it graded
 questions: ["P1: the Writer's question, when a reason is missing"]
 inputs:                      # what each text was written from, copied from the design file; a change makes the text pending
   G1: {source: '"the quote"', problems: {P1: [run, Read]}}
-  P1: {goal: [G1], changes: [run, Read]}
+  P1: {goal: [G1], changes: [{change: run, entries: [{id: run, kind: part, role: …, purpose: …}]}, …]}
 written: {P1: {problem: "…", decision: "…"}}   # each Problem as last saved, so a user's edit is seen
 pending: [G1, P1]            # only while a run is unfinished: the texts it works on
 ```

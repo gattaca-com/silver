@@ -30,6 +30,8 @@ if "Grade these goals" in prompt:
         for side, text in re.findall(r"\| (Problem|Decision) \| (.*) \|", body):
             out.append(f"| {side} | {text} | {(4 if lower else 8) if 'Rewritten' in text else 8 if 'cost a day' in text else 5} | n |")
 elif "Draft every text" in prompt:
+    with pathlib.Path(__file__).with_name("drafts.log").open("a") as log:
+        log.write(" ".join(re.findall(r"^### (\S+) · ", prompt, re.M)) + "\n")
     assert "--add-dir" in sys.argv and "GOAL/WHY" in prompt and not beside("drafted")
     gain = "stops early" if beside("vague") else "stops in 1 step"
     out.append(f"### G1 · goal\nTitle: safety\nProblem: A user saw a bad file go out unchecked.\nDecision: Each run checks the file first. A bad file {gain}.\nQuestion: Who saw it?")
@@ -123,6 +125,25 @@ class Write(unittest.TestCase):
         self.assertEqual(saved["grades"]["G1"]["problem"], 8)
         self.assertIn("0 of 0 rewrites kept", run.stdout)
         self.assertEqual(saved["grades"]["G1"]["graded"]["problem"], "A user saw a bad file ship. It cost a day.")
+
+
+    def test_a_part_changed_in_place_redrafts_only_the_problem_that_claims_it(self):
+        folder = self.folder([])
+        self.rerun(folder)
+        design = folder / "tiny.design.yaml"
+        design.write_text(design.read_text().replace("role: checks the file", "role: deletes the file"))
+        run = self.rerun(folder)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((folder / "drafts.log").read_text().splitlines()[-1], "P2")
+
+    def test_a_problem_the_user_edits_is_rewritten_from_the_edit(self):
+        folder = self.folder([])
+        self.rerun(folder)
+        (folder / "drafted").touch()
+        (folder / "vague").touch()
+        run = self.rerun(folder, edit=("problem: The Tool takes no job.", "problem: The Tool takes no job; a user waits."))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(yaml.safe_load((folder / "tiny.goals.yaml").read_text())["problems"]["P1"]["problem"], "Rewritten problem.")
 
 
 if __name__ == "__main__":

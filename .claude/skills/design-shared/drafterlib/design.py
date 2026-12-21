@@ -322,6 +322,13 @@ class Inventory:
         return found[0] if found else None
 
 
+class Unaliased(yaml.SafeDumper):
+    """Writes a shared object out in full each time, so a copy edited by hand stays apart from its original."""
+
+    def ignore_aliases(self, data):
+        return True
+
+
 class GoalTexts:
     """`<design>.goals.yaml`: the goal and Problem texts design-goals writes, apart from the design file, and the grades of the goals.
 
@@ -374,7 +381,7 @@ class GoalTexts:
         self.data = {"stage": stage, "design": design, "goals": goals, "problems": problems,
                      "grades": {key: {**grade, "graded": {f: goals[key].get(f, "") for f in self.GRADED}} for key, grade in grades.items()},
                      "questions": questions} | {key: value for key, value in extra.items() if value}
-        write_atomic(self.path, yaml.safe_dump(self.data, sort_keys=False, allow_unicode=True, width=200))
+        write_atomic(self.path, yaml.dump(self.data, Dumper=Unaliased, sort_keys=False, allow_unicode=True, width=200))
 
 
 class Design:

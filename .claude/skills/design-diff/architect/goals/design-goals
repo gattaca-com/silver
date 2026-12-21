@@ -230,11 +230,29 @@ class Write:
 
 def inputs_of(design):
     """What each text is written from, copied from the design file: a goal's source and the changes of the Problems that claim it,
-    a Problem's goals and changes. A copy, not a hash, so that `design-drafter rename` keeps it equal to the design file."""
-    problems = design.get("problems") or []
+    a Problem's goals and the full delta entry of each change, so a part changed in place makes its Problem pending.
+    A copy, not a hash, so that `design-drafter rename` keeps it equal to the design file."""
+    problems, entries = design.get("problems") or [], delta_entries(design)
     found = {key: {"source": goal.get("source", ""), "problems": {p["id"]: p.get("changes") or [] for p in problems if key in (p.get("goal") or [])}}
              for key, goal in (design.get("goals") or {}).items()}
-    return found | {p["id"]: {"goal": p.get("goal") or [], "changes": p.get("changes") or []} for p in problems}
+    return found | {p["id"]: {"goal": p.get("goal") or [], "changes": [{"change": change, "entries": entries.get(change_name(change), [])} for change in p.get("changes") or []]}
+                    for p in problems}
+
+
+def delta_entries(design):
+    """Each entry of the design file's delta, by name: a part's id, or `from > to` for a link."""
+    found = {}
+    for delta in [design.get("system") or {}, *(design.get("inside") or {}).values()]:
+        for section in ("add", "change", "remove", "links"):
+            for entry in (delta or {}).get(section) or []:
+                if isinstance(entry, dict):
+                    found.setdefault(entry.get("id") or f"{entry.get('from')} > {entry.get('to')}", []).append(entry)
+    return found
+
+
+def change_name(change):
+    name = change.get("id", "") if isinstance(change, dict) else str(change)
+    return name if " > " in name else name.rsplit("/", 1)[-1]
 
 
 def grades_without_text(data):

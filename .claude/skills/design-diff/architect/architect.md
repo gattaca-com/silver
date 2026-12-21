@@ -28,7 +28,7 @@ Start at **Baseline** when the design's folder is empty, and at **Structure** wh
    - For silver, until its cut exists, write the inventory `<design>.design.md` and the view specs by hand, from `base.design.md`, as [inventory.md](../inventory.md) says.
    - **Gate:** `design-drafter build` refuses a design file that breaks a `DESIGN/*` rule. Before the first Goals run, it stops on `GOALS NOT RUN`, and draws and checks nothing.
 3. **Goals.** Run `design-goals write <design>` after every build that prints `GOALS NOT RUN`, `MISSING` for a text, or `GRADER NOT RUN`, and after every edit to the structure.
-   It drafts, checks, grades and rewrites the pending goal and Problem texts, and saves them in `<design>.goals.yaml`. A text is pending when it is new, edited, or its source or claimed changes changed.
+   It drafts, checks, grades and rewrites the pending goal and Problem texts, and saves them in `<design>.goals.yaml`. A text is pending when it is new or edited. A goal is also pending when its source or its Problems' changes lists change, and a Problem when one of its changes changes.
    A run with no pending text calls no agent and changes nothing.
    - It makes two to four agent calls and runs for minutes: run it in the background, or with the longest Bash timeout.
      It saves after each stage, so a stopped run started again goes on from its last stage.
