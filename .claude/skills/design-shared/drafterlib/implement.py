@@ -55,9 +55,11 @@ def agree(design):
     if stale:
         names = ", ".join("the doc head" if key == "_doc" else key for key in stale)
         raise Refusal("FLOW/STATE", f"the newcomer read of {names} is not recorded; run it and `design-drafter explained`, show the user, then ask again")
+    if ungraded := design.ungraded_goals():
+        raise Refusal("GOAL/GRADED", f"Goal {', Goal '.join(map(str, ungraded))}: not graded as written; run `design-goals write {design.name}`, which grades an edited text and keeps it when it passes, build, show the user, then ask again")
     errors = agree_errors(DesignFile(design.design_path).over_base()) if design.design_path.exists() else []
     if errors:
-        raise Refusal("DESIGN", "; ".join(errors) + "; back to Change, then show the user again")
+        raise Refusal("DESIGN", "; ".join(errors) + "; back to Structure, then show the user again")
     version, hashed = design.inventory.version, design.inventory.agreed_hash()
     design.record({AGREED: hashed, AGREED_V: version})
     return f"agreed: {design.name}.design.md v{version} {hashed}"
@@ -250,7 +252,11 @@ class Drift:
                 skipped |= {key[2], plain(part.get("Id", "")).strip()}
         built_parts = {part_key(part): part.get("Source", "") for part in built.inventory.parts}
         ids = {part_key(part): plain(part.get("Id", "")).strip() for inv in (built.inventory, design.inventory) for part in inv.parts}
-        links = {key: row.get("Status") for row in design.inventory.interfaces for key in interface_keys(row) if not {key[0], key[1]} & skipped}
+        links = {}
+        for row in design.inventory.interfaces:
+            for key in interface_keys(row):
+                if not {key[0], key[1]} & skipped and links.get(key) in (None, "removed"):        # a step a mode removes may share its key with one another mode adds
+                    links[key] = row.get("Status")
         built_links = {key: "" for row in built.inventory.interfaces for key in interface_keys(row)}
         self.matched = (len(agreed), len(links))
         self.findings = [Finding(label, key[0], key[1], key[2], where) for label, key, where in compare(agreed, built_parts)]

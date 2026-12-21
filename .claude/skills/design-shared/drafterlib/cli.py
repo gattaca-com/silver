@@ -95,7 +95,8 @@ def template(args):
 
 
 def cut(design):
-    """`DESIGN/*`: merge the design file over the base, cut views, doc spec and inventory from it, and list each word still missing."""
+    """`DESIGN/*`: merge the design file over the base, cut views, doc spec and inventory from it, and list each word still missing.
+    Returns the words still missing, and the goal and Problem texts that wait for the first `design-goals write`."""
     from .facts import DesignFile
     from .mapgen import DiffDesign
     dfile = DesignFile(design.design_path).over_base()
@@ -115,7 +116,11 @@ def cut(design):
         dfile.write()
     for line in dict.fromkeys(missing):
         print(f"  MISSING {line}; write it in {dfile.path.name}")
-    return len(set(missing))
+    if dfile.unwritten and dfile.texts.data is None:
+        return len(set(missing)), len(dfile.unwritten)
+    for line in dfile.unwritten:
+        print(f"  MISSING {line}; run `design-goals write {design.name}`, which writes it in {dfile.texts.path.name}")
+    return len(set(missing)) + len(dfile.unwritten), 0
 
 
 def write_views(cut, fix):
@@ -134,7 +139,10 @@ def write_views(cut, fix):
 def build(args):
     design, started = Design.at(args.design), time.perf_counter()
     if design.design_path.exists():
-        args.gaps = cut(design)
+        args.gaps, waiting = cut(design)
+        if waiting:
+            print(f"GOALS NOT RUN: {waiting} goal and Problem texts wait for `design-goals write {design.name}`; the build draws and checks after it")
+            return 2
         design = Design.at(args.design)
     specs = [load_spec(design.spec_path(view)) for view in design.doc.get("views", [])]
     if not specs:

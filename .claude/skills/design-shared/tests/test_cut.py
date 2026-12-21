@@ -114,6 +114,66 @@ class Cut(unittest.TestCase):
         self.assertIn("`tiny tool` | system | proposed |", (folder / "tiny.design.md").read_text())
 
 
+class GoalTexts(unittest.TestCase):
+    """`GOAL/GRADED`: design-goals keeps the texts in `tiny.goals.yaml`, and a copy of each as it saved and graded it."""
+
+    def drafter(self, folder, *args):
+        run = subprocess.run([sys.executable, str(DRAFTER), *args, str(folder / "tiny")], capture_output=True, text=True)
+        self.assertNotIn("Traceback", run.stderr)
+        return run
+
+    def texts(self, graded_problem):
+        folder = Cut.copy(self)
+        goal = {"title": "safety", "problem": "A user saw a bad file go out. It cost a day.", "decision": "Each run checks the file first. A bad file stops in 1 step."}
+        (folder / "tiny.goals.yaml").write_text(yaml.safe_dump({"goals": {"G1": goal}, "problems": {"P2": {"problem": "The Tool takes no job.", "decision": "A run reads each job."}},
+                                                                "grades": {"G1": {"problem": 8, "decision": 8}}, "written": {"G1": dict(goal, problem=graded_problem)}}))
+        return folder
+
+    def test_the_build_draws_the_saved_texts_and_names_an_ungraded_goal(self):
+        folder = self.texts(graded_problem="A user saw a bad file go out. It cost a day.")
+        run = self.drafter(folder, "build", "--no-png")
+        self.assertEqual(yaml.safe_load((folder / "tiny.doc.yaml").read_text())["goals"][0]["problem"], "A user saw a bad file go out. It cost a day.")
+        self.assertEqual(yaml.safe_load((folder / "tiny.L2-RUN.view.yaml").read_text())["lines"]["problem"], "The Tool takes no job.")
+        self.assertNotIn("GRADER NOT RUN", run.stdout)
+        self.assertNotIn("It cost a day", (folder / "tiny.design.yaml").read_text())
+        stale = self.texts(graded_problem="An older text.")
+        self.assertIn("GRADER NOT RUN for Goal 1", self.drafter(stale, "build", "--no-png").stdout)
+
+    def test_agree_refuses_an_ungraded_goal(self):
+        folder = self.texts(graded_problem="An older text.")
+        self.drafter(folder, "build", "--no-png")
+        self.drafter(folder, "explained")
+        run = self.drafter(folder, "agree")
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("GOAL/GRADED", run.stderr)
+
+    def test_a_design_with_no_goals_file_agrees(self):
+        folder = Cut.copy(self)
+        self.assertNotIn("GRADER NOT RUN", self.drafter(folder, "build", "--no-png").stdout)
+        self.drafter(folder, "explained")
+        self.assertEqual(self.drafter(folder, "agree").returncode, 0)
+
+    def test_a_build_before_the_first_goals_run_says_so_once_and_writes_no_text(self):
+        def strip(data):
+            data["goals"]["G1"] = {"source": "#1"}
+            for problem in data["problems"]:
+                del problem["problem"], problem["decision"]
+        folder = Cut.copy(self, strip)
+        run = self.drafter(folder, "build", "--no-png")
+        self.assertEqual(run.stdout.count("GOALS NOT RUN"), 1)
+        self.assertNotIn("MISSING goal", run.stdout)
+        self.assertNotIn("problem: ''", (folder / "tiny.design.yaml").read_text())
+
+    def test_a_problem_text_still_failing_fails_no_build(self):
+        folder = self.texts(graded_problem="A user saw a bad file go out. It cost a day.")
+        path = folder / "tiny.goals.yaml"
+        data = yaml.safe_load(path.read_text())
+        data["problems"]["P2"]["problem"] = "The Tool takes no job, and a `Zorgon` waits."
+        path.write_text(yaml.safe_dump(data))
+        run = self.drafter(folder, "build", "--no-png")
+        self.assertNotEqual(run.returncode, 1)
+
+
 class Pipeline(unittest.TestCase):
     """A program's mode is drawn as a pipeline; the fixture's `Batch/run` has five steps."""
 
