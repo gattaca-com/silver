@@ -13,11 +13,13 @@ FIXTURE = HERE.parents[3] / "design-shared" / "tests" / "fixture"
 
 # A stand-in for `claude -p`. The Writer drafts plain texts and rewrites them as Rewritten texts.
 # The Grader gives 5 to a drafted goal, and 8 to a rewrite, or 4 when the file `lower` sits beside it.
-# Beside it, `vague` makes the draft's gain vague, `down` fails the Grader, and `drafted` fails a second Draft.
+# Beside it, `vague` makes the draft's gain vague, `down` fails the Grader, `drafted` fails a second Draft, and `nocall` fails any call.
+# A text the user wrote, which says "It cost a day", grades 8.
 FAKE = r'''#!/usr/bin/env python3
 import json, pathlib, re, sys
 prompt, out = sys.stdin.read(), []
 beside = lambda name: pathlib.Path(__file__).with_name(name).exists()
+assert not beside("nocall"), "no agent is called"
 if "Grade these goals" in prompt:
     assert ".design.yaml" not in prompt, "the Grader sees no design"
     if beside("down"):
@@ -26,7 +28,7 @@ if "Grade these goals" in prompt:
     for goal, body in re.findall(r"### (\S+) · [^\n]*\n(.*?)(?=\n### |\Z)", prompt, re.S):
         out.append(f"### {goal} · t\n\n| Side | Text | Grade | Note |\n| --- | --- | --- | --- |")
         for side, text in re.findall(r"\| (Problem|Decision) \| (.*) \|", body):
-            out.append(f"| {side} | {text} | {(4 if lower else 8) if 'Rewritten' in text else 5} | n |")
+            out.append(f"| {side} | {text} | {(4 if lower else 8) if 'Rewritten' in text else 8 if 'cost a day' in text else 5} | n |")
 elif "Draft every text" in prompt:
     assert "--add-dir" in sys.argv and "GOAL/WHY" in prompt and not beside("drafted")
     gain = "stops early" if beside("vague") else "stops in 1 step"
@@ -92,6 +94,35 @@ class Write(unittest.TestCase):
         run = subprocess.run([sys.executable, str(PROGRAM), "write", str(folder / "tiny"), "--claude", str(folder / "claude")], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(yaml.safe_load((folder / "tiny.goals.yaml").read_text())["goals"]["G1"]["problem"], "Rewritten problem.")
+
+
+    def rerun(self, folder, edit=None):
+        if edit:
+            path = folder / "tiny.goals.yaml"
+            path.write_text(path.read_text().replace(*edit, 1))
+        return subprocess.run([sys.executable, str(PROGRAM), "write", str(folder / "tiny"), "--claude", str(folder / "claude")], capture_output=True, text=True)
+
+    def test_a_rerun_on_an_unchanged_design_calls_no_agent_and_keeps_every_text(self):
+        folder = self.folder([])
+        self.rerun(folder)
+        before = (folder / "tiny.goals.yaml").read_text()
+        (folder / "nocall").touch()
+        run = self.rerun(folder)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("unchanged, no agent called", run.stdout)
+        self.assertEqual((folder / "tiny.goals.yaml").read_text(), before)
+
+    def test_a_goal_the_user_edits_is_graded_and_kept_when_it_passes(self):
+        folder = self.folder([])
+        self.rerun(folder)
+        (folder / "drafted").touch()
+        run = self.rerun(folder, edit=("problem: Rewritten problem.", "problem: A user saw a bad file ship. It cost a day."))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        saved = yaml.safe_load((folder / "tiny.goals.yaml").read_text())
+        self.assertEqual(saved["goals"]["G1"]["problem"], "A user saw a bad file ship. It cost a day.")
+        self.assertEqual(saved["grades"]["G1"]["problem"], 8)
+        self.assertIn("0 of 0 rewrites kept", run.stdout)
+        self.assertEqual(saved["grades"]["G1"]["graded"]["problem"], "A user saw a bad file ship. It cost a day.")
 
 
 if __name__ == "__main__":

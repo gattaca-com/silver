@@ -1,13 +1,15 @@
 # design-goals
 
-A program that writes every goal and Problem text of one design, apart from its structure. The Design Architect runs it once per version whose structure or goal sources changed.
+A program that writes the goal and Problem texts of one design, apart from its structure. The Design Architect runs it after each structure edit.
+It works only on pending texts: new ones, ones edited since its last run, and ones whose inputs changed. A goal's inputs are its `source` and the changes of the Problems that claim it; a Problem's are its goals and changes.
+A text that is not pending keeps its words and its grade, and a run with no pending text calls no agent.
 It reads the design file, and saves the texts and the goals' grades in `<design>.goals.yaml`. design-drafter merges that file at build (`GOAL/GRADED`).
 Run `design-goals write <design>`. Each step runs once, in this order, and the file is saved after each. A stopped run goes on from its last stage, while the design file is unchanged.
 
-1. **Draft.** Start one fresh Writer agent on the design file ([writer.md](writer.md)), with the `GOAL` and `LEVEL` rules of [rules.md](../../rules.md). It drafts every goal from its `source`, and every Problem, from the design file and the code. It may read files, and change none.
+1. **Draft.** Start one fresh Writer agent on the design file ([writer.md](writer.md)), with the `GOAL` and `LEVEL` rules of [rules.md](../../rules.md). It drafts each new goal and Problem, and each one whose inputs changed, from the design file and the code. An edited text is not drafted. It may read files, and change none.
 2. **Check.** Run the `GOAL/*` checks of [rules.py](rules.py) over every text, and list each text that breaks one.
-3. **Grade.** Start one fresh Grader agent on the Goals table ([grader.md](grader.md)). It sees no design and no code, and grades each problem and decision from 1 to 10.
-4. **Rewrite.** Start one fresh Writer agent on each text that breaks a rule or graded below 7, with the rules it breaks and no grade.
+3. **Grade.** Start one fresh Grader agent on the pending goals ([grader.md](grader.md)). It sees no design and no code, and grades each problem and decision from 1 to 10.
+4. **Rewrite.** Start one fresh Writer agent on each pending text that breaks a rule or graded below 7, with the rules it breaks and no grade.
 5. **Regrade.** Run the checks again, and start one fresh Grader agent on the rewritten goals. Each text keeps the version that breaks fewer rules. At equal rules it keeps the one whose lower grade is higher, and the rewrite on a tie.
 6. **Save.** Write the texts and the last grades, each with the text it graded, to `<design>.goals.yaml`. Print each text still failing or below 7, the Writer's questions and how many rewrites it kept, with no grade and no rule. Then print the agent calls and their cost.
 

@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "design-shared"))
-from drafterlib.check import PAIR_SENTENCES, SENTENCE_WORDS, long_sentences, split_sentences, unexplained  # noqa: E402
+from drafterlib.check import MAX_LINE_WORDS, PAIR_SENTENCES, SENTENCE_WORDS, long_sentences, split_sentences, unexplained, words  # noqa: E402
 from drafterlib.svg import plain  # noqa: E402
 
 GOAL_SENTENCES = {"problem": (1, 3), "decision": (1, 2)}   # `GOAL/FLOW`: the Problem tells one case, the Decision the change and its gain
@@ -63,6 +63,8 @@ class GoalRules:
             count = len(split_sentences(problem.get(side, "")))
             if not 1 <= count <= PAIR_SENTENCES[side]:
                 failures.append(f"LEVEL/DECISION the {side} has {count} sentences; write 1 to {PAIR_SENTENCES[side]}")
+            if len(words(plain(problem.get(side, "")))) > MAX_LINE_WORDS:
+                failures.append(f"LEVEL/DECISION the {side} has {len(words(plain(problem.get(side, ''))))} words; at most {MAX_LINE_WORDS}")
             failures += self.prose(side, problem.get(side, ""))
         return failures
 

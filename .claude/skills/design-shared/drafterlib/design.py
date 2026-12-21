@@ -344,8 +344,8 @@ class GoalTexts:
         try:
             data = yaml.safe_load(self.path.read_text()) or {}
         except yaml.YAMLError as error:
-            raise Refusal("GOAL/GRADED", f"{self.path} is no YAML ({error}); run design-goals write again, which moves it aside")
-        shapes = [data] + [data.get(key) or {} for key in ("goals", "problems", "grades")] if isinstance(data, dict) else [data]
+            raise Refusal("GOAL/GRADED", f"{self.path} is no YAML ({' '.join(str(error).split())}); run design-goals write again, which moves it aside")
+        shapes = [data] + [data.get(key) or {} for key in ("goals", "problems", "grades", "rewrites", "inputs", "written")] if isinstance(data, dict) else [data]
         shapes += [entry for shape in shapes[1:] if isinstance(shape, dict) for entry in shape.values()]
         if not all(isinstance(shape, dict) for shape in shapes):
             raise Refusal("GOAL/GRADED", f"{self.path} is no goals file: each section and entry is a mapping; run design-goals write again, which moves it aside")
@@ -369,11 +369,11 @@ class GoalTexts:
         graded = [{f: g.get("graded", {}).get(f) for f in self.GRADED} for g in (self.data.get("grades") or {}).values()]
         return [n for n, goal in enumerate(goals, 1) if {f: goal.get(f) for f in self.GRADED} not in graded]
 
-    def save(self, stage, design, goals, problems, grades, questions, rewrites=None):
-        """Write the texts after `stage`; each grade gets the text of its goal, which is the text it graded."""
+    def save(self, stage, design, goals, problems, grades, questions, **extra):
+        """Write the texts after `stage`; each grade gets the text of its goal, which is the text it graded. Each non-empty `extra` is kept as given."""
         self.data = {"stage": stage, "design": design, "goals": goals, "problems": problems,
                      "grades": {key: {**grade, "graded": {f: goals[key].get(f, "") for f in self.GRADED}} for key, grade in grades.items()},
-                     "questions": questions} | ({"rewrites": rewrites} if rewrites else {})
+                     "questions": questions} | {key: value for key, value in extra.items() if value}
         write_atomic(self.path, yaml.safe_dump(self.data, sort_keys=False, allow_unicode=True, width=200))
 
 
@@ -516,7 +516,8 @@ class Design:
         return "Built, reviewed → design-drafter pr on the user's go"
 
     def sources(self):
-        paths = [self.design_path, self.dir / f"{self.name}.design.md", self.doc_spec_path] + [self.spec_path(v) for v in self.doc.get("views", [])]
+        paths = [self.design_path, GoalTexts.beside(self.design_path, read=False).path, self.dir / f"{self.name}.design.md", self.doc_spec_path] \
+            + [self.spec_path(v) for v in self.doc.get("views", [])]
         return [p for p in paths if p.exists()]
 
     def specs(self):

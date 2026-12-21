@@ -56,7 +56,7 @@ def agree(design):
         names = ", ".join("the doc head" if key == "_doc" else key for key in stale)
         raise Refusal("FLOW/STATE", f"the newcomer read of {names} is not recorded; run it and `design-drafter explained`, show the user, then ask again")
     if ungraded := design.ungraded_goals():
-        raise Refusal("GOAL/GRADED", f"Goal {', Goal '.join(map(str, ungraded))} are not graded as they stand; run `design-goals write {design.name}`, build, show the user, then ask again")
+        raise Refusal("GOAL/GRADED", f"Goal {', Goal '.join(map(str, ungraded))}: not graded as written; run `design-goals write {design.name}`, which grades an edited text and keeps it when it passes, build, show the user, then ask again")
     errors = agree_errors(DesignFile(design.design_path).over_base()) if design.design_path.exists() else []
     if errors:
         raise Refusal("DESIGN", "; ".join(errors) + "; back to Structure, then show the user again")

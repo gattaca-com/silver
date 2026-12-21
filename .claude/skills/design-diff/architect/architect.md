@@ -26,11 +26,13 @@ Start at **Baseline** when the design's folder is empty, and at **Structure** wh
      Add a variant rather than change what an existing event means.
    - An accepted call from a review is one such edit: add its delta, and move its entry from `<design>.decisions.yaml` to `decisions`.
    - For silver, until its cut exists, write the inventory `<design>.design.md` and the view specs by hand, from `base.design.md`, as [inventory.md](../inventory.md) says.
-   - **Gate:** `design-drafter build` refuses a design file that breaks a `DESIGN/*` rule.
-3. **Goals.** Run `design-goals write <design>` whenever the structure or a goal's source changed. It drafts, checks, grades and rewrites every goal and Problem text, and saves them in `<design>.goals.yaml`.
+   - **Gate:** `design-drafter build` refuses a design file that breaks a `DESIGN/*` rule. Before the first Goals run, it stops on `GOALS NOT RUN`, and draws and checks nothing.
+3. **Goals.** Run `design-goals write <design>` after every build that prints `GOALS NOT RUN`, `MISSING` for a text, or `GRADER NOT RUN`, and after every edit to the structure.
+   It drafts, checks, grades and rewrites the pending goal and Problem texts, and saves them in `<design>.goals.yaml`. A text is pending when it is new, edited, or its source or claimed changes changed.
+   A run with no pending text calls no agent and changes nothing.
    - It makes two to four agent calls and runs for minutes: run it in the background, or with the longest Bash timeout.
      It saves after each stage, so a stopped run started again goes on from its last stage.
-   - You never edit that file, and you never see a grade or a broken rule.
+   - You never edit that file, and you never see a grade or a broken rule. The user may edit a text there: the next run grades it, keeps it when it passes, and rewrites from it otherwise.
    - Keep what it prints for your reply: each text still failing, and each question of the Writer. A question you can answer from the brief goes into the design file, then run it again once.
    - **Gate:** `design-goals write` exits 0 once every text is saved.
 4. **Judge.** On a change only, judge the edited parts against `/design-review`'s [rules.md](../../design-review/rules.md) (`STATE`, `FIELDS`, `PARAMS`, `ISOLATION`, `COMPACT`, `INVARIANT`, `PERF`), and against code facts. For every wait, ask what happens when its release event comes before the waiter parks: it must be remembered and checked at park, or the waiter hangs. Report a broken rule as a finding with its ID and a fix; never apply the fix silently. A change the code can't support, or one that reopens an earlier decision, goes into your reply before anything is drawn (`FLOW/JUDGE`).

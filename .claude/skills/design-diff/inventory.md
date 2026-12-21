@@ -66,7 +66,7 @@ A silver diff still has no cut. Write its inventory and view specs by hand, as b
 
 ## Goal texts: `<design>.goals.yaml`
 
-`design-goals write` writes it, and nobody edits it ([goals.md](architect/goals/goals.md)). `design-drafter build` merges its texts into the goals and Problems of the design file.
+`design-goals write` writes it ([goals.md](architect/goals/goals.md)). The user may edit a text; the Design Architect never does. `design-drafter build` merges its texts into the goals and Problems of the design file.
 
 ```yaml
 stage: save                  # the last stage done; a run saves after each, and only `save` ends it
@@ -79,6 +79,11 @@ problems:
 grades:                      # GOAL/GRADED: each grade keeps the text it graded
   G1: {problem: 8, decision: 7, notes: {problem: "…", decision: "…"}, graded: {title: size, problem: "…", decision: "…"}}
 questions: ["P1: the Writer's question, when a reason is missing"]
+inputs:                      # what each text was written from, copied from the design file; a change makes the text pending
+  G1: {source: '"the quote"', problems: {P1: [run, Read]}}
+  P1: {goal: [G1], changes: [run, Read]}
+written: {P1: {problem: "…", decision: "…"}}   # each Problem as last saved, so a user's edit is seen
+pending: [G1, P1]            # only while a run is unfinished: the texts it works on
 ```
 
 A goal whose title, problem or decision differs from every `graded` text is ungraded, and so is every goal while `stage` is not `save`. The build then prints `GRADER NOT RUN`, and `design-drafter agree` refuses it.

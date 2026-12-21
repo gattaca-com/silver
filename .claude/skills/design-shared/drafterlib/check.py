@@ -501,7 +501,7 @@ class Report:
         """Exit 0 means the mechanical rules hold. `READER NOT RUN` rides on the last line: the doc is not ready to show."""
         verdict = f"{self.findings} findings" if self.findings else "ok"
         extra = (f", {self.warnings} fit warnings" if self.warnings else "") + (f", {self.asserts} drafter asserts: report them, edit nothing" if self.asserts else "") \
-            + (f", {self.failing} goal texts still failing: pass them on" if self.failing else "")
+            + (f", {self.failing} rules still broken by saved Problem texts: pass them on" if self.failing else "")
         print(f"design-drafter check: {verdict}{extra}{', READER NOT RUN' if self.unread else ''}")
         return 0 if not self.findings else 1
 
@@ -1233,7 +1233,7 @@ def check_design(report, design, png=True):
             report.fail(f"TEXT/NO_RULE_ID the doc cites {cited}; a rule ID tells its reader nothing, so say what the rule does in plain words")
 
     if not is_current(design.doc) and not is_drift(design.doc) and (ungraded := design.ungraded_goals()):
-        report.line(f"GRADER NOT RUN for Goal {', Goal '.join(map(str, ungraded))}: their texts are not graded as they stand; run `design-goals write {design.name}`")
+        report.line(f"GRADER NOT RUN for Goal {', Goal '.join(map(str, ungraded))}: not graded as written; run `design-goals write {design.name}`, which grades an edited text and keeps it when it passes")
     read, now = design.lock(), design.reader_hashes()
     stale = ["the doc head" if key == "_doc" else key for key in now if read.get(key) != now[key]]
     if is_drift(design.doc):
