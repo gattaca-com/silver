@@ -2,7 +2,6 @@
 //! shared by its subnets and fork digests. Consumers select the TCache route
 //! when dequeuing, so observers of a single queue need no special wiring.
 use flux::{
-    communication::queue::StartPosition,
     spine::{SpineAdapter, SpineProducers},
     timing::IngestionTime,
     type_hash_derive::TypeHash,
@@ -36,10 +35,7 @@ macro_rules! gossip_queues {
         impl GossipKind {
             pub fn subscribe(self, adapter: &mut SpineAdapter<SilverSpine>) {
                 match self {
-                    $(Self::$kind => {
-                        adapter.set_start::<$message>(StartPosition::Session);
-                        adapter.subscribe_broadcast::<$message>();
-                    })*
+                    $(Self::$kind => adapter.subscribe_broadcast::<$message>(),)*
                 }
             }
 

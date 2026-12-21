@@ -675,7 +675,6 @@ impl Tile<SilverSpine> for Controller {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         adapter.subscribe_broadcast::<BeaconStateEvent>();
         adapter.subscribe_broadcast::<GossipMsgIn>();
-        // Storage replays saved peers once, possibly before our first pass.
         adapter.subscribe_broadcast::<PeerEvent>();
         if self.cell_ingress.is_some() {
             adapter.subscribe_broadcast::<CellStoreEvent>();

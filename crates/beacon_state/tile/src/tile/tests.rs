@@ -7412,6 +7412,7 @@ fn following_flushes_both_signature_batches_in_one_pass() {
 fn early_gossip_runs_one_round_per_pass_across_queues() {
     let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(10);
     let sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    tile.on_attach(&mut adapter);
     for topic in [
         GossipTopic::BeaconBlock,
         GossipTopic::BeaconBlock,
@@ -7421,7 +7422,6 @@ fn early_gossip_runs_one_round_per_pass_across_queues() {
     ] {
         sink.producers.produce_gossip(gossip_msg(&mut gp, &[0; 32], topic));
     }
-    tile.on_attach(&mut adapter);
     let mut seen = Vec::new();
     for _ in 0..2 {
         let mut pass = Vec::new();

@@ -1555,7 +1555,6 @@ impl BeaconStateTile {
 
 impl Tile<SilverSpine> for BeaconStateTile {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
-        // Control can publish before this tile's thread attaches.
         for kind in GossipKind::ALL {
             if gossip_budget(kind) != 0 {
                 kind.subscribe(adapter);
