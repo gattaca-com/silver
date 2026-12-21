@@ -7,15 +7,12 @@
 <design> is the path prefix of its files, as for design-drafter: `dir/bprime` for `dir/bprime.design.yaml`.
 A run works only on pending texts: new, edited since the last run, or whose inputs in the design file changed.
 It drafts only the new ones and those with changed inputs; a text that passes and is unchanged keeps its words and grade.
-The file is saved after each stage. A run stopped midway goes on from its last stage, while the design file is unchanged.
 """
 import argparse
-import hashlib
 import re
 import sys
 from pathlib import Path
 
-import yaml
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[2] / "design-shared")]
@@ -29,7 +26,6 @@ from drafterlib.svg import Refusal  # noqa: E402
 PASS = 7
 REPO = HERE.parents[4]
 LINE = re.compile(r"^(Title|Problem|Decision|Gain|Question): *(.*)$")
-STAGES = ("draft", "grade", "rewrite", GoalTexts.DONE)
 
 
 class Texts:
@@ -81,7 +77,7 @@ def fields_of(block):
 
 
 class Write:
-    """`write`: one design's pending texts. Draft, Check, Grade, Rewrite, Regrade, Save, each once, saved after each."""
+    """`write`: one design's pending texts. Draft, Check, Grade, Rewrite, Regrade, Save, each once."""
 
     def __init__(self, design, agents):
         self.agents = agents
@@ -89,14 +85,7 @@ class Write:
         self.design_path = prefix.with_name(f"{prefix.name}.design.yaml")
         if not self.design_path.exists():
             raise SystemExit(f"design-goals: no {self.design_path}; the Design Architect writes the structure first")
-        self.digest = hashlib.sha256(self.design_path.read_bytes()).hexdigest()[:16]
-        try:
-            self.file = GoalTexts.beside(self.design_path)
-        except Refusal as refusal:
-            bad = GoalTexts.beside(self.design_path, read=False).path
-            bad.rename(bad.with_name(bad.name + ".bad"))
-            print(f"design-goals: {refusal}; moved it to {bad.name}.bad, and drafting anew")
-            self.file = GoalTexts.beside(self.design_path)
+        self.file = GoalTexts.beside(self.design_path)
         dfile = DesignFile(self.design_path)
         self.sources = {key: goal.get("source", "") for key, goal in (dfile.data.get("goals") or {}).items()}
         self.problem_ids = [p["id"] for p in dfile.data.get("problems") or []]
@@ -153,40 +142,26 @@ class Write:
                 self.kept.append(key)
         return Texts(goals, problems), graded
 
-    def save(self, stage, texts, graded, rewrites=None, pending=()):
-        self.file.save(stage, self.digest, texts.goals, texts.problems, graded, self.questions, inputs=self.inputs,
-                       written=texts.problems, pending=list(pending), rewrites=rewrites and {"goals": rewrites.goals, "problems": rewrites.problems})
+    def save(self, texts, graded):
+        self.file.save(texts.goals, texts.problems, graded, self.questions, self.inputs)
 
     def plan(self):
-        """The saved texts and grades, the keys to draft, and the pending keys: new, edited since saved, or with changed inputs.
-
-        A file a run never finished leaves every text pending."""
+        """The saved texts and grades, the keys to draft, and the pending keys: new, edited since saved, ungraded, or with changed inputs."""
         data = self.file.data or {}
-        saved, grade_of = Texts(data.get("goals") or {}, data.get("problems") or {}), grades_without_text(data)
-        finished, inputs, written = data.get("stage") == GoalTexts.DONE, data.get("inputs") or {}, data.get("written") or {}
+        saved, saved_grades = Texts(data.get("goals") or {}, data.get("problems") or {}), data.get("grades") or {}
+        inputs, written = data.get("inputs") or {}, data.get("written") or {}
         drafts, pending = [], []
         for key in [*self.sources, *self.problem_ids]:
             text = saved.goals.get(key) if key in self.sources else saved.problems.get(key)
             fields = GoalTexts.GRADED if key in self.sources else GoalTexts.FIELDS["problems"]
-            graded_text = (data.get("grades") or {}).get(key, {}).get("graded") if key in self.sources else written.get(key)
             if not text or not all(text.get(f) for f in fields) or inputs.get(key) != self.inputs[key]:
                 drafts.append(key)
-            elif finished and {f: text.get(f) for f in fields} == {f: (graded_text or {}).get(f) for f in fields}:
+            elif {f: text.get(f) for f in fields} == {f: (written.get(key) or {}).get(f) for f in fields} and (key in saved_grades or key not in self.sources):
                 continue
             pending.append(key)
         self.questions = [q for q in data.get("questions") or [] if q.split(":")[0] in self.inputs]
         texts = Texts({key: saved.goals.get(key) or {} for key in self.sources}, {key: saved.problems.get(key) or {} for key in self.problem_ids})
-        return texts, {key: g for key, g in grade_of.items() if key in self.sources and key not in pending}, drafts, pending
-
-    def resume(self):
-        """The stage a stopped run of this design file reached, with what it saved; None otherwise."""
-        data = self.file.data or {}
-        if data.get("design") != self.digest or data.get("stage") not in STAGES[:-1]:
-            return None
-        self.questions = data.get("questions") or []
-        rewrites = data.get("rewrites") or {}
-        return (data["stage"], Texts(data.get("goals") or {}, data.get("problems") or {}), grades_without_text(data),
-                Texts(rewrites.get("goals") or {}, rewrites.get("problems") or {}), data.get("pending") or [])
+        return texts, {key: g for key, g in saved_grades.items() if key in self.sources and key not in pending}, drafts, pending
 
     def report(self, texts, graded, saved=True):
         failures = self.check(texts)
@@ -202,28 +177,19 @@ class Write:
               f"{len(self.kept)} of {len(self.rewritten)} rewrites kept, {len(failing) + len(sources)} still failing, {len(self.questions)} questions")
 
     def run(self):
-        stage, texts, graded, rewrites, pending = self.resume() or (None, None, {}, Texts({}, {}), [])
-        if stage:
-            print(f"design-goals: going on after {stage}, from {self.file.path.name}")
-        else:
-            texts, graded, drafts, pending = self.plan()
-            if not pending:
-                if set(texts.goals) | set(texts.problems) != set((self.file.data or {}).get("goals") or {}) | set((self.file.data or {}).get("problems") or {}):
-                    self.save(GoalTexts.DONE, texts, graded)
-                self.report(texts, graded, saved=False)
-                return 0
-            if drafts:
-                texts = self.draft(texts, drafts)
-            self.save("draft", texts, graded, pending=pending)
-        if stage in (None, "draft"):
-            graded = graded | self.grade(texts, [key for key in pending if key in texts.goals])
-            self.save("grade", texts, graded, pending=pending)
-        if stage in (None, "draft", "grade"):
-            rewrites = self.rewrite(texts, self.check(texts), graded, pending)
-            self.save("rewrite", texts, graded, rewrites, pending)
+        texts, graded, drafts, pending = self.plan()
+        if not pending:
+            if set(texts.goals) | set(texts.problems) != set((self.file.data or {}).get("goals") or {}) | set((self.file.data or {}).get("problems") or {}):
+                self.save(texts, graded)
+            self.report(texts, graded, saved=False)
+            return 0
+        if drafts:
+            texts = self.draft(texts, drafts)
+        graded = graded | self.grade(texts, [key for key in pending if key in texts.goals])
+        rewrites = self.rewrite(texts, self.check(texts), graded, pending)
         self.rewritten = [*rewrites.goals, *rewrites.problems]
         texts, graded = self.regrade(texts, rewrites, graded)
-        self.save(GoalTexts.DONE, texts, graded)
+        self.save(texts, graded)
         self.report(texts, graded)
         return 0
 
@@ -253,10 +219,6 @@ def delta_entries(design):
 def change_name(change):
     name = change.get("id", "") if isinstance(change, dict) else str(change)
     return name if " > " in name else name.rsplit("/", 1)[-1]
-
-
-def grades_without_text(data):
-    return {key: {k: v for k, v in grade.items() if k != "graded"} for key, grade in (data.get("grades") or {}).items()}
 
 
 def min_grade(graded):

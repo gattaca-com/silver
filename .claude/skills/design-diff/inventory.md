@@ -69,26 +69,23 @@ A silver diff still has no cut. Write its inventory and view specs by hand, as b
 `design-goals write` writes it ([goals.md](architect/goals/goals.md)). The user may edit a text; the Design Architect never does. `design-drafter build` merges its texts into the goals and Problems of the design file.
 
 ```yaml
-stage: save                  # the last stage done; a run saves after each, and only `save` ends it
-design: 035b33a98c71974b     # the design file a stopped run goes on from
 goals:
   G1: {title: size, problem: "What the reviewer saw. What it costs.", decision: "What the design does. The gain, with a number."}
   G2: {title: isolation, problem: "…", decision: "… An effect a person can observe.", gain: effect}
 problems:
   P1: {problem: "What goes wrong today, at this Problem's home.", decision: "What changes and who gains."}
 grades:                      # GOAL/GRADED: each grade keeps the text it graded
-  G1: {problem: 8, decision: 7, notes: {problem: "…", decision: "…"}, graded: {title: size, problem: "…", decision: "…"}}
+  G1: {problem: 8, decision: 7, notes: {problem: "…", decision: "…"}}
 questions: ["P1: the Writer's question, when a reason is missing"]
 inputs:                      # what each text was written from, copied from the design file; a change makes the text pending
   G1: {source: '"the quote"', problems: {P1: [run, Read]}}
   P1: {goal: [G1], changes: [{change: run, entries: [{id: run, kind: part, role: …, purpose: …}]}, …]}
-written: {P1: {problem: "…", decision: "…"}}   # each Problem as last saved, so a user's edit is seen
-pending: [G1, P1]            # only while a run is unfinished: the texts it works on
+written: {G1: {title: size, problem: "…", decision: "…"}, P1: {problem: "…", decision: "…"}}   # each text as saved and graded, so a user's edit is seen
 ```
 
-A goal whose title, problem or decision differs from every `graded` text is ungraded, and so is every goal while `stage` is not `save`. The build then prints `GRADER NOT RUN`, and `design-drafter agree` refuses it.
+A goal whose title, problem or decision differs from every `written` copy of a graded goal is ungraded. The build then prints `GRADER NOT RUN`, and `design-drafter agree` refuses it.
 A design with no such file, such as a silver diff or one agreed before design-goals, is never ungraded.
-A rule a saved Problem text still breaks prints as `STILL FAILING`, and fails no build.
+The build does not check the texts from this file: design-goals checks them, and prints each one still failing.
 
 ## Design file rules
 

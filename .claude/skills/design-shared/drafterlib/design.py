@@ -1,4 +1,5 @@
 """One design on disk: the inventory, the doc spec and the view specs, plus the spec schema."""
+import copy
 import hashlib
 import json
 import re
@@ -322,22 +323,13 @@ class Inventory:
         return found[0] if found else None
 
 
-class Unaliased(yaml.SafeDumper):
-    """Writes a shared object out in full each time, so a copy edited by hand stays apart from its original."""
-
-    def ignore_aliases(self, data):
-        return True
-
-
 class GoalTexts:
     """`<design>.goals.yaml`: the goal and Problem texts design-goals writes, apart from the design file, and the grades of the goals.
 
-    Each grade keeps the text it graded, so a goal edited since is ungraded (`GOAL/GRADED`).
-    A run saves after each of its stages; `stage` names the last one done, and only `save` ends a run.
+    `written` keeps each text as design-goals saved it, so a goal edited since is ungraded (`GOAL/GRADED`).
     """
     FIELDS = {"goals": ("title", "problem", "decision", "gain"), "problems": ("problem", "decision")}
     GRADED = ("title", "problem", "decision")
-    DONE = "save"
 
     def __init__(self, path, read=True):
         self.path = Path(path)
@@ -349,14 +341,9 @@ class GoalTexts:
 
     def load(self):
         try:
-            data = yaml.safe_load(self.path.read_text()) or {}
+            return yaml.safe_load(self.path.read_text()) or {}
         except yaml.YAMLError as error:
-            raise Refusal("GOAL/GRADED", f"{self.path} is no YAML ({' '.join(str(error).split())}); run design-goals write again, which moves it aside")
-        shapes = [data] + [data.get(key) or {} for key in ("goals", "problems", "grades", "rewrites", "inputs", "written")] if isinstance(data, dict) else [data]
-        shapes += [entry for shape in shapes[1:] if isinstance(shape, dict) for entry in shape.values()]
-        if not all(isinstance(shape, dict) for shape in shapes):
-            raise Refusal("GOAL/GRADED", f"{self.path} is no goals file: each section and entry is a mapping; run design-goals write again, which moves it aside")
-        return data
+            raise Refusal("GOAL/GRADED", f"{self.path} is no YAML ({' '.join(str(error).split())}); fix it")
 
     def merged_goals(self, goals):
         """The design file's goals, each with its texts laid over it."""
@@ -368,20 +355,16 @@ class GoalTexts:
         return [{**p, **{f: texts[p.get("id")][f] for f in self.FIELDS["problems"] if (texts.get(p.get("id")) or {}).get(f)}} for p in problems]
 
     def ungraded(self, goals):
-        """The numbers of the goals whose title, problem and decision no grade holds; none when design-goals never ran, all while a run is unfinished."""
+        """The numbers of the goals whose title, problem and decision no graded, saved text holds; none when design-goals never ran."""
         if self.data is None:
             return []
-        if self.data.get("stage", self.DONE) != self.DONE:
-            return list(range(1, len(goals) + 1))
-        graded = [{f: g.get("graded", {}).get(f) for f in self.GRADED} for g in (self.data.get("grades") or {}).values()]
+        written = self.data.get("written") or {}
+        graded = [{f: (written.get(key) or {}).get(f) for f in self.GRADED} for key in self.data.get("grades") or {}]
         return [n for n, goal in enumerate(goals, 1) if {f: goal.get(f) for f in self.GRADED} not in graded]
 
-    def save(self, stage, design, goals, problems, grades, questions, **extra):
-        """Write the texts after `stage`; each grade gets the text of its goal, which is the text it graded. Each non-empty `extra` is kept as given."""
-        self.data = {"stage": stage, "design": design, "goals": goals, "problems": problems,
-                     "grades": {key: {**grade, "graded": {f: goals[key].get(f, "") for f in self.GRADED}} for key, grade in grades.items()},
-                     "questions": questions} | {key: value for key, value in extra.items() if value}
-        write_atomic(self.path, yaml.dump(self.data, Dumper=Unaliased, sort_keys=False, allow_unicode=True, width=200))
+    def save(self, goals, problems, grades, questions, inputs):
+        self.data = {"goals": goals, "problems": problems, "grades": grades, "questions": questions, "inputs": inputs, "written": copy.deepcopy(goals | problems)}
+        write_atomic(self.path, yaml.safe_dump(self.data, sort_keys=False, allow_unicode=True, width=200))
 
 
 class Design:

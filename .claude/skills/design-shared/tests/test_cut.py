@@ -115,7 +115,7 @@ class Cut(unittest.TestCase):
 
 
 class GoalTexts(unittest.TestCase):
-    """`GOAL/GRADED`: design-goals keeps the texts in `tiny.goals.yaml`, each grade with the text it graded."""
+    """`GOAL/GRADED`: design-goals keeps the texts in `tiny.goals.yaml`, and a copy of each as it saved and graded it."""
 
     def drafter(self, folder, *args):
         run = subprocess.run([sys.executable, str(DRAFTER), *args, str(folder / "tiny")], capture_output=True, text=True)
@@ -125,9 +125,8 @@ class GoalTexts(unittest.TestCase):
     def texts(self, graded_problem):
         folder = Cut.copy(self)
         goal = {"title": "safety", "problem": "A user saw a bad file go out. It cost a day.", "decision": "Each run checks the file first. A bad file stops in 1 step."}
-        grade = {"problem": 8, "decision": 8, "graded": dict(goal, problem=graded_problem)}
         (folder / "tiny.goals.yaml").write_text(yaml.safe_dump({"goals": {"G1": goal}, "problems": {"P2": {"problem": "The Tool takes no job.", "decision": "A run reads each job."}},
-                                                                "grades": {"G1": grade}}))
+                                                                "grades": {"G1": {"problem": 8, "decision": 8}}, "written": {"G1": dict(goal, problem=graded_problem)}}))
         return folder
 
     def test_the_build_draws_the_saved_texts_and_names_an_ungraded_goal(self):
@@ -165,14 +164,13 @@ class GoalTexts(unittest.TestCase):
         self.assertNotIn("MISSING goal", run.stdout)
         self.assertNotIn("problem: ''", (folder / "tiny.design.yaml").read_text())
 
-    def test_a_problem_text_still_failing_is_passed_on_and_fails_no_build(self):
+    def test_a_problem_text_still_failing_fails_no_build(self):
         folder = self.texts(graded_problem="A user saw a bad file go out. It cost a day.")
         path = folder / "tiny.goals.yaml"
         data = yaml.safe_load(path.read_text())
         data["problems"]["P2"]["problem"] = "The Tool takes no job, and a `Zorgon` waits."
         path.write_text(yaml.safe_dump(data))
         run = self.drafter(folder, "build", "--no-png")
-        self.assertIn("STILL FAILING GOAL/FIRST_USE", run.stdout)
         self.assertNotEqual(run.returncode, 1)
 
 

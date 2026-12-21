@@ -475,7 +475,7 @@ def previews(svgs, out_dir):
 # ── report ───────────────────────────────────────────────────────────────────────────────────────
 class Report:
     def __init__(self):
-        self.findings, self.warnings, self.asserts, self.failing, self.unread, self.generated = 0, 0, 0, 0, False, False
+        self.findings, self.warnings, self.asserts, self.unread, self.generated = 0, 0, 0, False, False
 
     def line(self, text):
         print(text)
@@ -492,16 +492,10 @@ class Report:
             self.findings += 1
             print("  FAIL", text)
 
-    def still_failing(self, text):
-        """A rule a text of `<design>.goals.yaml` still breaks: design-goals passed it to the user, so it fails nothing here."""
-        self.failing += 1
-        print("  STILL FAILING", text)
-
     def close(self):
         """Exit 0 means the mechanical rules hold. `READER NOT RUN` rides on the last line: the doc is not ready to show."""
         verdict = f"{self.findings} findings" if self.findings else "ok"
-        extra = (f", {self.warnings} fit warnings" if self.warnings else "") + (f", {self.asserts} drafter asserts: report them, edit nothing" if self.asserts else "") \
-            + (f", {self.failing} rules still broken by saved Problem texts: pass them on" if self.failing else "")
+        extra = (f", {self.warnings} fit warnings" if self.warnings else "") + (f", {self.asserts} drafter asserts: report them, edit nothing" if self.asserts else "")
         print(f"design-drafter check: {verdict}{extra}{', READER NOT RUN' if self.unread else ''}")
         return 0 if not self.findings else 1
 
@@ -678,17 +672,13 @@ def check_doc(report, design, specs, pictures):
     if design.inventory:
         known |= identifiers(" ".join(list(design.inventory.by_id) + [row.get("Via", "") for row in design.inventory.interfaces]))
 
-    written = {text for problem in (GoalTexts.beside(design.design_path).data or {}).get("problems", {}).values() for text in problem.values()}
-
-    def fail_for(*texts):
-        return report.still_failing if texts and all(text in written for text in texts) else report.fail
+    from_goals = {text for problem in (GoalTexts.beside(design.design_path).data or {}).get("problems", {}).values() for text in problem.values()}
 
     def prose(where, text):
-        fail = fail_for(text)
         for count, sentence in long_sentences(text):
-            fail(f"TEXT/SENTENCE {where}: a sentence has {count} words, at most {SENTENCE_WORDS}: {sentence[:60]!r}…")
+            report.fail(f"TEXT/SENTENCE {where}: a sentence has {count} words, at most {SENTENCE_WORDS}: {sentence[:60]!r}…")
         for name in unexplained(text, known):
-            fail(f"GOAL/FIRST_USE {where}: {name} is no spec term, no silver term and in no picture; say what it is where it first appears, or replace it")
+            report.fail(f"GOAL/FIRST_USE {where}: {name} is no spec term, no silver term and in no picture; say what it is where it first appears, or replace it")
 
 
     for spec in specs:
@@ -713,14 +703,14 @@ def check_doc(report, design, specs, pictures):
         if single == ("pairs" in lines) or (single and not ("problem" in lines and "decision" in lines)):
             report.fail(f"LEVEL/DECISION {view}: write one decision as problem/decision strings, or two to four as pairs")
         for key in ("problem", "decision", "expected"):
-            if key not in lines:
+            if key not in lines or lines[key] in from_goals:
                 continue
             text = lines[key]
             count, length = sentences(text), len(words(plain(text)))
             if count > MAX_SENTENCES or length > MAX_LINE_WORDS:
-                fail_for(text)(f"LEVEL/DECISION {view}: {key} has {count} sentences and {length} words; at most {MAX_SENTENCES} and {MAX_LINE_WORDS}")
+                report.fail(f"LEVEL/DECISION {view}: {key} has {count} sentences and {length} words; at most {MAX_SENTENCES} and {MAX_LINE_WORDS}")
             if key == "decision" and count > 1:
-                fail_for(text)(f"LEVEL/DECISION {view}: the decision has {count} sentences; one decision is one sentence, several are pairs")
+                report.fail(f"LEVEL/DECISION {view}: the decision has {count} sentences; one decision is one sentence, several are pairs")
             prose(f"{view} {key}", text)
         pairs = lines.get("pairs") or []
         if "pairs" in lines and not MIN_PAIRS <= len(pairs) <= MAX_PAIRS:
@@ -729,18 +719,20 @@ def check_doc(report, design, specs, pictures):
         for i, pair in enumerate(pairs, 1):
             for key in ("problem", "decision"):
                 text = pair[key]
+                if text in from_goals:
+                    continue
                 total += len(words(plain(text)))
                 if sentences(text) > PAIR_SENTENCES[key]:
-                    fail_for(text)(f"LEVEL/DECISION {view}: pair {i}: the {key} holds {sentences(text)} sentences, at most {PAIR_SENTENCES[key]}; split the pair")
+                    report.fail(f"LEVEL/DECISION {view}: pair {i}: the {key} holds {sentences(text)} sentences, at most {PAIR_SENTENCES[key]}; split the pair")
                 if ";" in "".join(text.split("`")[::2]):
-                    fail_for(text)(f"LEVEL/DECISION {view}: pair {i}: the {key} joins two things with ';'; split the pair")
+                    report.fail(f"LEVEL/DECISION {view}: pair {i}: the {key} joins two things with ';'; split the pair")
                 prose(f"{view} pair {i} {key}", text)
             other = decided.get(plain(pair["decision"]))
             if other and other != view:
                 report.fail(f"LEVEL/DECISION {view}: pair {i} repeats {other}; a decision belongs to one layer")
             decided.setdefault(plain(pair["decision"]), view)
         if total > MAX_PAIR_WORDS:
-            fail_for(*(pair[key] for pair in pairs for key in ("problem", "decision")))(f"LEVEL/DECISION {view}: the pairs hold {total} words, at most {MAX_PAIR_WORDS}")
+            report.fail(f"LEVEL/DECISION {view}: the pairs hold {total} words, at most {MAX_PAIR_WORDS}")
         for goal in lines["goals"]:
             if not 1 <= goal <= len(doc["goals"]):
                 report.fail(f"LEVEL/DECISION {view}: Expected names Goal {goal}, and the doc has {len(doc['goals'])}")

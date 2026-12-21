@@ -31,7 +31,7 @@ Start at **Baseline** when the design's folder is empty, and at **Structure** wh
    It drafts, checks, grades and rewrites the pending goal and Problem texts, and saves them in `<design>.goals.yaml`. A text is pending when it is new or edited. A goal is also pending when its source or its Problems' changes lists change, and a Problem when one of its changes changes.
    A run with no pending text calls no agent and changes nothing.
    - It makes two to four agent calls and runs for minutes: run it in the background, or with the longest Bash timeout.
-     It saves after each stage, so a stopped run started again goes on from its last stage.
+     It saves once, at the end. A stopped run saves nothing: run it again.
    - You never edit that file, and you never see a grade or a broken rule. The user may edit a text there: the next run grades it, keeps it when it passes, and rewrites from it otherwise.
    - Keep what it prints for your reply: each text still failing, and each question of the Writer. A question you can answer from the brief goes into the design file, then run it again once.
    - **Gate:** `design-goals write` exits 0 once every text is saved.
@@ -43,7 +43,6 @@ Start at **Baseline** when the design's folder is empty, and at **Structure** wh
    - A crowded picture is drawn anyway and says "not drawn: N"; the inventory lists what it left out. A fit warning never asks you to change the design.
    - A refusal names a rule and the fix: change the design file, the notes or a hand spec, not the tool. An `ASSERT` line is a bug in the tool: put it in your reply.
    - A role or a cargo that does not fit is shortened, never dropped.
-   - A `STILL FAILING` line is a goal or Problem text design-goals passed on. It fails no build: put it in your reply.
    - For silver, write `<design>.doc.yaml` and one `<design>.<view>.view.yaml` per view, starting from the matching spec in [example/](../../design-shared/example/bprime.v4.md): `system` from [bprime.L0.view.yaml](../../design-shared/example/bprime.L0.view.yaml), wait chains from [bprime.L1-BS.view.yaml](../../design-shared/example/bprime.L1-BS.view.yaml), a grid from [bprime.L1-DC.view.yaml](../../design-shared/example/bprime.L1-DC.view.yaml), a `type` from [bprime.L2.view.yaml](../../design-shared/example/bprime.L2.view.yaml).
      Start at the highest level the change reaches, and never add a view only for context.
    - **Gate:** `design-drafter build` exits 0, with no `MISSING` word left.

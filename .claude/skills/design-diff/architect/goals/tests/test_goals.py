@@ -13,7 +13,7 @@ FIXTURE = HERE.parents[3] / "design-shared" / "tests" / "fixture"
 
 # A stand-in for `claude -p`. The Writer drafts plain texts and rewrites them as Rewritten texts.
 # The Grader gives 5 to a drafted goal, and 8 to a rewrite, or 4 when the file `lower` sits beside it.
-# Beside it, `vague` makes the draft's gain vague, `down` fails the Grader, `drafted` fails a second Draft, and `nocall` fails any call.
+# Beside it, `vague` makes the draft's gain vague, `drafted` fails a second Draft, and `nocall` fails any call.
 # A text the user wrote, which says "It cost a day", grades 8.
 FAKE = r'''#!/usr/bin/env python3
 import json, pathlib, re, sys
@@ -22,8 +22,6 @@ beside = lambda name: pathlib.Path(__file__).with_name(name).exists()
 assert not beside("nocall"), "no agent is called"
 if "Grade these goals" in prompt:
     assert ".design.yaml" not in prompt, "the Grader sees no design"
-    if beside("down"):
-        sys.exit(1)
     lower = beside("lower")
     for goal, body in re.findall(r"### (\S+) · [^\n]*\n(.*?)(?=\n### |\Z)", prompt, re.S):
         out.append(f"### {goal} · t\n\n| Side | Text | Grade | Note |\n| --- | --- | --- | --- |")
@@ -66,7 +64,7 @@ class Write(unittest.TestCase):
     def test_a_low_goal_is_rewritten_once_and_saved_with_its_grade(self):
         out, saved = self.write()
         self.assertEqual(saved["goals"]["G1"], {"title": "safety", "problem": "Rewritten problem.", "decision": "Rewritten decision. It stops in 1 step."})
-        self.assertEqual(saved["grades"]["G1"]["graded"]["problem"], "Rewritten problem.")
+        self.assertEqual(saved["written"]["G1"]["problem"], "Rewritten problem.")
         self.assertEqual((saved["grades"]["G1"]["problem"], saved["grades"]["G1"]["decision"]), (8, 8))
         self.assertEqual(set(saved["problems"]), {"P1", "P2"})
         self.assertIn("question: G1: Who saw it?", out)
@@ -84,19 +82,6 @@ class Write(unittest.TestCase):
         out, saved = self.write(lower=True, beside=["vague"])
         self.assertEqual(saved["goals"]["G1"]["problem"], "Rewritten problem.")
         self.assertEqual(saved["grades"]["G1"]["problem"], 4)
-
-    def test_a_stopped_run_goes_on_from_its_last_saved_stage(self):
-        folder = self.folder(["down"])
-        stopped = subprocess.run([sys.executable, str(PROGRAM), "write", str(folder / "tiny"), "--claude", str(folder / "claude")], capture_output=True, text=True)
-        self.assertEqual(stopped.returncode, 1)
-        self.assertNotIn("Traceback", stopped.stderr)
-        self.assertEqual(yaml.safe_load((folder / "tiny.goals.yaml").read_text())["stage"], "draft")
-        (folder / "down").unlink()
-        (folder / "drafted").touch()
-        run = subprocess.run([sys.executable, str(PROGRAM), "write", str(folder / "tiny"), "--claude", str(folder / "claude")], capture_output=True, text=True)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(yaml.safe_load((folder / "tiny.goals.yaml").read_text())["goals"]["G1"]["problem"], "Rewritten problem.")
-
 
     def rerun(self, folder, edit=None):
         if edit:
@@ -124,7 +109,7 @@ class Write(unittest.TestCase):
         self.assertEqual(saved["goals"]["G1"]["problem"], "A user saw a bad file ship. It cost a day.")
         self.assertEqual(saved["grades"]["G1"]["problem"], 8)
         self.assertIn("0 of 0 rewrites kept", run.stdout)
-        self.assertEqual(saved["grades"]["G1"]["graded"]["problem"], "A user saw a bad file ship. It cost a day.")
+        self.assertEqual(saved["written"]["G1"]["problem"], "A user saw a bad file ship. It cost a day.")
 
 
     def test_a_part_changed_in_place_redrafts_only_the_problem_that_claims_it(self):

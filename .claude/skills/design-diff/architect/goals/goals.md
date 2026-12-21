@@ -4,7 +4,7 @@ A program that writes the goal and Problem texts of one design, apart from its s
 It works only on pending texts: new ones, ones edited since its last run, and ones whose inputs changed. A goal's inputs are its `source` and the `changes` lists of the Problems that claim it. A Problem's are its goals and the full design file entry of each change.
 A text that is not pending keeps its words and its grade, and a run with no pending text calls no agent.
 It reads the design file, and saves the texts and the goals' grades in `<design>.goals.yaml`. design-drafter merges that file at build (`GOAL/GRADED`).
-Run `design-goals write <design>`. Each step runs once, in this order, and the file is saved after each. A stopped run goes on from its last stage, while the design file is unchanged.
+Run `design-goals write <design>`. Each step runs once, in this order, and the file is saved at the end.
 
 1. **Draft.** Start one fresh Writer agent on the design file ([writer.md](writer.md)), with the `GOAL` and `LEVEL` rules of [rules.md](../../rules.md). It drafts each new goal and Problem, and each one whose inputs changed, from the design file and the code. An edited text is not drafted. It may read files, and change none.
 2. **Check.** Run the `GOAL/*` checks of [rules.py](rules.py) over every text, and list each text that breaks one.
