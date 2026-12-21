@@ -48,10 +48,10 @@ VOCABULARY = {
 STEP = re.compile(r"^\d+\. \*\*(.+?)\*\*")
 COMMAND = r"`({programs}) ([\w-]+)([^`]*)`(?! (?:prints|exits|passes|says))"      # a command of a program found that the step runs, not one it quotes
 GATE = re.compile(r"^\s+- \*\*Gate:\*\* ")
-RUNS_FIRST = re.compile(r"^\d+\. \*\*.+?\*\*\s*Run `design-drafter ([\w-]+)")
+RUNS_FIRST = r"^\d+\. \*\*.+?\*\*\s*Run `(?:{programs}) [\w-]+"       # a step whose first sentence runs a program found
 CITED = re.compile(r"`([A-Z]+/[A-Z_*]+)`")
 RULE = re.compile(r"\*\*\[([RCL+]+)(?:·(\w+))?\] ([A-Z]+/[A-Z_]+)")
-HAND_OFF = re.compile(r"(?i)\bstart (?:one|a second)\b[^.\n]*?\b(\w+) agent\b")
+HAND_OFF = r"(?i)\bstart (?:one|a second)\b[^.\n]*?\b{agent} agent\b"       # an agent's name may hold several words
 REPLY = re.compile(r"(?i)\breply to the user\b")
 HAND_OVER = re.compile(r"Then run \[(\w+)\.md\]\(([^)]*)\)")
 REPEAT = re.compile(r"(?i)\brepeat step (\d+)\b")
@@ -89,16 +89,27 @@ def delink(cell):
     return re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", cell).strip()
 
 
-def named(cell, agents, caller, drafter):
-    """The ids a `Written by` or `Read by` cell names: `you`, `the user`, an agent's name, or `design-drafter …`; None for a name it does not know."""
+def named(cell, agents, caller, programs):
+    """The ids a `Written by` or `Read by` cell names: `you`, `the user`, an agent's name, or a program found, such as `design-drafter …`; None for a name it does not know."""
     found = []
     for item in (unlink(part) for part in cell.split(",")):
         name = item.removeprefix("the ").strip().lower()
         if item in ("", "—"):
             continue
-        found.append(caller if item == "you" else "external:User" if name == "user" else drafter if item.split()[0] == "design-drafter"
-                     else next((id for agent, id in agents.items() if agent.lower() == name), None))
+        found.append(caller if item == "you" else "external:User" if name == "user" else programs.get(item.split()[0])
+                     or next((id for agent, id in agents.items() if agent.lower() == name), None))
     return found
+
+
+def program_command(path):
+    """A Python program's one `add_parser` command, which names its mode; None for another program, or one with several commands."""
+    try:
+        tree = ast.parse(path.read_text()) if path.is_file() else None
+    except (SyntaxError, UnicodeDecodeError):
+        return None
+    found = [call.args[0].value for call in ast.walk(tree) if isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "add_parser"
+             and call.args and isinstance(call.args[0], ast.Constant)] if tree else []
+    return found[0] if len(found) == 1 else None
 
 
 def step_name(bold):
@@ -132,13 +143,12 @@ class Rules:
         return any("L" in self.tags[id][0] for c in cited for id in self.matching(c))
 
 
-def guard_of(body, commands):
-    """`GUARD/KIND`: a `Gate:` line and a first sentence "Run `design-drafter …`" make a step deterministic; a `Gate:` line alone, checked."""
+def guard_of(body, commands, runs_first):
+    """`GUARD/KIND`: a `Gate:` line and a first sentence that runs a program make a step deterministic; a `Gate:` line naming a design-drafter command, checked."""
     lines = body.split("\n")
     gate = list(dict.fromkeys(name for line in lines if GATE.match(line) for name in re.findall(r"`design-drafter ([\w-]+)", line)))
     unknown = [name for name in gate if name not in commands]
-    runs_first = RUNS_FIRST.match(lines[0])
-    if gate and runs_first:
+    if any(GATE.match(line) for line in lines) and runs_first.match(lines[0]):
         return "deterministic", gate, unknown
     return ("checked" if gate else "agent-only"), gate, unknown
 
@@ -240,13 +250,14 @@ def extract(roots):
     programs = {"design-drafter": drafter}
     folders = read_folders()
     command = re.compile(COMMAND.format(programs="|".join(map(re.escape, programs))))
+    runs_first = re.compile(RUNS_FIRST.format(programs="|".join(map(re.escape, programs))))
 
     writers, reads, problems = {}, [], []
     for root, skill in skills:
         for table, form in STORE_TABLES.items():
             for line, row in skill.get(table, []):
                 pattern, source = unlink(row.get("File") or row["Store"]), where(root, f"SKILL.md:{line}")
-                owners = named(row["Written by"], agents, caller, drafter)
+                owners = named(row["Written by"], agents, caller, programs)
                 problems += [f"UNKNOWN WRITER {row['Written by']} at {source}" for owner in owners if owner is None]
                 owner = owners[0] if owners else None
                 id = f"store:{pattern}"
@@ -257,7 +268,7 @@ def extract(roots):
                 if owner:
                     facts.edge(owner, id, "write", source)
                 if "Read by" in row:
-                    readers = named(row["Read by"], agents, caller, drafter)
+                    readers = named(row["Read by"], agents, caller, programs)
                     problems += [f"UNKNOWN READER {row['Read by']} at {source}" for reader in readers if reader is None]
                     reads += [(reader, id, source) for reader in readers if reader]
     for id, node in facts.nodes.items():
@@ -307,7 +318,8 @@ def extract(roots):
         return user
 
     def read_steps(mode, path, at_line, who):
-        """The numbered steps of one skill file as steps of `mode`, with their guards, calls, writes, hand-offs, replies and ways back."""
+        """The numbered steps of one skill file as steps of `mode`, with their guards, calls, writes, hand-offs, replies and ways back.
+        A program does each of its own steps, so they are deterministic (`GUARD/KIND`)."""
         lines = path.read_text().splitlines()
         for n, text in enumerate(lines, 1):
             problems.extend(f"UNKNOWN RULE {cited} at {at_line(n)}" for cited in CITED.findall(text) if not rules.matching(cited))
@@ -321,7 +333,7 @@ def extract(roots):
                     break
             body = "\n".join(lines[n - 1:end])
             source = at_line(n)
-            guard, gate, unknown = guard_of(body, names)
+            guard, gate, unknown = ("deterministic", [], []) if who in programs.values() else guard_of(body, names, runs_first)
             cites = list(dict.fromkeys(CITED.findall(body)))
             name = step_name(match.group(1))
             step = facts.node(f"{mode}.{name}", "part", name, source, text=body, owner=mode, form="step", order=k,
@@ -339,12 +351,10 @@ def extract(roots):
             for store in writers.get(who, []):
                 if f"`{facts.name(store)}`" in body:
                     facts.edge(step, store, "write", source)
-            for word in HAND_OFF.findall(body):
-                if word.lower() in channels:
-                    agent, gets, returns = channels[word.lower()]
-                    facts.edge(step, agent, "send", source, via=channel(gets, source, "message"))
-                    facts.nodes[gets]["call"] = True        # `LINK/PAIR`: the step waits for the agent's answer
-                    facts.edge(agent, step, "send", source, via=channel(returns, source, "answer"), answers=gets)
+            for agent, gets, returns in (channels[key] for key in channels if re.search(HAND_OFF.format(agent=re.escape(key)), body)):
+                facts.edge(step, agent, "send", source, via=channel(gets, source, "message"))
+                facts.nodes[gets]["call"] = True        # `LINK/PAIR`: the step waits for the agent's answer
+                facts.edge(agent, step, "send", source, via=channel(returns, source, "answer"), answers=gets)
             if REPLY.search(body):
                 facts.edge(step, the_user(source, "the user"), "send", source, via=channel("channel:reply", source, "message"))
             for _, target in HAND_OVER.findall(body):
@@ -377,7 +387,8 @@ def extract(roots):
             read_steps(mode, path, at_line, caller)
     for component, sub, entry, rel in folders:
         if any(STEP.match(line) for line in entry.read_text().splitlines()):
-            mode = facts.node(f"part:{facts.name(component)}.run", "part", "run", f"{rel}/{entry.name}:1", text=entry.read_text(), owner=component,
+            name = program_command(sub / facts.name(component)) or "run"
+            mode = facts.node(f"part:{facts.name(component)}.{name}", "part", name, f"{rel}/{entry.name}:1", text=entry.read_text(), owner=component,
                               form="mode", skill=sub.name, order=0, asked=False)
             mode_files[entry.resolve()] = mode
             read_steps(mode, entry, lambda n, at=f"{rel}/{entry.name}": f"{at}:{n}", component)

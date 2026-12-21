@@ -1,24 +1,45 @@
-# Grader
+# design-goals
 
-An agent that reads a design's goals as a reviewer would, and scores how clear each problem and each decision is.
-Later it will also grade the system view, the layer views and a component's implementation.
+A program that writes every goal and Problem text of one design, apart from its structure. The Design Architect runs it once per version whose structure or goal sources changed.
+It reads the design file, and saves the texts and the goals' grades in `<design>.goals.yaml`. design-drafter merges that file at build (`GOAL/GRADED`).
+Run `design-goals write <design>`. Each step runs once, in this order.
+
+1. **Draft.** Start one fresh Writer agent on the design file ([writer.md](writer.md)), with the `GOAL` and `LEVEL` rules of [rules.md](../../rules.md). It drafts every goal from its `source`, and every Problem, from the design file and the code. It may read files, and change none.
+2. **Check.** Run the `GOAL/*` checks of [rules.py](rules.py) over every text, and list each text that breaks one.
+3. **Grade.** Start one fresh Grader agent on the Goals table ([grader.md](grader.md)). It sees no design and no code, and grades each problem and decision from 1 to 10.
+4. **Rewrite.** Start one fresh Writer agent on each text that breaks a rule or graded below 7, with the rules it breaks and no grade.
+5. **Regrade.** Run the checks again, and start one fresh Grader agent on the rewritten goals. A goal that grades lower keeps its old text; so does a Problem that breaks more rules.
+6. **Save.** Write the texts and the last grades, each with the text it graded, to `<design>.goals.yaml`. Print each text still failing or below 7, and the Writer's questions, with no grade and no rule.
+
+## Where agents remain
+
+| Agent | Count | For | Gets | Returns |
+| --- | --- | --- | --- | --- |
+| Writer | 1 or 2 per run | every goal and Problem text, then the rewrites ([writer.md](writer.md)) | `draft` | `texts` |
+| Grader | 1 or 2 per run | the grades of the goals, from the Goals table alone ([grader.md](grader.md)) | `goals` | `grades` |
+
+Each agent is a fresh `claude -p`, started the same way by `evals.py` ([agents.py](agents.py)), so the evals test the calls this program makes.
 
 | File | Holds |
 | --- | --- |
-| `goals.md` | the grader's rules for goals |
+| `design-goals` | the program: the six steps above |
+| `rules.py` | the `GOAL/*` checks |
+| `agents.py` | the Writer's and the Grader's calls |
+| `writer.md` | the Writer's brief |
+| `grader.md` | the Grader's rules for goals |
 | `evals/reader-<N>.goals.md` | one reader's scores for goals from design pull requests |
 | `evals.py` | runs one eval: grades the goals, compares with the reader, rewrites each goal and grades it again |
 | `report.py` | prints a run's `results.json`, compact or full |
-| `tests/` | tests of `evals.py`, with a stand-in for the agents |
+| `tests/` | tests of `design-goals` and `evals.py`, with a stand-in for the agents |
 
 No file names a person. The scores measure the text.
 
 ## How a rule change is tested
 
-Run from the repository root, after editing `goals.md` or the `GOAL/*` rules in [rules.md](../../design-diff/rules.md):
+Run from the repository root, after editing `grader.md`, `writer.md` or the `GOAL/*` rules in [rules.md](../../rules.md):
 
 ```
-python3 .claude/skills/design-shared/grader/evals.py .claude/skills/design-shared/grader/evals/reader-1.goals.md
+python3 .claude/skills/design-diff/architect/goals/evals.py .claude/skills/design-diff/architect/goals/evals/reader-1.goals.md
 ```
 
 1. The Grader, a fresh `claude -p`, grades the original goals. The first report shows how close it is to the reader.
@@ -57,4 +78,4 @@ A goal's score is the lower of its two sides, because one unclear side makes the
 | rarely score 6 or less where the reader scored 9 or more | at most 1 goal in 20 |
 
 The grader's findings should also name what the reader's note names.
-A change to `goals.md` is kept only if no row gets worse.
+A change to `grader.md` is kept only if no row gets worse.

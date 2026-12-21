@@ -43,7 +43,7 @@ A current design is in one state at a time. The state is what is on disk, and `d
 | --- | --- | --- | --- | --- | --- |
 | Undrawn | nothing | `current`: the user asks how it works | [current.md](current.md) from **Draw**, then [show.md](../design-shared/show.md) | Drawn | `CURRENT/EXTRACTOR`: `design-drafter draw-from-code` reads a skill folder or a silver checkout, and refuses any other folder |
 | Drawn | facts, notes, inventory, specs, doc, SVGs, the read receipt | `stale`: the code changed | [current.md](current.md) from **Draw** | Drawn | `CURRENT/NOTES`: `design-drafter draw-from-code` prints `STALE` |
-| Drawn | | `diff`: the user asks for a change | design-diff's [diff.md](../design-diff/diff.md) from **Baseline** | a change, Shown | `FLOW/DISCUSS`, the user |
+| Drawn | | `diff`: the user asks for a change | design-diff's [diff.md](../design-diff/diff.md) **Design** | a change, Shown | `FLOW/DISCUSS`, the user |
 
 Failure paths stay inside a run. The state does not change until the step's gate passes.
 Inside a run, `design-drafter draw-from-code` prints `Gaps N` until the notes are complete, then `Worded` until the newcomer read ([current.md](current.md)).
@@ -105,7 +105,7 @@ Run [design-drafter](../design-shared/design-drafter) from any folder. It needs 
 | Mode | When | Does |
 | --- | --- | --- |
 | [current.md](current.md) | the user wants to understand what exists today | runs `design-drafter draw-from-code`, words the notes, shows the current design with nothing proposed |
-| [show.md](../design-shared/show.md) | a current design or a change has sources to show | renders, looks, has a newcomer read it, replies |
+| [show.md](../design-shared/show.md) | a current design has sources to show | renders, looks, has a newcomer read it, replies |
 
 "How does it work", "current design", "what exists today" and "draw what exists" mean this skill. "Show a proposal", "move", "rename", "add", "drop", "what if" and "implement" mean design-diff.
 

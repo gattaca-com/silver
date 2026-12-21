@@ -25,14 +25,7 @@ STORE_KINDS = ("store", "file", "files", "tree")       # an inventory row of a s
 MAX_SENTENCES, MAX_LINE_WORDS, MAX_AREA_WAITS = 3, 45, 5
 MIN_PAIRS, MAX_PAIRS, MAX_PAIR_WORDS = 2, 4, 140
 SENTENCE_WORDS = 25
-GOAL_SENTENCES = {"problem": (1, 3), "decision": (1, 2)}   # `GOAL/FLOW`: the Problem tells one case, the Decision the change and its gain
 PAIR_SENTENCES = {"problem": 2, "decision": 1}           # `LEVEL/DECISION`: a pair's Problem may need a second step
-# `GOAL/WHY`: a goal's `source` holds an issue ID, such as CL-294 or #557, or the complaint verbatim in quotes.
-SOURCE = r"\b[A-Z][A-Z0-9]*-\d+\b|#\d+|\"[^\"]+\"|“[^”]+”"
-# `GOAL/GAIN`: words that promise a gain without saying how much.
-VAGUE = r"\b(little|faster|slower|quicker|better|worse|improved?|efficient|scalable|at scale|significant(ly)?)\b"
-# `GOAL/DISTINCT`: an effect that only says what the design does not add.
-NOTHING_NEW = r"\b(no|without|nothing|zero)( an?| any)? (new|added|extra|additional)\b|\badds? (no|nothing)\b"
 # `GOAL/FIRST_USE`: acronyms the reader is expected to know, from the Ethereum specs and general engineering. Any other one is defined where it first appears.
 KNOWN_ACRONYMS = {"EL", "CL", "SSZ", "KZG", "BLS", "XMSS", "PQ", "DA", "DAS", "PTC", "FFG", "LMD", "GHOST", "RANDAO", "ENR", "EIP", "MEV", "PBS", "VC",
                   "RPC", "HTTP", "API", "CPU", "P2P", "ID", "UTC", "OK", "TCP", "UDP", "QUIC", "TLS", "VM", "PR", "AI", "SVG", "PNG", "YAML"}
@@ -533,11 +526,6 @@ def long_sentences(text):
     return [(len(words(plain(part))), part) for part in split_sentences(text) if len(words(plain(part))) > SENTENCE_WORDS]
 
 
-def naming(text, names):
-    """The names `text` uses as whole words, in code spans or bare, case kept."""
-    return [name for name in names if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", plain(text))]
-
-
 
 
 def identifiers(text):
@@ -697,37 +685,6 @@ def check_doc(report, design, specs, pictures):
     if is_current(doc) or is_drift(doc):
         check_current_doc(report, design, specs, pictures, prose)
         return
-    proposed = [name for name, part in design.inventory.by_id.items() if part.get("Status") == "proposed"] if design.inventory else []
-    titles = Counter(goal["title"].strip().lower() for goal in doc["goals"])
-    for title, n in titles.items():
-        if n > 1:
-            report.fail(f"GOAL/DISTINCT {n} goals are titled {title!r}; each goal names an outcome no other goal names, so merge them or drop one")
-    for number, goal in enumerate(doc["goals"], 1):
-        if len(goal["title"].split()) > 2:
-            report.fail(f"GOAL/TITLE {goal['title']!r}: a goal's title is its direction in one or two words")
-        for key in ("problem", "decision"):
-            parts = split_sentences(goal[key])
-            low, high = GOAL_SENTENCES[key]
-            if not low <= len(parts) <= high:
-                report.fail(f"GOAL/FLOW Goal {number}: the {key} has {len(parts)} sentences; write {low} to {high}, one per step")
-            if ";" in "".join(goal[key].split("`")[::2]):
-                report.fail(f"GOAL/FLOW Goal {number}: the {key} joins two steps with ';'; write one sentence per step")
-            prose(f"Goal {number} {key}", goal[key])
-        for name in naming(goal["problem"], proposed):
-            report.fail(f"GOAL/WHY Goal {number}: the problem names the proposed part {name}; open with what the reviewer saw, "
-                        f"and say how the code produces it in a layer's Problem line")
-        if "source" in goal and not re.search(SOURCE, goal["source"]):
-            report.fail(f"GOAL/WHY Goal {number}: source is {goal['source']!r}; give an issue ID, such as CL-294 or #557, or the complaint verbatim in quotes")
-        last = plain((split_sentences(goal["decision"]) or [""])[-1])
-        vague = re.search(VAGUE, last, re.I)
-        if vague and not re.search(r"\d", last):
-            report.fail(f"GOAL/GAIN Goal {number} ends on {vague.group(0)!r} with no number; say how much, or what someone can observe")
-        elif not re.search(r"\d", last) and goal.get("gain") != "effect":
-            report.fail(f"GOAL/GAIN Goal {number}: its last sentence has no number; give one with its unit, or mark the goal `gain: effect` when it ends on something a person can observe")
-        nothing_new = re.search(NOTHING_NEW, last, re.I)
-        if nothing_new and goal.get("gain") == "effect":
-            report.fail(f"GOAL/DISTINCT Goal {number} ends on what the design does not add ({nothing_new.group(0)!r}); "
-                        f"name an outcome someone gets, or drop the goal and put the fact in a view's Decision line")
     served = {goal for spec in specs for goal in spec["lines"]["goals"]}
     for number in range(1, len(doc["goals"]) + 1):
         if number not in served:
@@ -1263,6 +1220,8 @@ def check_design(report, design, png=True):
         for cited in dict.fromkeys(re.findall(RULE_ID, design.doc_path.read_text())):
             report.fail(f"TEXT/NO_RULE_ID the doc cites {cited}; a rule ID tells its reader nothing, so say what the rule does in plain words")
 
+    if not is_current(design.doc) and not is_drift(design.doc) and (ungraded := design.ungraded_goals()):
+        report.line(f"GRADER NOT RUN for Goal {', Goal '.join(map(str, ungraded))}: their texts differ from the texts last graded; run `design-goals write {design.name}`")
     read, now = design.lock(), design.reader_hashes()
     stale = ["the doc head" if key == "_doc" else key for key in now if read.get(key) != now[key]]
     if is_drift(design.doc):

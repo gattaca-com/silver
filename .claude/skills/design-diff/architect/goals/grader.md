@@ -1,8 +1,8 @@
 # Grading goals
 
-The rules the grader follows when it grades the goals of a design diff. [README.md](README.md) says how the grader is tested.
+The rules the grader follows when it grades the goals of a design diff. [goals.md](goals.md) says how the grader is tested.
 
-The grader judges how clear a goal is, not whether it is true. Whether the reader's picture matches the code is checked by the newcomer read ([show.md](../show.md), question 11).
+The grader judges how clear a goal is, not whether it is true. Whether the reader's picture matches the code is checked by the newcomer read ([reader.md](../reader.md)).
 
 ## The reader
 
@@ -87,5 +87,5 @@ A grade of 9 or 10 carries no `improve` finding. Every grade below 9 carries at 
 
 ## Output
 
-The same tables as a reader's score file ([evals/reader-1.goals.md](evals/reader-1.goals.md)): one `### <pr>-<goal>` heading per goal, and a Problem row and a Decision row with the text, the grade and a note.
+The same tables as a reader's score file ([evals/reader-1.goals.md](evals/reader-1.goals.md)): one heading per goal, as given, such as `### 643-1` or `### G1`, and a Problem row and a Decision row with the text, the grade and a note.
 The note holds the findings of that side, each as the quoted words, the action and the fix.

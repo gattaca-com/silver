@@ -140,7 +140,7 @@ The picture reads like an L1 view: one direction, one role per side, one line pe
 - **[L·reader] TEXT/PLAIN.** Write so a newcomer understands each line on first read. Three principles, for every goal, layer line, role and purpose:
   1. **Tell one case, never the category.** A Problem is one sequence a reader could watch: who acts, on what, and what someone then sees. A sentence that covers several cases is split, one case per layer pair. The goal keeps only the shared symptom and its measured result.
   2. **Use only nouns the reader already has:** a spec term, a basic silver term, a name drawn in this view, or a word an earlier line introduced. The author's own shorthand is none of these.
-  3. **The retell is the test, and the code is the judge.** The newcomer retells each Problem as a case ([show.md](show.md) question 11). A guessed step goes back to principle 1. A retell the code contradicts is a wrong statement.
+  3. **The code is the judge.** design-diff's Writer drafts each Problem from the design file and the code, so a Problem the code contradicts is a wrong statement. A step a reader must guess goes back to principle 1.
   - Before: "Blocks shared one `Waiting` holder and envelopes another, one cap each, so one wait could fill the next one's room."
   - After: "Envelopes waiting for their block, for the EL verdict or for their columns shared one `Waiting` map with one size limit. Envelopes in the first and last wait could fill it, so an envelope arriving for the verdict was dropped."
   - The lines of [example/bprime.v4.md](example/bprime.v4.md) follow all three. Code names stay exact and in mono. A row inside a box says what the tile does, not the name of the module that does it.

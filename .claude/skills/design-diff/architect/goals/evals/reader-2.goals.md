@@ -1,6 +1,6 @@
 # Goal scores: reader 2
 
-The score rules are in [README.md](../README.md).
+The score rules are in [goals.md](../goals.md).
 This reader commented on one goal so far. The comment reached this file through reader 1, so it is retold and not word for word. The scores were set from it by the rule in `reader-1.goals.md`.
 
 ## PR #630

@@ -115,7 +115,9 @@ def cut(design):
         dfile.write()
     for line in dict.fromkeys(missing):
         print(f"  MISSING {line}; write it in {dfile.path.name}")
-    return len(set(missing))
+    for line in dfile.unwritten:
+        print(f"  MISSING {line}; run `design-goals write {design.name}`, which writes it in {dfile.texts.path.name}")
+    return len(set(missing)) + len(dfile.unwritten)
 
 
 def write_views(cut, fix):

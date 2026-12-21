@@ -322,6 +322,37 @@ class Inventory:
         return found[0] if found else None
 
 
+class GoalTexts:
+    """`<design>.goals.yaml`: the goal and Problem texts design-goals writes, apart from the design file, and the grades of the goals.
+
+    Each grade keeps the text it graded, so a goal edited since is ungraded (`GOAL/GRADED`).
+    """
+    FIELDS = {"goals": ("title", "problem", "decision", "gain"), "problems": ("problem", "decision")}
+    GRADED = ("title", "problem", "decision")
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.data = (yaml.safe_load(self.path.read_text()) or {}) if self.path.exists() else None
+
+    @classmethod
+    def beside(cls, design_path):
+        return cls(Path(design_path).with_name(Path(design_path).name.replace(".design.yaml", ".goals.yaml")))
+
+    def merged_goals(self, goals):
+        """The design file's goals, each with its texts laid over it."""
+        texts = self.data.get("goals") or {}
+        return {key: {**goal, **{f: texts[key][f] for f in self.FIELDS["goals"] if (texts.get(key) or {}).get(f)}} for key, goal in goals.items()}
+
+    def merged_problems(self, problems):
+        texts = self.data.get("problems") or {}
+        return [{**p, **{f: texts[p.get("id")][f] for f in self.FIELDS["problems"] if (texts.get(p.get("id")) or {}).get(f)}} for p in problems]
+
+    def ungraded(self, goals):
+        """The numbers of the goals whose title, problem and decision no grade holds."""
+        graded = [{f: g.get("graded", {}).get(f) for f in self.GRADED} for g in ((self.data or {}).get("grades") or {}).values()]
+        return [n for n, goal in enumerate(goals, 1) if {f: goal.get(f) for f in self.GRADED} not in graded]
+
+
 class Design:
     def __init__(self, directory, name):
         self.dir, self.name = Path(directory).resolve(), name
@@ -417,6 +448,10 @@ class Design:
         lock.update(receipts)
         write_atomic(self.lock_path, yaml.safe_dump(lock, sort_keys=True))
 
+    def ungraded_goals(self):
+        """`GOAL/GRADED`: the goals of the doc whose current texts design-goals has not graded."""
+        return GoalTexts(self.dir / f"{self.name}.goals.yaml").ungraded(self.doc.get("goals") or [])
+
     def read_stale(self):
         """The views, and `_doc` for the head, whose newcomer read is not recorded in their current form (`READ/NEWCOMER`)."""
         read, now = self.lock(), self.reader_hashes()
@@ -440,6 +475,8 @@ class Design:
             return None
         lock, now = self.lock(), self.inventory.agreed_hash()
         version = lock.get(AGREED_V, self.version)
+        if AGREED not in lock and self.ungraded_goals():
+            return f"Shown, goals ungraded → design-goals write {self.name}"
         if AGREED not in lock:
             return "Shown → ask the user whether it is agreed; design-drafter agree on a yes, or a change"
         if lock[AGREED] != now:

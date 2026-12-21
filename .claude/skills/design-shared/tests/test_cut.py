@@ -114,6 +114,41 @@ class Cut(unittest.TestCase):
         self.assertIn("`tiny tool` | system | proposed |", (folder / "tiny.design.md").read_text())
 
 
+class GoalTexts(unittest.TestCase):
+    """`GOAL/GRADED`: design-goals keeps the texts in `tiny.goals.yaml`, each grade with the text it graded."""
+
+    def drafter(self, folder, *args):
+        run = subprocess.run([sys.executable, str(DRAFTER), *args, str(folder / "tiny")], capture_output=True, text=True)
+        self.assertNotIn("Traceback", run.stderr)
+        return run
+
+    def texts(self, graded_problem):
+        folder = Cut.copy(self)
+        goal = {"title": "safety", "problem": "A user saw a bad file go out. It cost a day.", "decision": "Each run checks the file first. A bad file stops in 1 step."}
+        grade = {"problem": 8, "decision": 8, "graded": dict(goal, problem=graded_problem)}
+        (folder / "tiny.goals.yaml").write_text(yaml.safe_dump({"goals": {"G1": goal}, "problems": {"P2": {"problem": "The Tool takes no job.", "decision": "A run reads each job."}},
+                                                                "grades": {"G1": grade}}))
+        return folder
+
+    def test_the_build_draws_the_saved_texts_and_names_an_ungraded_goal(self):
+        folder = self.texts(graded_problem="A user saw a bad file go out. It cost a day.")
+        run = self.drafter(folder, "build", "--no-png")
+        self.assertEqual(yaml.safe_load((folder / "tiny.doc.yaml").read_text())["goals"][0]["problem"], "A user saw a bad file go out. It cost a day.")
+        self.assertEqual(yaml.safe_load((folder / "tiny.L2-RUN.view.yaml").read_text())["lines"]["problem"], "The Tool takes no job.")
+        self.assertNotIn("GRADER NOT RUN", run.stdout)
+        self.assertNotIn("It cost a day", (folder / "tiny.design.yaml").read_text())
+        stale = self.texts(graded_problem="An older text.")
+        self.assertIn("GRADER NOT RUN for Goal 1", self.drafter(stale, "build", "--no-png").stdout)
+
+    def test_agree_refuses_an_ungraded_goal(self):
+        folder = self.texts(graded_problem="An older text.")
+        self.drafter(folder, "build", "--no-png")
+        self.drafter(folder, "explained")
+        run = self.drafter(folder, "agree")
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("GOAL/GRADED", run.stderr)
+
+
 class Pipeline(unittest.TestCase):
     """A program's mode is drawn as a pipeline; the fixture's `Batch/run` has five steps."""
 

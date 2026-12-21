@@ -1,6 +1,6 @@
 # Diff design file and doc spec
 
-A skill diff is one file you write, `<design>.design.yaml`. design-drafter merges it over `base.facts.yaml` and `base.notes.yaml`, and writes every other source from the result: the view specs, `<design>.doc.yaml` and `<design>.design.md`.
+A skill diff is one file the Design Architect writes, `<design>.design.yaml`, and one design-goals writes, `<design>.goals.yaml`. design-drafter merges both over `base.facts.yaml` and `base.notes.yaml`, and writes every other source from the result: the view specs, `<design>.doc.yaml` and `<design>.design.md`.
 The inventory `<design>.design.md` is then a generated record. Never edit it.
 
 ## Design file: `<design>.design.yaml`
@@ -10,8 +10,8 @@ The inventory `<design>.design.md` is then a generated record. Never edit it.
 ```yaml
 title: "design-current + design-diff: a planned design · layered design"
 base: base.facts.yaml
-goals:                       # GOAL/*; one row each in the doc's goals table
-  G1: {title: size, source: "pq-silver#93", problem: "What the reviewer saw. What it costs.", decision: "What the design does. The gain, with a number."}
+goals:                       # GOAL/*; one row each in the doc's goals table; design-goals writes the texts
+  G1: {source: "pq-silver#93"}
 system:                      # parts with a system kind: process (agent, program), external, store (file, tree)
   add:
     - {id: Planner, kind: process, form: agent, folder: design-diff/planner, role: splits the design into pieces, purpose: "One sentence of at most 20 words."}
@@ -33,8 +33,6 @@ inside:                      # any other part, under its owner's path, at any de
 problems:
   - id: P1
     goal: [G1]
-    problem: "What goes wrong today, at this Problem's home."
-    decision: "What changes and who gains."
     changes: [Planner, work plan, Planner > work plan, {id: Code, what: "starts one implementer per piece"}]
 layers:                      # keyed by view id; the build adds a MISSING slot for each drawn view
   L0: {expected: "What improves at this view."}
@@ -63,7 +61,25 @@ versions:
 | `layers` | per drawn view, its `expected` line, and one to four `pairs` when no Problem is homed there |
 
 A word left empty is a `MISSING` slot. The build lists each with its format.
+Once `<design>.goals.yaml` exists, its texts win over any in the design file, and the build asks for none there: a text it lacks is `MISSING` until `design-goals write` runs.
 A silver diff still has no cut. Write its inventory and view specs by hand, as below.
+
+## Goal texts: `<design>.goals.yaml`
+
+`design-goals write` writes it, and nobody edits it ([goals.md](architect/goals/goals.md)). `design-drafter build` merges its texts into the goals and Problems of the design file.
+
+```yaml
+goals:
+  G1: {title: size, problem: "What the reviewer saw. What it costs.", decision: "What the design does. The gain, with a number."}
+  G2: {title: isolation, problem: "…", decision: "… An effect a person can observe.", gain: effect}
+problems:
+  P1: {problem: "What goes wrong today, at this Problem's home.", decision: "What changes and who gains."}
+grades:                      # GOAL/GRADED: each grade keeps the text it graded
+  G1: {problem: 8, decision: 7, notes: {problem: "…", decision: "…"}, graded: {title: size, problem: "…", decision: "…"}}
+questions: ["P1: the Writer's question, when a reason is missing"]
+```
+
+A goal whose title, problem or decision differs from every `graded` text is ungraded: the build prints `GRADER NOT RUN`, and `design-drafter agree` refuses it.
 
 ## Design file rules
 
@@ -147,7 +163,7 @@ The implementer writes it while it codes, beside the inventory (`IMPL/DECISIONS`
 | `parts`, `views` | the parts and views it touches; at least one of the two |
 
 An entry is `D<n>` by its position. It covers a drift finding when `parts` names its part, by code name or `Id`, or its interface.
-An accepted entry moves to the design file's `decisions`, or the inventory's for silver, through [diff.md](diff.md). A redone one leaves the log with its code.
+An accepted entry moves to the design file's `decisions`, or the inventory's for silver, through [diff.md](diff.md) and the Design Architect. A redone one leaves the log with its code.
 
 ## Doc spec: `<design>.doc.yaml`
 

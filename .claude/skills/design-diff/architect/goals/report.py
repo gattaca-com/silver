@@ -14,7 +14,7 @@ RULE = 56
 class Results:
     """One dict per goal: id, pr, title, text (original, rewrite), and the side scores of reader, grader and rewrite.
 
-    A goal's score is the lower of its two sides, as the README defines it.
+    A goal's score is the lower of its two sides, as goals.md defines it.
     """
 
     def __init__(self, goals, cost):

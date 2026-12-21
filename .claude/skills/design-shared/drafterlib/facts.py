@@ -11,7 +11,7 @@ from pathlib import Path
 
 import yaml
 
-from .design import digest
+from .design import GoalTexts, digest
 
 KINDS = {"process", "part", "store", "channel", "external"}
 EDGES = {"send", "write", "read", "call", "next"}
@@ -224,6 +224,8 @@ class DesignFile:
         self.path = Path(path)
         self.data = yaml.safe_load(self.path.read_text()) or {} if self.path.exists() else {}
         self.missing, self.errors, self.items, self.removed, self.slots, self.links = [], [], {}, [], {}, []
+        self.texts = GoalTexts.beside(self.path)
+        self.unwritten = []         # goal and Problem texts `<design>.goals.yaml` lacks, which design-goals writes
         self.placed = set()         # the components whose `folder` or `brief` the delta writes
 
     @property
@@ -232,11 +234,13 @@ class DesignFile:
 
     @property
     def goals(self):
-        return self.data.get("goals") or {}
+        goals = self.data.get("goals") or {}
+        return goals if self.texts.data is None else self.texts.merged_goals(goals)
 
     @property
     def problems(self):
-        return self.data.get("problems") or []
+        problems = self.data.get("problems") or []
+        return problems if self.texts.data is None else self.texts.merged_problems(problems)
 
     @property
     def layers(self):
@@ -259,9 +263,9 @@ class DesignFile:
                 f"# folder: a new component's folder sits in one of: {', '.join(folders) or 'no folder yet; a root is one folder name'}",
                 "# Each add, change, remove and link is claimed by a Problem; a link between two components carries a `signature`."]
         body = {"title": "", "base": f"base.facts.yaml @ {digest_of_base}",
-                "goals": {"G1": {"title": "", "source": "", "problem": "", "decision": ""}},
+                "goals": {"G1": {"source": ""}},
                 "system": {"add": [], "change": [], "remove": [], "links": []}, "inside": {},
-                "problems": [{"id": "P1", "goal": ["G1"], "problem": "", "decision": "", "changes": []}],
+                "problems": [{"id": "P1", "goal": ["G1"], "changes": []}],
                 "prs": [{"id": 1, "problems": ["P1"], "purpose": ""}], "decisions": [], "open": [], "versions": [{"v": 1, "why": ""}]}
         return "\n".join(head) + "\n" + yaml.safe_dump(body, sort_keys=False, allow_unicode=True, width=200)
 
@@ -502,13 +506,18 @@ class DesignFile:
                 self.slot(entry, "signature", self.name(entry))
         if not self.data.get("title"):
             self.slot(self.data, "title", "the doc")
-        for key, goal in self.goals.items():
+        texts = GoalTexts.FIELDS
+        for (key, goal), merged in zip((self.data.get("goals") or {}).items(), self.goals.values()):
             for field in ("title", "source", "problem", "decision"):
-                if not goal.get(field):
+                if self.texts.data is not None and field in texts["goals"]:
+                    self.unwritten += [f"goal {key} {field}"] if not merged.get(field) else []
+                elif not goal.get(field):
                     self.slot(goal, field, f"goal {key}", "one or two words" if field == "title" else None)
-        for problem in self.problems:
+        for problem, merged in zip(self.data.get("problems") or [], self.problems):
             for field in ("goal", "problem", "decision"):
-                if not problem.get(field):
+                if self.texts.data is not None and field in texts["problems"]:
+                    self.unwritten += [f"problem {problem.get('id')} {field}"] if not merged.get(field) else []
+                elif not problem.get(field):
                     self.slot(problem, field, f"problem {problem.get('id')}")
         layers = self.data["layers"] = self.layers
         for view in views:
