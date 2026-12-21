@@ -72,7 +72,7 @@ A silver diff still has no cut. Write its inventory and view specs by hand, as b
 - **[C] DESIGN/KIND.** A part with a system kind sits under `system`, any other under an owner path. Its `form` is one its kind allows.
 - **[C] DESIGN/OWNER.** Every owner path, link end and removed item names a part of the base or of the file.
 - **[C] DESIGN/PRECISE.** A `change` entry names at least one field it changes.
-- **[C] DESIGN/FOLDER.** One component per folder has no `brief`. A folder's parent is a root or a component's folder. An `under` holds every caller of its component (`LEVEL/OWNER`).
+- **[C] DESIGN/FOLDER.** One component per folder has no `brief`, and a `brief` needs a `folder`. A folder sits in a known root or in a component's folder. The check runs after the removals.
 - **[C] DESIGN/ONCE.** A part or a link is written once, at its deepest ends.
 - **[C] DESIGN/CLAIM.** Every added, changed or removed item is claimed by a Problem, and each claim names such an item.
 - **[C] DESIGN/SHARE.** Two Problems that claim one item each say what they change there, as `{id, what}`.
@@ -85,6 +85,7 @@ A silver diff still has no cut. Write its inventory and view specs by hand, as b
 
 - A Problem's home is the lowest owner of all its changes. Its view is `L<level>-<the box it opens>`, or L0 for the system.
 - The owners of a component come from its folder and its callers (`LEVEL/OWNER`). A component with one pipeline opens straight into it.
+- The build refuses an `under` that a caller sits outside of, that no pipeline of its owner asks, or that puts a component inside itself (`LEVEL/OWNER`).
 - The doc draws one view per home, each view between L0 and a home, and L0 when a link between components changes.
 - A view shows the pair of each Problem homed there, or else its own `layers` pairs, then its `expected`.
 - An owner with a change inside, drawn as a box, gets an orange dashed outline, "changed inside".

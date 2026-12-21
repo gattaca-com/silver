@@ -179,15 +179,15 @@ These rules apply to a design whose inventory has a `Guard` column.
   - Deeper levels repeat L1 one owner down. A root agent's skills take one level of their own (`LEVEL/OWNER`).
 - **[R+C] LEVEL/OWNER.** A view draws the boxes its owner owns, and folders say who owns what. **[R]** The drafter finds each owner in three steps:
   1. **Start.** A component starts at the component of its parent folder. With `under`, it starts there instead. With neither, it starts at the system.
-  2. **Lift.** While a caller sits outside that owner, the owner goes up one. It stops when the owner holds every caller.
-  3. **Level.** The component is a box in its owner's view. Its level counts the owners above it.
+  2. **Lift.** Only a pipeline of the owner draws the component as a box. So while a caller sits outside that owner, or no pipeline of the owner asks it, the owner goes up one. It stops when the owner holds every caller and asks it.
+  3. **Level.** The component is a box in a pipeline of its owner. Its level counts the views above it: an owner with a modes view adds two, any other owner one.
 
-  A root skill folder is the system; the Agent owns no folder. Only sends between components count as calls, never answers, file reads or scripts. A caller the component itself owns does not count. A view's id names the box it opens: `L1-DESIGN-ARCHITECT`. Its heading prints that box's folder.
+  A root skill folder is the system; the Agent owns no folder. Only sends between components count as calls, never answers, file reads or scripts. A caller the component itself owns does not count. A view's id names the box it opens: `L1-DESIGN-ARCHITECT`. A mode whose id another view also takes names its owner too: `L2-PLANNER-RUN`. Its heading prints that box's folder.
   A box in a pipeline that the opened component does not own carries its level after its kind label: `PROGRAM · L0`. The key adds "· L0: lives at L0, not owned here". Under the picture, **Lives higher** names each such box. **[C]** The build prints `WARN LEVEL/OWNER`, never a failure, in two cases:
-  - Lifted: a caller outside the folder's owner moved the box up. The message names the caller and says to move the folder up.
+  - Lifted: a caller outside the folder's owner moved the box up, or no pipeline of that owner asks it. The message names the caller or the owner, and says to move the folder up.
   - Too high: every caller is drawn deeper than the box. It stays where its folder puts it, and the message names where the folder should go.
 
-  The build refuses an `under` that a caller sits outside of.
+  The build refuses three kinds of `under`: one a caller sits outside of, one no pipeline of its owner asks, and one that puts a component inside itself.
 - **[R] LEVEL/ONE_NODE.** A view draws the children of exactly one node. Siblings of that node stay collapsed.
 
 One idea carries the L0 rules down: a view draws the children of one box, and everything else is a named end.
@@ -249,5 +249,5 @@ design-drafter's cut meets these rules by construction, so they no longer ask an
 
 ## Fit rules warn
 
-`SYSTEM/FIT`, `SYSTEM/CALM`, `FOCUS/FIT`, `TYPE/FIT`, `LAYOUT/*`, `BUDGET/TEXT`, `BUDGET/BOXES`, `BUDGET/NOTES`, `TEXT/LEGEND`, `TEXT/SIZES`, `DOC/BUDGET`, `CURRENT/CUT`, `CURRENT/FOLD`, `LEVEL/APART` and `LEVEL/OWNER` print `WARN`, never a failure. So do the word counts of `SHAPE/ROLE` and `LINK/CARRIES`. A crowded view is drawn anyway and says "not drawn: N".
+`SYSTEM/FIT`, `SYSTEM/CALM`, `FOCUS/FIT`, `TYPE/FIT`, `LAYOUT/*`, `BUDGET/TEXT`, `BUDGET/BOXES`, `BUDGET/NOTES`, `TEXT/LEGEND`, `TEXT/SIZES`, `DOC/BUDGET`, `CURRENT/CUT`, `CURRENT/FOLD` and `LEVEL/APART` print `WARN`, never a failure. So do the word counts of `SHAPE/ROLE` and `LINK/CARRIES`, and `LEVEL/OWNER` except for the `under` it refuses. A crowded view is drawn anyway and says "not drawn: N".
 
