@@ -3,6 +3,7 @@
 A file a step reads sits above it, and what a step prints leaves up. A component a step asks and waits for sits below:
 under its step when one step asks it, as one wide box in the bottom row when several do, and its line has a head at each end.
 A second shared component whose steps interleave with the first sits as a wide box above the steps instead.
+A box the opened component does not own carries the level it lives at after its kind label: `PROGRAM · L0`.
 """
 import math
 from collections import defaultdict
@@ -14,7 +15,8 @@ STEP_H, BOX_H = 48, 44
 COPY = 6                  # each copy behind a stacked box sits this far down and right
 TITLE_H = 34              # the frame's title row, above the steps
 BAND = 40                 # under the frame, the two lines of an ask's words, above the boxes asked
-LEGEND = {"then": "then, passing", "asks": "asks and waits for the answer", "copies": "one copy per item, several at once", "exit": "exit by flag"}
+LEGEND = {"then": "then, passing", "asks": "asks and waits for the answer", "copies": "one copy per item, several at once", "exit": "exit by flag",
+          "home": "· {home}: lives at {home}, not owned here"}
 
 
 class Box:
@@ -53,7 +55,8 @@ class PipelineView:
         self.by_step = {b.name: b for b in self.steps}
         for step, item in zip(self.steps, p["steps"]):
             step.passes, step.exit = item.get("passes"), item.get("exit")
-        self.nodes = {n["name"]: Box(n["name"], n.get("copies") or design.role(n), design.proposed(n), n.get("label"), n.get("copies")) for n in p["nodes"]}
+        label = lambda n: " · ".join(x for x in (n.get("label"), n.get("home")) if x) or None
+        self.nodes = {n["name"]: Box(n["name"], n.get("copies") or design.role(n), design.proposed(n), label(n), n.get("copies")) for n in p["nodes"]}
         ends = [(r["to"], self.by_step) for r in p["reads"]] + [(r["from"], self.nodes) for r in p["reads"]] + [(o["from"], self.by_step) for o in p["outs"]]
         for name, known in ends + [(a["from"], self.by_step) for a in p["asks"]] + [(a["to"], self.nodes) for a in p["asks"]]:
             if name not in known:
@@ -209,6 +212,7 @@ class PipelineView:
         entries += [("duo", LEGEND["asks"])] if p["asks"] else []
         entries += [("stack", LEGEND["copies"])] if any(b.copies for b in self.nodes.values()) else []
         entries += [("exit", LEGEND["exit"])] if any(s.exit for s in self.steps) else []
+        entries += [(None, LEGEND["home"].format(home=home)) for home in sorted({n["home"] for n in p["nodes"] if n.get("home")})]
         boxes = self.steps + list(self.nodes.values())
         lines = p["reads"] + p["outs"] + p["asks"]
         any_proposed = self.design.proposed(p, p["mode"]) or any(b.proposed for b in boxes) or any(self.design.proposed(i, "") for i in lines)

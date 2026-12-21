@@ -18,6 +18,7 @@ EDGES = {"send", "write", "read", "call", "next"}
 SYSTEM_KINDS = {"process", "external", "store"}         # `DESIGN/KIND`: drawn at L0 by kind; any other part sits under an owner
 FORMS = {"process": {"agent", "program"}, "external": {None}, "store": {"file", "tree"}, "part": {"mode", "step", "module"}}
 CHECKERS = {"reader", "reviewer", "user"}
+FOLDER_KEYS = ("folder", "brief")       # `DESIGN/FOLDER`: where a component sits, from the skills directory; a leaf agent's one file there
 
 
 class Facts:
@@ -224,9 +225,11 @@ class DesignFile:
         """`design-drafter template`: the empty design file, with the owner paths and kinds its delta may use."""
         paths = sorted("/".join(DesignFile.path_of(base, n["id"])) for n in base.nodes.values() if n["kind"] == "process" or n.get("form") == "mode")
         kinds = "; ".join(f"{kind} ({', '.join(sorted(f for f in FORMS[kind] if f))})" if FORMS[kind] != {None} else kind for kind in sorted(SYSTEM_KINDS))
+        folders = sorted({n["folder"] for n in base.nodes.values() if n.get("folder") and not n.get("brief")} | {n["folder"].split("/")[0] for n in base.nodes.values() if n.get("folder")})
         head = ["# The only file you edit in a diff. Fill the delta first, then each empty word; `design-drafter build` lists what is MISSING.",
                 f"# system: {kinds}",
                 f"# inside: part ({', '.join(sorted(FORMS['part']))}) under one of: {', '.join(paths)}",
+                f"# folder: a new component's folder sits in one of: {', '.join(folders) or 'no folder yet; a root is one folder name'}",
                 "# Each add, change, remove and link is claimed by a Problem; a link between two components carries a `signature`."]
         body = {"title": "", "base": f"base.facts.yaml @ {digest_of_base}",
                 "goals": {"G1": {"title": "", "source": "", "problem": "", "decision": ""}},
@@ -289,15 +292,28 @@ class DesignFile:
                     self.link(entry, owners[path])
         for id, path in self.unders:
             under = self.resolve(str(path))
-            if not under or self.facts.nodes[under]["kind"] not in ("process", "part"):
-                self.fail("DESIGN/OWNER", f"under {path}: names no component or part of the base facts or the delta")
+            if not under or self.facts.nodes[under]["kind"] != "process":
+                self.fail("DESIGN/OWNER", f"under {path}: names no component of the base facts or the delta; `under` names a component, never a skill")
             else:
                 self.facts.nodes[id]["under"] = under
+        self.check_folders()
         for path, delta in self.sections():
             if path in owners:
                 for entry in delta.get("remove") or []:
                     self.remove(entry, owners[path])
         return self
+
+    def check_folders(self):
+        """`DESIGN/FOLDER`: one component owns each folder below a root, and a folder sits in a root or in a component's folder."""
+        owned = {}
+        for node in (n for n in self.facts.nodes.values() if n["kind"] == "process" and "/" in n.get("folder", "") and not n.get("brief")):
+            if node["folder"] in owned:
+                self.fail("DESIGN/FOLDER", f"{node['name']}: {owned[node['folder']]} owns {node['folder']} already; give one of them a `brief` or its own folder")
+            owned.setdefault(node["folder"], node["name"])
+        for node in (n for n in self.facts.nodes.values() if n["kind"] == "process" and n.get("folder")):
+            parent = node["folder"] if node.get("brief") else node["folder"].rpartition("/")[0]
+            if "/" in parent and parent not in owned:
+                self.fail("DESIGN/FOLDER", f"{node['name']}: {parent} is no root and no component's folder; add the component that owns it, or move the folder")
 
     def add(self, entry, owner):
         kind, form, name = entry.get("kind"), entry.get("form"), str(entry.get("id", ""))
@@ -306,14 +322,15 @@ class DesignFile:
             return self.fail("DESIGN/KIND", f"{name}: a {kind} of form {form} cannot sit {where}; `system` takes {', '.join(sorted(SYSTEM_KINDS))}, an owner path takes a part")
         id = f"store:{entry.get('path', name)}" if kind == "store" else f"part:{owner.split(':', 1)[1]}.{name}" if owner else f"{kind}:{name}"
         node = {"id": id, "kind": kind, "name": entry.get("path", name), "source": self.path.name, "seen": digest(name), "status": "proposed",
-                **({"owner": owner} if owner else {}), **({"form": form} if form else {}), **({"box": name} if kind == "store" else {})}
+                **({"owner": owner} if owner else {}), **({"form": form} if form else {}), **({"box": name} if kind == "store" else {}),
+                **({key: str(entry[key]).strip("/") for key in FOLDER_KEYS if entry.get(key)} if kind == "process" else {})}
         if form == "step":
             node.update(parse_guard(entry.get("guard") or "agent-only"), order=self.order(owner, entry.get("after"), id))
             node.update({key: entry[key] for key in ("passes", "exit") if entry.get(key)})
         elif form == "mode":
             node["order"] = max((n.get("order", -1) for n in self.facts.children(owner) if n.get("form") == "mode"), default=-1) + 1
         self.facts.nodes[id] = node
-        if entry.get("under") and kind == "process":      # a component another one owns: drawn in its owner's view, not at L0
+        if entry.get("under") and kind == "process":      # `LEVEL/OWNER`: the override of the owner its folder gives
             self.unders.append((id, entry["under"]))
         self.claimable(name, owner, id)
         self.word(entry, id)
@@ -350,8 +367,10 @@ class DesignFile:
         node["status"] = "proposed"
         node.update(parse_guard(fields["guard"]) if "guard" in fields else {})
         node.update({key: fields[key] for key in ("passes", "exit") if fields.get(key)})
-        if fields.get("under") and node["kind"] == "process":
-            self.unders.append((id, fields["under"]))
+        if node["kind"] == "process":
+            node.update({key: str(fields[key]).strip("/") for key in FOLDER_KEYS if fields.get(key)})
+            if fields.get("under"):
+                self.unders.append((id, fields["under"]))
         self.claimable(name, owner, id)
         self.word(entry, id)
 

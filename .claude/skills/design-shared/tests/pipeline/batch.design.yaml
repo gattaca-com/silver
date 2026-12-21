@@ -47,4 +47,4 @@ versions:
 - {v: 1, why: the user asked for a batch program}
 layers:
   L0: {expected: The user hands over a folder and gets one summary.}
-  L2-RUN: {expected: Every job is checked, fixed and checked again in one run.}
+  L1-BATCH: {expected: Every job is checked, fixed and checked again in one run.}

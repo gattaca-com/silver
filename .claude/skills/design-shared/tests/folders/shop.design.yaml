@@ -1,0 +1,43 @@
+title: 'shop tool: every plan line priced · layered design'
+base: base.facts.yaml
+goals:
+  G1:
+    title: prices
+    source: '#3'
+    problem: A planner copied each price from an old plan by hand. One plan took an hour.
+    decision: The Pricer asks an Estimator for each line, and an Auditor checks the plan. One plan takes 5 minutes.
+system:
+  add:
+  - {id: Auditor, kind: process, form: agent, role: checks each plan, purpose: A fresh agent that reads one plan and lists what looks wrong.}
+  links:
+  - {from: Agent, to: Auditor, via: audit, carries: a plan, answer: findings, signature: 'claude -p: one plan'}
+inside:
+  Pricer/price:
+    add:
+    - {id: Price, kind: part, form: step, after: Load, guard: deterministic, passes: prices, role: each plan line, purpose: Asks the Estimator for the price of each line.}
+    links:
+    - {from: Price, to: Estimator, via: estimate, carries: one line, answer: a price, signature: 'claude -p: estimator.md, one line'}
+problems:
+- id: P1
+  goal: [G1]
+  problem: The Pricer copies each price from an old plan.
+  decision: A Price step asks the Estimator for the price of each line.
+  changes: [Price, Price > Estimator]
+- id: P2
+  goal: [G1]
+  problem: The Agent hands on plans that nobody checked.
+  decision: The Agent has a fresh Auditor read each plan before the user sees it.
+  changes: [Auditor, Agent > Auditor]
+prs:
+- {id: 1, problems: [P1, P2], purpose: priced and checked plans}
+decisions: []
+open: []
+versions:
+- {v: 1, why: the user asked for priced plans}
+layers:
+  L0: {expected: Each plan the Agent hands on is checked by an Auditor.}
+  L1-PLANNER:
+    expected: The Planner gets every line priced by one command.
+    pairs:
+    - {problem: The Planner cannot see how the Pricer prices a line., decision: The Planner runs the Pricer once and gets each price back.}
+  L2-PRICER: {expected: Every line gets its price from a fresh Estimator.}

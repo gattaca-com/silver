@@ -70,6 +70,13 @@ def closed_md(lines):
     return f"**Boxes without a deeper picture:**\n\n{''.join(line(group) for group in lines['closed'])}\n"
 
 
+def higher_md(lines):
+    """`LEVEL/OWNER`: the boxes drawn here that live at a higher level, and where each opens."""
+    if not lines.get("higher"):
+        return ""
+    return "**Lives higher.** " + " ".join(f"{escape_md(row['name'])}: opens at {row['home']}." for row in lines["higher"]) + "\n\n"
+
+
 def decisions_md(lines):
     """`DRIFT/DECISIONS`: under a drift view's picture, the decisions that touch it."""
     if not lines.get("decisions"):
@@ -86,17 +93,18 @@ def view_block(spec, image, zoom, is_open=True, legend="", zoom_lines=True, nest
     lines = spec["lines"]
     code = f"```rust\n{spec['code'].rstrip()}\n```\n\n" if spec.get("code") else ""
     picture = f"![{spec['view']}]({image})\n\n"
-    summary = f"<strong>{summary_html(spec['caption'])}</strong>"
+    folders = ", ".join(f"<code>{escape(folder, quote=False)}/</code>" for folder in spec.get("folder", "").split(", ") if folder)
+    summary = f"<strong>{summary_html(spec['caption'])}</strong>" + (f" · {folders}" if folders else "")
     inside = inside_md(spec, zoom) if zoom_lines else ""
     if "shows" in lines:
         summary += f"<br><br>{summary_html(lines['shows'])}" if lines["shows"] else ""
         above = (f"**Drift:** {escape_md(lines['drift'])}  \n" if lines.get("drift") else "") + inside
-        body = above + ("\n" if above else "") + picture + parts_md(spec, zoom, zoom_lines) + closed_md(lines) + legend + decisions_md(lines)
+        body = above + ("\n" if above else "") + picture + parts_md(spec, zoom, zoom_lines) + higher_md(lines) + closed_md(lines) + legend + decisions_md(lines)
     else:
         goals = ", ".join(f"Goal {g}" for g in lines["goals"])
         expected = f"**Expected:** {escape_md(lines['expected'])} *({goals})*  \n" if lines.get("expected") else f"*({goals})*  \n" if goals else ""
         body = (f"{problem_decision_md(lines)}{expected}\n"
-                + picture + inside + ("\n" if inside else "") + parts_md(spec, zoom))
+                + picture + inside + ("\n" if inside else "") + parts_md(spec, zoom) + higher_md(lines))
     return f"<details{' open' if is_open else ''}>\n<summary>{summary}</summary>\n\n{body}{code}{nested}</details>\n"
 
 

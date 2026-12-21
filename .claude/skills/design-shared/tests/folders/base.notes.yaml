@@ -1,0 +1,67 @@
+roles:
+  system:
+    text: plans and prices orders
+  external:User:
+    text: asks for a plan
+    seen: 4b033504eb33
+    purpose: The person who orders each plan.
+  process:Agent:
+    text: takes each order
+    seen: fb39d07af7df
+    purpose: The agent the user talks to, which hands each order on.
+  process:Planner:
+    text: splits an order into lines
+    seen: 9f960d90696b
+    purpose: Turns one order into plan lines, then has them priced and written.
+  process:Pricer:
+    text: prices plan lines
+    seen: 542e29f71bc1
+    purpose: Gives each plan line its price, the same way every time.
+  process:Estimator:
+    text: guesses one line's price
+    seen: b5aae4eca460
+    purpose: A fresh agent that sees one plan line and returns its price.
+  process:tool:
+    text: writes and checks files
+    seen: f3a60c587a13
+    purpose: The shared program every part uses to write and check its files.
+  part:Planner.plan:
+    text: one order's plan
+    seen: 92744cb664d4
+    purpose: Runs once per order the Agent hands over.
+  part:Planner.plan.Split:
+    text: cuts the order up
+    seen: 54e6575484d1
+    purpose: Splits the order into lines and has the Pricer price them.
+  part:Planner.plan.Write:
+    text: writes the plan
+    seen: b5745992a4b1
+    purpose: Writes the priced plan with the tool.
+  part:Pricer.price:
+    text: one plan's prices
+    seen: 72c8d811d574
+    purpose: Runs once per plan the Planner hands over.
+  part:Pricer.price.Load:
+    text: reads the lines
+    seen: 6a0a0adf81aa
+    purpose: Reads every line of the plan.
+  part:Pricer.price.Save:
+    text: writes the prices
+    seen: f0c97f3b8844
+    purpose: Writes the price of every line.
+cargo:
+  channel:request:
+    text: an order
+    seen: a0cfbaaad23e
+  channel:plan:
+    text: an order
+    seen: 92744cb664d4
+  reply:channel:plan:
+    text: a plan
+    seen: 92744cb664d4
+  reply:channel:pricer price:
+    text: prices
+    seen: db1250a9788d
+  reply:channel:tool write:
+    text: a file
+    seen: 15b23d450a69
