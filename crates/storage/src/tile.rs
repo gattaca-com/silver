@@ -346,8 +346,12 @@ impl StorageTile {
 impl Tile<SilverSpine> for StorageTile {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         adapter.subscribe_broadcast::<SyncingStrategy>();
+        adapter.subscribe_broadcast::<BeaconApiRequest>();
+        adapter.subscribe_broadcast::<RpcInbound>();
         adapter.subscribe_broadcast::<BeaconStateEvent>();
+        adapter.subscribe_broadcast::<DataColumnsEvent>();
         adapter.subscribe_broadcast::<SyncUpdate>();
+        adapter.subscribe_broadcast::<PeerControl>();
     }
 
     fn try_init(&mut self, _adapter: &mut SpineAdapter<SilverSpine>) -> bool {

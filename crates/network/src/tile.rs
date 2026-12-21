@@ -448,6 +448,8 @@ impl Tile<SilverSpine> for NetworkTile {
         // Control sends the cluster members once, possibly before this tile's
         // first read.
         adapter.subscribe_broadcast::<PeerControl>();
+        adapter.subscribe_broadcast::<ClusterMsgOut>();
+        adapter.subscribe_broadcast::<P2pSend>();
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {

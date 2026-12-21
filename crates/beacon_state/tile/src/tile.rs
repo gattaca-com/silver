@@ -1562,6 +1562,11 @@ impl Tile<SilverSpine> for BeaconStateTile {
             }
         }
         adapter.subscribe_broadcast::<SyncUpdate>();
+        adapter.subscribe_broadcast::<RpcInbound>();
+        adapter.subscribe_broadcast::<DataColumnsEvent>();
+        adapter.subscribe_broadcast::<EngineResp>();
+        adapter.subscribe_broadcast::<SidecarBidResponse>();
+        adapter.subscribe_broadcast::<BuilderBidsResponse>();
         adapter.subscribe_broadcast::<ReplayBlock>();
         // Read only once Following; requests made while syncing must wait.
         adapter.subscribe_broadcast::<BeaconApiRequest>();
