@@ -178,16 +178,17 @@ These rules apply to a design whose inventory has a `Guard` column.
   - Silver's L0 is decided with its first current design: tiles only, or the lanes view.
   - Deeper levels repeat L1 one owner down. A root agent's skills take one level of their own (`LEVEL/OWNER`).
 - **[R+C] LEVEL/OWNER.** A view draws the boxes its owner owns, and folders say who owns what. **[R]** The drafter finds each owner in three steps:
-  1. **Start.** A component starts at the component of its parent folder. With `under`, it starts there instead. With neither, it starts at the system.
-  2. **Lift.** Only a pipeline of the owner draws the component as a box. So while a caller sits outside that owner, or no pipeline of the owner asks it, the owner goes up one. It stops when the owner holds every caller and asks it.
-  3. **Level.** The component is a box in a pipeline of its owner. Its level counts the views above it: an owner with a modes view adds two, any other owner one.
+  1. **Start.** A component starts at the component of its parent folder. A folder no component owns only groups others, so the search goes on up. With `under`, it starts there instead. With neither, it starts at the system.
+  2. **Lift.** While a caller sits outside the owner, the owner goes up one. It stops when the owner holds every caller.
+  3. **Level.** The first mode of the owner whose steps ask the component draws it: as a box in a pipeline, or as a line's far end in a step view. Its level counts the views above it: an owner with a modes view adds two, any other owner one.
 
   A root skill folder is the system; the Agent owns no folder. Only sends between components count as calls, never answers, file reads or scripts. A caller the component itself owns does not count. A view's id names the box it opens: `L1-DESIGN-ARCHITECT`. A mode whose id another view also takes names its owner too: `L2-PLANNER-RUN`. Its heading prints that box's folder.
-  A box in a pipeline that the opened component does not own carries its level after its kind label: `PROGRAM · L0`. The key adds "· L0: lives at L0, not owned here". Under the picture, **Lives higher** names each such box. **[C]** The build prints `WARN LEVEL/OWNER`, never a failure, in two cases:
-  - Lifted: a caller outside the folder's owner moved the box up, or no pipeline of that owner asks it. The message names the caller or the owner, and says to move the folder up.
-  - Too high: every caller is drawn deeper than the box. It stays where its folder puts it, and the message names where the folder should go.
+  A box in a pipeline that the opened component does not own carries its level after its kind label: `PROGRAM · L0`. The key adds "· L0: lives at L0, not owned here". Under the picture, **Lives higher** names each such box. **[C]** The build prints `WARN LEVEL/OWNER`, never a failure, in three cases:
+  - Lifted: a caller outside the folder's owner moved the box up. The message names the caller, and says to move the folder up.
+  - Too high: every caller sits inside one part below the owner, and is drawn deeper or the owner never asks the box. It stays where its folder puts it, and the message names where the folder should go.
+  - Unasked: no step of the owner asks the box, so no view draws it. It stays where its folder puts it.
 
-  The build refuses three kinds of `under`: one a caller sits outside of, one no pipeline of its owner asks, and one that puts a component inside itself.
+  The build refuses three kinds of `under`: one a caller sits outside of, one no step of its owner asks, and one that puts a component inside itself.
 - **[R] LEVEL/ONE_NODE.** A view draws the children of exactly one node. Siblings of that node stay collapsed.
 
 One idea carries the L0 rules down: a view draws the children of one box, and everything else is a named end.
