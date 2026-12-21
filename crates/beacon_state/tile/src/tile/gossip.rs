@@ -12,8 +12,8 @@ use silver_beacon_state_data::{
     bls::{self, CheckedSignature, PublicKey, Signature, VerifiedSingleAttestation},
 };
 use silver_common::{
-    BeaconStateEvent, BlockSource, BroadcastValidation, EngineNewPayloadEnvelopeReq, EngineReq,
-    ExecutionBlockHeader, GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure,
+    BeaconStateEvent, BlockSource, BroadcastValidation, DataKind, EngineNewPayloadEnvelopeReq,
+    EngineReq, ExecutionBlockHeader, GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure,
     MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus, PeerConnectionId, PeerEvent,
     Pending, SyncNeed, TCacheRead, compute_subnet_for_attestation, hex32,
     metrics::timed,
@@ -502,10 +502,15 @@ impl BeaconStateTile {
         match attested {
             AttestedBlock::Ready { .. } | AttestedBlock::NewerThanVote => None,
             AttestedBlock::Unknown => (!self.pending_blocks.holds(block_root))
-                .then(|| SyncNeed::missing_block(*block_root, att_slot)),
+                .then_some(SyncNeed::lookup_block(*block_root, att_slot)),
             AttestedBlock::AwaitingPayload => (!self.fork_choice.is_payload_verified(block_root) &&
                 !self.pending_envelopes.holds(block_root))
-            .then(|| SyncNeed::missing_envelope(*block_root, att_slot)),
+            .then_some(SyncNeed::Lookup {
+                root: *block_root,
+                slot: att_slot,
+                kind: DataKind::Envelope,
+                columns: 0,
+            }),
         }
     }
 
@@ -1616,7 +1621,7 @@ impl BeaconStateTile {
                 self.pending_aggregates.insert(root, self.ticker.current_slot(), *message) &&
                 !self.pending_blocks.holds(&root)
             {
-                return Err(Feedback::Request(SyncNeed::missing_block(root, parsed.agg_slot)));
+                return Err(Feedback::Request(SyncNeed::lookup_block(root, parsed.agg_slot)));
             }
             return Err(Feedback::Ignore);
         }
@@ -1776,7 +1781,7 @@ impl BeaconStateTile {
         if let Ok((ssz, _)) = envelope.read.buffer() {
             self.el_rejected_envelopes.insert(*SignedPayload::signature(ssz), block_root);
         }
-        self.pending_envelopes.request(block_root, envelope.meta.slot, producers);
+        self.request_envelope(block_root, envelope.meta.slot, producers);
     }
 
     /// A payload with blobs is available only once its columns are; an invalid
@@ -1798,7 +1803,7 @@ impl BeaconStateTile {
         {
             let slot = envelope.meta.slot;
             if !self.pending_envelopes.park(columns, envelope) {
-                self.pending_envelopes.request(block_root, slot, producers);
+                self.request_envelope(block_root, slot, producers);
             }
         } else if valid {
             self.release_el_verified_envelope(block_root, envelope, producers);
@@ -1822,7 +1827,7 @@ impl BeaconStateTile {
     ) {
         let columns = EnvelopeBlocker::ColumnsAvailable(block_root);
         debug_assert!(self.envelope_met(columns));
-        if let Some(envelope) = self.pending_envelopes.unblock(columns, producers) {
+        if let Some(envelope) = self.unblock_envelope(columns, producers) {
             self.release_el_verified_envelope(block_root, envelope, producers);
         }
     }
@@ -1972,7 +1977,7 @@ impl BeaconStateTile {
         debug_assert!(!self.envelope_met(verdict));
         let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(source) };
         if !self.pending_envelopes.park(verdict, Pending { read: acquired, meta }) {
-            self.pending_envelopes.request(block_root, slot, producers);
+            self.request_envelope(block_root, slot, producers);
             return Feedback::Ignore;
         }
 
@@ -2099,8 +2104,7 @@ impl BeaconStateTile {
     pub(super) fn drain_pending_envelope(&mut self, block_root: B256, producers: &mut Producers) {
         let imported = EnvelopeBlocker::BlockImported(block_root);
         debug_assert!(self.envelope_met(imported));
-        let Some(Pending { read, meta }) = self.pending_envelopes.unblock(imported, producers)
-        else {
+        let Some(Pending { read, meta }) = self.unblock_envelope(imported, producers) else {
             return;
         };
         let Ok((ssz, _)) = read.buffer() else { return };
@@ -2124,7 +2128,7 @@ impl BeaconStateTile {
                 slot,
                 "parked envelope rejected; refetching"
             );
-            self.pending_envelopes.request(block_root, slot, producers);
+            self.request_envelope(block_root, slot, producers);
         }
     }
 

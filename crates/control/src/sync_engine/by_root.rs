@@ -1,7 +1,4 @@
-use std::{
-    collections::hash_map::Entry,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use fxhash::FxHashMap;
 use silver_common::{AvoidedPeers, DataKind, Origin, RequestId, Scope, SyncRequest, hex32};
@@ -16,69 +13,152 @@ const COLUMN_GOSSIP_WAIT_PERIOD: Duration = Duration::from_millis(400);
 
 const ATTEMPTS_BEFORE_REPORT: u32 = 8;
 
-/// A root's block and its columns are chased independently: either may lap
-/// while the other is wanted.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct NeedKey {
     root: [u8; 32],
     kind: DataKind,
-}
-
-#[derive(Clone, Copy)]
-struct Need {
-    kind: DataKind,
     origin: Origin,
-    columns: u128,
-    /// Latest slot that wants this root.
-    wanted_at: Slot,
-    due: Instant,
-    attempts: u32,
-    target_only: bool,
 }
 
-impl Need {
-    fn backoff(&self) -> Duration {
-        match self.kind {
-            DataKind::Columns => COLUMN_RETRY,
-            DataKind::Block | DataKind::Envelope => PARENT_CHASE_BACKOFF,
-        }
+impl NeedKey {
+    fn live(root: [u8; 32], kind: DataKind) -> Self {
+        Self { root, kind, origin: Origin::Live }
     }
 
-    fn due_in(&self) -> Duration {
+    fn delay(self) -> Duration {
         match (self.kind, self.origin) {
             (DataKind::Columns, Origin::Live) => COLUMN_GOSSIP_WAIT_PERIOD,
             _ => Duration::ZERO,
         }
     }
 
-    fn irrelevant_at(&self, finalized_slot: Slot, data_availability_floor: Slot) -> bool {
-        let settled_at = match self.kind {
-            DataKind::Columns => finalized_slot.max(data_availability_floor),
-            DataKind::Block | DataKind::Envelope => finalized_slot,
-        };
-        self.wanted_at <= settled_at && self.origin == Origin::Live
+    fn backoff(self) -> Duration {
+        match self.kind {
+            DataKind::Columns => COLUMN_RETRY,
+            DataKind::Block | DataKind::Envelope => PARENT_CHASE_BACKOFF,
+        }
     }
 
-    fn new(kind: DataKind, origin: Origin, columns: u128, wanted_at: Slot, now: Instant) -> Self {
-        let mut need =
-            Self { kind, origin, columns, wanted_at, due: now, attempts: 0, target_only: false };
-        need.due = now + need.due_in();
-        need
+    fn covered(self, slot: Slot, claim_covers: &impl Fn(Slot) -> bool) -> bool {
+        self.kind == DataKind::Columns && self.origin == Origin::Live && claim_covers(slot)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Reason {
+    Lookup,
+    Dependency,
+    Missing(Origin),
+    Target,
+}
+
+struct Lookup {
+    slot: Slot,
+    columns: u128,
+    expires: Instant,
+}
+
+struct Need {
+    // Live slots are strictly above finality. Zero means this reason is absent.
+    repair: Slot,
+    dependency: Slot,
+    target: Slot,
+    columns: u128,
+    lookup: Option<Lookup>,
+    due: Instant,
+    attempts: u32,
+}
+
+impl Need {
+    fn new(due: Instant) -> Self {
+        Self { repair: 0, dependency: 0, target: 0, columns: 0, lookup: None, due, attempts: 0 }
     }
 
-    fn due_now(&self, now: Instant, claim_covers: &impl Fn(Slot) -> bool) -> bool {
-        now >= self.due &&
-            !(self.kind == DataKind::Columns &&
-                self.origin == Origin::Live &&
-                claim_covers(self.wanted_at))
+    fn record(&mut self, reason: Reason, slot: Slot, columns: u128, expires: Instant) {
+        match reason {
+            Reason::Lookup => {
+                let hint = self.lookup.get_or_insert(Lookup { slot, columns, expires });
+                if hint.slot == slot {
+                    hint.columns |= columns;
+                }
+            }
+            Reason::Dependency => self.dependency = slot,
+            Reason::Target => self.target = slot,
+            Reason::Missing(_) => {
+                self.repair = self.repair.max(slot);
+                self.columns |= columns;
+            }
+        }
     }
 
-    fn request(&self, root: [u8; 32]) -> SyncRequest {
-        SyncRequest {
-            kind: self.kind,
-            origin: self.origin,
-            scope: Scope::Root { root, slot: self.wanted_at },
-            columns: self.columns,
+    fn wanted_at(&self) -> Slot {
+        // A child's slot is only an upper bound on the missing parent.
+        match (self.repair, self.target) {
+            (0, 0) if self.dependency != 0 => self.dependency,
+            (0, 0) => self.lookup.as_ref().map_or(0, |hint| hint.slot),
+            (a, 0) | (0, a) => a,
+            (a, b) => a.min(b),
+        }
+    }
+
+    fn columns(&self) -> u128 {
+        if self.repair != 0 {
+            self.columns
+        } else {
+            self.lookup.as_ref().map_or(self.columns, |hint| hint.columns)
+        }
+    }
+
+    fn ordinary(&self) -> bool {
+        self.repair != 0 || self.dependency != 0 || self.lookup.is_some()
+    }
+
+    fn prune(&mut self, floor: Slot) {
+        if self.dependency <= floor {
+            self.dependency = 0;
+        }
+        if self.repair <= floor {
+            self.repair = 0;
+            self.columns = 0;
+        }
+        if self.target <= floor {
+            self.target = 0;
+        }
+        self.lookup.take_if(|hint| hint.slot <= floor);
+    }
+
+    fn offer(&mut self, key: NeedKey, next_id: &mut u64, now: Instant) -> SyncAction {
+        let request_id = RequestId::next(key.kind, key.origin, next_id);
+        self.due = now + key.backoff();
+        self.attempts += 1;
+        if self.attempts == 1 {
+            silver_log::debug!(
+                root = hex32(&key.root),
+                kind = ?key.kind,
+                origin = ?key.origin,
+                wanted_at = self.wanted_at(),
+                "by-root chase started"
+            );
+        }
+        if self.attempts == ATTEMPTS_BEFORE_REPORT {
+            ControlCounters::RootNeedsStalled.inc();
+            silver_log::warn!(
+                root = hex32(&key.root),
+                kind = ?key.kind,
+                attempts = self.attempts,
+                "by-root need unanswered; still escalating"
+            );
+        }
+        SyncAction::Request {
+            request_id,
+            request: SyncRequest {
+                kind: key.kind,
+                origin: key.origin,
+                scope: Scope::Root { root: key.root, slot: self.wanted_at() },
+                columns: self.columns(),
+            },
+            exclude: None,
+            avoid: AvoidedPeers::default(),
         }
     }
 }
@@ -93,41 +173,42 @@ pub(super) struct OldestNeed {
 pub(super) struct ByRootRequests {
     needs: FxHashMap<NeedKey, Need>,
     next_due: Option<Instant>,
+    next_expiry: Option<Instant>,
+    lookup_ttl: Duration,
+    // A target with another live reason uses an ordinary place, so
+    // changing the target can always use the reserved one.
+    ordinary: usize,
     cap: usize,
 }
 
 impl ByRootRequests {
-    pub(super) fn new(cap: usize) -> Self {
-        Self { needs: FxHashMap::default(), next_due: None, cap }
+    pub(super) fn new(cap: usize, lookup_ttl: Duration) -> Self {
+        Self {
+            needs: FxHashMap::default(),
+            next_due: None,
+            next_expiry: None,
+            lookup_ttl,
+            ordinary: 0,
+            cap,
+        }
     }
 
-    fn insert(&mut self, root: [u8; 32], need: Need) {
-        let key = NeedKey { root, kind: need.kind };
-        if self.needs.len() >= self.cap && !self.needs.contains_key(&key) {
-            ControlCounters::RootNeedsRefused.inc();
-            silver_log::warn!(
-                root = hex32(&root),
-                kind = ?need.kind,
-                wanted_at = need.wanted_at,
-                cap = self.cap,
-                "by-root chases are full; not chasing this root"
-            );
-            return;
+    fn make_room(&mut self, reason: Reason) -> bool {
+        if self.ordinary < self.cap {
+            return true;
         }
-        match self.needs.entry(key) {
-            Entry::Occupied(mut e) => {
-                let held = e.get_mut();
-                (held.origin, held.columns) = (need.origin, need.columns);
-                held.wanted_at = held.wanted_at.max(need.wanted_at);
-                held.target_only &= need.target_only;
-            }
-            Entry::Vacant(e) => {
-                let due = need.due;
-                e.insert(need);
-                self.next_due = Some(self.next_due.map_or(due, |held| held.min(due)));
-            }
+        if matches!(reason, Reason::Lookup) {
+            return false;
         }
-        ControlCounters::RootNeedsTracked.set(self.needs.len() as u64);
+        let Some((&key, _)) = self
+            .needs
+            .iter()
+            .find(|(_, need)| need.lookup.is_some() && need.repair == 0 && need.dependency == 0)
+        else {
+            return false
+        };
+        self.release(key.root, key.kind, |need| need.lookup = None);
+        true
     }
 
     pub(super) fn want(
@@ -135,76 +216,142 @@ impl ByRootRequests {
         root: [u8; 32],
         kind: DataKind,
         columns: u128,
-        origin: Origin,
-        wanted_at: Slot,
+        reason: Reason,
+        slot: Slot,
         now: Instant,
     ) {
-        debug_assert!(
-            kind != DataKind::Columns || columns != 0,
-            "an empty column mask asks for nothing; `Arrived` is how a need clears"
-        );
-        self.insert(root, Need::new(kind, origin, columns, wanted_at, now));
-    }
-
-    pub(super) fn want_target(&mut self, root: [u8; 32], slot: Slot, now: Instant) {
-        // This is polled on every drive. If full, wait for space without
-        // recording another refusal each turn.
-        if self.needs.len() < self.cap &&
-            !self.needs.contains_key(&NeedKey { root, kind: DataKind::Block })
-        {
-            let mut need = Need::new(DataKind::Block, Origin::Live, 0, slot, now);
-            need.target_only = true;
-            self.insert(root, need);
-        }
-    }
-
-    /// A child may still need this block after we switch targets.
-    pub(super) fn retire_target(&mut self, root: [u8; 32]) {
-        if self
-            .needs
-            .get(&NeedKey { root, kind: DataKind::Block })
-            .is_some_and(|need| need.target_only)
-        {
-            self.retire(&root, DataKind::Block);
-        }
-    }
-
-    pub(super) fn retire(&mut self, root: &[u8; 32], kind: DataKind) {
-        if let Some(need) = self.needs.remove(&NeedKey { root: *root, kind }) {
-            silver_log::debug!(
-                root = hex32(root),
-                kind = ?need.kind,
-                wanted_at = need.wanted_at,
-                attempts = need.attempts,
-                "by-root chase answered"
+        debug_assert!(kind != DataKind::Columns || columns != 0);
+        self.expire(now);
+        let origin = match reason {
+            Reason::Missing(origin) => origin,
+            _ => Origin::Live,
+        };
+        let key = NeedKey { root, kind, origin };
+        let ordinary = origin == Origin::Live &&
+            !matches!(reason, Reason::Target) &&
+            !self.needs.get(&key).is_some_and(Need::ordinary);
+        if ordinary && !self.make_room(reason) {
+            ControlCounters::RootNeedsRefused.inc();
+            silver_log::warn!(
+                root = hex32(&root),
+                ?kind,
+                wanted_at = slot,
+                cap = self.cap,
+                "by-root chases are full; not chasing this root"
             );
+            return;
+        }
+        self.ordinary += usize::from(ordinary);
+        let need = self.needs.entry(key).or_insert_with(|| {
+            let due = now + key.delay();
+            self.next_due = Some(self.next_due.map_or(due, |held| held.min(due)));
+            Need::new(due)
+        });
+        need.record(reason, slot, columns, now + self.lookup_ttl);
+        if let Some(lookup) = &need.lookup {
+            self.next_expiry =
+                Some(self.next_expiry.map_or(lookup.expires, |held| held.min(lookup.expires)));
         }
         ControlCounters::RootNeedsTracked.set(self.needs.len() as u64);
     }
 
-    /// A rejected block answers nothing, so every chase for its root ends.
+    pub(super) fn want_target(&mut self, root: [u8; 32], slot: Slot, now: Instant) {
+        if let Some(need) = self.needs.get_mut(&NeedKey::live(root, DataKind::Block)) {
+            need.target = slot;
+            return;
+        }
+        self.want(root, DataKind::Block, 0, Reason::Target, slot, now);
+    }
+
+    pub(super) fn retire_target(&mut self, root: [u8; 32]) {
+        self.release(root, DataKind::Block, |need| need.target = 0);
+    }
+
+    pub(super) fn release_dependency(&mut self, root: [u8; 32], kind: DataKind) {
+        self.release(root, kind, |need| need.dependency = 0);
+    }
+
+    fn release(&mut self, root: [u8; 32], kind: DataKind, release: impl FnOnce(&mut Need)) {
+        let key = NeedKey::live(root, kind);
+        let Some(need) = self.needs.get_mut(&key) else { return };
+        let ordinary = need.ordinary();
+        release(need);
+        if ordinary && !need.ordinary() {
+            self.ordinary -= 1;
+        }
+        if need.wanted_at() == 0 {
+            self.needs.remove(&key);
+            ControlCounters::RootNeedsTracked.set(self.needs.len() as u64);
+        }
+    }
+
+    pub(super) fn retire(&mut self, root: &[u8; 32], kind: DataKind, origin: Origin) {
+        if let Some(need) = self.needs.remove(&NeedKey { root: *root, kind, origin }) {
+            if origin == Origin::Live && need.ordinary() {
+                self.ordinary -= 1;
+            }
+            silver_log::debug!(
+                root = hex32(root),
+                ?kind,
+                wanted_at = need.wanted_at(),
+                attempts = need.attempts,
+                "by-root chase answered"
+            );
+            ControlCounters::RootNeedsTracked.set(self.needs.len() as u64);
+        }
+    }
+
     pub(super) fn retire_all(&mut self, root: &[u8; 32]) {
         for kind in DataKind::ALL {
-            self.retire(root, kind);
+            self.retire(root, kind, Origin::Live);
+        }
+    }
+
+    fn prune_live(&mut self, mut prune: impl FnMut(DataKind, &mut Need)) {
+        self.ordinary = 0;
+        self.next_expiry = None;
+        self.needs.retain(|key, need| {
+            if key.origin == Origin::Backfill {
+                return true;
+            }
+            prune(key.kind, need);
+            if let Some(hint) = &need.lookup {
+                self.next_expiry =
+                    Some(self.next_expiry.map_or(hint.expires, |held| held.min(hint.expires)));
+            }
+            self.ordinary += usize::from(need.ordinary());
+            need.wanted_at() != 0
+        });
+        ControlCounters::RootNeedsTracked.set(self.needs.len() as u64);
+    }
+
+    pub(super) fn expire(&mut self, now: Instant) {
+        if self.next_expiry.is_some_and(|expiry| now >= expiry) {
+            self.prune_live(|_, need| {
+                need.lookup.take_if(|hint| now >= hint.expires);
+            });
         }
     }
 
     pub(super) fn prune_settled(&mut self, finalized_slot: Slot, data_availability_floor: Slot) {
-        self.needs.retain(|_, need| !need.irrelevant_at(finalized_slot, data_availability_floor));
-        ControlCounters::RootNeedsTracked.set(self.needs.len() as u64);
+        self.prune_live(|kind, need| {
+            need.prune(match kind {
+                DataKind::Columns => finalized_slot.max(data_availability_floor),
+                DataKind::Block | DataKind::Envelope => finalized_slot,
+            });
+        });
     }
 
-    /// What the stall report reads: how many roots are outstanding, and the one
-    /// wanted for the oldest slot.
     pub(super) fn outstanding(&self) -> (usize, Option<OldestNeed>) {
-        let oldest = self.needs.iter().min_by_key(|(_, need)| need.wanted_at).map(|(key, need)| {
-            OldestNeed {
-                root: key.root,
-                kind: need.kind,
-                wanted_at: need.wanted_at,
-                attempts: need.attempts,
-            }
-        });
+        let oldest =
+            self.needs.iter().min_by_key(|(_, need)| need.wanted_at()).map(|(key, need)| {
+                OldestNeed {
+                    root: key.root,
+                    kind: key.kind,
+                    wanted_at: need.wanted_at(),
+                    attempts: need.attempts,
+                }
+            });
         (self.needs.len(), oldest)
     }
 
@@ -215,89 +362,43 @@ impl ByRootRequests {
         claim_covers: impl Fn(Slot) -> bool,
         emit: &mut impl FnMut(SyncAction) -> bool,
     ) {
+        self.expire(now);
         if self.next_due.is_none_or(|due| now < due) {
             return;
         }
-
-        if let Some(key) = self.oldest_slot_due(now, &claim_covers) &&
-            let Some(need) = self.needs.get_mut(&key)
-        {
-            count_chase(need.kind);
-            let placed = emit(offer(need, key.root, next_id, now));
-            report_unplaced(placed, need, &key.root);
-        }
-
-        let mut next_due = None;
-        for (key, need) in self.needs.iter_mut() {
-            if need.due_now(now, &claim_covers) {
-                count_chase(need.kind);
-                let placed = emit(offer(need, key.root, next_id, now));
-                report_unplaced(placed, need, &key.root);
+        let eligible = |key: &NeedKey, need: &Need| {
+            now >= need.due && !key.covered(need.wanted_at(), &claim_covers)
+        };
+        let mut offer = |key: &NeedKey, need: &mut Need| {
+            if key.kind == DataKind::Block {
+                ControlCounters::BlocksChasedByRoot.inc();
             }
-            next_due = Some(next_due.map_or(need.due, |held: Instant| held.min(need.due)));
+            let placed = emit(need.offer(*key, next_id, now));
+            if !placed && need.attempts == 1 {
+                silver_log::debug!(
+                    root = hex32(&key.root),
+                    kind = ?key.kind,
+                    wanted_at = need.wanted_at(),
+                    "by-root chase unplaced: no peer took it"
+                );
+            }
+        };
+        if let Some((key, need)) = self
+            .needs
+            .iter_mut()
+            .filter(|(key, need)| eligible(key, need))
+            .min_by_key(|(_, need)| need.wanted_at())
+        {
+            offer(key, need);
         }
-        self.next_due = next_due;
-    }
 
-    fn oldest_slot_due(
-        &self,
-        now: Instant,
-        claim_covers: &impl Fn(Slot) -> bool,
-    ) -> Option<NeedKey> {
-        self.needs
-            .iter()
-            .filter(|(_, need)| need.due_now(now, claim_covers))
-            .min_by_key(|(_, need)| need.wanted_at)
-            .map(|(key, _)| *key)
-    }
-}
-
-fn count_chase(kind: DataKind) {
-    if kind == DataKind::Block {
-        ControlCounters::BlocksChasedByRoot.inc();
-    }
-}
-
-/// A chase nobody would carry, said once: the retry cadence would otherwise
-/// repeat it every backoff for as long as no peer can serve the root.
-fn report_unplaced(placed: bool, need: &Need, root: &[u8; 32]) {
-    if !placed && need.attempts == 1 {
-        silver_log::debug!(
-            root = hex32(root),
-            kind = ?need.kind,
-            wanted_at = need.wanted_at,
-            "by-root chase unplaced: no peer took it"
-        );
-    }
-}
-
-fn offer(need: &mut Need, root: [u8; 32], next_id: &mut u64, now: Instant) -> SyncAction {
-    let request_id = RequestId::next(need.kind, need.origin, next_id);
-    need.due = now + need.backoff();
-    need.attempts += 1;
-    if need.attempts == 1 {
-        silver_log::debug!(
-            root = hex32(&root),
-            kind = ?need.kind,
-            origin = ?need.origin,
-            wanted_at = need.wanted_at,
-            "by-root chase started"
-        );
-    }
-    if need.attempts == ATTEMPTS_BEFORE_REPORT {
-        ControlCounters::RootNeedsStalled.inc();
-        silver_log::warn!(
-            root = hex32(&root),
-            kind = ?need.kind,
-            attempts = need.attempts,
-            "by-root need unanswered; still escalating"
-        );
-    }
-    SyncAction::Request {
-        request_id,
-        request: need.request(root),
-        exclude: None,
-        avoid: AvoidedPeers::default(),
+        self.next_due = None;
+        for (key, need) in self.needs.iter_mut() {
+            if eligible(key, need) {
+                offer(key, need);
+            }
+            self.next_due = Some(self.next_due.map_or(need.due, |held| held.min(need.due)));
+        }
     }
 }
 
@@ -309,13 +410,14 @@ mod tests {
 
     /// Generous enough that no test here is about the cap.
     const BY_ROOT_CAP: usize = 1024;
+    const LOOKUP_TTL: Duration = Duration::from_secs(36);
 
     fn want_block(needs: &mut ByRootRequests, root: [u8; 32], wanted_at: Slot, now: Instant) {
-        needs.want(root, DataKind::Block, 0, Origin::Live, wanted_at, now);
+        needs.want(root, DataKind::Block, 0, Reason::Missing(Origin::Live), wanted_at, now);
     }
 
     fn want_envelope(needs: &mut ByRootRequests, root: [u8; 32], wanted_at: Slot, now: Instant) {
-        needs.want(root, DataKind::Envelope, 0, Origin::Live, wanted_at, now);
+        needs.want(root, DataKind::Envelope, 0, Reason::Missing(Origin::Live), wanted_at, now);
     }
 
     fn drive(
@@ -349,7 +451,129 @@ mod tests {
     }
 
     fn want_columns(needs: &mut ByRootRequests, now: Instant, origin: Origin) {
-        needs.want(ROOT, DataKind::Columns, 0b11, origin, 7, now - COLUMN_GOSSIP_WAIT_PERIOD);
+        needs.want(
+            ROOT,
+            DataKind::Columns,
+            0b11,
+            Reason::Missing(origin),
+            7,
+            now - COLUMN_GOSSIP_WAIT_PERIOD,
+        );
+    }
+
+    #[test]
+    fn hints_expire_at_first_admission_even_during_backoff_or_a_claim() {
+        let now = Instant::now();
+        let mut needs = ByRootRequests::new(3, LOOKUP_TTL);
+        for kind in DataKind::ALL {
+            let columns = u128::from(kind == DataKind::Columns);
+            needs.want(ROOT, kind, columns, Reason::Lookup, 1, now);
+            needs.want(ROOT, kind, columns, Reason::Lookup, 2, now + LOOKUP_TTL / 2);
+        }
+        let almost = now + LOOKUP_TTL - Duration::from_millis(1);
+        assert_eq!(drive_under_claim(&mut needs, &mut 0, almost, false, |_| true).len(), 2);
+        assert_eq!(needs.outstanding().0, 3);
+        assert!(drive(&mut needs, &mut 0, now + LOOKUP_TTL, true).is_empty());
+        assert_eq!(needs.outstanding().0, 0);
+    }
+
+    #[test]
+    fn promotion_preserves_backoff_and_protects_repair_columns_from_hints() {
+        let now = Instant::now();
+        let mut needs = ByRootRequests::new(1, LOOKUP_TTL);
+        let kind = DataKind::Columns;
+        needs.want(ROOT, kind, 0b001, Reason::Lookup, 10, now);
+        needs.want(ROOT, kind, 0b110, Reason::Lookup, 10, now);
+        needs.want(ROOT, kind, 0b1000, Reason::Lookup, 11, now);
+        assert_eq!(needs.needs[&NeedKey::live(ROOT, kind)].columns(), 0b111);
+        let first = now + COLUMN_GOSSIP_WAIT_PERIOD;
+        assert_eq!(drive(&mut needs, &mut 0, first, false).len(), 1);
+        for mask in [0b001, 0b010] {
+            needs.want(ROOT, kind, mask, Reason::Missing(Origin::Live), 10, first);
+        }
+        needs.want(ROOT, kind, 0b100, Reason::Lookup, 12, first);
+        assert!(drive(&mut needs, &mut 0, first + COLUMN_GOSSIP_WAIT_PERIOD, true).is_empty());
+        assert_eq!(needs.outstanding().1.unwrap().attempts, 1);
+        for at in [first + COLUMN_RETRY, now + LOOKUP_TTL] {
+            let mut emitted = Vec::new();
+            needs.drive(&mut 0, at, |_| false, &mut |action| {
+                if let SyncAction::Request { request, .. } = action {
+                    emitted.push((request.scope, request.columns));
+                }
+                true
+            });
+            assert_eq!(emitted, [(Scope::Root { root: ROOT, slot: 10 }, 0b011)]);
+        }
+    }
+
+    #[test]
+    fn retained_work_displaces_hints_and_leaves_room_for_target_and_history() {
+        let now = Instant::now();
+        let mut needs = ByRootRequests::new(3, LOOKUP_TTL);
+        let kind = DataKind::Block;
+        for i in 1..=4 {
+            needs.want([i; 32], kind, 0, Reason::Lookup, 9, now);
+        }
+        assert_eq!(needs.outstanding().0, 3);
+        needs.want(ROOT, kind, 0, Reason::Dependency, 10, now);
+        needs.want_target([4; 32], 11, now);
+        needs.want(ROOT, kind, 0, Reason::Missing(Origin::Backfill), 0, now);
+        needs.want([5; 32], kind, 0, Reason::Dependency, 12, now);
+        want_block(&mut needs, [6; 32], 13, now);
+        assert_eq!(needs.outstanding().0, 5);
+        assert_eq!(drive(&mut needs, &mut 0, now + LOOKUP_TTL, true).len(), 5);
+        for i in [1, 4, 5, 6] {
+            assert!(needs.needs.contains_key(&NeedKey::live([i; 32], kind)));
+        }
+        needs.release_dependency(ROOT, kind);
+        needs.retire_target([4; 32]);
+        needs.want_target([7; 32], 14, now);
+        needs.want([8; 32], kind, 0, Reason::Lookup, 15, now);
+        assert_eq!(needs.outstanding().0, 5);
+    }
+
+    #[test]
+    fn expiry_frees_capacity_before_the_next_drive() {
+        let now = Instant::now();
+        let mut needs = ByRootRequests::new(1, LOOKUP_TTL);
+        needs.want(ROOT, DataKind::Block, 0, Reason::Lookup, 7, now);
+        needs.want([2; 32], DataKind::Block, 0, Reason::Lookup, 9, now + LOOKUP_TTL);
+        assert_eq!(needs.outstanding().1.unwrap().root, [2; 32]);
+    }
+
+    #[test]
+    fn replacing_a_target_keeps_only_unexpired_independent_reasons() {
+        let now = Instant::now();
+        for target_first in [false, true] {
+            let mut needs = ByRootRequests::new(1, LOOKUP_TTL);
+            if target_first {
+                needs.want_target(ROOT, 10, now);
+            }
+            needs.want(ROOT, DataKind::Block, 0, Reason::Lookup, 12, now);
+            needs.want_target(ROOT, 10, now);
+            assert_eq!(drive(&mut needs, &mut 0, now, true).len(), 1);
+            needs.retire_target(ROOT);
+            assert_eq!(needs.outstanding().1.unwrap().wanted_at, 12);
+            needs.want_target(ROOT, 10, now);
+            assert!(drive(&mut needs, &mut 0, now, true).is_empty());
+            assert_eq!(drive(&mut needs, &mut 0, now + LOOKUP_TTL, true).len(), 1);
+            assert_eq!(needs.outstanding().1.unwrap().wanted_at, 10);
+            needs.retire_target(ROOT);
+            assert_eq!(needs.outstanding().0, 0);
+        }
+    }
+
+    #[test]
+    fn a_hint_sharing_a_target_can_still_yield_its_place_to_a_child() {
+        let now = Instant::now();
+        let mut needs = ByRootRequests::new(1, LOOKUP_TTL);
+        needs.want_target(ROOT, 10, now);
+        needs.want(ROOT, DataKind::Block, 0, Reason::Lookup, 10, now);
+        needs.want([2; 32], DataKind::Block, 0, Reason::Dependency, 11, now);
+        assert_eq!(drive(&mut needs, &mut 0, now, true).len(), 2);
+        needs.retire_target(ROOT);
+        assert_eq!(needs.outstanding().0, 1);
+        assert_eq!(needs.outstanding().1.unwrap().root, [2; 32]);
     }
 
     /// Reporting tiles are meant to be capped by the pending buffer behind
@@ -360,7 +584,7 @@ mod tests {
     #[test]
     fn full_chase_set_sheds_the_newest_need() {
         let t0 = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(2), 0);
+        let (mut needs, mut next_id) = (ByRootRequests::new(2, LOOKUP_TTL), 0);
         want_block(&mut needs, [1; 32], 10, t0);
         want_block(&mut needs, [2; 32], 11, t0);
         want_block(&mut needs, [3; 32], 12, t0);
@@ -389,8 +613,8 @@ mod tests {
     #[test]
     fn live_column_need_waits_out_the_gossip_delay() {
         let t0 = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
-        needs.want(ROOT, DataKind::Columns, 0b11, Origin::Live, 7, t0);
+        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP, LOOKUP_TTL), 0);
+        needs.want(ROOT, DataKind::Columns, 0b11, Reason::Missing(Origin::Live), 7, t0);
 
         assert!(
             drive(&mut needs, &mut next_id, t0, true).is_empty(),
@@ -408,7 +632,7 @@ mod tests {
     #[test]
     fn parent_chase_is_not_delayed() {
         let t0 = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
+        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP, LOOKUP_TTL), 0);
         want_block(&mut needs, ROOT, 9, t0);
 
         assert_eq!(drive(&mut needs, &mut next_id, t0, true).len(), 1, "asked straight away");
@@ -417,12 +641,12 @@ mod tests {
     #[test]
     fn coverage_retires_a_column_need() {
         let t0 = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
+        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP, LOOKUP_TTL), 0);
         want_columns(&mut needs, t0, Origin::Live);
 
         let ids = drive(&mut needs, &mut next_id, t0, true);
         assert_eq!(ids.len(), 1, "asked once");
-        needs.retire(&ROOT, DataKind::Columns);
+        needs.retire(&ROOT, DataKind::Columns, Origin::Live);
 
         assert!(
             drive(&mut needs, &mut next_id, t0 + COLUMN_RETRY * 4, true).is_empty(),
@@ -436,7 +660,7 @@ mod tests {
     #[test]
     fn column_need_backs_off_after_being_offered() {
         let t0 = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
+        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP, LOOKUP_TTL), 0);
         want_columns(&mut needs, t0, Origin::Live);
 
         assert_eq!(drive(&mut needs, &mut next_id, t0, false).len(), 1, "offered");
@@ -452,9 +676,9 @@ mod tests {
     #[test]
     fn the_lowest_slot_owed_is_offered_first() {
         let t0 = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
+        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP, LOOKUP_TTL), 0);
         for (root, slot) in [([9u8; 32], 90), ([2u8; 32], 20), ([5u8; 32], 50)] {
-            needs.want(root, DataKind::Columns, 0b1, Origin::Live, slot, t0);
+            needs.want(root, DataKind::Columns, 0b1, Reason::Missing(Origin::Live), slot, t0);
         }
 
         let mut order = Vec::new();
@@ -475,7 +699,7 @@ mod tests {
     #[test]
     fn redeclaring_a_need_does_not_reset_its_backoff() {
         let t0 = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
+        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP, LOOKUP_TTL), 0);
         want_block(&mut needs, ROOT, 9, t0);
 
         assert_eq!(drive(&mut needs, &mut next_id, t0, true).len(), 1);
@@ -486,7 +710,7 @@ mod tests {
     #[test]
     fn claim_covering_the_slot_suppresses_a_live_by_root() {
         let t0 = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
+        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP, LOOKUP_TTL), 0);
         want_columns(&mut needs, t0, Origin::Live);
 
         assert!(
@@ -505,7 +729,7 @@ mod tests {
     #[test]
     fn claim_does_not_suppress_a_backfill_by_root() {
         let t0 = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
+        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP, LOOKUP_TTL), 0);
         want_columns(&mut needs, t0, Origin::Backfill);
 
         let ids = drive_under_claim(&mut needs, &mut next_id, t0, true, |slot| slot == 7);
@@ -517,12 +741,10 @@ mod tests {
         );
     }
 
-    /// An unmet need escalates for as long as it could still matter: there is
-    /// no conceding path, so the only exits are coverage and finalization.
     #[test]
-    fn unanswered_need_escalates_indefinitely() {
+    fn an_unanswered_repair_keeps_escalating() {
         let mut now = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
+        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP, LOOKUP_TTL), 0);
         want_block(&mut needs, ROOT, 9, now);
 
         for _ in 0..ATTEMPTS_BEFORE_REPORT * 3 {
@@ -531,22 +753,41 @@ mod tests {
         }
     }
 
-    /// `pending_blocks` keys children by parent root, so several blocks at
-    /// different slots want one root. Taking the last declaration would let
-    /// finalization drop the need while a later child still waits on it.
     #[test]
-    fn later_wanter_outlives_an_earlier_declaration() {
+    fn latest_bucket_snapshot_replaces_the_expired_child_slot() {
         let now = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
-        want_block(&mut needs, ROOT, 200, now);
-        want_block(&mut needs, ROOT, 100, now);
-
+        let mut needs = ByRootRequests::new(1, LOOKUP_TTL);
+        needs.want(ROOT, DataKind::Block, 0, Reason::Dependency, 200, now);
+        needs.want(ROOT, DataKind::Block, 0, Reason::Dependency, 100, now);
         needs.prune_settled(150, 0);
-        assert_eq!(
-            drive(&mut needs, &mut next_id, now, true).len(),
-            1,
-            "the slot-200 child still needs this parent"
-        );
+        assert_eq!(needs.outstanding().0, 0);
+    }
+
+    #[test]
+    fn an_expired_hint_cannot_swallow_a_fresh_vote_before_drive() {
+        let now = Instant::now();
+        let mut needs = ByRootRequests::new(1, LOOKUP_TTL);
+        needs.want(ROOT, DataKind::Block, 0, Reason::Lookup, 10, now);
+        let later = now + LOOKUP_TTL;
+        needs.want(ROOT, DataKind::Block, 0, Reason::Lookup, 13, later);
+        assert_eq!(needs.outstanding().1.unwrap().wanted_at, 13);
+        assert_eq!(drive(&mut needs, &mut 0, later, true).len(), 1);
+    }
+
+    #[test]
+    fn known_target_slot_wins_until_only_its_child_remains() {
+        for first in [true, false] {
+            let now = Instant::now();
+            let mut needs = ByRootRequests::new(1, LOOKUP_TTL);
+            if first {
+                needs.want_target(ROOT, 65, now);
+            }
+            needs.want(ROOT, DataKind::Block, 0, Reason::Dependency, 100, now);
+            needs.want_target(ROOT, 65, now);
+            assert_eq!(needs.outstanding().1.unwrap().wanted_at, 65);
+            needs.retire_target(ROOT);
+            assert_eq!(needs.outstanding().1.unwrap().wanted_at, 100);
+        }
     }
 
     /// The leak this closes: beacon state drops a parked block at finalization
@@ -554,15 +795,15 @@ mod tests {
     #[test]
     fn finalization_drops_needs_nothing_can_want_any_more() {
         let now = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
+        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP, LOOKUP_TTL), 0);
         want_block(&mut needs, ROOT, 9, now);
         want_envelope(&mut needs, [2; 32], 40, now);
-        needs.want([3; 32], DataKind::Columns, 0b1, Origin::Live, 12, now);
+        needs.want([3; 32], DataKind::Columns, 0b1, Reason::Missing(Origin::Live), 12, now);
 
         needs.prune_settled(32, 0);
 
         assert_eq!(needs.needs.len(), 1, "only the need above the finalized slot survives");
-        assert!(needs.needs.contains_key(&NeedKey { root: [2; 32], kind: DataKind::Envelope }));
+        assert!(needs.needs.contains_key(&NeedKey::live([2; 32], DataKind::Envelope)));
         assert_eq!(drive(&mut needs, &mut next_id, now, true).len(), 1);
     }
 
@@ -571,14 +812,14 @@ mod tests {
     #[test]
     fn data_availability_floor_drops_column_needs_only() {
         let now = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
+        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP, LOOKUP_TTL), 0);
         want_block(&mut needs, ROOT, 40, now);
-        needs.want([3; 32], DataKind::Columns, 0b1, Origin::Live, 40, now);
+        needs.want([3; 32], DataKind::Columns, 0b1, Reason::Missing(Origin::Live), 40, now);
 
         needs.prune_settled(32, 64);
 
         assert_eq!(needs.needs.len(), 1);
-        assert!(needs.needs.contains_key(&NeedKey { root: ROOT, kind: DataKind::Block }));
+        assert!(needs.needs.contains_key(&NeedKey::live(ROOT, DataKind::Block)));
         assert_eq!(drive(&mut needs, &mut next_id, now, true).len(), 1);
     }
 
@@ -587,13 +828,13 @@ mod tests {
     #[test]
     fn finalization_does_not_drop_a_backfill_need() {
         let now = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
+        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP, LOOKUP_TTL), 0);
         want_columns(&mut needs, now, Origin::Backfill);
 
         needs.prune_settled(u64::MAX, 0);
         assert_eq!(drive(&mut needs, &mut next_id, now, true).len(), 1, "still wanted");
 
-        needs.retire(&ROOT, DataKind::Columns);
+        needs.retire(&ROOT, DataKind::Columns, Origin::Backfill);
         assert!(needs.needs.is_empty(), "storage's own `Arrived` retires it");
     }
 
@@ -602,11 +843,11 @@ mod tests {
     #[test]
     fn block_arrival_keeps_column_chase() {
         let t0 = Instant::now();
-        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
+        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP, LOOKUP_TTL), 0);
         want_columns(&mut needs, t0, Origin::Live);
         want_block(&mut needs, ROOT, 7, t0);
 
-        needs.retire(&ROOT, DataKind::Block);
+        needs.retire(&ROOT, DataKind::Block, Origin::Live);
 
         assert_eq!(drive(&mut needs, &mut next_id, t0, true).len(), 1, "columns still wanted");
     }

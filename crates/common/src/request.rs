@@ -24,7 +24,7 @@ impl DataKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, TypeHash)]
 #[repr(u8)]
 pub enum Origin {
     Live = 0,

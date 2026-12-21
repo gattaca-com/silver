@@ -58,8 +58,13 @@ impl Syncing {
         self.target_seen = false;
     }
 
-    pub(super) fn note_block(&mut self, root: [u8; 32]) {
-        self.target_seen |= root == self.chain_root();
+    /// True on the first receipt of this target.
+    pub(super) fn note_block(&mut self, root: [u8; 32]) -> bool {
+        if self.target_seen || root != self.chain_root() {
+            return false;
+        }
+        self.target_seen = true;
+        true
     }
 
     pub(super) fn retry_requests(
@@ -80,7 +85,7 @@ impl Syncing {
         // the next child. Beacon State still bounds any missing-parent chase.
         let slot = self.target.target_slot().expect("syncing has a target");
         if !self.target_seen &&
-            slot > ctx.local.finalized_slot() &&
+            ctx.admits_live_slot(slot) &&
             (ctx.local.head_slot >= slot ||
                 window.tail() >= slot ||
                 window.seen_blocks(slot).count > 0 ||

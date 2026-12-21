@@ -1025,7 +1025,7 @@ impl BeaconStateTile {
                         let forged = r.rejects_body() &&
                             self.pending_envelopes.awaits_verdict(&r.block_root);
                         let verdict = EnvelopeBlocker::Verdict(r.block_root);
-                        let envelope = self.pending_envelopes.unblock(verdict, producers);
+                        let envelope = self.unblock_envelope(verdict, producers);
                         if forged {
                             if let Some(envelope) = &envelope {
                                 self.refetch_forged_envelope(r.block_root, envelope, producers);

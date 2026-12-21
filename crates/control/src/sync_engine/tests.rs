@@ -7,13 +7,13 @@ use silver_chain_spec::SpecConfig;
 use silver_common::{
     AvoidedPeers, BeaconStateEvent, BlockSource, BlockStage, DataKind, Origin, PeerConnectionId,
     PeerEvent, Prefill, RequestId, RpcOffence, RpcSeverity, Scope, SyncAncestor, SyncNeed,
-    SyncUpdate, SyncingStrategy,
+    SyncRequest, SyncUpdate, SyncingStrategy,
 };
 use silver_peer::SyncingConfig;
 
 use super::{
-    BACKFILL_BATCH, BACKFILL_SETTLE_TIMEOUT, BATCH, Phase, SETTLE_TIMEOUT, SLOTS_PER_EPOCH,
-    SYNCING_STRATEGY_TIMEOUT_WINDOW, SyncAction, SyncEngine,
+    BACKFILL_BATCH, BACKFILL_SETTLE_TIMEOUT, BATCH, ByRootRequests, Phase, SETTLE_TIMEOUT,
+    SLOTS_PER_EPOCH, SYNCING_STRATEGY_TIMEOUT_WINDOW, SyncAction, SyncEngine,
     sync_window::{BlockState, Coverage},
     syncing::{CHAIN_UNAVAILABLE_TIMEOUT, TAIL_UNAVAILABLE_TIMEOUT},
 };
@@ -47,7 +47,8 @@ const HEAD_ROOT: [u8; 32] = [7; 32];
 const CUSTODY: u128 = 0b1;
 
 fn engine() -> SyncEngine {
-    SyncEngine::new(SyncingConfig::default(), false, CUSTODY, Arc::new(SpecConfig::mainnet()))
+    // Fixtures use custody columns from the first epoch.
+    gloas_engine(CUSTODY, SpecConfig::mainnet().gloas_fork_epoch)
 }
 
 /// Booting with a fork tree on disk, so the replay gate starts closed.
@@ -60,7 +61,7 @@ fn gloas_engine(custody: u128, gloas_fork_epoch: u64) -> SyncEngine {
         SyncingConfig::default(),
         false,
         custody,
-        Arc::new(SpecConfig { gloas_fork_epoch, ..SpecConfig::mainnet() }),
+        Arc::new(SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch, ..SpecConfig::mainnet() }),
     )
 }
 
@@ -88,6 +89,7 @@ fn local_status(e: &mut SyncEngine, head_slot: u64, wall_slot: u64) {
 }
 
 fn block_at(e: &mut SyncEngine, slot: u64, parent_slot: Option<u64>) {
+    e.on_sync_need(SyncNeed::block_arrived([slot as u8; 32], slot), Instant::now());
     e.on_beacon_state_event(&BeaconStateEvent::BlockReceived {
         slot,
         block_root: [slot as u8; 32],
@@ -231,6 +233,35 @@ fn caught_up_enters_following_and_latches_just_synced() {
 }
 
 #[test]
+fn either_receipt_stops_the_selected_target_before_the_next_drive() {
+    let now = Instant::now();
+    for window_first in [false, true] {
+        let mut e = engine();
+        issue_one(&mut e, 64, 0, now);
+        e.on_local_status(&status_ssz([8; 32], 64, (0, [0; 32])), None, 70);
+        advance(&mut e);
+        assert_eq!(by_root_chases(&mut e, now), [HEAD_ROOT]);
+        let arrived = SyncNeed::block_arrived(HEAD_ROOT, 64);
+        if window_first {
+            e.on_block_received(64, HEAD_ROOT, BlockStage::AwaitData);
+        } else {
+            e.on_sync_need(arrived, now);
+        }
+        let later = now + Duration::from_secs(1);
+        assert!(by_root_chases(&mut e, later).is_empty());
+        if window_first {
+            e.on_sync_need(arrived, later);
+        } else {
+            e.on_sync_need(SyncNeed::missing_block(HEAD_ROOT, 64), later);
+            e.on_block_received(64, HEAD_ROOT, BlockStage::AwaitData);
+            assert_eq!(by_root_chases(&mut e, later), [HEAD_ROOT], "a later loss survives");
+            e.on_sync_need(arrived, later);
+        }
+        assert!(by_root_chases(&mut e, later + Duration::from_secs(1)).is_empty());
+    }
+}
+
+#[test]
 fn head_sync_needs_the_advertised_block_on_the_selected_chain() {
     let now = Instant::now();
     let mut e = engine();
@@ -245,6 +276,7 @@ fn head_sync_needs_the_advertised_block_on_the_selected_chain() {
     assert!(by_root_chases(&mut e, now).is_empty(), "retry backoff");
 
     e.on_block_received(64, HEAD_ROOT, BlockStage::AlreadyKnown);
+    e.on_sync_need(SyncNeed::block_arrived(HEAD_ROOT, 64), now);
     assert!(by_root_chases(&mut e, now + Duration::from_secs(1)).is_empty());
     let descendant = status_ssz([9; 32], 70, (0, [0; 32]));
     let proof = SyncAncestor { target_slot: 64, block_slot: 64, block_root: HEAD_ROOT };
@@ -362,10 +394,18 @@ fn a_target_chase_does_not_own_an_independent_parent_need() {
     e.on_local_status(&status_ssz([8; 32], 64, (0, [0; 32])), None, 200);
     advance(&mut e);
     assert_eq!(by_root_chases(&mut e, now), [HEAD_ROOT]);
-    e.on_sync_need(SyncNeed::missing_block(HEAD_ROOT, 65), now);
+    e.on_sync_need(
+        SyncNeed::Dependency { root: HEAD_ROOT, slot: Some(65), kind: DataKind::Block },
+        now,
+    );
     peer_status(&mut e, PEER, [3; 32], 200);
     advance(&mut e);
     assert_eq!(by_root_chases(&mut e, now + Duration::from_secs(1)), [HEAD_ROOT]);
+    e.on_sync_need(
+        SyncNeed::Dependency { root: HEAD_ROOT, slot: None, kind: DataKind::Block },
+        now,
+    );
+    assert!(by_root_chases(&mut e, now + Duration::from_secs(2)).is_empty());
 }
 
 /// A node restarted at the tip concludes `Following` straight out of
@@ -1691,6 +1731,162 @@ fn placed_range_is_held_until_pm_reports_its_end() {
 }
 
 #[test]
+fn unconfirmed_reports_expire_without_progress_or_finality() {
+    let now = Instant::now();
+    let mut e = engine();
+    local_status(&mut e, 70, 70);
+    let ttl = Duration::from_millis(e.ctx.spec.slot_duration_ms()) * 3;
+    let hint = SyncNeed::lookup_block(HEAD_ROOT, 70);
+    e.on_sync_need(hint, now);
+    assert_eq!(by_root_chases(&mut e, now), [HEAD_ROOT]);
+    e.on_sync_need(hint, now + ttl / 2);
+    assert!(by_root_chases(&mut e, now + ttl).is_empty());
+    assert_eq!(e.ctx.root_requests.outstanding().0, 0);
+}
+
+#[test]
+fn before_local_status_only_the_slot_clock_can_admit_live_work() {
+    let now = Instant::now();
+    let mut e = engine();
+    peer_status(&mut e, PEER, HEAD_ROOT, 10_000);
+    e.on_sync_need(SyncNeed::missing_block(HEAD_ROOT, 10_000), now);
+    assert_eq!(e.ctx.root_requests.outstanding().0, 0);
+    e.set_clock_slot(70);
+    let bound = 70 + e.ctx.cfg.pending.future_tolerance;
+    e.on_sync_need(SyncNeed::missing_block([9; 32], bound + 1), now);
+    e.on_sync_need(SyncNeed::missing_block(HEAD_ROOT, bound), now);
+    assert_eq!(by_root_chases(&mut e, now), [HEAD_ROOT]);
+}
+
+#[test]
+fn a_target_learned_before_local_status_waits_for_the_pending_window() {
+    let mut e = engine();
+    let now = Instant::now();
+    peer_status(&mut e, PEER, HEAD_ROOT, 100);
+    local_status(&mut e, 90, 95);
+    advance(&mut e);
+    parked_at(&mut e, 100, None);
+    assert!(by_root_chases(&mut e, now).is_empty());
+    e.set_clock_slot(100 - e.ctx.cfg.pending.future_tolerance);
+    assert_eq!(by_root_chases(&mut e, now), [HEAD_ROOT]);
+}
+
+#[test]
+fn future_reports_cannot_insert_or_refresh_an_earlier_repair() {
+    let now = Instant::now();
+    let mut e = engine();
+    local_status(&mut e, 70, 70);
+    e.set_clock_slot(71);
+    let latest = 71 + e.ctx.cfg.pending.future_tolerance;
+    let root = [9; 32];
+    let kind = DataKind::Columns;
+    e.on_sync_need(SyncNeed::missing_columns(root, latest, 0b10), now);
+    e.on_sync_need(SyncNeed::Lookup { root, kind, slot: latest + 1, columns: 0b11 }, now);
+    e.on_sync_need(SyncNeed::missing_columns(root, latest + 1, 0b01), now);
+    e.on_sync_need(SyncNeed::Dependency { root, kind: DataKind::Block, slot: Some(u64::MAX) }, now);
+    let (count, oldest) = e.ctx.root_requests.outstanding();
+    assert_eq!(count, 1);
+    assert_eq!(oldest.unwrap().wanted_at, latest);
+    assert_eq!(column_mask(&actions(&mut e, now + Duration::from_secs(1), true)), Some(0b10));
+    e.on_local_status(&status_ssz(HEAD_ROOT, 98, (3, [3; 32])), None, 98);
+    e.on_sync_need(SyncNeed::missing_columns(root, latest, 0b11), now);
+    assert_eq!(e.ctx.root_requests.outstanding().0, 0);
+}
+
+#[test]
+fn column_retention_prunes_on_clock_advance_without_a_new_status() {
+    let now = Instant::now();
+    let mut e = engine();
+    let first = 2 * SLOTS_PER_EPOCH;
+    let wall = first + e.ctx.spec.min_epochs_for_data_column_sidecars_requests * SLOTS_PER_EPOCH;
+    local_status(&mut e, first, wall);
+    e.on_sync_need(SyncNeed::missing_columns(HEAD_ROOT, first - 1, 1), now);
+    assert_eq!(e.ctx.root_requests.outstanding().0, 0);
+    e.on_sync_need(SyncNeed::missing_columns(HEAD_ROOT, first, 1), now);
+    assert_eq!(e.ctx.root_requests.outstanding().0, 1);
+    e.set_clock_slot(wall + SLOTS_PER_EPOCH);
+    assert_eq!(e.ctx.root_requests.outstanding().0, 0);
+}
+
+#[test]
+fn only_a_placed_range_can_suppress_a_column_lookup() {
+    let now = Instant::now();
+    for placed in [false, true] {
+        let mut e = engine();
+        peer_status(&mut e, PEER, HEAD_ROOT, 200);
+        local_status(&mut e, 0, 200);
+        advance(&mut e);
+        let kind = DataKind::Columns;
+        let range = actions(&mut e, now, placed);
+        let (_, slot, _) = ranges(&range, kind)[0];
+        e.on_sync_need(SyncNeed::missing_columns(HEAD_ROOT, slot, 1), now);
+        let mut requested = Vec::new();
+        e.drive_requests(now + Duration::from_millis(400), &mut |action| {
+            let by_root = matches!(action, SyncAction::Request {
+                request: SyncRequest { scope: Scope::Root { .. }, .. },
+                ..
+            });
+            requested.push(action);
+            by_root || placed
+        });
+        assert_eq!(roots(&requested, kind).contains(&HEAD_ROOT), !placed);
+    }
+}
+
+#[test]
+fn a_parent_releases_space_for_the_next_link_and_anchor_retries_use_the_child_slot() {
+    let now = Instant::now();
+    let mut e = gloas_engine(0, 0);
+    e.ctx.root_requests = ByRootRequests::new(1, Duration::from_secs(36));
+    let anchor = [5; 32];
+    e.on_local_status(&status_ssz(anchor, 96, (3, anchor)), None, 98);
+    let parent = [4; 32];
+    e.on_block_received(97, parent, BlockStage::AwaitParent);
+    e.on_sync_need(
+        SyncNeed::Dependency { root: parent, slot: Some(98), kind: DataKind::Block },
+        now,
+    );
+    e.on_sync_need(SyncNeed::block_arrived(parent, 97), now);
+    let kind = DataKind::Envelope;
+    let wait = SyncNeed::Dependency { root: anchor, slot: Some(97), kind };
+    e.on_sync_need(wait, now);
+    assert_eq!(roots(&actions(&mut e, now, true), kind), [anchor]);
+    e.on_sync_need(SyncNeed::envelope_arrived(anchor, 96), now);
+    e.on_sync_need(wait, now);
+    assert_eq!(roots(&actions(&mut e, now, true), kind), [anchor]);
+}
+
+#[test]
+fn release_cannot_cancel_a_later_loss_or_an_independent_lookup() {
+    let now = Instant::now();
+    let mut e = engine();
+    local_status(&mut e, 70, 70);
+    let root = [9; 32];
+    let dependency = |kind, slot| SyncNeed::Dependency { root, slot, kind };
+    let kind = DataKind::Block;
+    e.on_sync_need(dependency(kind, Some(70)), now);
+    e.on_sync_need(SyncNeed::block_arrived(root, 60), now);
+    e.on_sync_need(SyncNeed::missing_block(root, 60), now);
+    // The window event may lag behind both reports on sync_needs.
+    e.on_block_received(60, root, BlockStage::AwaitData);
+    e.on_sync_need(dependency(kind, None), now);
+    assert_eq!(by_root_chases(&mut e, now + Duration::from_secs(60)), [root]);
+    e.on_block_received(60, root, BlockStage::Applied);
+    e.on_sync_need(SyncNeed::block_arrived(root, 60), now);
+    e.on_sync_need(dependency(kind, Some(70)), now);
+    e.on_sync_need(dependency(kind, None), now);
+    assert_eq!(e.ctx.root_requests.outstanding().0, 0, "a late dependency was also released");
+
+    let kind = DataKind::Envelope;
+    e.on_sync_need(SyncNeed::Lookup { root, slot: 65, kind, columns: 0 }, now);
+    e.on_sync_need(dependency(kind, Some(70)), now);
+    e.on_sync_need(dependency(kind, None), now);
+    assert_eq!(roots(&actions(&mut e, now, true), kind), [root]);
+    e.on_sync_need(SyncNeed::envelope_waiting(root, 60), now);
+    assert_eq!(e.ctx.root_requests.outstanding().0, 0);
+}
+
+#[test]
 fn unplaceable_parent_is_chased_by_root() {
     let now = Instant::now();
     let mut e = engine();
@@ -1700,20 +1896,18 @@ fn unplaceable_parent_is_chased_by_root() {
     // the parent, so it reports the root and the engine chases it.
     let orphan_parent = [9u8; 32];
     e.on_sync_need(
-        SyncNeed::Missing {
-            root: orphan_parent,
-            slot: 201,
-            kind: DataKind::Block,
-            columns: 0,
-            origin: Origin::Live,
-        },
+        SyncNeed::Dependency { root: orphan_parent, slot: Some(201), kind: DataKind::Block },
         now,
     );
     assert_eq!(by_root_chases(&mut e, now), vec![orphan_parent], "parent chased by root");
 
     // Arrival of that very block retires the chase.
     e.on_block_received(39, orphan_parent, BlockStage::Applied);
-    assert!(by_root_chases(&mut e, now).is_empty(), "arrival retires the chase");
+    e.on_sync_need(SyncNeed::block_arrived(orphan_parent, 39), now);
+    assert!(
+        by_root_chases(&mut e, now + Duration::from_secs(1)).is_empty(),
+        "arrival retires the chase"
+    );
 }
 
 /// A rejected block never imports, so no chase for its root can be answered;
@@ -1733,6 +1927,8 @@ fn a_rejected_block_retires_every_chase_for_its_root() {
         block_root: root,
         source: BlockSource::Rpc,
     });
+    e.on_sync_need(SyncNeed::missing_block(root, 201), now);
+    e.on_sync_need(SyncNeed::missing_columns(root, 201, 1), now);
     let emitted = actions(&mut e, now + Duration::from_secs(5), true);
     assert!(roots(&emitted, DataKind::Block).is_empty(), "the block chase is retired");
     assert!(roots(&emitted, DataKind::Columns).is_empty(), "so is the columns chase");
@@ -1881,6 +2077,8 @@ fn the_replay_gate_holds_every_request_until_replay_reports_complete() {
     peer_status(&mut e, PEER, HEAD_ROOT, 200);
     local_status(&mut e, 0, 200);
     advance(&mut e);
+    e.on_sync_need(SyncNeed::lookup_block([9; 32], 150), t0);
+    e.on_sync_need(SyncNeed::missing_block([8; 32], 150), t0);
 
     let mut now = t0;
     for _ in 0..10 {
@@ -1888,8 +2086,11 @@ fn the_replay_gate_holds_every_request_until_replay_reports_complete() {
         assert!(actions(&mut e, now, true).is_empty(), "gated, however long it takes");
     }
 
+    assert_eq!(e.ctx.root_requests.outstanding().0, 1);
     e.on_replay_complete();
-    assert!(drive(&mut e, now).is_some(), "and released by the report, not by a clock");
+    let emitted = actions(&mut e, now, true);
+    assert_eq!(roots(&emitted, DataKind::Block), [[8; 32]]);
+    assert!(block_range(emitted).is_some(), "released by the report");
 }
 
 /// The columns tile refuses to acknowledge data availability at or below
@@ -1910,7 +2111,11 @@ fn columns_are_not_asked_for_below_what_finalization_settles() {
 
     peer_finalized(&mut e, PEER, (HEAD_ROOT, 200), target_epoch);
     local_status(&mut e, 0, 200);
+    e.on_sync_need(SyncNeed::missing_columns(HEAD_ROOT, settled, 1), t0);
+    assert_eq!(e.ctx.root_requests.outstanding().0, 1);
     advance(&mut e);
+    e.on_sync_need(SyncNeed::missing_columns(HEAD_ROOT, settled, 1), t0);
+    assert_eq!(e.ctx.root_requests.outstanding().0, 0);
     assert!(
         matches!(e.current_target(), Some(SyncUpdate::SyncingFinalized { .. })),
         "the checkpoint is what raises the floor"
@@ -2267,6 +2472,60 @@ fn silence_chases_the_wanted_parent_by_root() {
         !roots(&actions(&mut e, later, true), DataKind::Block).contains(&WANTED),
         "no longer chased"
     );
+}
+
+#[test]
+fn a_live_block_and_a_history_parent_share_neither_retry_nor_retirement() {
+    let now = Instant::now();
+    let request = SyncNeed::missing_block(WANTED, 100);
+    let chases = |e: &mut SyncEngine, now| {
+        actions(e, now, true)
+            .into_iter()
+            .filter_map(|action| {
+                let SyncAction::Request { request_id, request, .. } = action else { return None };
+                let Scope::Root { root: WANTED, slot } = request.scope else { return None };
+                assert_eq!(RequestId::from(request_id).origin, request.origin);
+                Some((request.origin, slot))
+            })
+            .collect::<Vec<_>>()
+    };
+    for live_first in [false, true] {
+        let mut e = following_at(100, 120);
+        e.on_sync_need(prefill(0, ALL, ALL), now);
+        let (rid, ..) = drive(&mut e, now).unwrap();
+        let later = now + Duration::from_millis(100);
+        if live_first {
+            e.on_sync_need(request, now);
+            assert_eq!(chases(&mut e, now), [(Origin::Live, 100)]);
+            silent(&mut e, rid, 100, later);
+            assert_eq!(chases(&mut e, later), [(Origin::Backfill, RANGE)]);
+        } else {
+            silent(&mut e, rid, 100, now);
+            assert_eq!(chases(&mut e, now), [(Origin::Backfill, RANGE)]);
+            e.on_sync_need(request, later);
+            assert_eq!(chases(&mut e, later), [(Origin::Live, 100)]);
+        }
+        e.on_sync_need(prefill(0, ALL, ALL), later);
+        let both = later + Duration::from_secs(1);
+        assert_eq!(chases(&mut e, both), [(Origin::Backfill, RANGE), (Origin::Live, 100)]);
+
+        if live_first {
+            e.on_block_received(100, WANTED, BlockStage::Applied);
+            e.on_sync_need(SyncNeed::block_arrived(WANTED, 100), both);
+            e.on_sync_need(request, both);
+            assert_eq!(chases(&mut e, both), [(Origin::Live, 100)], "a fresh loss");
+            e.on_block_rejected(WANTED);
+            e.on_local_status(&status_ssz(HEAD_ROOT, 100, (3, [3; 32])), None, 120);
+            assert_eq!(chases(&mut e, both + Duration::from_secs(1)), [(Origin::Backfill, RANGE)]);
+        } else {
+            let SyncNeed::BackfillPrefill(mut next) = prefill(ALL, ALL, ALL) else {
+                unreachable!()
+            };
+            next.wanted_parent = [8; 32];
+            e.on_sync_need(SyncNeed::BackfillPrefill(next), both);
+            assert_eq!(chases(&mut e, both + Duration::from_secs(1)), [(Origin::Live, 100)]);
+        }
+    }
 }
 
 /// Storage cannot use a peer's silence: with no block in the range it keeps
