@@ -328,7 +328,6 @@ impl PendingBlocks {
     /// Whether the block waits here on a dependency, so fetching it is waste.
     pub(super) fn holds(&self, block_root: &B256) -> bool {
         self.staged.contains_key(block_root) ||
-            self.available.contains_key(block_root) ||
             self.orphans.holds(block_root) ||
             self.payload_orphans.holds(block_root)
     }
