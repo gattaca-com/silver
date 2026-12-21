@@ -8,8 +8,8 @@ use crate::stf::EFFECTIVE_BALANCE_INCREMENT;
 /// carries.
 ///
 /// The next checkpoint's snapshot is built ahead of time (`precompute`) from
-/// the checkpoint block's post-state, which exists an epoch before the
-/// checkpoint is justified. `install` then swaps it in and hands the weight
+/// the checkpoint state, which exists an epoch before the checkpoint is
+/// justified. `install` then swaps it in and hands the weight
 /// fold the index list of balances that moved, so a checkpoint move costs a
 /// sparse pass instead of a sweep over every vote.
 #[derive(Default)]

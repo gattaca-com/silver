@@ -64,10 +64,7 @@ impl BeaconStateTile {
 
         // Justified is lifted only to resident roots; fall back to the head if
         // somehow absent (boot before the anchor node is wired).
-        let sid = match self.fork_choice.find_node_idx(&jc.root) {
-            Some(idx) => self.fork_choice.node(idx).state_id,
-            None => self.last_applied,
-        };
+        let sid = self.checkpoint_state(jc).unwrap_or(self.last_applied);
         let validators = self.state.read_view(sid).validators;
         self.fork_choice.justified.install(jc, validators);
     }
@@ -96,12 +93,19 @@ impl BeaconStateTile {
         if !self.fork_choice.justified.wants_candidate(cp) {
             return;
         }
-        let Some(cp_idx) = self.fork_choice.find_node_idx(&root) else {
+        let Some(sid) = self.checkpoint_state(cp) else {
             return;
         };
-        let sid = self.fork_choice.node(cp_idx).state_id;
         let validators = self.state.read_view(sid).validators;
         self.fork_choice.justified.precompute(cp, validators);
+    }
+
+    /// The spec's checkpoint state. With the boundary slot skipped, the root's
+    /// post-state predates the epoch transition that sets effective balances.
+    fn checkpoint_state(&mut self, cp: Checkpoint) -> Option<StateId> {
+        let idx = self.fork_choice.find_node_idx(&cp.root)?;
+        let block_state = self.fork_choice.node(idx).state_id;
+        Some(self.epoch_start_state(block_state, cp.epoch * SLOTS_PER_EPOCH))
     }
 
     #[timed]
