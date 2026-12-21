@@ -11,11 +11,12 @@ use flux::{
 };
 use silver_chain_spec::SpecConfig;
 use silver_common::{
-    BeaconApiRequest, BeaconStateEvent, BroadcastValidation, DataColumnsEvent, Error, GossipDomain,
-    GossipMsgIn, GossipTopic, IngestionTime, LocalGossipFailure, P2pSend, PeerControl, PeerEvent,
-    PeerStats, RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound, SLOTS_PER_EPOCH,
-    SilverSpine, SilverSpineProducers, SlotSubnets, SyncAncestor, SyncNeed, SyncUpdate,
-    TCacheError, TCacheProducer, TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
+    BeaconApiRequest, BeaconStateEvent, BroadcastValidation, ClusterAdminRequest, ClusterIn,
+    DataColumnsEvent, Error, GossipDomain, GossipMsgIn, GossipTopic, IngestionTime,
+    LocalGossipFailure, P2pSend, PeerControl, PeerEvent, PeerStats, RpcInbound, RpcOutbound,
+    RpcRequest, RpcRequestOutbound, SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers,
+    SlotSubnets, SyncAncestor, SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheRead,
+    TCacheTable, TILE_IDLE_WAIT, TProducer,
     cell_store::{CellStoreConfig, CellStoreEvent, PartialColumnsMode, StoreError},
     routes,
     ssz_view::{
@@ -676,6 +677,15 @@ impl Tile<SilverSpine> for Controller {
         adapter.subscribe_broadcast::<GossipMsgIn>();
         // Storage replays saved peers once, possibly before our first pass.
         adapter.subscribe_broadcast::<PeerEvent>();
+        if self.cell_ingress.is_some() {
+            adapter.subscribe_broadcast::<CellStoreEvent>();
+        }
+        adapter.subscribe_broadcast::<BeaconApiRequest>();
+        adapter.subscribe_broadcast::<ClusterIn>();
+        adapter.subscribe_broadcast::<ClusterAdminRequest>();
+        adapter.subscribe_broadcast::<SyncNeed>();
+        adapter.subscribe_broadcast::<DataColumnsEvent>();
+        adapter.subscribe_broadcast::<RpcInbound>();
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {

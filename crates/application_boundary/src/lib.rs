@@ -16,7 +16,7 @@ use silver_beacon_api::BeaconApi;
 use silver_beacon_state_data::{BeaconStateReader, SpecConfig};
 use silver_common::{
     BeaconApiResponse, BeaconStateEvent, BuilderBidsRequest, BuilderBidsResponse, ClientVersion,
-    DataColumnsEvent, EngineResp, Enr, Identify, Keypair, PeerEvent, SidecarBidRequest,
+    DataColumnsEvent, EngineReq, EngineResp, Enr, Identify, Keypair, PeerEvent, SidecarBidRequest,
     SidecarBidResponse, SilverSpine, SyncUpdate, TCacheError, TCacheProducer, TCacheTable,
     TILE_IDLE_WAIT, TProducer,
 };
@@ -54,9 +54,15 @@ pub struct ApplicationBoundaryTile {
 
 impl Tile<SilverSpine> for ApplicationBoundaryTile {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
-        adapter.subscribe_broadcast::<PeerEvent>();
+        adapter.subscribe_broadcast::<EngineReq>();
         adapter.subscribe_broadcast::<BeaconStateEvent>();
+        adapter.subscribe_broadcast::<SidecarBidRequest>();
+        adapter.subscribe_broadcast::<BuilderBidsRequest>();
+        adapter.subscribe_broadcast::<EngineResp>();
+        adapter.subscribe_broadcast::<PeerEvent>();
+        adapter.subscribe_broadcast::<DataColumnsEvent>();
         adapter.subscribe_broadcast::<SyncUpdate>();
+        adapter.subscribe_broadcast::<BeaconApiResponse>();
     }
 
     fn try_init(&mut self, _adapter: &mut SpineAdapter<SilverSpine>) -> bool {

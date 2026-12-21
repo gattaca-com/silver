@@ -942,7 +942,14 @@ impl Tile<SilverSpine> for DataColumnsTile {
         GossipKind::BeaconBlock.subscribe(adapter);
         GossipKind::DataColumnSidecar.subscribe(adapter);
         adapter.subscribe_broadcast::<SyncUpdate>();
+        if self.cells.is_some() {
+            adapter.subscribe_broadcast::<RetentionEvent>();
+        }
+        adapter.subscribe_broadcast::<CellStoreEvent>();
+        adapter.subscribe_broadcast::<LockedProposal>();
+        adapter.subscribe_broadcast::<RpcInbound>();
         adapter.subscribe_broadcast::<BeaconStateEvent>();
+        adapter.subscribe_broadcast::<EngineResp>();
     }
 
     fn try_init(&mut self, _adapter: &mut SpineAdapter<SilverSpine>) -> bool {
