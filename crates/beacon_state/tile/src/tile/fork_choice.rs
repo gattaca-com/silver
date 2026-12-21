@@ -246,7 +246,9 @@ impl BeaconStateTile {
                 self.recompute_head(emit);
             }
             // Optimistic: EL still syncing; verdict arrives on a later FCU.
-            PayloadValidationStatus::Syncing | PayloadValidationStatus::Accepted => {}
+            PayloadValidationStatus::Syncing |
+            PayloadValidationStatus::Accepted |
+            PayloadValidationStatus::Unanswered => {}
         }
     }
 

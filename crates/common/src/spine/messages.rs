@@ -1769,6 +1769,7 @@ pub enum PayloadValidationStatus {
     Invalid = 1,
     Syncing = 2,
     Accepted = 3,
+    Unanswered = 4,
 }
 
 /// Fork-choice update without payload attributes. Fully inline — no TCache
@@ -1841,6 +1842,10 @@ pub struct EngineNewPayloadResp {
 }
 
 impl EngineNewPayloadResp {
+    pub fn unanswered(block_root: [u8; 32]) -> Self {
+        Self { block_root, status: PayloadValidationStatus::Unanswered, latest_valid_hash: None }
+    }
+
     /// Engine API: INVALID with a null latest valid hash fails the body before
     /// execution, on its block hash or blob versioned hashes.
     pub fn rejects_body(&self) -> bool {

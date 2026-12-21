@@ -255,7 +255,7 @@ impl<'a> Responses<'a> {
             let raw = match response {
                 Err(e) => {
                     silver_log::warn!("newPayload error: {e}");
-                    break 'parse new_payload_error(block_root);
+                    break 'parse EngineNewPayloadResp::unanswered(block_root);
                 }
                 Ok(b) => b,
             };
@@ -271,11 +271,11 @@ impl<'a> Responses<'a> {
                 }
                 Ok(RpcResult { error: Some(e), .. }) => {
                     silver_log::warn!("newPayload rpc error: {}", e.message);
-                    break 'parse new_payload_error(block_root);
+                    break 'parse EngineNewPayloadResp::unanswered(block_root);
                 }
                 Ok(_) | Err(_) => {
                     silver_log::warn!("newPayload: missing result");
-                    break 'parse new_payload_error(block_root);
+                    break 'parse EngineNewPayloadResp::unanswered(block_root);
                 }
             }
         };
@@ -392,15 +392,6 @@ fn get_payload_error(id: u64) -> EngineGetPayloadResp {
 #[inline]
 fn fcu_error(block_root: [u8; 32]) -> EngineFcuResp {
     EngineFcuResp { block_root, status: PayloadValidationStatus::Syncing, latest_valid_hash: None }
-}
-
-#[inline]
-fn new_payload_error(block_root: [u8; 32]) -> EngineNewPayloadResp {
-    EngineNewPayloadResp {
-        block_root,
-        status: PayloadValidationStatus::Syncing,
-        latest_valid_hash: None,
-    }
 }
 
 #[cfg(test)]

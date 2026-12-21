@@ -8,7 +8,7 @@ use flux::spine::SpineProducers;
 use silver_beacon_state_data::{
     B256, BidBuilderError, Builder, BuilderRegistry, Epoch, ExecutionPayloadBid,
     MIN_SEED_LOOKAHEAD, ParsedAggregateAndProof, SLOTS_PER_EPOCH, SYNC_SUBCOMMITTEE_MASK_WORDS,
-    SYNC_SUBCOMMITTEE_SIZE, ShufflingId, Slot, StateId, SyncSubcommittee,
+    SYNC_SUBCOMMITTEE_SIZE, ShufflingId, Slot, SlotStateView, StateId, SyncSubcommittee,
     bls::{self, CheckedSignature, PublicKey, Signature, VerifiedSingleAttestation},
 };
 use silver_common::{
@@ -1942,7 +1942,6 @@ impl BeaconStateTile {
         let rv = self.state.read_view(state_id);
         let slot = rv.slot.state().latest_block_header.slot;
         self.envelope_arrivals.record(block_root, slot, self.ticker.millis_since_genesis());
-        let slot_state = rv.slot;
 
         if self.envelope_seen(&block_root) {
             let verified = self.fork_choice.is_payload_verified(&block_root);
@@ -1957,36 +1956,37 @@ impl BeaconStateTile {
             return Feedback::AlreadySeen;
         }
 
-        // Versioned hashes come from the committed bid's KZG commitments — the
-        // envelope does not carry them.
-        let mut versioned_hashes = [[0u8; 32]; MAX_BLOBS_PER_BLOCK];
-        let hash_count = match slot_state.bid_versioned_hashes_len(&mut versioned_hashes) {
-            Some(n) => n as u8,
-            None => return Feedback::reject("envelope bid versioned hashes"),
+        let meta =
+            EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(source), unanswered: false };
+        let pending = Pending { read: acquired, meta };
+        let Some(request) = new_payload_envelope_req(block_root, &rv.slot, &pending) else {
+            return Feedback::reject("envelope bid versioned hashes");
         };
 
         // Parked first: a verdict nothing waits for would judge the block.
-        let data =
-            acquired.try_to_read::<PayloadCaches>().expect("disk envelopes bypass the engine");
         let verdict = EnvelopeBlocker::Verdict(block_root);
         debug_assert!(!self.envelope_met(verdict));
-        let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(source) };
-        if !self.pending_envelopes.park(verdict, Pending { read: acquired, meta }) {
+        if !self.pending_envelopes.park(verdict, pending) {
             self.pending_envelopes.request(block_root, slot, producers);
             return Feedback::Ignore;
         }
 
         self.payload_execution_requests.insert(block_root, stf::envelope_execution_requests(ssz));
         producers.produce(SyncNeed::envelope_arrived(block_root, slot));
-        producers.produce(EngineReq::NewPayloadEnvelope(EngineNewPayloadEnvelopeReq {
-            data,
-            block_root,
-            block_source: source,
-            hash_count,
-            versioned_hashes,
-        }));
+        producers.produce(EngineReq::NewPayloadEnvelope(request));
 
         Feedback::Accept
+    }
+
+    /// The EL answered nothing about these payloads; each is sent again once
+    /// per slot.
+    pub(super) fn resend_unanswered_envelopes(&mut self, producers: &mut Producers) {
+        let (fork_choice, state) = (&self.fork_choice, &self.state);
+        self.pending_envelopes.resend_unanswered(producers, |block_root, envelope| {
+            let idx = fork_choice.find_node_idx(&block_root)?;
+            let rv = state.read_view(fork_choice.node(idx).state_id);
+            new_payload_envelope_req(block_root, &rv.slot, envelope)
+        });
     }
 
     fn envelope_seen(&self, block_root: &B256) -> bool {
@@ -2046,7 +2046,8 @@ impl BeaconStateTile {
             }
         }
 
-        let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(source) };
+        let meta =
+            EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(source), unanswered: false };
         let pending = Pending { read: acquired, meta };
         self.pending_envelopes.park(EnvelopeBlocker::BlockImported(block_root), pending);
         Feedback::Ignore
@@ -2090,7 +2091,8 @@ impl BeaconStateTile {
         }
         let envelope = SignedPayload::message(ssz);
         let slot = ExecutionPayloadView::slot_number(Envelope::payload(envelope));
-        let pending = Pending { read: acquired, meta: EnvelopeMeta { slot, arrival } };
+        let pending =
+            Pending { read: acquired, meta: EnvelopeMeta { slot, arrival, unanswered: false } };
         self.pending_envelopes
             .park(EnvelopeBlocker::BlockImported(block_root), pending)
             .then_some(slot)
@@ -2822,6 +2824,26 @@ impl Display for GossipFields<'_> {
             _ => write!(f, "len={}", data.len()),
         }
     }
+}
+
+/// Versioned hashes come from the committed bid's KZG commitments — the
+/// envelope does not carry them. None when they overflow the request.
+fn new_payload_envelope_req(
+    block_root: B256,
+    slot_state: &SlotStateView,
+    envelope: &Pending<EnvelopeMeta, EnvelopePin>,
+) -> Option<EngineNewPayloadEnvelopeReq> {
+    let mut versioned_hashes = [[0u8; 32]; MAX_BLOBS_PER_BLOCK];
+    let hash_count = slot_state.bid_versioned_hashes_len(&mut versioned_hashes)? as u8;
+    let data =
+        envelope.read.try_to_read::<PayloadCaches>().expect("disk envelopes bypass the engine");
+    Some(EngineNewPayloadEnvelopeReq {
+        data,
+        block_root,
+        block_source: envelope.meta.arrival.source(),
+        hash_count,
+        versioned_hashes,
+    })
 }
 
 /// Spec #5770: gossip recomputes the execution block hash, so a builder

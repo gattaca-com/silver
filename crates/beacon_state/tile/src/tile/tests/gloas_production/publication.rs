@@ -532,6 +532,44 @@ fn invalid_verdict_asks_sync_for_the_envelope_again() {
     assert_eq!(rig.sync_needs(), [SyncNeed::missing_envelope(root, rig.proposal.slot)]);
 }
 
+/// A copy of the held envelope is already seen, and nothing is fetched.
+#[test]
+fn unanswered_envelope_is_sent_to_the_el_again_at_the_next_slot() {
+    let (mut rig, signed, root) = ProductionRig::gossiped_envelope_without_blobs();
+    rig.sync_needs();
+    engine_requests(&mut rig.sink);
+
+    rig.new_payload_verdict(root, PayloadValidationStatus::Unanswered);
+    assert!(!rig.tile.fork_choice.is_payload_verified(&root));
+    assert!(rig.available_envelopes().is_empty());
+    assert!(engine_requests(&mut rig.sink).is_empty(), "not before the next slot");
+    assert_eq!(rig.gossip_envelope(&signed), Feedback::AlreadySeen);
+    assert!(!rig.sync_needs().contains(&SyncNeed::missing_envelope(root, rig.proposal.slot)));
+
+    rig.next_slot();
+    assert!(matches!(engine_requests(&mut rig.sink)[..], [EngineReq::NewPayloadEnvelope(_)]));
+    rig.next_slot();
+    assert!(engine_requests(&mut rig.sink).is_empty(), "sent once per verdict");
+
+    rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
+    assert!(rig.tile.fork_choice.is_payload_verified(&root));
+    assert_eq!(rig.available_envelopes(), [signed]);
+}
+
+#[test]
+fn unanswered_envelope_lapped_in_its_ring_is_fetched_again() {
+    let (mut rig, _, root) = ProductionRig::gossiped_envelope_without_blobs();
+    rig.new_payload_verdict(root, PayloadValidationStatus::Unanswered);
+    rig.sync_needs();
+    engine_requests(&mut rig.sink);
+
+    rig.lap_the_ring();
+    rig.next_slot();
+    assert!(engine_requests(&mut rig.sink).is_empty());
+    assert!(rig.sync_needs().contains(&SyncNeed::missing_envelope(root, rig.proposal.slot)));
+    assert!(!rig.tile.pending_envelopes.awaits_verdict(&root));
+}
+
 /// Peers can keep serving a rejected envelope back, and each copy would
 /// otherwise cost an EL call.
 #[test]
@@ -850,6 +888,20 @@ impl ProductionRig {
         let root = *ExecutionPayloadEnvelopeView::beacon_block_root(message);
         assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept);
         (rig, signed, root)
+    }
+
+    fn gossiped_envelope_without_blobs() -> (Self, Vec<u8>, B256) {
+        let (mut rig, signed, _) = Self::self_build_for_publication(0);
+        let message = SignedExecutionPayloadEnvelopeView::message(&signed);
+        let root = *ExecutionPayloadEnvelopeView::beacon_block_root(message);
+        assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept);
+        (rig, signed, root)
+    }
+
+    fn next_slot(&mut self) {
+        let slot = self.tile.ticker.current_slot() + 1;
+        self.tile.ticker.set_current_slot(slot);
+        self.tile.slot_tick(slot, &mut self.adapter.producers);
     }
 
     fn columns_available(&mut self, root: B256) {

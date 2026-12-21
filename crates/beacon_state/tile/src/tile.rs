@@ -998,6 +998,7 @@ impl BeaconStateTile {
         self.attestation_root_memo.prune_before(floor);
         self.payload_bids_pool.on_slot(slot);
         self.seen_proposer_preferences.on_slot(slot);
+        self.resend_unanswered_envelopes(producers);
         self.envelope_arrivals.on_slot(slot);
         if slot.is_multiple_of(SLOTS_PER_EPOCH) {
             self.raise_validator_custody(slot + SLOTS_PER_EPOCH, producers);
@@ -1029,6 +1030,16 @@ impl BeaconStateTile {
                         if forged {
                             if let Some(envelope) = &envelope {
                                 self.refetch_forged_envelope(r.block_root, envelope, producers);
+                            }
+                            return;
+                        }
+                        if r.status == PayloadValidationStatus::Unanswered {
+                            if let Some(envelope) = envelope {
+                                self.pending_envelopes.park_unanswered(
+                                    r.block_root,
+                                    envelope,
+                                    producers,
+                                );
                             }
                             return;
                         }
