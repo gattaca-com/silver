@@ -50,7 +50,7 @@ use crate::{
         payload_execution_requests::PayloadExecutionRequests,
         pending_aggregates::PendingAggregates,
         pending_blocks::{PendingBlocks, StagedVerdict},
-        pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeBlocker, PendingEnvelopes},
+        pending_envelopes::{BLOCK_WAIT_SLOTS, PendingEnvelopes},
         precomputed_epochs::PrecomputedEpochs,
         proposer_preparations::ProposerPreparations,
         seen_aggregates::SeenAggregates,
@@ -1021,55 +1021,7 @@ impl BeaconStateTile {
                         });
                     }
                     StagedVerdict::Kept => {}
-                    StagedVerdict::NotStaged => {
-                        let forged = r.rejects_body() &&
-                            self.pending_envelopes.awaits_verdict(&r.block_root);
-                        let verdict = EnvelopeBlocker::Verdict(r.block_root);
-                        let envelope = self.pending_envelopes.unblock(verdict, producers);
-                        match r.status {
-                            _ if forged => {
-                                if let Some(envelope) = &envelope {
-                                    self.refetch_forged_envelope(r.block_root, envelope, producers);
-                                }
-                                return;
-                            }
-                            PayloadValidationStatus::Refused => {
-                                if let Some(envelope) = &envelope {
-                                    self.remember_el_rejected_envelope(r.block_root, envelope);
-                                }
-                                return;
-                            }
-                            PayloadValidationStatus::Unanswered => {
-                                if let Some(envelope) = envelope {
-                                    self.pending_envelopes.park_unanswered(
-                                        r.block_root,
-                                        envelope,
-                                        producers,
-                                    );
-                                }
-                                return;
-                            }
-                            _ => {}
-                        }
-                        self.on_payload_verdict(
-                            &r.block_root,
-                            r.latest_valid_hash,
-                            r.status,
-                            |event| producers.produce(event),
-                        );
-                        match envelope {
-                            Some(envelope) => self.on_envelope_verdict(
-                                r.block_root,
-                                envelope,
-                                r.status,
-                                producers,
-                            ),
-                            None if r.status == PayloadValidationStatus::Valid => {
-                                self.promote_unknown_root_votes(producers)
-                            }
-                            None => {}
-                        }
-                    }
+                    StagedVerdict::NotStaged => self.on_new_payload_verdict(r, producers),
                 }
             }
             EngineResp::Fcu(r) => {

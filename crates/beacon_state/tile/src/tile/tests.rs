@@ -1161,7 +1161,7 @@ impl HeadRig {
         reservation.increment_offset(len);
         let read = self.tile.reader.acquire_in::<routes::EnvelopeCaches>(reservation.read());
         self.gossip.loop_start();
-        let meta = EnvelopeMeta::new(slot, EnvelopeArrival::Network(BlockSource::Gossip));
+        let meta = EnvelopeMeta::new(slot, EnvelopeArrival::Network(BlockSource::Rpc));
         let verdict = EnvelopeBlocker::Verdict(block_root);
         self.tile.pending_envelopes.park(verdict, silver_common::Pending { read, meta });
     }
