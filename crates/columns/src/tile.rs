@@ -938,7 +938,6 @@ impl DataColumnsTile {
 
 impl Tile<SilverSpine> for DataColumnsTile {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
-        // Control can publish before this tile's thread attaches.
         GossipKind::BeaconBlock.subscribe(adapter);
         GossipKind::DataColumnSidecar.subscribe(adapter);
         adapter.subscribe_broadcast::<SyncUpdate>();

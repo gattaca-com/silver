@@ -642,8 +642,8 @@ fn expired_sidecar_releases_parked_columns_and_is_ignored_on_arrival() {
     let read = tcache_write(allocator.producer_mut(), &blob.gloas_sidecar(3, SLOT, &root));
     rig.follow([0xaa; 32]);
     let sidecar = rig.cached_message(read, 3, domain);
-    rig.inj.producers.produce_gossip(sidecar);
     rig.tile.on_attach(&mut rig.conn);
+    rig.inj.producers.produce_gossip(sidecar);
     rig.turn();
     assert!(rig.tile.pending_columns.contains(&root));
     tcache_write(allocator.producer_mut(), &[0; 32 * 1024]);

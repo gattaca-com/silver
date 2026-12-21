@@ -445,8 +445,6 @@ impl NetworkTile {
 impl Tile<SilverSpine> for NetworkTile {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         adapter.subscribe_broadcast::<BeaconStateEvent>();
-        // Control sends the cluster members once, possibly before this tile's
-        // first read.
         adapter.subscribe_broadcast::<PeerControl>();
         adapter.subscribe_broadcast::<ClusterMsgOut>();
         adapter.subscribe_broadcast::<P2pSend>();
