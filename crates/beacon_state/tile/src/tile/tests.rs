@@ -575,6 +575,28 @@ fn justified_balances_wait_for_their_own_step_when_following() {
     assert!(!tile.justified_balances_pending);
 }
 
+/// Justified at epoch 1 with slot 32 skipped, the checkpoint root is the
+/// slot-31 block. Its weights come from the state after the epoch-1 transition,
+/// which lowers validator 0's effective balance.
+#[test]
+fn justified_balances_cross_a_skipped_boundary_slot() {
+    let mut tile = make_tile();
+    let (epoch_base, mut seeds) = build_seed_finalized(4, false);
+    seeds[0].balance = MAX_EFFECTIVE_BALANCE / 2;
+    arm_tile(&mut tile, epoch_base, &seeds, 31);
+
+    tile.fork_choice.justified_checkpoint = Checkpoint { epoch: 1, root: ANCHOR_ROOT };
+    tile.refresh_justified_balances();
+
+    let (_, balances, _) = tile.fork_choice.justified.pending_weight_update();
+    assert_eq!(balances, [
+        MAX_EFFECTIVE_BALANCE / 2,
+        MAX_EFFECTIVE_BALANCE,
+        MAX_EFFECTIVE_BALANCE,
+        MAX_EFFECTIVE_BALANCE
+    ]);
+}
+
 #[cfg(feature = "ef_tests")]
 #[test]
 fn deposit_signature_verdicts_outlive_an_unfinalized_gloas_head() {
