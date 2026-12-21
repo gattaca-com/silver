@@ -1,6 +1,8 @@
+use std::thread::{Builder, Scope};
+
 use flux::{
     spine::ScopedSpine,
-    tile::{TileConfig, TileStack, attach_stack, attach_tile},
+    tile::{Tile, TileConfig, TileStack, stack_runner, tile_runner},
     utils::ThreadNiceness,
 };
 use silver_application_boundary::ApplicationBoundaryTile;
@@ -79,7 +81,7 @@ pub struct Tiles {
 }
 
 impl Tiles {
-    pub fn attach(self, cores: &[usize], spine: &mut ScopedSpine<'_, '_, SilverSpine>) {
+    pub fn attach<'a>(self, cores: &[usize], spine: &mut ScopedSpine<'a, '_, SilverSpine>) {
         let mut network = Some(self.network);
         let mut control = Some(self.control);
         let mut state = Some(self.beacon_state);
@@ -88,58 +90,78 @@ impl Tiles {
         let mut api = Some(self.api);
         let on = |core| TileConfig::new(core, Some(ThreadNiceness::Highest));
 
+        let mut threads_to_spawn = Vec::new();
         for (&(name, group), &core) in threads(cores.len()).iter().zip(cores) {
             silver_log::info!(core, tiles = ?group, "tile thread");
             let stack = || TileStack::new(name, on(core));
-            match group {
-                [Network] => attach_tile(take(&mut network), spine, on(core)),
-                [Control] => attach_tile(take(&mut control), spine, on(core)),
-                [State] => attach_tile(take(&mut state), spine, on(core)),
-                [Columns] => attach_tile(take(&mut columns), spine, on(core)),
-                [Storage] => attach_tile(take(&mut storage), spine, on(core)),
-                [Api] => attach_tile(take(&mut api), spine, on(core)),
-                [Network, Control, State, Columns, Storage, Api] => attach_stack(
-                    stack()
-                        .add(take(&mut network), spine)
-                        .add(take(&mut control), spine)
-                        .add(take(&mut state), spine)
-                        .add(take(&mut columns), spine)
-                        .add(take(&mut storage), spine)
-                        .add(take(&mut api), spine),
-                    spine,
+            let thread = match group {
+                [Network] => TileThread::tile(take(&mut network), spine, on(core)),
+                [Control] => TileThread::tile(take(&mut control), spine, on(core)),
+                [State] => TileThread::tile(take(&mut state), spine, on(core)),
+                [Columns] => TileThread::tile(take(&mut columns), spine, on(core)),
+                [Storage] => TileThread::tile(take(&mut storage), spine, on(core)),
+                [Api] => TileThread::tile(take(&mut api), spine, on(core)),
+                [Network, Control, State, Columns, Storage, Api] => TileThread::new(
+                    name,
+                    stack_runner(
+                        stack()
+                            .add(take(&mut network), spine)
+                            .add(take(&mut control), spine)
+                            .add(take(&mut state), spine)
+                            .add(take(&mut columns), spine)
+                            .add(take(&mut storage), spine)
+                            .add(take(&mut api), spine),
+                        spine,
+                    ),
                 ),
-                [State, Storage] => attach_stack(
-                    stack().add(take(&mut state), spine).add(take(&mut storage), spine),
-                    spine,
+                [State, Storage] => TileThread::new(
+                    name,
+                    stack_runner(
+                        stack().add(take(&mut state), spine).add(take(&mut storage), spine),
+                        spine,
+                    ),
                 ),
-                [Network, Control, Columns, Api] => attach_stack(
-                    stack()
-                        .add(take(&mut network), spine)
-                        .add(take(&mut control), spine)
-                        .add(take(&mut columns), spine)
-                        .add(take(&mut api), spine),
-                    spine,
+                [Network, Control, Columns, Api] => TileThread::new(
+                    name,
+                    stack_runner(
+                        stack()
+                            .add(take(&mut network), spine)
+                            .add(take(&mut control), spine)
+                            .add(take(&mut columns), spine)
+                            .add(take(&mut api), spine),
+                        spine,
+                    ),
                 ),
-                [Network, Control, Api] => attach_stack(
-                    stack()
-                        .add(take(&mut network), spine)
-                        .add(take(&mut control), spine)
-                        .add(take(&mut api), spine),
-                    spine,
+                [Network, Control, Api] => TileThread::new(
+                    name,
+                    stack_runner(
+                        stack()
+                            .add(take(&mut network), spine)
+                            .add(take(&mut control), spine)
+                            .add(take(&mut api), spine),
+                        spine,
+                    ),
                 ),
-                [Control, Storage, Api] => attach_stack(
-                    stack()
-                        .add(take(&mut control), spine)
-                        .add(take(&mut storage), spine)
-                        .add(take(&mut api), spine),
-                    spine,
+                [Control, Storage, Api] => TileThread::new(
+                    name,
+                    stack_runner(
+                        stack()
+                            .add(take(&mut control), spine)
+                            .add(take(&mut storage), spine)
+                            .add(take(&mut api), spine),
+                        spine,
+                    ),
                 ),
-                [Storage, Api] => attach_stack(
-                    stack().add(take(&mut storage), spine).add(take(&mut api), spine),
-                    spine,
+                [Storage, Api] => TileThread::new(
+                    name,
+                    stack_runner(
+                        stack().add(take(&mut storage), spine).add(take(&mut api), spine),
+                        spine,
+                    ),
                 ),
                 _ => unreachable!("no thread for {group:?}"),
-            }
+            };
+            threads_to_spawn.push(thread);
         }
 
         assert!(
@@ -152,6 +174,35 @@ impl Tiles {
             "the {}-core layout leaves a tile out",
             cores.len()
         );
+
+        for thread in threads_to_spawn {
+            thread.spawn(spine.scope);
+        }
+    }
+}
+
+/// A tile thread whose tiles have subscribed but not yet run.
+struct TileThread<'a> {
+    name: String,
+    run: Box<dyn FnOnce() + Send + 'a>,
+}
+
+impl<'a> TileThread<'a> {
+    fn new(name: &str, run: impl FnOnce() + Send + 'a) -> Self {
+        Self { name: name.to_owned(), run: Box::new(run) }
+    }
+
+    fn tile<T: Tile<SilverSpine> + 'a>(
+        tile: T,
+        spine: &mut ScopedSpine<'a, '_, SilverSpine>,
+        config: TileConfig,
+    ) -> Self {
+        let name = tile.name();
+        Self::new(name.as_str(), tile_runner(tile, spine, config))
+    }
+
+    fn spawn<'b>(self, scope: &'a Scope<'a, 'b>) {
+        Builder::new().name(self.name).spawn_scoped(scope, self.run).expect("spawn tile thread");
     }
 }
 
