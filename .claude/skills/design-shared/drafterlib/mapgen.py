@@ -814,8 +814,8 @@ class CurrentDesign:
         return spec, left
 
     def edge_outs(self, process):
-        """`LEVEL/CARRY`: a program the agent itself calls, or one a step calls that the agent does not own, is one line every one of its parts shares,
-        drawn from the canvas's edge."""
+        """`LEVEL/CARRY`: a program the agent itself calls, or one a step calls that the agent does not own, is one line from the canvas's edge,
+        named by the first command; the step views draw the rest."""
         f, outs, called = self.f, [], set()
         steps = {s["id"] for m in self.modes[process] for s in f.children(m["id"])}
         sends = [e for e in self.sends if e["from"] == process] + [e for e in self.sends if e["from"] in steps and self.owners.of.get(e["to"]) != process]
@@ -824,7 +824,7 @@ class CurrentDesign:
                 continue
             called.add(e["to"])
             target = f.nodes[e["to"]]
-            item = {"queue": self.channel_name(e["via"]), "far": f"→ {target['name']}", "far_label": self.label(target)}
+            item = {"queue": self.channel_name(e["via"]), "far": f"→ {target['name']}", "far_label": self.label(target), **self.status(e)}
             if self.cargo(e["via"]):
                 item["carries"] = self.cargo(e["via"])
             if self.reply_of(e):

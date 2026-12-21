@@ -520,6 +520,15 @@ class Folders(unittest.TestCase):
         _, folder = self.build(busy)
         self.assertEqual(self.spec(folder, "L2-PLAN")["picture"]["in"], [{"queues": ["plan"], "to": "Split", "far": "← Agent"}])
 
+    def test_a_modes_view_draws_a_proposed_step_call_from_its_edge_orange(self):
+        def maker(data):
+            data["system"]["add"].append({"id": "Maker", "kind": "process", "form": "program", "role": "makes one plan", "purpose": "Makes one plan."})
+            data["inside"]["Planner/plan"] = {"links": [{"from": "Split", "to": "Maker", "via": "maker go", "carries": "a plan", "signature": "maker go"}]}
+            data["problems"][1]["changes"] += ["Maker", "Split > Maker"]
+        _, folder = self.build(maker)
+        outs = {o["far"]: o.get("status") for o in self.spec(folder, "L1-PLANNER")["picture"]["out"]}
+        self.assertEqual(outs["→ Maker"], "proposed")
+
     def test_warnings_wait_until_no_owner_is_refused(self):
         def loop(data):
             data["system"]["change"] = [{"id": "Planner", "under": "Estimator"}, {"id": "Estimator", "under": "Planner"}]
@@ -706,6 +715,17 @@ class CurrentFolders(unittest.TestCase):
         run = self.draw()
         self.assertIn("L2-SHOW", self.views(run), run.stdout)
         self.assertNotIn("ASSERT", run.stdout)
+
+    def test_a_one_step_mode_widens_its_frame_to_hold_the_moved_label(self):
+        from drafterlib.design import Design
+        from drafterlib.kinds import make_view
+        from drafterlib.svg import text_width
+        run = self.draw()
+        out = Path(run.args[4]).parent
+        spec = yaml.safe_load((out / "shop.L2-SHOW.view.yaml").read_text())
+        view = make_view(spec, Design(out, ""))
+        view.place()
+        self.assertLessEqual(view.label_x + text_width(spec["picture"]["label"], "kind") + 16, view.frame_right)
 
     def test_a_step_view_keeps_the_call_that_draws_an_owned_box(self):
         run = self.draw(plan="1. **Split.** Run `design-drafter check`, `design-drafter build`, then `pricer price <order>`.\n2. **Write.** Write the plan.\n")
