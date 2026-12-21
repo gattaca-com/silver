@@ -4472,6 +4472,37 @@ fn invalid_vote_does_not_deduplicate_later_valid_vote() {
     assert_eq!(voted_weight(&mut tile, bbr), MAX_EFFECTIVE_BALANCE);
 }
 
+/// In the last 500 ms of an epoch the vote window spans three epochs. A
+/// second vote from the same attester for the oldest one is a duplicate.
+#[test]
+fn boundary_vote_for_previous_epoch_is_deduplicated() {
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(31);
+    seed_tile_with_keys(&mut tile, 128, 0);
+    adapter.consume(|_: PeerEvent, _| {});
+    let bbr = tile.head_block_root();
+
+    let (valid, subnet) = batched_att(&tile, 0, 0);
+    let mut forged = valid;
+    // Another beacon block root under the same signature and key.
+    forged[16 + 16] ^= 1;
+    let target_epoch = SingleAttestationView::target_epoch(&valid);
+    let slot_ms = tile.ticker.slot_duration().as_millis() as u64;
+    let next_epoch_start = (target_epoch + 2) * SLOTS_PER_EPOCH * slot_ms;
+    tile.ticker.set_since_genesis_ms(next_epoch_start - 200);
+
+    tile.defer_vote(gossip_att_msg(&mut gp, &valid, subnet), &mut adapter.producers);
+    let mut other = gossip_att_msg(&mut gp, &forged, subnet);
+    other.gossip_peer = PeerConnectionId::new(18, 1);
+    other.stream_id = P2pStreamId::new(other.gossip_peer, 1, StreamProtocol::GossipSub, true);
+    tile.defer_vote(other, &mut adapter.producers);
+
+    tile.flush_votes(&mut adapter.producers);
+    assert!(tile.seen_attesters.contains(target_epoch, 0));
+    assert_eq!(voted_weight(&mut tile, bbr), MAX_EFFECTIVE_BALANCE);
+    assert_eq!(non_block_relays(&mut adapter), [GossipTopic::BeaconAttestation(subnet)]);
+    assert!(!tile.gossip_bans.contains(&other), "a duplicate is ignored, not rejected");
+}
+
 #[test]
 fn malformed_signature_does_not_deduplicate_later_valid_vote() {
     let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(31);
@@ -7143,6 +7174,21 @@ fn agg_batch_second_from_the_same_aggregator_is_seen() {
     let two = wrap_by(&rig.imm, rig.vi_a, &rig.agg_two);
     let relays = rig.flush(&[one, two]);
     assert_eq!(relays.len(), 1, "only the first");
+    assert!(rig.seen(rig.vi_a));
+}
+
+/// In the last 500 ms of an epoch the previous epoch is still open, and its
+/// aggregators are still deduplicated.
+#[test]
+fn boundary_aggregate_for_previous_epoch_is_deduplicated() {
+    let mut rig = AggBatchRig::new();
+    let one = wrap_by(&rig.imm, rig.vi_a, &rig.agg_one);
+    let two = wrap_by(&rig.imm, rig.vi_a, &rig.agg_two);
+    let slot_ms = rig.tile.ticker.slot_duration().as_millis() as u64;
+    let next_epoch_start = (rig.epoch + 2) * SLOTS_PER_EPOCH * slot_ms;
+    rig.tile.ticker.set_since_genesis_ms(next_epoch_start - 200);
+
+    assert_eq!(rig.flush(&[one, two]).len(), 1, "only the first");
     assert!(rig.seen(rig.vi_a));
 }
 
