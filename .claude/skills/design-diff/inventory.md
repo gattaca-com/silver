@@ -72,7 +72,7 @@ A silver diff still has no cut. Write its inventory and view specs by hand, as b
 - **[C] DESIGN/KIND.** A part with a system kind sits under `system`, any other under an owner path. Its `form` is one its kind allows.
 - **[C] DESIGN/OWNER.** Every owner path, link end and removed item names a part of the base or of the file.
 - **[C] DESIGN/PRECISE.** A `change` entry names at least one field it changes.
-- **[C] DESIGN/FOLDER.** One component per folder has no `brief`, and a `brief` needs a `folder`. A `folder` or `brief` the design writes sits in a known root or in a component's folder. Each other component keeps the owner of its nearest owned folder up. The check runs after the removals.
+- **[C] DESIGN/FOLDER.** One component per folder has no `brief`, and a `brief` needs a `folder`. A `folder` or `brief` the design writes sits in a known root. A folder no component owns only groups others, as in the base, so the part starts at the nearest owned folder up. Each other component keeps the owner of its nearest owned folder up. The check runs after the removals.
 - **[C] DESIGN/ONCE.** A part or a link is written once, at its deepest ends.
 - **[C] DESIGN/CLAIM.** Every added, changed or removed item is claimed by a Problem, and each claim names such an item.
 - **[C] DESIGN/SHARE.** Two Problems that claim one item each say what they change there, as `{id, what}`.

@@ -369,8 +369,6 @@ class Folders(unittest.TestCase):
     def test_a_folder_sits_in_a_known_root_or_a_component_folder(self):
         run, _ = self.build(lambda data: data["system"]["add"][0].update(folder="shpo/audit"))
         self.assertIn("REFUSED DESIGN/FOLDER Auditor: shpo is no known root (kit, shop); fix the folder", run.stdout)
-        run, _ = self.build(lambda data: data["system"]["add"][0].update(folder="shop/none/audit"))
-        self.assertIn("REFUSED DESIGN/FOLDER Auditor: shop/none is no root and no component's folder", run.stdout)
 
     def test_a_lift_warning_prints_when_the_drawing_stops_the_build(self):
         def agent_asks(data):
@@ -507,10 +505,28 @@ class Folders(unittest.TestCase):
 
     def test_a_change_that_writes_only_a_brief_places_the_part(self):
         def brief(data):
-            data["system"]["change"] = [{"id": "Estimator", "brief": "estimate.md"}]
-            data["problems"][0]["changes"].append("Estimator")
-        run, _ = self.build(brief, base=lambda text: text.replace("folder: shop/plan/price\n  brief: estimator.md", "folder: shop/plan/agents\n  brief: estimator.md"))
-        self.assertIn("REFUSED DESIGN/FOLDER Estimator: shop/plan/agents is no root and no component's folder", run.stdout)
+            data["system"]["change"] = [{"id": "Pricer", "folder": "shop/plan/pricing"}, {"id": "Estimator", "brief": "estimate.md"}]
+            data["problems"][0]["changes"] += ["Pricer", "Estimator"]
+        run, _ = self.build(brief)
+        self.assertNotIn("DESIGN/FOLDER", run.stdout)
+
+    def test_a_new_program_may_sit_in_a_grouping_folder(self):
+        def maker(data):
+            data["system"]["add"].append({"id": "Maker", "kind": "process", "form": "program", "folder": "shop/plan/tools/make", "role": "makes one plan", "purpose": "Makes one plan."})
+            data["inside"]["Planner/plan"] = {"links": [{"from": "Split", "to": "Maker", "via": "maker go", "carries": "a plan", "signature": "maker go"}]}
+            data["problems"][1]["changes"] += ["Maker", "Split > Maker"]
+        run, _ = self.build(maker, base=self.grouped)
+        self.assertNotIn("DESIGN/FOLDER", run.stdout)
+        self.assertEqual(self.diff(maker, base=self.grouped).owners.of["process:Maker"], "process:Planner")
+
+    def test_a_new_agent_brief_may_sit_in_a_grouping_folder(self):
+        def helper(data):
+            data["system"]["add"].append({"id": "Helper", "kind": "process", "form": "agent", "folder": "shop/plan/agents", "brief": "helper.md", "role": "helps one plan", "purpose": "Helps with one plan."})
+            data["inside"]["Planner/plan"] = {"links": [{"from": "Split", "to": "Helper", "via": "help", "carries": "a plan", "signature": "claude -p: a plan"}]}
+            data["problems"][1]["changes"] += ["Helper", "Split > Helper"]
+        run, _ = self.build(helper)
+        self.assertNotIn("DESIGN/FOLDER", run.stdout)
+        self.assertEqual(self.diff(helper).owners.of["process:Helper"], "process:Planner")
 
     def test_a_one_mode_component_draws_the_entry_of_its_first_caller_only(self):
         def busy(data):
