@@ -1,6 +1,6 @@
 use buffa::{Message, MessageView};
 use silver_common::{
-    MESSAGE_ID_LEN, TCacheId, TCacheTable, TReadMode,
+    MESSAGE_ID_LEN, TCacheId, TReadMode,
     cell_store::{AssemblyRequest, CellStoreEvent, ColumnAvailability, CommitmentContext},
     decode_varint,
     routes::{Cells, Network},
@@ -37,7 +37,7 @@ fn rpc_body(frame: &[u8]) -> &[u8] {
 #[test]
 fn mode_off_allocates_assemblies_without_enabling_partial_exchange() {
     let topic = GossipTopic::DataColumnSidecar(0);
-    let mut capture = GossipPublications::new(topic, &[]);
+    let mut capture = GossipPublications::new(topic);
     let now = Instant::now();
     let spec = Arc::new(SpecConfig {
         fulu_fork_epoch: 0,
@@ -94,7 +94,11 @@ fn mode_off_allocates_assemblies_without_enabling_partial_exchange() {
             digest: [0; 4],
         })
         .unwrap();
-    capture.adapter.produce(P2pSend::Gossip(message));
+    enqueue_send(
+        capture.controller.gossip_writer_mut(),
+        &capture.adapter.producers,
+        P2pSend::Gossip(message),
+    );
     capture.crank();
     let mut subscriptions = 0;
     for (_, bytes) in capture.sent() {
@@ -140,14 +144,8 @@ fn full_gloas_column(
     }
 }
 
-fn partial_network_reader(capture: &GossipPublications, columns: &TProducer) -> Reader<Network> {
-    let mut network_reader = Reader::<Network>::new(TCacheTable::from_iter([
-        columns.cache_ref(),
-        capture.controller.gossip_handler.tx.writer.cache_ref(),
-    ]));
-    network_reader.dynamic().open(TCacheId::ControlSlot, "", TReadMode::Strict).unwrap();
-    network_reader.dynamic().open(TCacheId::ControlGossip, "", TReadMode::Strict).unwrap();
-    network_reader
+fn partial_network_reader(columns: &TProducer) -> Reader<Network> {
+    silver_common::test_util::reader(columns.cache_ref(), "", TReadMode::Strict).unwrap()
 }
 
 fn assert_requested_gloas_cell(
@@ -163,12 +161,14 @@ fn assert_requested_gloas_cell(
         }
     });
     let (frame, ingestion) = sent.expect("metadata must reach the exchange coordinator");
-    let view = frame.acquire(network_reader, Instant::now()).unwrap();
-    let descriptor = view.descriptor_range();
+    let view = frame
+        .acquire_with(network_reader, Instant::now(), |ticket| capture.outbound.claim(ticket))
+        .unwrap();
+    let descriptor = view.pooled_descriptor().expect("pooled framing");
     let mut wire = Vec::new();
     for segment in view.segments() {
         if let Some(range) = segment.framing_range() {
-            wire.extend_from_slice(&descriptor.as_ref()[range]);
+            wire.extend_from_slice(&descriptor[range]);
         } else {
             wire.extend_from_slice(segment.acquire(network_reader).unwrap().as_ref());
         }
@@ -186,7 +186,7 @@ fn assert_requested_gloas_cell(
 #[test]
 fn metadata_crosses_ingress_control_and_segmented_send_spine_queues() {
     let topic = GossipTopic::DataColumnSidecar(0);
-    let mut capture = GossipPublications::new(topic, &[]);
+    let mut capture = GossipPublications::new(topic);
     let now = Instant::now();
     let spec = Arc::new(SpecConfig {
         fulu_fork_epoch: 0,
@@ -197,7 +197,7 @@ fn metadata_crosses_ingress_control_and_segmented_send_spine_queues() {
     });
     let config = CellStoreConfig::new(spec.clone(), 1, Duration::from_secs(11)).unwrap();
     let mut columns = TCache::producer(TCacheId::ControlSlot, config.cache_capacity());
-    let mut network_reader = partial_network_reader(&capture, &columns);
+    let mut network_reader = partial_network_reader(&columns);
     let domain = GossipDomain::new([0; 4], ForkName::Gloas);
     let column = full_gloas_column(&mut columns, domain, 0, now + config.slot_duration());
     capture.controller.spec = spec;
@@ -228,7 +228,7 @@ fn partial_payload_only_frames_stage_directly_and_require_the_receive_gate_and_v
 
     for format in [ForkName::Fulu, ForkName::Gloas] {
         let topic = GossipTopic::DataColumnSidecar(0);
-        let mut capture = GossipPublications::new(topic, &[]);
+        let mut capture = GossipPublications::new(topic);
         let now = Instant::now();
         let spec = Arc::new(SpecConfig {
             fulu_fork_epoch: 0,
@@ -303,7 +303,7 @@ fn partial_payload_only_frames_stage_directly_and_require_the_receive_gate_and_v
 #[test]
 fn enabled_subscriptions_keep_request_flags_across_the_live_fork_cutover() {
     let topic = GossipTopic::DataColumnSidecar(0);
-    let mut capture = GossipPublications::new(topic, &[]);
+    let mut capture = GossipPublications::new(topic);
     let spec = Arc::new(SpecConfig {
         fulu_fork_epoch: 0,
         gloas_fork_epoch: 10,
@@ -374,8 +374,8 @@ fn enabled_subscriptions_keep_request_flags_across_the_live_fork_cutover() {
             digest: [0; 4],
         })
         .unwrap();
-    let read = capture.outbound.acquire(message.tcache);
-    let bytes = read.buffer().unwrap().0;
+    let read = capture.outbound.claim(message.frame.ticket).unwrap();
+    let bytes = &read[..];
     let (len, offset) = silver_common::decode_varint(bytes, 0).unwrap();
     assert_eq!(bytes[offset..].len(), len as usize);
     let rpc = protobuf::RPCView::decode_view(&bytes[offset..]).unwrap();
@@ -429,10 +429,10 @@ fn queue_ihave(
 #[test]
 fn final_frame_keeps_its_publication_but_only_the_new_connection_announces() {
     let topic = GossipTopic::VoluntaryExit;
-    let mut sender = GossipPublications::attach(topic, &[]);
+    let mut sender = GossipPublications::attach(topic);
     let bytes = vec![0x42; topic.min_uncompressed_size()];
     let built = sender.controller.gossip_handler.publish(topic, &bytes).unwrap();
-    let outgoing = sender.outbound.acquire(built.protobuf);
+    let outgoing = sender.outbound.claim(built.protobuf.ticket).unwrap();
     let subscription = |subscribe| protobuf::rpc::SubOpts {
         subscribe: Some(subscribe),
         topic_id: Some(GossipTopic::DataColumnSidecar(3).to_wire("00000000")),
@@ -444,12 +444,12 @@ fn final_frame_keeps_its_publication_but_only_the_new_connection_announces() {
         ..Default::default()
     }
     .encode_to_vec();
-    let mut tile = GossipPublications::attach(topic, &[]);
+    let mut tile = GossipPublications::attach(topic);
     tile.adapter.subscribe_broadcast::<GossipMsgIn>();
     let stream = |peer| P2pStreamId::new(peer, 0, StreamProtocol::GossipSubV13, true);
     let next = PeerConnectionId::new(PEER_1.index(), PEER_1.generation() + 1);
     let mut last = announcements.clone();
-    last.extend_from_slice(rpc_body(outgoing.buffer().unwrap().0));
+    last.extend_from_slice(rpc_body(&outgoing));
     queue_gossip(&mut tile, stream(PEER_1), &last);
     queue_gossip(&mut tile, stream(next), &announcements);
     tile.controller.gossip_handler.set_subscriptions([(topic, test_domain().digest())]);
@@ -480,7 +480,7 @@ fn final_frame_keeps_its_publication_but_only_the_new_connection_announces() {
 #[test]
 fn subscription_graft_precedes_iwant_from_the_same_rpc() {
     let topic = GossipTopic::BeaconBlock;
-    let mut tile = GossipPublications::attach(topic, &[]);
+    let mut tile = GossipPublications::attach(topic);
     connect_gossip_peer(&mut tile);
     let wire = topic.to_wire("00000000");
     let advertised = [1; MESSAGE_ID_LEN];
@@ -507,7 +507,7 @@ fn subscription_graft_precedes_iwant_from_the_same_rpc() {
 #[test]
 fn iwant_is_attributed_to_the_control_tile() {
     let topic = GossipTopic::BeaconBlock;
-    let mut tile = GossipPublications::attach(topic, &[]);
+    let mut tile = GossipPublications::attach(topic);
     connect_gossip_peer(&mut tile);
     queue_ihave(
         &mut tile,
@@ -534,9 +534,9 @@ fn a_reply_behind_the_frame_limit_clears_only_its_own_iwant() {
     let params = ScoreParams { behaviour_penalty_threshold: 0.0, ..Default::default() };
     let penalty = params.behaviour_penalty_weight;
     let followup = params.iwant_followup;
-    let mut capture = GossipPublications::with_peers(topic, &[], params);
+    let mut capture = GossipPublications::with_peers(topic, params);
 
-    let mut sender = GossipPublications::attach(topic, &[]);
+    let mut sender = GossipPublications::attach(topic);
     let answer = sender
         .controller
         .gossip_handler
@@ -549,10 +549,10 @@ fn a_reply_behind_the_frame_limit_clears_only_its_own_iwant() {
     capture.crank();
     let mut sent = Vec::new();
     capture.observer.consume(|event: P2pSend, _| {
-        if let P2pSend::Gossip(frame) = event &&
-            frame.traffic == GossipTraffic::IWANT
+        if let P2pSend::Gossip(gossip) = event &&
+            gossip.traffic == GossipTraffic::IWANT
         {
-            sent.push((frame.peer_id, frame.tcache.seq()));
+            sent.push((gossip.peer_id, gossip.frame.seq()));
         }
     });
     // Peer 1 misses. Peer 2 replies to the second IWANT. The third
@@ -561,13 +561,16 @@ fn a_reply_behind_the_frame_limit_clears_only_its_own_iwant() {
     for &(p2p_peer, seq) in &sent[..2] {
         capture.observer.produce(PeerEvent::P2pIWantWritten { p2p_peer, seq });
     }
+    // A lap hides the third send. It must not erase the two write
+    // confirmations already waiting on the separate peer event queue.
+    capture.outbound.report_gap();
     GossipKind::BeaconBlock.subscribe(&mut capture.observer);
     let stream = P2pStreamId::new(PEER_2, 0, StreamProtocol::GossipSub, true);
     for _ in 0..256 {
         queue_gossip(&mut capture, stream, &[]);
     }
-    let frame = sender.outbound.acquire(answer.protobuf);
-    queue_gossip(&mut capture, stream, rpc_body(frame.buffer().unwrap().0));
+    let frame = sender.outbound.claim(answer.protobuf.ticket).unwrap();
+    queue_gossip(&mut capture, stream, rpc_body(&frame));
     capture.crank();
     capture.observer.consume(|_: GossipBlock, _| panic!("reply passed the frame limit"));
 
@@ -604,38 +607,29 @@ fn iwant_cache_failure_preserves_only_the_promise_for_the_written_frame() {
         iwant_followup: followup,
         ..Default::default()
     };
-    let mut tile = GossipPublications::attach_with_scores(topic, &[], Some(test_domain()), scores);
-    // Hold the start of the ring so the writer cannot wrap into already consumed
-    // frames.
-    let _reader =
-        tile.controller.gossip_handler.tx.writer.cache_ref().consumer("slow_network").unwrap();
+    // A 1 KiB budget leaves exactly one 128-byte control allocation.
+    // Either GRAFT or IWANT fits by itself.
+    let mut tile = GossipPublications::attach_with_scores(topic, Some(test_domain()), scores, 1024);
     connect_gossip_peer(&mut tile);
     let now = Instant::now();
     let later = now + Duration::from_secs(1);
     let wire = topic.to_wire("00000000");
     let first = vec![vec![1; MESSAGE_ID_LEN], vec![2; MESSAGE_ID_LEN]];
     queue_ihave(&mut tile, PEER_1, &wire, first.clone(), false);
-    let start = tile.controller.gossip_handler.tx.writer.next_seq();
     tile.controller.spin_gossip(&mut tile.adapter, now);
+    tile.controller.gossip_writer_mut().finish_pass(0);
+    let seq = tile.controller.gossip_writer_mut().next_seq();
     let frames = tile.sent();
     let [(PEER_1, frame)] = frames.as_slice() else { panic!("expected the first IWANT") };
     let rpc = protobuf::RPCView::decode_view(rpc_body(frame)).unwrap();
     assert_eq!(&rpc.control.as_option().unwrap().iwant[0].message_ids[..], first.as_slice());
 
     tile.controller.peer_manager.handle_event(
-        PeerEvent::P2pIWantWritten { p2p_peer: PEER_1, seq: start },
+        PeerEvent::P2pIWantWritten { p2p_peer: PEER_1, seq },
         now,
         &mut |_| {},
     );
 
-    // Leave exactly the space used by the previous IWANT. Either reply fits
-    // individually.
-    let writer = &mut tile.controller.gossip_handler.tx.writer;
-    let used = writer.next_seq() as usize;
-    let iwant_size = used - start as usize;
-    let _held =
-        writer.reserve(writer.cache_ref().max_payload_len() - used - iwant_size, false).unwrap();
-    assert_eq!(writer.cache_ref().capacity() - writer.next_seq() as usize, iwant_size);
     queue_ihave(
         &mut tile,
         PEER_1,
@@ -644,6 +638,7 @@ fn iwant_cache_failure_preserves_only_the_promise_for_the_written_frame() {
         true,
     );
     tile.controller.spin_gossip(&mut tile.adapter, later);
+    tile.controller.gossip_writer_mut().finish_pass(0);
     let frames = tile.sent();
     let [(PEER_1, frame)] = frames.as_slice() else { panic!("only the GRAFT should fit") };
     let rpc = protobuf::RPCView::decode_view(rpc_body(frame)).unwrap();
@@ -726,7 +721,7 @@ fn queue_partial_frame(tile: &mut GossipPublications, slot: u64, parts: FramePar
 fn combined_partial_metadata_sees_the_slot_of_its_payload() {
     let topic = GossipTopic::DataColumnSidecar(0);
     let mut tile =
-        GossipPublications::attach_on(topic, &[], Some(GossipDomain::new([0; 4], ForkName::Gloas)));
+        GossipPublications::attach_on(topic, Some(GossipDomain::new([0; 4], ForkName::Gloas)));
     tile.controller.gossip_handler.set_partial_columns_mode(PartialColumnsMode::Enabled);
     tile.adapter.subscribe_broadcast::<GossipMsgIn>();
     queue_partial_frame(&mut tile, 10, FrameParts::Both);
@@ -762,10 +757,10 @@ fn partial_rollover_recovers_the_old_slot_and_preserves_new_requests() {
     for parts in [FrameParts::Payload, FrameParts::Metadata, FrameParts::Both] {
         let topic = GossipTopic::DataColumnSidecar(0);
         let domain = GossipDomain::new([0; 4], ForkName::Gloas);
-        let mut tile = GossipPublications::new(topic, &[]);
+        let mut tile = GossipPublications::new(topic);
         let config = gloas_cell_config();
         let columns = TCache::producer(TCacheId::ControlSlot, config.cache_capacity());
-        let mut network_reader = partial_network_reader(&tile, &columns);
+        let mut network_reader = partial_network_reader(&columns);
         let boundary = Instant::now();
         let slot_start = boundary - config.slot_duration();
         tile.controller = tile
@@ -820,13 +815,13 @@ fn partial_rollover_recovers_the_old_slot_and_preserves_new_requests() {
 fn validation_handoff_precedes_partial_ingress_in_the_next_frame() {
     let topic = GossipTopic::VoluntaryExit;
     let domain = GossipDomain::new([0; 4], ForkName::Gloas);
-    let mut sender = GossipPublications::attach_on(topic, &[], Some(domain));
+    let mut sender = GossipPublications::attach_on(topic, Some(domain));
     let bytes = vec![0x42; topic.min_uncompressed_size()];
     let built = sender.controller.gossip_handler.publish_in_domain(topic, domain, &bytes).unwrap();
-    let outgoing = sender.outbound.acquire(built.protobuf);
-    let wire = outgoing.buffer().unwrap().0;
+    let outgoing = sender.outbound.claim(built.protobuf.ticket).unwrap();
+    let wire = &outgoing[..];
 
-    let mut tile = GossipPublications::attach_on(topic, &[], Some(domain));
+    let mut tile = GossipPublications::attach_on(topic, Some(domain));
     let config = gloas_cell_config();
     let columns = TCache::producer(TCacheId::ControlSlot, config.cache_capacity());
     tile.controller = tile

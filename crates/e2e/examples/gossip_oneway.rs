@@ -42,15 +42,10 @@ use mimalloc::MiMalloc;
 use rand::{Rng, RngCore};
 #[cfg(feature = "alloc-profile")]
 use silver_common::metrics::CountingAllocator;
-use silver_common::{
-    GossipBlock, GossipMsgOut, GossipTopic, GossipTraffic, NewGossipMsg, P2pSend, PeerConnectionId,
-    PeerEvent,
-    test_util::{ShmemDir, TestReader},
-};
+use silver_common::{GossipTopic, PeerConnectionId, PeerEvent, test_util::ShmemDir};
 use silver_e2e::{
     EchoCompressionHalf, EchoNetworkHalf, EchoStack, PublisherStack, Stats,
-    inject::{build_publish_frame, snappy_compress},
-    keypair_from_seed,
+    inject::snappy_compress, keypair_from_seed,
 };
 use tracing_subscriber::filter::LevelFilter;
 
@@ -153,28 +148,21 @@ fn main() {
     let start = Instant::now();
     let mut sent_new = 0u64;
     let mut sent_dup = 0u64;
-    let mut last_msg: Option<GossipMsgOut> = None;
     let mut rng = rand::thread_rng();
     let mut payload = vec![0u8; args.payload_size];
     let wire_topic = TOPIC.to_wire(FORK_DIGEST_HEX);
 
     while sent_new + sent_dup < total_msgs {
         let is_dup = args.dup_pct > 0 && rng.gen_range(0..100) < args.dup_pct as u32;
-        let msg = if is_dup && last_msg.is_some() {
+        if is_dup && publisher.republish_last(handle) {
             sent_dup += 1;
-            last_msg.expect("just checked")
         } else {
             rng.fill_bytes(&mut payload);
             payload[..8].copy_from_slice(&Nanos::now().0.to_le_bytes());
             let snappy = snappy_compress(&payload);
-            let tcache = build_publish_frame(&mut publisher.mcache_producer, &wire_topic, &snappy)
-                .expect("publish frame");
-            let msg = GossipMsgOut { peer_id: handle, tcache, traffic: GossipTraffic::of(TOPIC) };
-            last_msg = Some(msg);
+            publisher.publish(handle, TOPIC, &wire_topic, &snappy).expect("publish frame");
             sent_new += 1;
-            msg
-        };
-        publisher.injector_adapter.produce(P2pSend::Gossip(msg));
+        }
 
         let next = start + tick_interval * (sent_new + sent_dup) as u32;
         while Instant::now() < next {
@@ -201,6 +189,7 @@ fn main() {
     println!("sent new:      {sent_new}");
     println!("sent dup:      {sent_dup}");
     println!("received:      {}", stats.gossip_received);
+    println!("relay misses:  {}", stats.relay_misses);
     println!("invalid:       {}", stats.invalid_msgs);
     println!("throughput:    {:.1} msg/s received", stats.gossip_received as f64 / publish_window);
     let h = &stats.latency_ns;
@@ -249,7 +238,7 @@ fn compression_thread(
 ) {
     let mut drain_deadline: Option<Instant> = None;
     loop {
-        drain_compression_stats(&mut comp);
+        comp.drain_stats();
         if publisher_done.load(Ordering::Acquire) {
             let expected = expected_count.load(Ordering::Acquire);
             if expected != 0 && comp.stats.gossip_received >= expected {
@@ -263,36 +252,6 @@ fn compression_thread(
     }
     compression_done.store(true, Ordering::Release);
     stats_tx.send(comp.stats).expect("send stats");
-}
-
-fn drain_compression_stats(c: &mut EchoCompressionHalf) {
-    let stats = &mut c.stats;
-    let consumer = &mut c.ssz_consumer;
-    c.stats_adapter.consume(|GossipBlock(new_msg), _p| {
-        let _ = stats.receive_ns.record(new_msg.recv_ts.elapsed_saturating().0);
-        let now_wall = Instant::now();
-        stats.gossip_received += 1;
-        stats.first_seen_at.get_or_insert(now_wall);
-        stats.last_seen_at = Some(now_wall);
-        record_latency(consumer, &new_msg, stats);
-    });
-    consumer.free();
-    c.stats_adapter.consume::<PeerEvent, _>(|event, _p| {
-        if let PeerEvent::P2pGossipInvalidMsg { .. } = event {
-            stats.invalid_msgs += 1;
-        }
-    });
-}
-
-fn record_latency(consumer: &mut TestReader, msg: &NewGossipMsg, stats: &mut Stats) {
-    let acquired = consumer.acquire(msg.ssz);
-    if let Ok((bytes, _)) = acquired.buffer() {
-        stats.gossip_decompressed_bytes += bytes.len() as u64;
-        if bytes.len() >= 8 {
-            let sent_ns = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
-            let _ = stats.latency_ns.record(Nanos(sent_ns).elapsed_saturating().0);
-        }
-    }
 }
 
 fn loopback_ephemeral() -> SocketAddr {

@@ -485,20 +485,19 @@ pub fn ef_tile_with_spec(
     let ticker = SlotTicker::new(0, &spec, std::time::Duration::from_secs(4));
     // Producers stay bound through `new`; the tile's consumers keep their caches
     // alive afterward (mirrors the `make_tile` unit-test harness).
-    let (gp, rp, ep, yp, cp, relay) = (
+    let (gp, rp, ep, yp, cp) = (
         TCache::producer(TCacheId::ControlProcessing, 1 << 16),
         TCache::producer(TCacheId::NetworkProcessing, 1 << 16),
         TCache::producer(TCacheId::BoundaryProcessing, 1 << 16),
         TCache::producer(TCacheId::StorageDelivery, 1 << 16),
         TCache::producer(TCacheId::ControlSlot, 1 << 16),
-        TCache::producer(TCacheId::ControlGossip, 1 << 16),
     );
 
     let mut tile = BeaconStateTile::new(
         ticker,
         Arc::new(spec),
         &SyncingConfig::default(),
-        TCacheTable::from_iter([&gp, &rp, &ep, &yp, &cp, &relay].map(|p| p.cache_ref())),
+        TCacheTable::from_iter([&gp, &rp, &ep, &yp, &cp].map(|p| p.cache_ref())),
         TCache::producer(TCacheId::BeaconStateHandoff, 1 << 20),
         false,
         CheckpointState::Trusted(state),

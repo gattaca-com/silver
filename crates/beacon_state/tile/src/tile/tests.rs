@@ -148,8 +148,7 @@ fn make_tile_at_wall_slot_ws(wall_slot: u64, verify_weak_subjectivity: bool) -> 
         Arc::new(SpecConfig::mainnet()),
         &SyncingConfig::default(),
         TCacheTable::from_iter(
-            [&gossip_p.ssz, &event_p, &engine_p, &delivery_p, &gossip_p.frames]
-                .map(|p| p.cache_ref()),
+            [&gossip_p.ssz, &event_p, &engine_p, &delivery_p].map(|p| p.cache_ref()),
         ),
         TCache::producer(TCacheId::BeaconStateHandoff, 1 << 20),
         verify_weak_subjectivity,
@@ -165,15 +164,12 @@ fn make_tile_at_wall_slot_ws(wall_slot: u64, verify_weak_subjectivity: bool) -> 
 
 struct GossipProducer {
     ssz: TProducer,
-    frames: TProducer,
+    next_serial: u64,
 }
 
 impl GossipProducer {
     fn new() -> Self {
-        Self {
-            ssz: TCache::producer(TCacheId::ControlProcessing, 1 << 20),
-            frames: TCache::producer(TCacheId::ControlGossip, 1 << 20),
-        }
+        Self { ssz: TCache::producer(TCacheId::ControlProcessing, 1 << 20), next_serial: 1 }
     }
 }
 
@@ -239,8 +235,7 @@ fn make_tile_and_caches(
         Arc::new(spec),
         &SyncingConfig::default(),
         TCacheTable::from_iter(
-            [&gossip_p.ssz, &event_p, &engine_p, &delivery_p, &gossip_p.frames]
-                .map(|p| p.cache_ref()),
+            [&gossip_p.ssz, &event_p, &engine_p, &delivery_p].map(|p| p.cache_ref()),
         ),
         TCache::producer(TCacheId::BeaconStateHandoff, 1 << 20),
         true,
@@ -4257,12 +4252,13 @@ fn gossip_verification_resolves_shufflings_after_multiple_empty_epochs() {
     }
 }
 
-/// Distinct payloads expose relays that substitute the protobuf handle for SSZ.
-/// The protobuf bytes are a placeholder; beacon-state forwards them without
-/// decoding.
+/// Simulate a fresh relay ticket for every message. Only Control needs
+/// access to the encoded protobuf bytes.
 fn gossip_msg(producer: &mut GossipProducer, bytes: &[u8], topic: GossipTopic) -> NewGossipMsg {
     let ssz = tcache_write(producer, bytes);
-    let protobuf = tcache_write(&mut producer.frames, b"encoded frame");
+    let protobuf =
+        silver_common::RelayTicket { instance: 1, serial: producer.next_serial, index: 0 };
+    producer.next_serial += 1;
     NewGossipMsg {
         gossip_peer: TEST_STREAM_ID.peer(),
         stream_id: TEST_STREAM_ID,
@@ -4272,7 +4268,7 @@ fn gossip_msg(producer: &mut GossipProducer, bytes: &[u8], topic: GossipTopic) -
         msg_hash: MessageId { id: [0u8; 20] },
         recv_ts: Nanos(0),
         ssz,
-        protobuf: Some(protobuf),
+        protobuf: Some(protobuf.into()),
         validation: silver_common::BroadcastValidation::Gossip,
     }
 }
@@ -7425,8 +7421,8 @@ fn early_gossip_runs_one_round_per_pass_across_queues() {
     let mut seen = Vec::new();
     for _ in 0..2 {
         let mut pass = Vec::new();
-        tile.consume_gossip(&mut adapter, |tile, m, _| {
-            tile.discard_gossip(&m);
+        tile.consume_gossip(&mut adapter, |tile, m, producers| {
+            tile.discard_gossip(&m, producers);
             pass.push(m.topic);
         });
         seen.push(pass);

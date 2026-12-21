@@ -15,7 +15,7 @@ use silver_common::TCacheRead;
 use silver_common::{
     BeaconStateEvent, BlockStage, ColumnOrigin, DataColumnsEvent, DataKind, EngineResp, ForkName,
     GossipKind, GossipTopic, LockedProposal, Nanos, NewGossipMsg, Origin, P2pStreamId, PeerEvent,
-    Pending, RequestId, RpcInbound, RpcOffence, RpcResponse, RpcSeverity, SilverSpine,
+    Pending, RelayPin, RequestId, RpcInbound, RpcOffence, RpcResponse, RpcSeverity, SilverSpine,
     SilverSpineProducers, SszCache, StreamProtocol, SyncNeed, SyncUpdate, TCacheError,
     TCacheProducer, TCacheTable, TProducer, Unblocked, block_root,
     cell_store::{
@@ -32,7 +32,7 @@ use silver_common::{
 use crate::{
     BlockRoot, DataColumnCounters,
     availability::ColumnTracker,
-    batch::{self, GossipSidecarFrame, KzgBatch, PendingKzg},
+    batch::{self, KzgBatch, PendingKzg},
     el_blobs::ElBlobFetcher,
     sync::SyncStatus,
     validate::{
@@ -145,7 +145,6 @@ impl DataColumnsTile {
         let blocks = GossipKind::BeaconBlock.queue_bit();
         let sidecars = GossipKind::DataColumnSidecar.queue_bit();
         self.reader.split_queues::<routes::ControlProcessing>(None, blocks | sidecars);
-        self.reader.split_queues::<routes::ControlGossip>(None, sidecars);
         self.reader.split_queues::<routes::BoundaryProcessing>(
             Some(silver_common::TileId::Control),
             blocks,
@@ -248,7 +247,7 @@ impl DataColumnsTile {
     fn data_columns(
         &mut self,
         column: PendingColumn,
-        frame: Option<GossipSidecarFrame>,
+        frame: Option<RelayPin>,
         producers: &mut SilverSpineProducers,
     ) -> ColumnDisposition {
         let validated = match column.sidecar.as_ref().buffer() {
@@ -285,7 +284,7 @@ impl DataColumnsTile {
         outcome: ColumnOutcome,
         column: PendingColumn,
         is_gloas: bool,
-        frame: Option<GossipSidecarFrame>,
+        frame: Option<RelayPin>,
         producers: &mut SilverSpineProducers,
     ) -> ColumnDisposition {
         let stream_id = column.source.stream_id;
@@ -531,11 +530,11 @@ impl DataColumnsTile {
     ) {
         silver_log::debug!(custody_group, "data column sidecar over gossip");
         if self.banned.contains(&(custody_group, gossip.gossip_peer)) {
-            self.discard_sidecar(gossip);
+            self.discard_sidecar(gossip, producers);
             return;
         }
-        // An absent or expired relay copy still permits validation.
-        let frame = gossip.protobuf.and_then(|read| self.reader.acquire_if_live_in(read));
+        // An absent or expired relay ticket still permits validation.
+        let frame = gossip.protobuf.map(|frame| RelayPin::acquire(frame, producers));
         let sidecar = match gossip.ssz_cache {
             SszCache::DataColumns => {
                 let Some(cells) = self.cells.as_mut() else { return };
@@ -574,7 +573,7 @@ impl DataColumnsTile {
     fn handle_data_column_sidecar(
         &mut self,
         column: PendingColumn,
-        frame: Option<GossipSidecarFrame>,
+        frame: Option<RelayPin>,
         producers: &mut SilverSpineProducers,
     ) {
         let source = column.source;
@@ -593,7 +592,7 @@ impl DataColumnsTile {
         }
     }
 
-    fn discard_sidecar(&mut self, gossip: NewGossipMsg) {
+    fn discard_sidecar(&mut self, gossip: NewGossipMsg, producers: &SilverSpineProducers) {
         if gossip.ssz_cache == SszCache::DataColumns {
             if let Some(cells) = &mut self.cells {
                 cells.reader.discard(gossip.ssz);
@@ -602,7 +601,7 @@ impl DataColumnsTile {
             self.reader.discard(gossip.ssz);
         }
         if let Some(frame) = gossip.protobuf {
-            self.reader.discard(frame);
+            frame.discard(producers);
         }
     }
 
@@ -723,7 +722,7 @@ impl DataColumnsTile {
 
     fn resolve_validated(&mut self, mut p: PendingKzg, producers: &mut SilverSpineProducers) {
         if let (Some(protobuf), Some(domain), Some(gossip)) = (p.frame.take(), p.domain, p.gossip) &&
-            protobuf.is_live()
+            let Some(protobuf) = protobuf.forward()
         {
             producers.produce(PeerEvent::from(&p));
             producers.produce(PeerEvent::SendGossip {
@@ -737,7 +736,7 @@ impl DataColumnsTile {
                 },
                 msg_hash: gossip.hash,
                 recv_ts: p.recv_ts.into(),
-                protobuf: protobuf.to_read().into_untyped(),
+                protobuf,
                 ssz: p.sidecar.descriptor(),
             });
         }
@@ -1000,7 +999,7 @@ impl Tile<SilverSpine> for DataColumnsTile {
             if self.sync_state.is_synced() {
                 self.gossip_sidecar(group, gossip, producers);
             } else {
-                self.discard_sidecar(gossip);
+                self.discard_sidecar(gossip, producers);
             }
         });
 
@@ -1141,7 +1140,7 @@ mod tests {
         conn: SpineAdapter<SilverSpine>,
         tile: DataColumnsTile,
         gossip_p: TProducer,
-        frame_p: TProducer,
+        next_serial: u64,
         state_reader: typed::Reader<routes::BeaconState>,
         rpc_p: TProducer,
         rpc_columns_p: TProducer,
@@ -1175,7 +1174,6 @@ mod tests {
 
         fn with_state(custody: u128, beacon_state: BeaconStateReader, spec: SpecConfig) -> Self {
             let gossip_p = TCache::producer(TCacheId::ControlProcessing, 1024 * 1024);
-            let frame_p = TCache::producer(TCacheId::ControlGossip, 1024 * 1024);
             let rpc_p = TCache::producer(TCacheId::NetworkProcessing, 1024 * 1024);
             let rpc_columns_p = TCache::producer(TCacheId::RpcColumns, 1024 * 1024);
             let engine_p = TCache::producer(TCacheId::BoundaryProcessing, 1024 * 1024);
@@ -1184,8 +1182,7 @@ mod tests {
 
             let mut tile = DataColumnsTile::new(
                 TCacheTable::from_iter(
-                    [&gossip_p, &frame_p, &rpc_p, &rpc_columns_p, &engine_p, &state_p]
-                        .map(|p| p.cache_ref()),
+                    [&gossip_p, &rpc_p, &rpc_columns_p, &engine_p, &state_p].map(|p| p.cache_ref()),
                 ),
                 beacon_state,
                 custody,
@@ -1219,7 +1216,7 @@ mod tests {
                 conn,
                 tile,
                 gossip_p,
-                frame_p,
+                next_serial: 1,
                 state_reader,
                 rpc_p,
                 rpc_columns_p,
@@ -1251,11 +1248,14 @@ mod tests {
             self.tile.sync_state.update(ssz);
         }
 
-        /// The protobuf placeholder cannot decode as a sidecar, exposing relays
-        /// that substitute its handle for SSZ.
+        fn relay_frame(&mut self) -> silver_common::RelayFrame {
+            let serial = self.next_serial;
+            self.next_serial += 1;
+            silver_common::RelayTicket { instance: 1, serial, index: 0 }.into()
+        }
+
         fn gossip_sidecar(&mut self, index: u64, bytes: &[u8]) {
             let ssz = tcache_write(&mut self.gossip_p, bytes);
-            let protobuf = tcache_write(&mut self.frame_p, b"encoded frame");
             let recv_ts = Nanos::now();
             let mut id = [0u8; 20];
             id.copy_from_slice(&bytes[..20]);
@@ -1272,7 +1272,7 @@ mod tests {
                 msg_hash: MessageId { id },
                 recv_ts,
                 ssz,
-                protobuf: Some(protobuf),
+                protobuf: Some(self.relay_frame()),
                 validation: silver_common::BroadcastValidation::Gossip,
             };
             self.tile.gossip_sidecar(index, gossip, &mut self.conn.producers);
@@ -1826,8 +1826,8 @@ mod tests {
         for relay_eligible in [true, false] {
             let mut rig = Rig::new(CUSTODY_COLUMNS);
             let read = rig.rpc_pin(&blob_block_bytes(7));
-            let frame = tcache_write(&mut rig.frame_p, b"frame");
-            let frame = rig.tile.reader.acquire(typed::Read::produced(frame));
+            rig.inj.consume(|_: silver_common::RelayRejected, _| {});
+            let frame = rig.relay_frame();
             let stream_id =
                 P2pStreamId::new(PEER_B, 2, StreamProtocol::DataColumnSidecarsByRange, true);
 
@@ -1840,7 +1840,7 @@ mod tests {
                 },
                 PendingColumn { sidecar: read, source: ColumnSource::rpc(stream_id) },
                 false,
-                Some(frame),
+                Some(RelayPin::acquire(frame, &rig.conn.producers)),
                 &mut rig.conn.producers,
             );
 
@@ -1850,7 +1850,16 @@ mod tests {
             );
             let queued = rig.tile.kzg_batch.pending.first().expect("batched");
             assert_eq!(queued.frame.is_some(), relay_eligible, "relay_eligible={relay_eligible}");
+            let mut rejected = vec![];
+            rig.inj.consume(|silver_common::RelayRejected(ticket), _| rejected.push(ticket));
+            if relay_eligible {
+                assert!(rejected.is_empty(), "still awaiting KZG");
+            } else {
+                assert_eq!(rejected, [frame.ticket]);
+            }
             rig.tile.kzg_batch.pending.clear();
+            rig.inj.consume(|silver_common::RelayRejected(ticket), _| rejected.push(ticket));
+            assert_eq!(rejected, [frame.ticket], "cancelled batch releases each ticket once");
         }
     }
 

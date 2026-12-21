@@ -41,7 +41,7 @@ impl Rig {
             &self.peers,
             &mut self.output,
             self.now,
-            &mut |_| {},
+            &mut |_, _| {},
             &mut |need| recovered.push(need),
         );
         self.exchange

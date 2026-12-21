@@ -9,9 +9,9 @@ use std::{
 
 use flux::{spine::SpineAdapter, tile::Tile};
 use silver_common::{
-    Enr, GossipMsgIn, GossipMsgOut, GossipTopic, GossipTraffic, Identify, Keypair, P2pSend,
-    PeerConnectionId, PeerEvent, PeerId, ProtoIdentify, SilverSpine, TCache, TCacheId,
-    TCacheProducer, TCacheRead, TCacheTable, TProducer, TReadMode, test_util::TestReader, typed,
+    Enr, GossipMsgIn, GossipTopic, GossipTraffic, Identify, Keypair, PeerConnectionId, PeerEvent,
+    PeerId, ProtoIdentify, RelayFrame, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheTable,
+    TProducer, TReadMode, test_util::TestReader, typed,
 };
 use silver_config::DiscoveryConfig;
 use silver_discovery::DiscV5;
@@ -19,6 +19,7 @@ use silver_network::{
     BacklogMarks, Context, InboundLimits, NetworkTile, P2p, TolerantCubicConfig, create_endpoint,
     create_server_config,
 };
+use silver_relay_pool::GossipWriter;
 
 use crate::probe::InboundFrame;
 
@@ -37,7 +38,7 @@ pub struct Node {
     pub network: NetworkTile,
     network_adapter: SpineAdapter<SilverSpine>,
     bench_adapter: SpineAdapter<SilverSpine>,
-    outbound: TProducer,
+    outbound: GossipWriter,
     ingress: TestReader,
     pub peer_id: PeerId,
     /// Live connections to `peer_id`, in connect order.
@@ -58,14 +59,16 @@ impl Node {
         let ingress_producer = TCache::producer(TCacheId::NetworkIngress, GOSSIP_CACHE_SIZE);
         let ingress = TestReader::single(ingress_producer.cache_ref(), "bench", TReadMode::Sliding)
             .map_err(io::Error::other)?;
-        let outbound = TCache::producer(TCacheId::ControlGossip, GOSSIP_CACHE_SIZE);
+        // Match the previous outbound payload budget. GossipWriter allocates
+        // twice its argument and local publications can borrow the inbound half.
+        let outbound = GossipWriter::new(GOSSIP_CACHE_SIZE / 2);
         let unused_outbound = [
             TCache::producer(TCacheId::StorageDelivery, 1 << 12),
             TCache::producer(TCacheId::ControlRpc, 1 << 12),
             TCache::producer(TCacheId::ClusterOutbound, 1 << 12),
         ];
         let reader = typed::Reader::new(TCacheTable::from_iter(
-            std::iter::once(&outbound).chain(&unused_outbound).map(|p| p.cache_ref()),
+            unused_outbound.iter().map(|p| p.cache_ref()),
         ));
         let context = Context {
             gossip_producer: ingress_producer,
@@ -98,14 +101,18 @@ impl Node {
             InboundLimits::UNLIMITED,
             congestion,
             BacklogMarks::default(),
-        );
-        let mut network = NetworkTile::new(discovery_addr, discovery, listen, p2p, context)
+        )
+        .with_relay_pool(outbound.deliveries());
+        let mut spine = SilverSpine::new_with_base_dir(base_dir, Some("_bench"));
+        let mut network = NetworkTile::new(discovery_addr, discovery, listen, p2p, context, &spine)
             .map_err(io::Error::other)?;
         network.open_tcaches().map_err(io::Error::other)?;
 
-        let mut spine = SilverSpine::new_with_base_dir(base_dir, Some("_bench"));
-        let network_adapter = SpineAdapter::connect_tile(&network, &mut spine);
-        let bench_adapter = SpineAdapter::connect_tile(&Bench, &mut spine);
+        let mut network_adapter = SpineAdapter::connect_tile(&network, &mut spine);
+        network.on_attach(&mut network_adapter);
+        let mut bench_adapter = SpineAdapter::connect_tile(&Bench, &mut spine);
+        bench_adapter.subscribe_broadcast::<PeerEvent>();
+        bench_adapter.subscribe_broadcast::<GossipMsgIn>();
         Ok(Self {
             network,
             network_adapter,
@@ -121,9 +128,9 @@ impl Node {
     }
 
     /// One network pass, then each inbound probe.
-    pub fn spin(&mut self, mut on_probe: impl FnMut(&mut TProducer, &Inbound)) {
-        self.outbound.loop_start();
+    pub fn spin(&mut self, mut on_probe: impl FnMut(&mut GossipWriter, &Inbound)) {
         self.network.loop_body(&mut self.network_adapter);
+        self.outbound.reclaim();
 
         let (peer_id, connections, disconnects) =
             (self.peer_id, &mut self.connections, &mut self.disconnects);
@@ -176,16 +183,19 @@ impl Node {
         }
     }
 
-    pub fn outbound(&mut self) -> &mut TProducer {
+    pub fn outbound(&mut self) -> &mut GossipWriter {
         &mut self.outbound
     }
 
-    pub fn send(&mut self, connection: PeerConnectionId, tcache: TCacheRead) {
-        self.bench_adapter.produce(P2pSend::Gossip(GossipMsgOut {
-            peer_id: connection,
-            tcache,
-            traffic: GossipTraffic::of(GossipTopic::BeaconBlock),
-        }));
+    pub fn send(&mut self, connection: PeerConnectionId, frame: RelayFrame) {
+        self.bench_adapter
+            .produce(frame.send(connection, GossipTraffic::of(GossipTopic::BeaconBlock)));
+    }
+
+    /// Keep the whole burst claimable until Network processes its final
+    /// enqueue.
+    pub fn finish_pass(&mut self) {
+        self.outbound.finish_pass(self.bench_adapter.producers.p2p_send.queue.count());
     }
 }
 

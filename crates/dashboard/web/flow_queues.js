@@ -23,6 +23,7 @@ const RATE_DECADES = 5;
 const QUEUES = [
   ['gossip_in', 'GossipMsgIn', [NET], [CTL]],
   ['new_gossip', 'NewGossipMsg', [CTL], [BS, DC]],
+  ['relay_rejected', 'RelayRejected', [BS, DC], [CTL]],
   ['p2p_send', 'P2pSend', [CTL, STO], [NET]],
   ['rpc_inbound', 'RpcInbound', [NET], [CTL, BS, DC, STO]],
   ['cluster_inbound', 'ClusterIn', [NET], [CTL]],

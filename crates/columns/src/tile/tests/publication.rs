@@ -194,7 +194,6 @@ impl Rig {
         column: u64,
         domain: GossipDomain,
     ) -> NewGossipMsg {
-        let protobuf = tcache_write(&mut self.frame_p, b"encoded frame");
         NewGossipMsg {
             gossip_peer: PEER_A,
             stream_id: P2pStreamId::new(PEER_A, 0, StreamProtocol::GossipSub, true),
@@ -204,7 +203,7 @@ impl Rig {
             msg_hash: MessageId { id: [0; 20] },
             recv_ts: Nanos::now(),
             ssz: read,
-            protobuf: Some(protobuf),
+            protobuf: Some(self.relay_frame()),
             validation: silver_common::BroadcastValidation::Gossip,
         }
     }
@@ -675,7 +674,7 @@ fn expired_sidecar_releases_parked_columns_and_is_ignored_on_arrival() {
 }
 
 #[test]
-fn expired_relay_copy_still_allows_gossip_validation() {
+fn missing_relay_ticket_still_allows_gossip_validation() {
     const SLOT: u64 = 40;
     let blob = BlockBlob::counting();
     let block = SynthBlock::gloas(SLOT, SynthBid::new(&blob.commitment)).into_bytes();
@@ -686,13 +685,8 @@ fn expired_relay_copy_still_allows_gossip_validation() {
     rig.persist(&block);
     rig.drain();
 
-    let protobuf = tcache_write(&mut rig.frame_p, b"expired");
-    tcache_write(&mut rig.frame_p, &[0; 32 * 1024]);
-    rig.frame_p.retain_from(rig.frame_p.next_seq());
-    rig.frame_p.loop_start();
-    for _ in 0..3 {
-        rig.turn();
-    }
+    // Subscribe before the first sidecar, as the production tile does.
+    rig.tile.on_attach(&mut rig.conn);
     let ssz = tcache_write(&mut rig.gossip_p, &blob.gloas_sidecar(3, SLOT, &root));
     rig.inj.producers.produce_gossip(NewGossipMsg {
         gossip_peer: PEER_A,
@@ -703,7 +697,7 @@ fn expired_relay_copy_still_allows_gossip_validation() {
         msg_hash: MessageId { id: [0; 20] },
         recv_ts: Nanos::now(),
         ssz,
-        protobuf: Some(protobuf),
+        protobuf: None,
         validation: silver_common::BroadcastValidation::Gossip,
     });
     rig.turn();

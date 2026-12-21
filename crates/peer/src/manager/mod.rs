@@ -380,12 +380,12 @@ impl PeerManager {
                 }
             }
             PeerEvent::P2pOutboundMessageDropped { p2p_peer, protocol, msg } => {
-                if let P2pSend::Gossip(frame) = msg &&
-                    frame.traffic == GossipTraffic::IWANT &&
+                if let P2pSend::Gossip(gossip) = msg &&
+                    gossip.traffic == GossipTraffic::IWANT &&
                     let Some(peer) = self.peers.get_mut(&p2p_peer) &&
-                    let Some(request) = peer.iwants.remove(&frame.tcache.seq())
+                    let Some(request) = peer.iwants.remove(&gossip.frame.seq())
                 {
-                    request.retire(&mut self.promises, p2p_peer, frame.tcache.seq());
+                    request.retire(&mut self.promises, p2p_peer, gossip.frame.seq());
                 }
                 // Rejections and queue evictions release request capacity here.
                 // Drops alone aren't peer misbehaviour: squared P7 penalties
@@ -482,8 +482,8 @@ impl PeerManager {
             PeerEvent::GossipDuplicate { p2p_peer, topic, hash, recv_ts } => {
                 self.on_gossip_duplicate(p2p_peer, topic, hash, recv_ts);
             }
-            PeerEvent::P2pGossipWant { p2p_peer, hash, tcache, traffic } => {
-                self.on_iwant_received(p2p_peer, hash, tcache, traffic, emit);
+            PeerEvent::P2pGossipWant { p2p_peer, hash, frame, traffic } => {
+                self.on_iwant_received(p2p_peer, hash, frame, traffic, emit);
             }
             PeerEvent::P2pGossipDontWant { p2p_peer, hash } => {
                 self.on_idontwant_received(p2p_peer, hash);
@@ -718,6 +718,14 @@ pub(crate) mod fixture {
         bytes[0] = seed;
         bytes[31] = 1;
         Keypair::from_secret(&bytes).unwrap().peer_id()
+    }
+
+    // Reuse the same descriptor so tests cannot depend on the slot as a send ID.
+    pub(crate) fn relay_frame(seq: u64) -> silver_common::RelayFrame {
+        silver_common::RelayFrame {
+            ticket: silver_common::RelayTicket { instance: 1, serial: 100 + seq, index: 0 },
+            seq,
+        }
     }
 
     pub(crate) fn connection_id(index: usize) -> PeerConnectionId {
