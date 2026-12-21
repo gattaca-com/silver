@@ -45,7 +45,7 @@ class AgentError(RuntimeError):
 
 
 class Agents:
-    """Runs `claude -p` with no MCP servers and no skills, from an empty folder, and adds up what each call cost."""
+    """Runs `claude -p` with no MCP servers and no skills, from an empty folder, and adds up the tokens of each call."""
 
     def __init__(self, claude, model):
         self.claude, self.model = claude, model
@@ -81,4 +81,4 @@ class Agents:
         if not self.calls:
             return None
         tokens = sum(sum(c.get("usage", {}).get(k, 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")) for c in self.calls)
-        return f"${sum(c.get('total_cost_usd', 0) for c in self.calls):.2f}, {tokens / 1000:.0f}k tokens"
+        return f"{tokens / 1000:.0f}k tokens"

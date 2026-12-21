@@ -105,16 +105,16 @@ class Evals(unittest.TestCase):
         self.assertEqual(saved["goals"][0]["reader"], {"problem": 3, "decision": 10, "note": "unclear problem"})
         self.assertEqual(saved["goals"][1]["rewrite"]["notes"], {"problem": "n", "decision": "n"})
 
-    def test_one_writer_per_pull_request_and_its_cost(self):
+    def test_one_writer_per_pull_request_and_its_tokens(self):
         out, _ = self.run_evals()
         self.assertEqual((self.folder / "gh.log").read_text(), "pr view 1\npr diff 1\n")
-        self.assertIn("$1.50, 14k tokens", out)
+        self.assertIn("14k tokens", out)
 
     def test_rerun_reuses_files_and_calls_no_agent(self):
         first, _ = self.run_evals()
         (self.folder / "claude").write_text("#!/bin/sh\nexit 1\n")
         again, _ = self.rerun()
-        self.assertIn("$1.50, 14k tokens", again)
+        self.assertIn("14k tokens", again)
         self.assertEqual([l for l in first.splitlines() if l.startswith("#1 ")], [l for l in again.splitlines() if l.startswith("#1 ")])
 
     def test_show_prints_compact_then_full_from_the_saved_run(self):
@@ -132,7 +132,7 @@ class Evals(unittest.TestCase):
         goal = lambda i, reader, grader, rewrite: {"id": f"9-{i}", "pr": "9", "title": "t", "text": {},
                                                    "reader": {"problem": reader, "decision": reader},
                                                    "grader": {"problem": grader, "decision": grader}, "rewrite": {"problem": rewrite, "decision": rewrite}}
-        results = Results([goal(i, 9, 3, i % 10) for i in range(70)], "$0")
+        results = Results([goal(i, 9, 3, i % 10) for i in range(70)], "0k tokens")
         self.assertLessEqual(len(results.compact(Path("run"))), 32)
         self.assertGreater(len(results.full(Path("run"))), 70)
 

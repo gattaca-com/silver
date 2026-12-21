@@ -3,7 +3,7 @@
 python3 evals.py evals/reader-1.goals.md [--grader-only] [--full] [--model M] [--out DIR] [--jobs N]
 python3 evals.py show DIR [--full]
 
-A run saves results.json in DIR and prints the compact report; `show` prints it again, compact or full, at no cost.
+A run saves results.json in DIR and prints the compact report; `show` prints it again, compact or full, with no agent call.
 A rerun with the same --out reuses the files a step already wrote.
 """
 import argparse
@@ -156,8 +156,8 @@ def main():
         regraded = grades(stage(out, "regraded.goals.md", lambda: agents.grade(table(rewritten))))
 
     saved = out / "results.json"
-    cost = agents.usage() or (Results.load(out).cost if saved.exists() else "$0, files reused")
-    results = Results(collect(data, graded, rewritten, regraded), cost)
+    usage = agents.usage() or (Results.load(out).usage if saved.exists() else "files reused")
+    results = Results(collect(data, graded, rewritten, regraded), usage)
     results.save(out)
     print(*(results.full(out) if args.full else results.compact(out)), sep="\n")
 

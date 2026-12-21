@@ -17,17 +17,17 @@ class Results:
     A goal's score is the lower of its two sides, as goals.md defines it.
     """
 
-    def __init__(self, goals, cost):
-        self.goals, self.cost = goals, cost
+    def __init__(self, goals, usage):
+        self.goals, self.usage = goals, usage
         self.columns = ["reader", "grader"] + (["rewrite"] if any("rewrite" in g for g in goals) else [])
 
     @classmethod
     def load(cls, folder):
         saved = json.loads((folder / "results.json").read_text())
-        return cls(saved["goals"], saved["cost"])
+        return cls(saved["goals"], saved["usage"])
 
     def save(self, folder):
-        (folder / "results.json").write_text(json.dumps({"cost": self.cost, "goals": self.goals}, indent=1, ensure_ascii=False) + "\n")
+        (folder / "results.json").write_text(json.dumps({"usage": self.usage, "goals": self.goals}, indent=1, ensure_ascii=False) + "\n")
 
     @staticmethod
     def score(goal, column):
@@ -83,7 +83,7 @@ class Results:
         return [""] + grid(rows)
 
     def footer(self, folder):
-        return ["", f"{self.cost} · every goal: python3 {Path(__file__).with_name('evals.py')} show {folder} --full"]
+        return ["", f"{self.usage} · every goal: python3 {Path(__file__).with_name('evals.py')} show {folder} --full"]
 
     def compact(self, folder):
         return self.bands() + self.grader_checks(True) + self.rewrite_checks(True) + self.footer(folder)
@@ -104,7 +104,7 @@ class Results:
                 lines += wrap(f"reader: {first}", "  ", "    ")
                 for note in more:
                     lines += wrap(note, "    ", "      ") if note.strip() else []
-        return lines + ["", f"{self.cost} · {folder}"]
+        return lines + ["", f"{self.usage} · {folder}"]
 
 
 def rule(name):
