@@ -4,6 +4,7 @@ use silver_common::{
 };
 
 use super::*;
+use crate::{error::EnvelopeError, tile::gossip::MIN_TRANSACTION_GAS};
 
 impl ProductionRig {
     fn self_build_for_publication(blobs: u8) -> (Self, Vec<u8>, Vec<u8>) {
@@ -828,6 +829,64 @@ fn envelope_with_an_unknown_signer_is_ignored_not_rejected() {
     assert_eq!(u.rig.gossip_envelope(&unknown_builder), Feedback::Ignore);
     assert_eq!(u.rig.gossip_envelope(&unknown_parent), Feedback::Ignore);
     assert!(!u.holds(&u.root));
+}
+
+/// `count` one-byte transactions replace the payload's own; the signature is
+/// left stale.
+fn with_transactions(signed: &[u8], count: usize) -> Vec<u8> {
+    const MESSAGE: usize = 100;
+    const PAYLOAD: usize = MESSAGE + 80;
+    let read = |buf: &[u8], at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
+    let (txs_off, wd_off) = (read(signed, PAYLOAD + 504), read(signed, PAYLOAD + 508));
+
+    let mut txs: Vec<u8> =
+        (0..count).flat_map(|i| ((4 * count + i) as u32).to_le_bytes()).collect();
+    txs.resize(5 * count, 0xaa);
+    let grown = txs.len() as u32 - (wd_off - txs_off);
+
+    let mut out = signed[..PAYLOAD + txs_off as usize].to_vec();
+    out.extend_from_slice(&txs);
+    out.extend_from_slice(&signed[PAYLOAD + wd_off as usize..]);
+    for at in [MESSAGE + 4, PAYLOAD + 508, PAYLOAD + 528] {
+        let shifted = read(&out, at) + grown;
+        out[at..at + 4].copy_from_slice(&shifted.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn transaction_bound_is_checked_before_the_signature() {
+    let mut u = UnseenBlockRig::new();
+    u.import_block();
+    let mut forged = with_transactions(&u.signed, 1);
+    u.rig.sign_envelope_as(&mut forged, u.proposer + 1);
+
+    let idx = u.rig.tile.fork_choice.find_node_idx(&u.root).unwrap();
+    let rv = u.rig.tile.state.read_view(u.rig.tile.fork_choice.node(idx).state_id);
+    let verified = stf::verify_execution_payload_envelope(&rv, &u.rig.tile.spec, &forged, 0);
+    assert!(matches!(verified, Err(EnvelopeError::TooManyTransactions { count: 1, max: 0 })));
+}
+
+#[test]
+fn envelope_for_an_unseen_block_over_the_transaction_bound_is_rejected_unparked() {
+    let mut u = UnseenBlockRig::new();
+    let parent = *ExecutionPayloadEnvelopeView::parent_beacon_block_root(
+        SignedExecutionPayloadEnvelopeView::message(&u.signed),
+    );
+    let parent_idx = u.rig.tile.fork_choice.find_node_idx(&parent).unwrap();
+    let rv = u.rig.tile.state.read_view(u.rig.tile.fork_choice.node(parent_idx).state_id);
+    let parent_gas_limit = rv.slot.state().latest_execution_payload_bid.gas_limit;
+    let max = (stf::max_gas_limit_after(parent_gas_limit) / MIN_TRANSACTION_GAS) as usize;
+
+    let mut crowded = with_transactions(&u.signed, max + 1);
+    u.rig.sign_envelope_as(&mut crowded, u.proposer);
+    assert!(matches!(u.rig.gossip_envelope(&crowded), Feedback::Reject { .. }));
+    assert!(!u.holds(&u.root));
+
+    let mut full = with_transactions(&u.signed, max);
+    u.rig.sign_envelope_as(&mut full, u.proposer);
+    assert_eq!(u.rig.gossip_envelope(&full), Feedback::Ignore);
+    assert!(u.holds(&u.root));
 }
 
 /// A rejected copy over RPC must not tell sync the payload is covered.

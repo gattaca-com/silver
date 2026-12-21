@@ -110,7 +110,7 @@ pub(super) const AGGREGATE_BATCH_CAP: usize = 256;
 
 /// Spec config: a lower bound on any transaction's gas, so a gas limit
 /// bounds a payload's transaction count.
-const MIN_TRANSACTION_GAS: u64 = 4096;
+pub(super) const MIN_TRANSACTION_GAS: u64 = 4096;
 
 pub(super) struct PreparedAttestation {
     buf: [u8; SINGLE_ATT_SIZE],
@@ -1738,20 +1738,12 @@ impl BeaconStateTile {
         }
         let state_id = node.state_id;
         let rv = self.state.read_view(state_id);
-        if let Err(e) = stf::verify_execution_payload_envelope(&rv, &self.spec, ssz) {
-            silver_log::info!(error = %e, "execution_payload_envelope rejected");
-            return EnvelopeCheck::Reject;
-        }
-        let payload = Envelope::payload(SignedPayload::message(ssz));
-        let transactions = ExecutionPayloadView::transaction_count(payload) as u64;
         let bid_gas_limit = rv.slot.state().latest_execution_payload_bid.gas_limit;
         let max_transactions = self.max_payload_gas_limit(idx, bid_gas_limit) / MIN_TRANSACTION_GAS;
-        if transactions > max_transactions {
-            silver_log::info!(
-                transactions,
-                max_transactions,
-                "execution_payload_envelope rejected: too many transactions"
-            );
+        if let Err(e) =
+            stf::verify_execution_payload_envelope(&rv, &self.spec, ssz, max_transactions)
+        {
+            silver_log::info!(error = %e, "execution_payload_envelope rejected");
             return EnvelopeCheck::Reject;
         }
         EnvelopeCheck::Ready { block_root, state_id }
@@ -2032,8 +2024,21 @@ impl BeaconStateTile {
         };
         let rv = self.state.read_view(self.fork_choice.node(parent_idx).state_id);
         let fork_version = self.spec.fork_version_at(slot / SLOTS_PER_EPOCH);
-        match stf::verify_envelope_signature(&rv, ssz, fork_version, lookahead_proposer(&rv, slot))
-        {
+        // Whether the block builds on its parent's payload is unknown. Either
+        // payload's gas limit is within 1/1024 of the parent's, and real
+        // transactions cost at least 21000 gas, far above MIN_TRANSACTION_GAS.
+        let max_transactions =
+            max_gas_limit_after(self.payload_gas_limit(parent_idx)) / MIN_TRANSACTION_GAS;
+        let checked = stf::check_transaction_count(Envelope::payload(envelope), max_transactions)
+            .and_then(|()| {
+                stf::verify_envelope_signature(
+                    &rv,
+                    ssz,
+                    fork_version,
+                    lookahead_proposer(&rv, slot),
+                )
+            });
+        match checked {
             Ok(()) => {}
             Err(EnvelopeError::BuilderOutOfRange { .. }) => return Feedback::Ignore,
             Err(e) => {
