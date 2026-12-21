@@ -196,7 +196,7 @@ class DesignFile:
     def __init__(self, path):
         self.path = Path(path)
         self.data = yaml.safe_load(self.path.read_text()) or {} if self.path.exists() else {}
-        self.missing, self.errors, self.items, self.removed, self.slots, self.links = [], [], {}, [], {}, []
+        self.missing, self.errors, self.items, self.removed, self.slots, self.links, self.unders = [], [], {}, [], {}, [], []
 
     @property
     def version(self):
@@ -287,6 +287,12 @@ class DesignFile:
                     self.change(entry, owners[path])
                 for entry in delta.get("links") or []:
                     self.link(entry, owners[path])
+        for id, path in self.unders:
+            under = self.resolve(str(path))
+            if not under or self.facts.nodes[under]["kind"] not in ("process", "part"):
+                self.fail("DESIGN/OWNER", f"under {path}: names no component or part of the base facts or the delta")
+            else:
+                self.facts.nodes[id]["under"] = under
         for path, delta in self.sections():
             if path in owners:
                 for entry in delta.get("remove") or []:
@@ -307,6 +313,8 @@ class DesignFile:
         elif form == "mode":
             node["order"] = max((n.get("order", -1) for n in self.facts.children(owner) if n.get("form") == "mode"), default=-1) + 1
         self.facts.nodes[id] = node
+        if entry.get("under") and kind == "process":      # a component another one owns: drawn in its owner's view, not at L0
+            self.unders.append((id, entry["under"]))
         self.claimable(name, owner, id)
         self.word(entry, id)
 
@@ -342,6 +350,8 @@ class DesignFile:
         node["status"] = "proposed"
         node.update(parse_guard(fields["guard"]) if "guard" in fields else {})
         node.update({key: fields[key] for key in ("passes", "exit") if fields.get(key)})
+        if fields.get("under") and node["kind"] == "process":
+            self.unders.append((id, fields["under"]))
         self.claimable(name, owner, id)
         self.word(entry, id)
 

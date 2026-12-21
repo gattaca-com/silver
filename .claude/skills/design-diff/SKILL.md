@@ -80,12 +80,13 @@ The files sit beside design-current's files of one design, with the same `<desig
 
 ## Modes
 
-The two modes share one record of the design: the design file, or the inventory for silver.
+diff and implement share one record of the design: the design file, or the inventory for silver.
 
 | Mode | When | Does |
 | --- | --- | --- |
 | [diff.md](diff.md) | the user asks to see a discussed design, says it is agreed, or wants a drawn design changed | records what exists, writes or edits the change, judges it, cuts the views, shows it |
 | [implement.md](implement.md) | the user wants an agreed design built | records the agreement, briefs the implementer, finds the drift, runs two reviews, shows all of it to the user, then writes the PR on the user's go |
+| [show.md](../design-shared/show.md) | a change has sources to show | renders, looks, has a newcomer read it, replies |
 
 diff ends with `<design>.v<N>.md` and one SVG per view. implement ends with the drift reply, then the pull request. The user reviews a doc layer by layer in the T3 side viewer and folds each settled layer.
 

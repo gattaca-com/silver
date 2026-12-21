@@ -15,6 +15,7 @@ goals:                       # GOAL/*; one row each in the doc's goals table
 system:                      # parts with a system kind: process (agent, program), external, store (file, tree)
   add:
     - {id: Planner, kind: process, form: agent, role: splits the design into pieces, purpose: "One sentence of at most 20 words."}
+    - {id: Estimator, kind: process, form: agent, under: Planner, role: prices one piece, purpose: "…"}   # drawn in Planner's view, not at L0
     - {id: work plan, kind: store, form: file, path: <design>.plan.yaml, role: "…", purpose: "…"}
   links:
     - {from: Planner, to: work plan, kind: write, signature: "pieces[<id>]: {owner, files, budget}"}
@@ -55,6 +56,7 @@ versions:
 | `passes` | on a program's step, what it hands the next step, drawn on the arrow between them |
 | `exit` | on a program's step, the flag that ends the run after it, such as `--grader-only` |
 | `copies` | on a link to an agent, how many copies run and how many at once, such as `1 per goal, 6 at once` |
+| `under` | on a process under `system` (`add` or `change`), the component or mode that owns it, such as `Architect/run`; it is drawn in that owner's view, one level down, never at L0 |
 | `changes` | each item the Problem pays for: a part's `id`, a link as `A > B`, or `{id, what}` when two Problems share it |
 | `layers` | per drawn view, its `expected` line, and one to four `pairs` when no Problem is homed there |
 

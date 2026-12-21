@@ -83,7 +83,7 @@ class CurrentDesign:
         ids = []
         while id:
             ids.insert(0, id)
-            id = self.node(id).get("owner")
+            id = self.node(id).get("owner") or self.node(id).get("under")
         return ids
 
     def changed(self, id):
@@ -190,8 +190,8 @@ class CurrentDesign:
 
     def top(self, id):
         """The process or external a part belongs to: hand-offs between steps lift to the system view this way."""
-        while id in self.f.nodes and self.f.nodes[id].get("owner"):
-            id = self.f.nodes[id]["owner"]
+        while id in self.f.nodes and (self.f.nodes[id].get("owner") or self.f.nodes[id].get("under")):
+            id = self.f.nodes[id].get("owner") or self.f.nodes[id]["under"]
         return id
 
     def label(self, node):
@@ -240,11 +240,11 @@ class CurrentDesign:
     def who_view(self):
         """`CURRENT/CUT`: L0 as who runs and who asks whom, a grid on the system's canvas. No store, chip or cargo is drawn.
 
-        The component an external enters sits first, with the programs it asks to its right; the rest fill the row under
-        them, in the order they are first asked. A pair that talks both ways is one two-way line from the side that asks.
+        The component an external enters sits first, with one part it asks to its right: one that asks what the entered
+        one asks, else its first program. The rest fill the rows under them, in the order they are first asked. A pair that talks both ways is one two-way line from the side that asks.
         """
         f, name = self.f, self.f.name
-        processes = {n["id"] for n in f.nodes.values() if n["kind"] == "process"}
+        processes = {n["id"] for n in f.nodes.values() if n["kind"] == "process" and not n.get("under")}
         is_answer = lambda b, e: f.nodes[b]["kind"] == "external" or e.get("answers") or f.nodes.get(e.get("via"), {}).get("form") in ("answer", "output")
         ways, asks, first_asked, orange, calls = defaultdict(set), set(), {}, set(), set()
         for a, b, e in self.lifted_sends():
@@ -267,10 +267,19 @@ class CurrentDesign:
         if not entries:
             raise Refusal("CURRENT/CUT", "no external enters the system")
         entered = entries[0][1]
-        top = [entered] + sorted((b for a, b, _ in lines if a == entered and f.nodes[b].get("form") == "program"), key=name)
+        asked = {b for a, b, _ in lines if a == entered and b in processes}
+        # a part that asks what the entered one also asks sits beside it, so both reach down into one row; else the first program
+        owners = sorted((b for b in asked if any(a == b and c in asked for a, c, _ in lines)), key=name)
+        top = [entered] + (owners or sorted((b for b in asked if f.nodes[b].get("form") == "program"), key=name))[:1]
         orange_ends = {id for pair in orange for id in pair}      # a part an orange line joins sits after the rest of its row, so the trees nest
-        rest = sorted(processes - set(top), key=lambda id: (id in orange_ends, first_asked.get(id, [999]), name(id)))
-        place = {id: (k + 1, 1) for k, id in enumerate(top)} | {id: (k + 1, 2) for k, id in enumerate(rest)}
+        row = dict.fromkeys(top, 1)
+        while grown := {b: max(2, row[a] + 1) for a, b, _ in lines if a in row and b in processes and b not in row}:
+            row |= grown        # a part sits one row under the part that first asks it; the top row's parts ask into row 2
+        rows = defaultdict(list)
+        for id in sorted(processes - set(top), key=lambda id: (id in orange_ends, first_asked.get(id, [999]), name(id))):
+            rows[row.get(id, 2)].append(id)
+        place = {id: (k + 1, 1) for k, id in enumerate(top)} | {id: (k + 1, r) for r, ids in rows.items() for k, id in enumerate(ids)}
+        rest = rows[2]
         areas = [{"name": name(id), **({"label": self.label(f.nodes[id])} if self.label(f.nodes[id]) else {}), "col": col, "row": row,
                   **self.status(f.nodes[id]), **self.changed(id)} for id, (col, row) in place.items()]
         ins = [{"external": name(a), **({"label": self.label(f.nodes[a])} if self.label(f.nodes[a]) else {}), "to": name(b), **({"answered": True} if both else {})}
@@ -302,6 +311,9 @@ class CurrentDesign:
                 continue
             for reader in (r for r in box.readers if r in processes and r != box.writer):
                 flow = {"from": f.name(box.writer), "to": f.name(reader), "label": box.name, "status": "proposed"}
+                if any({fl["from"], fl["to"]} == {flow["from"], flow["to"]} for fl in spec["picture"]["flow"]):
+                    left.append(f"{quote(box.name)} from {quote(flow['from'])} to {quote(flow['to'])}: the two already share a line")
+                    continue
                 spec["picture"]["flow"].append(flow)
                 try:
                     make_view(spec, self.design_stub()).draw()
@@ -435,7 +447,8 @@ class CurrentDesign:
         modes = {n["id"]: n for n in f.nodes.values() if n.get("form") == "mode"}
         steps = {m: [s["id"] for s in sorted(f.children(m), key=lambda s: s["order"])] for m in modes}
         mode_of = {s: m for m, ids in steps.items() for s in ids}
-        step = lambda m, name: next(s for s in steps[m] if f.name(s) == name) if name else steps[m][0]
+        # a Flow row's step that the design removed: its mode is entered at its first step left
+        step = lambda m, name: next((s for s in steps[m] if f.name(s) == name), steps[m][0]) if name else steps[m][0]
         life = SimpleNamespace(tops=[], chips=[], hands=[], labels=defaultdict(list), backs=[], left=defaultdict(list), modes=modes, mode_of=mode_of)
         after, gives = defaultdict(list), {}
         for e in f.edges:
@@ -448,7 +461,9 @@ class CurrentDesign:
                 life.hands.append({"giver": e["from"], "to": steps[e["to"]][0], "event": None, "user": False, "entry": True})
             else:
                 after[e["from"]].append(e["to"])
-        rows = [dict(r, name=m.group(1)) for r in f.flow if r.get("segments") and (m := re.search(r"`([^`]+)`", r["event"]))]
+        # a mode the design removed leaves every Flow row it sits in
+        kept = [dict(r, segments=[seg for seg in r.get("segments", []) if seg["mode"] in modes]) for r in f.flow]
+        rows = [dict(r, name=m.group(1)) for r in kept if r["segments"] and (m := re.search(r"`([^`]+)`", r["event"]))]
         single = {step(r["segments"][0]["mode"], r["segments"][0]["first"]) for r in rows if r["segments"][0]["single"]}
 
         def exit_of(seg):
@@ -508,8 +523,12 @@ class CurrentDesign:
         life.tails = tails
         return life
 
+    def depth(self, id):
+        """How many owning components sit above `id`'s own: a component `under` another is drawn one level down."""
+        return sum(1 for c in self.chain(id) if self.f.nodes.get(c, {}).get("under"))
+
     def mode_view_name(self, mode):
-        return f"L2-{self.f.name(mode).upper()}"
+        return f"L{2 + self.depth(mode)}-{self.f.name(mode).upper()}"
 
     def label_of(self, events):
         """One event in the notes' words; several by their names, so the label stays short (`LINK/LABEL`)."""
@@ -520,7 +539,8 @@ class CurrentDesign:
         """An agent's modes as the path of one request: each user's request enters its mode on the left, and replies and
         prompts to other components leave on the right. Flows from `lifecycle_edges()` are hand-overs with no user's word.
 
-        A mode that replies or prompts sits in the last column, in the row of its last giver; a mode that only hands over sits in column 1.
+        A mode that replies or prompts sits in the last column, in the row of its last giver; one the user asks sits in no row with an area left of it (`FOCUS/FIT`);
+        a mode that only hands over sits in column 1.
         """
         f, life, name = self.f, self.life, self.f.name
         modes = sorted((c for c in f.children(process) if c.get("form") == "mode"), key=lambda c: c["order"])
@@ -578,7 +598,7 @@ class CurrentDesign:
         last = 2 if givers else 1
         for m in (m["name"] for m in modes if m["name"] not in place):
             row = max((place[fl["from"]][0] for fl in flows if fl["to"] == m and fl["from"] in place), default=max((r for r, _ in place.values()), default=0) + 1)
-            while (row, last) in place.values():
+            while (row, last) in place.values() or asks[m] and any(r == row and c < last for r, c in place.values()):
                 row += 1
             place[m] = (row, last)
         areas = [{"name": m["name"], "label": self.label(m), "col": place[m["name"]][1], "row": place[m["name"]][0], **self.status(m), **self.changed(m["id"])} for m in modes]
@@ -810,7 +830,7 @@ class CurrentDesign:
         candidates = self.step_folds(ins, flows, outs, areas)
         while True:
             picture = {"tile": name(mode), "label": self.label(f.nodes[mode]), "layout": "steps", "areas": areas, "in": ins, "flow": flows, "out": outs, "legend": legend}
-            spec = self.spec(view, "focus", f"L2 · {quote(name(mode))} · in {name(owner)}", picture)
+            spec = self.spec(view, "focus", f"{view.split('-')[0]} · {quote(name(mode))} · in {name(owner)}", picture)
             reason = self.step_fails(spec, {s["name"]: self.role(s["id"]) for s in steps + [f.nodes[mode]]})
             if not reason:
                 break
@@ -829,8 +849,19 @@ class CurrentDesign:
         self.parts(spec, self.ids() | self.ids(mode))
         return spec, left
 
+    def single_calls(self, mode):
+        """A mode no user enters, whose every step asks at most one part: drawn as a pipeline, whoever runs it."""
+        f = self.f
+        steps = {s["id"] for s in f.children(mode)}
+        entered = any(self.life.mode_of.get(m, m) == mode for m, _ in self.life.tops)
+        asks = defaultdict(int)
+        for e in self.sends:
+            if e["from"] in steps and f.nodes[e["to"]]["kind"] == "process":
+                asks[e["from"]] += 1
+        return bool(steps) and not entered and max(asks.values(), default=0) <= 1
+
     def pipeline_view(self, mode, view):
-        """A program's mode as a pipeline: steps in a row, the files they read and what they print above, whom they ask below."""
+        """A program's mode, or a mode of single calls, as a pipeline: steps in a row, the files they read and what they print above, whom they ask below."""
         f, name = self.f, self.f.name
         owner, steps = f.nodes[mode]["owner"], sorted(f.children(mode), key=lambda n: n["order"])
         ids, nodes, left = [s["id"] for s in steps], {}, []
@@ -842,7 +873,9 @@ class CurrentDesign:
             nodes.setdefault(store, {"name": store, "label": self.label(f.nodes[e["to"]]), "role": self.role(e["to"]), **self.status(f.nodes[e["to"]])})
             picture["reads"].append({"from": store, "to": name(e["from"]), **self.status(e)})
         for e in (e for e in self.sends if e["from"] in ids):
-            target, cargo = f.nodes[e["to"]], self.cargo(e["via"]) if e.get("via") else e.get("carries")
+            command = f.nodes.get(e.get("via"), {}).get("form") == "command"       # a command is its own request, named without the box it runs
+            target = f.nodes[e["to"]]
+            cargo = name(e["via"]).removeprefix(f"{target['name']} ") if command else self.cargo(e["via"]) if e.get("via") else e.get("carries")
             if target["kind"] == "external":
                 picture["outs"].append({"from": name(e["from"]), "carries": cargo or f"→ {target['name']}", **self.status(e)})
             elif target["kind"] == "process":
@@ -853,7 +886,7 @@ class CurrentDesign:
             else:
                 left.append(f"{quote(name(e['from']))} → {quote(target['name'])}")
         picture["nodes"] = list(nodes.values())
-        spec = self.spec(view, "pipeline", f"L2 · {quote(name(mode))} · in {name(owner)}", picture)
+        spec = self.spec(view, "pipeline", f"{view.split('-')[0]} · {quote(name(mode))} · in {name(owner)}", picture)
         self.parts(spec, self.ids() | self.ids(mode))
         return spec, left
 
@@ -926,12 +959,12 @@ class CurrentDesign:
         for process in sorted(n["id"] for n in f.nodes.values() if n["kind"] == "process"):
             modes = sorted((c for c in f.children(process) if c.get("form") == "mode"), key=lambda c: c["order"])
             if modes:
-                view = f"L1-{f.name(process).upper()}"
+                view = f"L{1 + self.depth(process)}-{f.name(process).upper()}"
                 self.specs[view], self.left[view] = self.modes_view(process, view)
                 views.append(view)
             for mode in modes:
-                view = f"L2-{mode['name'].upper()}"
-                cut = self.pipeline_view if f.nodes[process].get("form") == "program" else self.mode_view
+                view = self.mode_view_name(mode["id"])
+                cut = self.pipeline_view if f.nodes[process].get("form") == "program" or self.single_calls(mode["id"]) else self.mode_view
                 self.specs[view], self.left[view] = cut(mode["id"], view)
                 self.left[view] = list(dict.fromkeys(self.left[view]))
                 views.append(view)
@@ -1052,8 +1085,8 @@ class CurrentDesign:
         start, end = f.nodes.get(edge["from"], {}), f.nodes.get(edge["to"], {})
         if end.get("form") == "program" and start.get("form") == "step":
             return f"deterministic · {f.name(edge['via'])}" if edge.get("via") in f.nodes else "—"
-        if f.nodes.get(edge.get("via"), {}).get("form") == "event":
-            text = next(e["guard"] for e in end["events"] if f"channel:{e['event']}" == edge["via"])
+        text = next((e["guard"] for e in end.get("events", []) if f"channel:{e['event']}" == edge.get("via")), None)
+        if f.nodes.get(edge.get("via"), {}).get("form") == "event" and text is not None:      # a proposed step has no flow row: its own cell
             commands = list(dict.fromkeys(re.findall(r"`(design-drafter [\w-]+)", text)))
             if commands:
                 return f"checked · {', '.join(commands)}"
@@ -1151,7 +1184,7 @@ class DiffDesign(CurrentDesign):
         """The view that opens the deepest owner of `chain` with a view of its own; L0 for the system."""
         for id in reversed(chain):
             node = self.node(id)
-            view = f"L2-{node['name'].upper()}" if node.get("form") == "mode" else f"L1-{node['name'].upper()}" if node["kind"] == "process" else None
+            view = self.mode_view_name(id) if node.get("form") == "mode" else f"L{1 + self.depth(id)}-{node['name'].upper()}" if node["kind"] == "process" else None
             if view in self.specs:
                 return view
         return "L0"
