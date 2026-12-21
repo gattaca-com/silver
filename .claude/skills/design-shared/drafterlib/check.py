@@ -1110,8 +1110,12 @@ def check_carry(report, spec, zoom):
         pairs = [(e["from"], e["to"]) for e in p["edges"]]
     else:
         pairs = [(f["from"], f["to"]) for f in p.get("flow", []) if "to" in f] + [(i["external"], i["to"]) for i in p["in"] if "external" in i]
+    named = named_ends(spec["picture"])
+    if spec["kind"] == "pipeline":          # a pipeline draws whom its steps ask as boxes, and never who runs it
+        pairs = [(a, b) for a, b in pairs if plain(a).strip() == plain(box).strip()]
+        named |= {plain(n["name"]).strip() for n in spec["picture"]["nodes"]}
     others = {plain(b if plain(a).strip() == plain(box).strip() else a).strip() for a, b in pairs if plain(box).strip() in (plain(a).strip(), plain(b).strip())}
-    for name in sorted(others - named_ends(spec["picture"])):
+    for name in sorted(others - named):
         report.fail(f"LEVEL/CARRY {spec['view']}: L0 joins {plain(box).strip()} and {name}, and this view names {name} at no line's end; "
                     f"draw the line, from the canvas's edge when every box shares it")
 

@@ -291,7 +291,7 @@ class DesignFile:
     def merge(self, facts, notes):
         """Apply the delta: adds, then changes, links and removes, so a link may name a part any section adds."""
         self.facts, self.notes = facts, notes
-        roots, owners = facts.roots(), {}
+        roots, owned, owners = facts.roots(), {facts.owned_folder(id) for id in facts.nodes}, {}
         for path, delta in self.sections():
             owner = self.resolve(path) if path else None
             if path and not owner:
@@ -314,7 +314,7 @@ class DesignFile:
                 for entry in delta.get("remove") or []:
                     self.remove(entry, owners[path])
         self.resolve_unders()
-        self.check_folders(roots)
+        self.check_folders(roots, owned)
         return self
 
     def resolve_unders(self):
@@ -325,8 +325,9 @@ class DesignFile:
                 node.pop("under")
                 self.fail("DESIGN/OWNER", f"under {path}: names no component of the base facts or the delta; `under` names a component, never a skill")
 
-    def check_folders(self, roots):
-        """`DESIGN/FOLDER`: one component owns each folder below a root, and a folder sits in a known root or in a component's folder."""
+    def check_folders(self, roots, owned_before):
+        """`DESIGN/FOLDER`: one component owns each folder below a root, and a folder the delta writes or empties sits in a known root
+        or in a component's folder. A base folder no component owns only groups others, as `draw-from-code` reads it."""
         f, owned = self.facts, {}
         processes = [id for id, n in f.nodes.items() if n["kind"] == "process"]
         for id, folder in ((id, f.owned_folder(id)) for id in processes):
@@ -340,7 +341,7 @@ class DesignFile:
                 self.fail("DESIGN/FOLDER", f"{node['name']}: a `brief` needs the `folder` it sits in")
             elif node.get("folder") and roots and f.roots([id])[0] not in roots:
                 self.fail("DESIGN/FOLDER", f"{node['name']}: {f.roots([id])[0]} is no known root ({', '.join(roots)}); fix the folder")
-            elif parent and "/" in parent and parent not in owned:
+            elif parent and "/" in parent and parent not in owned and (node.get("status") == "proposed" or parent in owned_before):
                 self.fail("DESIGN/FOLDER", f"{node['name']}: {parent} is no root and no component's folder; add the component that owns it, or move the folder")
 
     def add(self, entry, owner):

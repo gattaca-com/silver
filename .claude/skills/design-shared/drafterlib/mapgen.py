@@ -6,6 +6,7 @@ the inventory's `Not drawn` section, so the cut never drops a fact silently.
 """
 import re
 from collections import defaultdict
+from itertools import islice, permutations
 from os.path import commonprefix
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from .kinds import make_view
 from .svg import MAX_CHIPS, MAX_RUNS, MAX_WORDS, Refusal, words
 
 MAX_OUTS = 2       # stubs per grid area before the rest are folded (`LEVEL/SPAN`)
+MAX_ORDERS = 5 * 4 * 3 * 2      # orders of L0's second row tried before the grid's refusal stands
 SCREEN = 730      # `LAYOUT/SCREEN`
 FLOW_COLUMNS = {"state": "State", "on_disk": "On disk", "event": "Event", "runs": "Runs", "next": "Next", "guard": "Guard", "source": "Source"}
 
@@ -54,40 +56,47 @@ class StoreBox:
 
 class Owners:
     """`LEVEL/OWNER`: a component starts at its `under`, else at the component of its folder, else at the system.
-    Only a pipeline of its owner draws it as a box. So while a caller sits outside that owner, or no pipeline of the owner
-    asks it, the owner goes up one. Only sends between components count, answers do not.
+    While a caller sits outside its owner, the owner goes up one. Only sends between components count, answers do not.
+    The first mode of the owner whose steps ask it draws it, as a box in a pipeline and as a line's far end in a step view.
 
-    An `under` never lifts: a caller outside it, or an owner whose pipelines never ask it, is a refusal.
-    A lift, and a component every caller sits below, get a warning.
+    An `under` never lifts: a caller outside it is a refusal. A lift, a component every caller sits below,
+    and a component no step of its owner asks get a warning.
     """
 
-    def __init__(self, facts, sends, piped, modal):
+    def __init__(self, facts, sends, modal):
         self.f = f = facts
         self.modal = modal
         processes = sorted(id for id, n in f.nodes.items() if n["kind"] == "process")
         folders = {f.owned_folder(id): id for id in processes if f.owned_folder(id)}
         self.warnings, self.refusals = [], []
-        start = {id: f.nodes[id].get("under") or folders.get(f.parent_folder(id)) for id in processes}
+        self.start = {id: f.nodes[id].get("under") or self.folder_owner(folders, f.parent_folder(id)) for id in processes}
         for id in processes:
-            if start[id] and id in self.chain(start[id], start):
-                self.refuse_loop(id, start)
-        self.of = dict(start)
-        self.asked_in = defaultdict(dict)       # owner → {component: the first mode whose pipeline asks it}
+            if self.start[id] and id in self.chain(self.start[id], self.start):
+                self.refuse_loop(id)
+        self.of = dict(self.start)
+        self.first_asking_mode = defaultdict(dict)
         callers = defaultdict(set)
         mode_order = lambda e: f.nodes.get(f.nodes[e["from"]].get("owner"), {}).get("order", 0)
         for e in sorted(sends, key=mode_order):
             a, b = self.component(e["from"]), self.component(e["to"])
-            if b in start and a != b and not f.is_answer(e):
+            if b in self.start and a != b and not f.is_answer(e):
                 callers[b].add(a)
-                if f.nodes[e["from"]].get("owner") in piped:
-                    self.asked_in[a].setdefault(b, f.nodes[e["from"]]["owner"])
-        self.unasked = defaultdict(list)
+                if f.nodes[f.nodes[e["from"]].get("owner") or e["from"]].get("form") == "mode":
+                    self.first_asking_mode[a].setdefault(b, f.nodes[e["from"]]["owner"])
         self.lift([id for id in processes if not f.nodes[id].get("under")], callers)
         for id in processes:
-            self.judge(id, start, {c for c in callers[id] if id not in self.chain(c)})
+            self.judge(id, {c for c in callers[id] if id not in self.chain(c)})
 
-    def refuse_loop(self, id, start):
+    @staticmethod
+    def folder_owner(folders, folder):
+        """The component of the nearest folder up that one owns; a folder no component owns only groups others."""
+        while folder and folder not in folders:
+            folder = folder.rpartition("/")[0]
+        return folders.get(folder)
+
+    def refuse_loop(self, id):
         """An `under` that puts a component inside itself; folders alone never make a loop."""
+        start = self.start
         loop, x = [id], start[id]
         while x != id:
             loop.append(x)
@@ -103,39 +112,38 @@ class Owners:
         return id
 
     def asks(self, owner, id):
-        return owner is None or id in self.asked_in[owner]
+        return owner is None or id in self.first_asking_mode[owner]
 
     def lift(self, ids, callers):
-        """Each owner goes up until it holds every caller and a pipeline of it asks the component.
-        Lifting one can leave another's caller outside, so repeat until nothing moves."""
+        """Each owner goes up until it holds every caller. Lifting one can leave another's caller outside, so repeat until nothing moves."""
         moved = True
         while moved:
             moved = False
             for id in ids:
-                while (outside := any(not self.holds(self.of[id], c) for c in callers[id])) or not self.asks(self.of[id], id):
-                    if not outside:
-                        self.unasked[id].append(self.of[id])
+                while any(not self.holds(self.of[id], c) for c in callers[id]):
                     self.of[id], moved = self.of[self.of[id]], True
 
-    def judge(self, id, start, callers):
-        name, owner = self.f.name, start[id]
+    def judge(self, id, callers):
+        name, owner = self.f.name, self.start[id]
         outside = sorted(name(c) for c in callers if not self.holds(self.of[id], c))
         if self.f.nodes[id].get("under"):
             if outside:
                 self.refusals.append(f"LEVEL/OWNER {name(id)}: `under: {name(owner)}`, but {', '.join(outside)} calls it from outside; drop the `under` or move the caller")
             elif not self.asks(owner, id):
-                self.refusals.append(f"LEVEL/OWNER {name(id)}: `under: {name(owner)}`, but no pipeline of {name(owner)} asks it, so no view draws it; drop the `under`")
+                self.refusals.append(f"LEVEL/OWNER {name(id)}: `under: {name(owner)}`, but no step of {name(owner)} asks it, so no view draws it; drop the `under`")
             return
-        lifted = sorted(name(c) for c in callers if not self.holds(owner, c))
-        why = ([f"{', '.join(lifted)} calls it"] if lifted else []) + [f"no pipeline of {name(owner)} asks it" for owner in self.unasked[id][:1]]
-        if why:
-            self.warnings.append(f"LEVEL/OWNER {name(id)}: drawn at L{self.level(id)}, its folder says L{self.level(id, start)}, because {', and '.join(why)}. Move its folder up.")
+        if lifted := sorted(name(c) for c in callers if not self.holds(owner, c)):
+            self.warnings.append(f"LEVEL/OWNER {name(id)}: drawn at L{self.level(id)}, its folder says L{self.level(id, self.start)}, "
+                                 f"because {', '.join(lifted)} calls it. Move its folder up.")
             return
         holder = self.common(callers)
-        if callers and holder and all(self.level(c) > self.level(id) for c in callers) and self.of[id] in [None] + self.chain(holder)[:-1]:
+        deeper = all(self.level(c) > self.level(id) for c in callers) or not self.asks(self.of[id], id)
+        if callers and holder and deeper and self.of[id] in [None] + self.chain(holder)[:-1]:
             named = ", ".join(f"{name(c)} (L{self.level(c)})" for c in sorted(callers, key=name))
             self.warnings.append(f"LEVEL/OWNER {name(id)}: at L{self.level(id)}, but only {named} call{'s' if len(callers) == 1 else ''} it. "
                                  f"Move its folder there, or write `under: {name(holder)}`.")
+        elif not self.asks(self.of[id], id):
+            self.warnings.append(f"LEVEL/OWNER {name(id)}: no step of {name(self.of[id])} asks it, so no view draws its box.")
 
     def chain(self, id, owners=None):
         """The components that own `id`, from the top down, then `id` itself."""
@@ -158,12 +166,12 @@ class Owners:
         return sum(2 if owner in self.modal else 1 for owner in self.chain(id, owners)[:-1])
 
     def holder(self, id):
-        """The part whose view draws a component's box: its owner, or the owner's mode that asks it when the owner has a modes view."""
+        """The part whose view draws a component: its owner, or the owner's first mode that asks it when the owner has a modes view."""
         owner = self.of.get(id)
-        return self.asked_in[owner].get(id, owner) if owner in self.modal else owner
+        return self.first_asking_mode[owner].get(id, owner) if owner in self.modal else owner
 
     def name_of(self, id):
-        return self.f.name(self.of[id]) if self.of.get(id) else "system"
+        return self.f.name(holder) if (holder := self.holder(id)) else "system"
 
 
 class CurrentDesign:
@@ -186,7 +194,7 @@ class CurrentDesign:
                       for process in processes}
         self.piped = {m["id"] for process, ms in self.modes.items() for m in ms if facts.nodes[process].get("form") == "program" or self.single_calls(m["id"])}
         self.straight = {process for process, ms in self.modes.items() if len(ms) == 1 and ms[0]["id"] in self.piped}
-        self.owners = Owners(facts, self.sends, self.piped, {process for process, ms in self.modes.items() if ms and process not in self.straight})
+        self.owners = Owners(facts, self.sends, {process for process, ms in self.modes.items() if ms and process not in self.straight})
         self.clashing = set()
         self.clashing = self.clashing_modes()
 
@@ -404,8 +412,27 @@ class CurrentDesign:
         rows = defaultdict(list)
         for id in sorted(processes - set(top), key=lambda id: (id in orange_ends, first_asked.get(id, [999]), name(id))):
             rows[row.get(id, 2)].append(id)
+        refusal = None
+        for second in islice(permutations(rows[2]), MAX_ORDERS):        # `FOCUS/FIT`: the first order of the second row whose lines all fit
+            rows[2] = list(second)
+            try:
+                spec = self.grid_spec(top, rows, lines, entries, orange, processes)
+                break
+            except Refusal as refused:
+                if refused.rule != "FOCUS/FIT":
+                    raise
+                refusal = refusal or refused
+        else:
+            raise refusal
+        left = self.store_flows(spec, processes)
+        self.parts(spec, self.ids())
+        self.absent = [n for n in f.nodes.values() if n["kind"] == "external" and n["id"] not in {a for a, _, _ in entries}]
+        return spec, left
+
+    def grid_spec(self, top, rows, lines, entries, orange, processes):
+        """L0's grid with `top` in the first row and `rows` under it, drawn once so a refusal reaches the caller."""
+        f, name = self.f, self.f.name
         place = {id: (k + 1, 1) for k, id in enumerate(top)} | {id: (k + 1, r) for r, ids in rows.items() for k, id in enumerate(ids)}
-        rest = rows[2]
         areas = [{"name": name(id), **({"label": self.label(f.nodes[id])} if self.label(f.nodes[id]) else {}), "col": col, "row": row,
                   **self.status(f.nodes[id]), **self.changed(id)} for id, (col, row) in place.items()]
         ins = [{"external": name(a), **({"label": self.label(f.nodes[a])} if self.label(f.nodes[a]) else {}), "to": name(b), **({"answered": True} if both else {})}
@@ -415,7 +442,7 @@ class CurrentDesign:
         handed = [box for box in self.store_boxes if box.writer not in processes and self.proposed(*[f.nodes[s] for s in box.stores])
                   and any(r in processes for r in box.readers)]      # a new file a person hands in: a box of its own, read by its readers
         for k, box in enumerate(handed):
-            areas.append({"name": box.name, "label": self.label(f.nodes[box.stores[0]]), "col": len(rest) + k + 1, "row": 2, "status": "proposed",
+            areas.append({"name": box.name, "label": self.label(f.nodes[box.stores[0]]), "col": len(rows[2]) + k + 1, "row": 2, "status": "proposed",
                           **({"role": self.box_role(box)} if self.box_role(box) else {})})
             flows += [{"from": name(r), "to": box.name, "label": "reads", "status": "proposed"} for r in box.readers if r in processes]
         legend = {key: self.vocab["legend"][key] for key in ("send", "answered")}
@@ -423,10 +450,7 @@ class CurrentDesign:
                    "areas": areas, "in": ins, "flow": flows, "out": [], "legend": {"message": legend["send"], "answered": legend["answered"]}}
         spec = self.spec("L0", "focus", f"L0 · SYSTEM · {f.system}", picture)
         make_view(spec, self.design_stub()).draw()
-        left = self.store_flows(spec, processes)
-        self.parts(spec, self.ids())
-        self.absent = [n for n in f.nodes.values() if n["kind"] == "external" and n["id"] not in {a for a, _, _ in entries}]
-        return spec, left
+        return spec
 
     def store_flows(self, spec, processes):
         """A proposed store at L0, as a line from its writer to each reader that names it (`SYSTEM/BOUNDARY`); one the grid refuses is not drawn."""
@@ -993,10 +1017,10 @@ class CurrentDesign:
         return spec, left
 
     def single_calls(self, mode):
-        """A mode no user enters, whose every step asks at most one part: drawn as a pipeline, whoever runs it."""
+        """A mode no user enters, whose every step makes at most one call: drawn as a pipeline, whoever runs it."""
         f = self.f
         steps = {s["id"] for s in f.children(mode)}
-        entered = any(self.life.mode_of.get(m, m) == mode for m, _ in self.life.tops) or any(
+        entered = f.nodes[mode].get("asked") or any(self.life.mode_of.get(m, m) == mode for m, _ in self.life.tops) or any(
             e["to"] in steps and f.nodes[e["from"]]["kind"] == "external" for e in self.sends)
         asks = defaultdict(int)
         for e in self.sends:
@@ -1118,7 +1142,10 @@ class CurrentDesign:
             self.specs["L0"], self.left["L0"] = self.who_view()
         except Refusal as refusal:          # `CURRENT/CUT`: a graph the who-view grid refuses keeps the lanes
             self.folds.append(f"L0 draws the lanes view: {refusal}")
-            self.specs["L0"], self.left["L0"] = self.system_view()
+            try:
+                self.specs["L0"], self.left["L0"] = self.system_view()
+            except Refusal as lanes:
+                raise Refusal(lanes.rule, f"{str(lanes).removeprefix(lanes.rule + ': ')}; the who grid refused first: {refusal}") from lanes
         self.place_folders("L0", f.roots(id for id in self.modes if not self.owners.of.get(id)))
         views.insert(0, "L0")
         views.sort(key=lambda v: v[:2])         # `LEVEL/ORDER`: top-down by level, the cut order within one
@@ -1320,12 +1347,15 @@ class DiffDesign(CurrentDesign):
         return {"status": "proposed" if self.proposed(*items) else "existing"}
 
     def item_home(self, item):
-        """A part's home is its owner; a link's, the home of its deeper end, or both ends' lowest common owner."""
+        """A part's home is its owner; a link's, the home of the step it leaves, since that step's view draws every send,
+        else the home of its deeper end, or both ends' lowest common owner."""
         if isinstance(item, str):
             return self.chain(item)[:-1]
         if "from" not in item:
             return self.chain(item["id"])[:-1]
         a, b = (self.chain(end)[:-1] for end in (item["from"], item["to"]))
+        if self.node(item["from"]).get("form") == "step":
+            return a
         return a if len(a) > len(b) else b if len(b) > len(a) else commonprefix([a, b])
 
     def home(self, problem):
