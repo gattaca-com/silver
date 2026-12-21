@@ -26,7 +26,23 @@ struct RpcResult<'a, T> {
 
 #[derive(Deserialize)]
 struct RpcError<'a> {
+    code: i64,
     message: &'a str,
+}
+
+impl RpcError<'_> {
+    /// Engine API codes for a request the EL will never serve as sent.
+    fn refuses_request(&self) -> bool {
+        const PARSE_ERROR: i64 = -32700;
+        const INVALID_REQUEST: i64 = -32600;
+        const METHOD_NOT_FOUND: i64 = -32601;
+        const INVALID_PARAMS: i64 = -32602;
+        const UNSUPPORTED_FORK: i64 = -38005;
+        matches!(
+            self.code,
+            PARSE_ERROR | INVALID_REQUEST | METHOD_NOT_FOUND | INVALID_PARAMS | UNSUPPORTED_FORK
+        )
+    }
 }
 
 #[inline]
@@ -253,6 +269,10 @@ impl<'a> Responses<'a> {
     ) {
         let resp = 'parse: {
             let raw = match response {
+                Err(e) if e.refuses_request() => {
+                    silver_log::warn!("newPayload refused: {e}");
+                    break 'parse EngineNewPayloadResp::refused(block_root);
+                }
                 Err(e) => {
                     silver_log::warn!("newPayload error: {e}");
                     break 'parse EngineNewPayloadResp::unanswered(block_root);
@@ -270,7 +290,10 @@ impl<'a> Responses<'a> {
                     }
                 }
                 Ok(RpcResult { error: Some(e), .. }) => {
-                    silver_log::warn!("newPayload rpc error: {}", e.message);
+                    silver_log::warn!(code = e.code, "newPayload rpc error: {}", e.message);
+                    if e.refuses_request() {
+                        break 'parse EngineNewPayloadResp::refused(block_root);
+                    }
                     break 'parse EngineNewPayloadResp::unanswered(block_root);
                 }
                 Ok(_) | Err(_) => {
@@ -397,6 +420,26 @@ fn fcu_error(block_root: [u8; 32]) -> EngineFcuResp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpc_error_refuses_only_request_faults() {
+        let refuses = |code| RpcError { code, message: "" }.refuses_request();
+        assert!(refuses(-38005));
+        assert!(refuses(-32602));
+        assert!(!refuses(-32603), "internal error may pass");
+        assert!(!refuses(-32000), "server error may pass");
+    }
+
+    #[test]
+    fn http_status_refuses_only_client_faults() {
+        let refuses = |status| EngineError::Status(status).refuses_request();
+        assert!(refuses(413));
+        assert!(refuses(400));
+        assert!(!refuses(401), "jwt clock skew passes");
+        assert!(!refuses(429));
+        assert!(!refuses(503));
+        assert!(!EngineError::Http("timeout".into()).refuses_request());
+    }
 
     #[test]
     fn status_from_str_valid() {

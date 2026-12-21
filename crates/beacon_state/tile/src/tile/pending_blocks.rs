@@ -412,7 +412,8 @@ impl PendingBlocks {
             }
             PayloadValidationStatus::Syncing |
             PayloadValidationStatus::Accepted |
-            PayloadValidationStatus::Unanswered => {}
+            PayloadValidationStatus::Unanswered |
+            PayloadValidationStatus::Refused => {}
         }
         StagedVerdict::Kept
     }

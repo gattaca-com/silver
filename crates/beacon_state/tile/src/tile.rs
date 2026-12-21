@@ -998,7 +998,6 @@ impl BeaconStateTile {
         self.attestation_root_memo.prune_before(floor);
         self.payload_bids_pool.on_slot(slot);
         self.seen_proposer_preferences.on_slot(slot);
-        self.resend_unanswered_envelopes(producers);
         self.envelope_arrivals.on_slot(slot);
         if slot.is_multiple_of(SLOTS_PER_EPOCH) {
             self.raise_validator_custody(slot + SLOTS_PER_EPOCH, producers);
@@ -1027,21 +1026,30 @@ impl BeaconStateTile {
                             self.pending_envelopes.awaits_verdict(&r.block_root);
                         let verdict = EnvelopeBlocker::Verdict(r.block_root);
                         let envelope = self.pending_envelopes.unblock(verdict, producers);
-                        if forged {
-                            if let Some(envelope) = &envelope {
-                                self.refetch_forged_envelope(r.block_root, envelope, producers);
+                        match r.status {
+                            _ if forged => {
+                                if let Some(envelope) = &envelope {
+                                    self.refetch_forged_envelope(r.block_root, envelope, producers);
+                                }
+                                return;
                             }
-                            return;
-                        }
-                        if r.status == PayloadValidationStatus::Unanswered {
-                            if let Some(envelope) = envelope {
-                                self.pending_envelopes.park_unanswered(
-                                    r.block_root,
-                                    envelope,
-                                    producers,
-                                );
+                            PayloadValidationStatus::Refused => {
+                                if let Some(envelope) = &envelope {
+                                    self.remember_el_rejected_envelope(r.block_root, envelope);
+                                }
+                                return;
                             }
-                            return;
+                            PayloadValidationStatus::Unanswered => {
+                                if let Some(envelope) = envelope {
+                                    self.pending_envelopes.park_unanswered(
+                                        r.block_root,
+                                        envelope,
+                                        producers,
+                                    );
+                                }
+                                return;
+                            }
+                            _ => {}
                         }
                         self.on_payload_verdict(
                             &r.block_root,
@@ -1579,8 +1587,13 @@ impl Tile<SilverSpine> for BeaconStateTile {
     }
 
     fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
-        // Only following_loop advances the ticker.
-        (!self.sync_target.is_syncing()).then(|| self.ticker.next_tick_at())
+        if !self.sync_target.is_syncing() {
+            return Some(self.ticker.next_tick_at());
+        }
+        // Only following_loop advances the ticker; unanswered envelopes are
+        // still resent each slot.
+        let (_, slot_start) = self.ticker.current_slot_start();
+        Some(slot_start + self.ticker.slot_duration())
     }
 
     fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {
@@ -1592,8 +1605,10 @@ impl Tile<SilverSpine> for BeaconStateTile {
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
-        self.gossip_bans.advance(self.ticker.current_slot());
+        let wall_slot = self.ticker.current_slot();
+        self.gossip_bans.advance(wall_slot);
         self.events_producer.loop_start();
+        self.resend_unanswered_envelopes(wall_slot, &mut adapter.producers);
         // Finish a deep branch change before any new input can prune or replace its
         // nodes.
         if let Some((idx, floor)) = self.remaining_sync_gaps.take() {

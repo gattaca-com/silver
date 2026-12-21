@@ -296,6 +296,7 @@ fn status_label(status: PayloadValidationStatus) -> &'static str {
         PayloadValidationStatus::Syncing => "syncing",
         PayloadValidationStatus::Accepted => "accepted",
         PayloadValidationStatus::Unanswered => "unanswered",
+        PayloadValidationStatus::Refused => "refused",
     }
 }
 

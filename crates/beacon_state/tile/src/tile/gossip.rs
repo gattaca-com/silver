@@ -1773,10 +1773,18 @@ impl BeaconStateTile {
         envelope: &Pending<EnvelopeMeta, EnvelopePin>,
         producers: &mut Producers,
     ) {
+        self.remember_el_rejected_envelope(block_root, envelope);
+        self.pending_envelopes.request(block_root, envelope.meta.slot, producers);
+    }
+
+    pub(super) fn remember_el_rejected_envelope(
+        &mut self,
+        block_root: B256,
+        envelope: &Pending<EnvelopeMeta, EnvelopePin>,
+    ) {
         if let Ok((ssz, _)) = envelope.read.buffer() {
             self.el_rejected_envelopes.insert(*SignedPayload::signature(ssz), block_root);
         }
-        self.pending_envelopes.request(block_root, envelope.meta.slot, producers);
     }
 
     /// A payload with blobs is available only once its columns are; an invalid
@@ -1956,8 +1964,7 @@ impl BeaconStateTile {
             return Feedback::AlreadySeen;
         }
 
-        let meta =
-            EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(source), unanswered: false };
+        let meta = EnvelopeMeta::new(slot, EnvelopeArrival::Network(source));
         let pending = Pending { read: acquired, meta };
         let Some(request) = new_payload_envelope_req(block_root, &rv.slot, &pending) else {
             return Feedback::reject("envelope bid versioned hashes");
@@ -1980,9 +1987,13 @@ impl BeaconStateTile {
 
     /// The EL answered nothing about these payloads; each is sent again once
     /// per slot.
-    pub(super) fn resend_unanswered_envelopes(&mut self, producers: &mut Producers) {
+    pub(super) fn resend_unanswered_envelopes(
+        &mut self,
+        wall_slot: Slot,
+        producers: &mut Producers,
+    ) {
         let (fork_choice, state) = (&self.fork_choice, &self.state);
-        self.pending_envelopes.resend_unanswered(producers, |block_root, envelope| {
+        self.pending_envelopes.resend_unanswered(wall_slot, producers, |block_root, envelope| {
             let idx = fork_choice.find_node_idx(&block_root)?;
             let rv = state.read_view(fork_choice.node(idx).state_id);
             new_payload_envelope_req(block_root, &rv.slot, envelope)
@@ -2046,8 +2057,7 @@ impl BeaconStateTile {
             }
         }
 
-        let meta =
-            EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(source), unanswered: false };
+        let meta = EnvelopeMeta::new(slot, EnvelopeArrival::Network(source));
         let pending = Pending { read: acquired, meta };
         self.pending_envelopes.park(EnvelopeBlocker::BlockImported(block_root), pending);
         Feedback::Ignore
@@ -2091,8 +2101,7 @@ impl BeaconStateTile {
         }
         let envelope = SignedPayload::message(ssz);
         let slot = ExecutionPayloadView::slot_number(Envelope::payload(envelope));
-        let pending =
-            Pending { read: acquired, meta: EnvelopeMeta { slot, arrival, unanswered: false } };
+        let pending = Pending { read: acquired, meta: EnvelopeMeta::new(slot, arrival) };
         self.pending_envelopes
             .park(EnvelopeBlocker::BlockImported(block_root), pending)
             .then_some(slot)

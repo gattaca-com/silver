@@ -246,9 +246,10 @@ impl BeaconStateTile {
                 self.recompute_head(emit);
             }
             // Optimistic: EL still syncing; verdict arrives on a later FCU.
-            PayloadValidationStatus::Syncing |
-            PayloadValidationStatus::Accepted |
-            PayloadValidationStatus::Unanswered => {}
+            PayloadValidationStatus::Syncing | PayloadValidationStatus::Accepted => {}
+            PayloadValidationStatus::Unanswered | PayloadValidationStatus::Refused => {
+                unreachable!("fork choice only takes an EL answer that judged the payload")
+            }
         }
     }
 

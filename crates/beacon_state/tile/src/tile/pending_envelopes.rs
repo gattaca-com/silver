@@ -37,8 +37,13 @@ impl EnvelopeBlocker {
 pub(super) struct EnvelopeMeta {
     pub(super) slot: Slot,
     pub(super) arrival: EnvelopeArrival,
-    /// Awaits its verdict with no request at the EL.
-    pub(super) unanswered: bool,
+    unanswered: bool,
+}
+
+impl EnvelopeMeta {
+    pub(super) fn new(slot: Slot, arrival: EnvelopeArrival) -> Self {
+        Self { slot, arrival, unanswered: false }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -72,6 +77,7 @@ pub(super) struct PendingEnvelopes {
     awaiting_block: Waiting<B256, EnvelopeMeta, EnvelopePin>,
     awaiting_verdict: Waiting<B256, EnvelopeMeta, EnvelopePin>,
     awaiting_columns: Waiting<B256, EnvelopeMeta, EnvelopePin>,
+    resent_slot: Slot,
 }
 
 impl PendingEnvelopes {
@@ -81,6 +87,7 @@ impl PendingEnvelopes {
             awaiting_block: Waiting::new(cap),
             awaiting_verdict: Waiting::new(cap),
             awaiting_columns: Waiting::new(cap),
+            resent_slot: 0,
         }
     }
 
@@ -221,8 +228,8 @@ impl PendingEnvelopes {
     }
 
     /// Spec: an envelope the EL did not judge is not imported, and may be
-    /// queued. It waits for the next `resend_unanswered`, not sent at once, so
-    /// a dead EL is not called in a loop.
+    /// queued. It waits for the next `resend_unanswered`, so a dead EL is not
+    /// called in a loop.
     pub(super) fn park_unanswered(
         &mut self,
         block_root: B256,
@@ -236,16 +243,21 @@ impl PendingEnvelopes {
         }
     }
 
-    /// `request` builds the EL request; an envelope it has none for waits on.
-    /// A lapped copy is fetched again.
+    /// Runs once per `wall_slot`. `request` builds the EL request; an envelope
+    /// it has none for waits on. A lapped copy is fetched again.
     pub(super) fn resend_unanswered(
         &mut self,
+        wall_slot: Slot,
         producers: &mut Producers,
         request: impl Fn(
             B256,
             &Pending<EnvelopeMeta, EnvelopePin>,
         ) -> Option<EngineNewPayloadEnvelopeReq>,
     ) {
+        if wall_slot <= self.resent_slot {
+            return;
+        }
+        self.resent_slot = wall_slot;
         self.awaiting_verdict.trim(|root, waiting| {
             waiting.retain_mut(|envelope| {
                 if !envelope.meta.unanswered {

@@ -532,7 +532,6 @@ fn invalid_verdict_asks_sync_for_the_envelope_again() {
     assert_eq!(rig.sync_needs(), [SyncNeed::missing_envelope(root, rig.proposal.slot)]);
 }
 
-/// A copy of the held envelope is already seen, and nothing is fetched.
 #[test]
 fn unanswered_envelope_is_sent_to_the_el_again_at_the_next_slot() {
     let (mut rig, signed, root) = ProductionRig::gossiped_envelope_without_blobs();
@@ -554,6 +553,24 @@ fn unanswered_envelope_is_sent_to_the_el_again_at_the_next_slot() {
     rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
     assert!(rig.tile.fork_choice.is_payload_verified(&root));
     assert_eq!(rig.available_envelopes(), [signed]);
+}
+
+#[test]
+fn refused_envelope_is_never_sent_to_the_el_again() {
+    let (mut rig, signed, root) = ProductionRig::gossiped_envelope_without_blobs();
+    rig.sync_needs();
+    engine_requests(&mut rig.sink);
+
+    rig.new_payload_verdict(root, PayloadValidationStatus::Refused);
+    assert!(!rig.tile.fork_choice.is_payload_verified(&root));
+    assert!(rig.available_envelopes().is_empty());
+    assert_eq!(rig.gossip_envelope(&signed), Feedback::Ignore);
+    assert!(!rig.sync_needs().contains(&SyncNeed::missing_envelope(root, rig.proposal.slot)));
+
+    rig.lap_the_ring();
+    rig.next_slot();
+    assert_eq!(rig.gossip_envelope(&signed), Feedback::Ignore);
+    assert!(engine_requests(&mut rig.sink).is_empty());
 }
 
 #[test]
@@ -902,6 +919,7 @@ impl ProductionRig {
         let slot = self.tile.ticker.current_slot() + 1;
         self.tile.ticker.set_current_slot(slot);
         self.tile.slot_tick(slot, &mut self.adapter.producers);
+        self.tile.resend_unanswered_envelopes(slot, &mut self.adapter.producers);
     }
 
     fn columns_available(&mut self, root: B256) {

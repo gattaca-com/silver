@@ -163,7 +163,7 @@ fn handle_new_payload_common(
         silver_log::warn!("failed to encode {kind}: {e}");
         producers
             .engine_resps
-            .produce(&EngineResp::NewPayload(EngineNewPayloadResp::unanswered(block_root)).into());
+            .produce(&EngineResp::NewPayload(EngineNewPayloadResp::refused(block_root)).into());
     }
 }
 
