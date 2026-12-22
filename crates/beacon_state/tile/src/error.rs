@@ -275,6 +275,8 @@ pub enum EnvelopeError {
     TooManyRequests { kind: &'static str, count: usize, max: usize },
     #[error("{count} withdrawals exceeds max {max}")]
     TooManyWithdrawals { count: usize, max: usize },
+    #[error("{count} transactions exceeds max {max}")]
+    TooManyTransactions { count: u64, max: u64 },
 }
 
 impl From<RequestCountOutOfBounds> for EnvelopeError {

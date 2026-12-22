@@ -21,12 +21,14 @@ pub fn verify_execution_payload_envelope(
     rv: &StateReadView,
     cfg: &SpecConfig,
     signed: &[u8],
+    max_transactions: u64,
 ) -> Result<(), E> {
     if !SignedExecutionPayloadEnvelopeView::check_canonical(signed) {
         return Err(E::Malformed);
     }
     let envelope = SignedExecutionPayloadEnvelopeView::message(signed);
     let payload = ExecutionPayloadEnvelopeView::payload(envelope);
+    check_transaction_count(payload, max_transactions)?;
     let (wd_off, bal_off) = withdrawal_bounds(payload)?;
 
     let state = rv.slot.state();
@@ -112,6 +114,16 @@ pub(crate) fn payload_withdrawals_match_expected(rv: &StateReadView, payload: &[
                 *WithdrawalView::address(w) == e.address &&
                 WithdrawalView::amount(w) == e.amount
         })
+}
+
+/// Runs before `verify_envelope_signature`, whose hash costs grow with the
+/// transaction count.
+pub fn check_transaction_count(payload: &[u8], max: u64) -> Result<(), E> {
+    let count = ExecutionPayloadView::transaction_count(payload) as u64;
+    if count > max {
+        return Err(E::TooManyTransactions { count, max });
+    }
+    Ok(())
 }
 
 fn withdrawal_bounds(payload: &[u8]) -> Result<(usize, usize), E> {
