@@ -1,7 +1,8 @@
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
-    BlockSource, Pending, SyncNeed, Unblocked, Waiting, hex32,
+    BlockSource, EngineNewPayloadEnvelopeReq, EngineReq, Pending, SyncNeed, Unblocked, Waiting,
+    hex32,
     routes::EnvelopePin,
     ssz_view::{
         ExecutionPayloadEnvelopeView as Envelope,
@@ -36,6 +37,13 @@ impl EnvelopeBlocker {
 pub(super) struct EnvelopeMeta {
     pub(super) slot: Slot,
     pub(super) arrival: EnvelopeArrival,
+    unanswered: bool,
+}
+
+impl EnvelopeMeta {
+    pub(super) fn new(slot: Slot, arrival: EnvelopeArrival) -> Self {
+        Self { slot, arrival, unanswered: false }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,6 +77,7 @@ pub(super) struct PendingEnvelopes {
     awaiting_block: Waiting<B256, EnvelopeMeta, EnvelopePin>,
     awaiting_verdict: Waiting<B256, EnvelopeMeta, EnvelopePin>,
     awaiting_columns: Waiting<B256, EnvelopeMeta, EnvelopePin>,
+    resent_slot: Slot,
 }
 
 impl PendingEnvelopes {
@@ -78,6 +87,7 @@ impl PendingEnvelopes {
             awaiting_block: Waiting::new(cap),
             awaiting_verdict: Waiting::new(cap),
             awaiting_columns: Waiting::new(cap),
+            resent_slot: 0,
         }
     }
 
@@ -215,6 +225,60 @@ impl PendingEnvelopes {
                 }
             });
         }
+    }
+
+    /// Spec: an envelope the EL did not judge is not imported, and may be
+    /// queued. It waits for the next `resend_unanswered`, so a dead EL is not
+    /// called in a loop.
+    pub(super) fn park_unanswered(
+        &mut self,
+        block_root: B256,
+        mut envelope: Pending<EnvelopeMeta, EnvelopePin>,
+        producers: &mut Producers,
+    ) {
+        envelope.meta.unanswered = true;
+        let slot = envelope.meta.slot;
+        if !self.park(EnvelopeBlocker::Verdict(block_root), envelope) {
+            self.request(block_root, slot, producers);
+        }
+    }
+
+    /// Runs once per `wall_slot`. `request` builds the EL request; an envelope
+    /// it has none for waits on. A lapped copy is fetched again.
+    pub(super) fn resend_unanswered(
+        &mut self,
+        wall_slot: Slot,
+        producers: &mut Producers,
+        request: impl Fn(
+            B256,
+            &Pending<EnvelopeMeta, EnvelopePin>,
+        ) -> Option<EngineNewPayloadEnvelopeReq>,
+    ) {
+        if wall_slot <= self.resent_slot {
+            return;
+        }
+        self.resent_slot = wall_slot;
+        self.awaiting_verdict.trim(|root, waiting| {
+            waiting.retain_mut(|envelope| {
+                if !envelope.meta.unanswered {
+                    return true;
+                }
+                if !envelope.read.is_live() {
+                    silver_log::warn!(
+                        block = hex32(root),
+                        slot = envelope.meta.slot,
+                        "unanswered envelope lapped; refetching"
+                    );
+                    producers.produce(SyncNeed::missing_envelope(*root, envelope.meta.slot));
+                    return false;
+                }
+                if let Some(req) = request(*root, envelope) {
+                    envelope.meta.unanswered = false;
+                    producers.produce(EngineReq::NewPayloadEnvelope(req));
+                }
+                true
+            })
+        });
     }
 
     /// A held envelope needs no second copy.

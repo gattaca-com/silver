@@ -50,7 +50,7 @@ use crate::{
         payload_execution_requests::PayloadExecutionRequests,
         pending_aggregates::PendingAggregates,
         pending_blocks::{PendingBlocks, StagedVerdict},
-        pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeBlocker, PendingEnvelopes},
+        pending_envelopes::{BLOCK_WAIT_SLOTS, PendingEnvelopes},
         precomputed_epochs::PrecomputedEpochs,
         proposer_preparations::ProposerPreparations,
         seen_aggregates::SeenAggregates,
@@ -1021,36 +1021,7 @@ impl BeaconStateTile {
                         });
                     }
                     StagedVerdict::Kept => {}
-                    StagedVerdict::NotStaged => {
-                        let forged = r.rejects_body() &&
-                            self.pending_envelopes.awaits_verdict(&r.block_root);
-                        let verdict = EnvelopeBlocker::Verdict(r.block_root);
-                        let envelope = self.pending_envelopes.unblock(verdict, producers);
-                        if forged {
-                            if let Some(envelope) = &envelope {
-                                self.refetch_forged_envelope(r.block_root, envelope, producers);
-                            }
-                            return;
-                        }
-                        self.on_payload_verdict(
-                            &r.block_root,
-                            r.latest_valid_hash,
-                            r.status,
-                            |event| producers.produce(event),
-                        );
-                        match envelope {
-                            Some(envelope) => self.on_envelope_verdict(
-                                r.block_root,
-                                envelope,
-                                r.status,
-                                producers,
-                            ),
-                            None if r.status == PayloadValidationStatus::Valid => {
-                                self.promote_unknown_root_votes(producers)
-                            }
-                            None => {}
-                        }
-                    }
+                    StagedVerdict::NotStaged => self.on_new_payload_verdict(r, producers),
                 }
             }
             EngineResp::Fcu(r) => {
@@ -1572,8 +1543,13 @@ impl Tile<SilverSpine> for BeaconStateTile {
     }
 
     fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
-        // Only following_loop advances the ticker.
-        (!self.sync_target.is_syncing()).then(|| self.ticker.next_tick_at())
+        if !self.sync_target.is_syncing() {
+            return Some(self.ticker.next_tick_at());
+        }
+        // Only following_loop advances the ticker; unanswered envelopes are
+        // still resent each slot.
+        let (_, slot_start) = self.ticker.current_slot_start();
+        Some(slot_start + self.ticker.slot_duration())
     }
 
     fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {
@@ -1585,8 +1561,10 @@ impl Tile<SilverSpine> for BeaconStateTile {
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
-        self.gossip_bans.advance(self.ticker.current_slot());
+        let wall_slot = self.ticker.current_slot();
+        self.gossip_bans.advance(wall_slot);
         self.events_producer.loop_start();
+        self.resend_unanswered_envelopes(wall_slot, &mut adapter.producers);
         // Finish a deep branch change before any new input can prune or replace its
         // nodes.
         if let Some((idx, floor)) = self.remaining_sync_gaps.take() {

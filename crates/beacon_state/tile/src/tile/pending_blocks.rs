@@ -410,7 +410,10 @@ impl PendingBlocks {
                 self.reject(*block_root, slot, RejectReason::InvalidPayload);
                 return StagedVerdict::Rejected(staged.source);
             }
-            PayloadValidationStatus::Syncing | PayloadValidationStatus::Accepted => {}
+            PayloadValidationStatus::Syncing |
+            PayloadValidationStatus::Accepted |
+            PayloadValidationStatus::Unanswered |
+            PayloadValidationStatus::Refused => {}
         }
         StagedVerdict::Kept
     }

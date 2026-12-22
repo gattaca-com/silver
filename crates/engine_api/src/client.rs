@@ -152,9 +152,13 @@ impl EngineClient {
         let Self { pool, registry, pending_requests, .. } = self;
         pool.dispatch_events(events, registry, &mut |rpc_id, res| {
             if let Some(req_kind) = pending_requests.remove(&rpc_id) {
-                let res = res
-                    .map(|response| response.body)
-                    .map_err(|msg| EngineError::Http(msg.to_owned()));
+                let res =
+                    res.map_err(|msg| EngineError::Http(msg.to_owned())).and_then(|response| {
+                        match response.status {
+                            200..300 => Ok(response.body),
+                            status => Err(EngineError::Status(status)),
+                        }
+                    });
                 on_complete(req_kind, res);
             }
         });

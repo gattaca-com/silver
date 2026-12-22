@@ -371,25 +371,33 @@ fn gossip_rejects_a_body_that_does_not_hash_to_its_block_hash() {
 
 /// RPC copies skip the block-hash check, so a signer's second body under the
 /// committed hash can reach the EL. The EL's rejection of it must not shut
-/// out the real payload.
+/// out the real payload, whatever latest valid hash it names: some ELs
+/// execute before they check the block hash.
 #[test]
 fn envelope_the_el_rejects_does_not_shut_out_the_real_one() {
-    let (mut rig, signed, _) = ProductionRig::self_build_for_publication(0);
-    let root = *ExecutionPayloadEnvelopeView::beacon_block_root(
-        SignedExecutionPayloadEnvelopeView::message(&signed),
-    );
-    let forged = rig.forge_body(&signed);
+    for latest_valid_hash in [None, Some([0x11; 32])] {
+        let (mut rig, signed, _) = ProductionRig::self_build_for_publication(0);
+        let root = *ExecutionPayloadEnvelopeView::beacon_block_root(
+            SignedExecutionPayloadEnvelopeView::message(&signed),
+        );
+        let forged = rig.forge_body(&signed);
 
-    assert_eq!(rig.rpc_envelope(&forged), Feedback::Accept);
-    engine_requests(&mut rig.sink);
-    rig.new_payload_verdict(root, PayloadValidationStatus::Invalid);
+        assert_eq!(rig.rpc_envelope(&forged), Feedback::Accept);
+        engine_requests(&mut rig.sink);
+        rig.engine_verdict(EngineNewPayloadResp {
+            block_root: root,
+            status: PayloadValidationStatus::Invalid,
+            latest_valid_hash,
+        });
+        assert!(!rig.tile.fork_choice.is_payload_invalid(&root), "{latest_valid_hash:?}");
 
-    assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept);
-    assert!(matches!(engine_requests(&mut rig.sink)[..], [EngineReq::NewPayloadEnvelope(_)]));
+        assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept);
+        assert!(matches!(engine_requests(&mut rig.sink)[..], [EngineReq::NewPayloadEnvelope(_)]));
 
-    rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
-    let idx = rig.tile.fork_choice.find_node_idx(&root).unwrap();
-    assert_eq!(rig.tile.fork_choice.node(idx).execution_status, ExecutionStatus::Valid);
+        rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
+        let idx = rig.tile.fork_choice.find_node_idx(&root).unwrap();
+        assert_eq!(rig.tile.fork_choice.node(idx).execution_status, ExecutionStatus::Valid);
+    }
 }
 
 /// Under Gloas the payload arrives after its block, so the block's import
@@ -532,6 +540,70 @@ fn invalid_verdict_asks_sync_for_the_envelope_again() {
     assert_eq!(rig.sync_needs(), [SyncNeed::missing_envelope(root, rig.proposal.slot)]);
 }
 
+/// Resent once per slot, syncing or not.
+#[test]
+fn unanswered_envelope_is_sent_to_the_el_again_at_the_next_slot() {
+    let syncing = SyncUpdate::SyncingHead { head_root: [0; 32], head_slot: 64 };
+    for sync_target in [SyncUpdate::Following, syncing] {
+        let (mut rig, signed, root) = ProductionRig::gossiped_envelope_without_blobs();
+        rig.tile.sync_target = sync_target;
+        rig.sync_needs();
+        engine_requests(&mut rig.sink);
+
+        rig.new_payload_verdict(root, PayloadValidationStatus::Unanswered);
+        assert!(!rig.tile.fork_choice.is_payload_verified(&root));
+        assert!(rig.available_envelopes().is_empty());
+        assert!(engine_requests(&mut rig.sink).is_empty(), "not before the next slot");
+        assert_eq!(rig.gossip_envelope(&signed), Feedback::AlreadySeen);
+        assert!(!rig.sync_needs().contains(&SyncNeed::missing_envelope(root, rig.proposal.slot)));
+
+        let new_payloads = |rig: &mut ProductionRig| {
+            let requests = engine_requests(&mut rig.sink);
+            requests.iter().filter(|r| matches!(r, EngineReq::NewPayloadEnvelope(_))).count()
+        };
+        rig.next_slot();
+        assert_eq!(new_payloads(&mut rig), 1, "syncing: {}", sync_target.is_syncing());
+        rig.next_slot();
+        assert_eq!(new_payloads(&mut rig), 0, "sent once per verdict");
+
+        rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
+        assert!(rig.tile.fork_choice.is_payload_verified(&root));
+        assert_eq!(rig.available_envelopes(), [signed]);
+    }
+}
+
+#[test]
+fn refused_envelope_is_never_sent_to_the_el_again() {
+    let (mut rig, signed, root) = ProductionRig::gossiped_envelope_without_blobs();
+    rig.sync_needs();
+    engine_requests(&mut rig.sink);
+
+    rig.new_payload_verdict(root, PayloadValidationStatus::Refused);
+    assert!(!rig.tile.fork_choice.is_payload_verified(&root));
+    assert!(rig.available_envelopes().is_empty());
+    assert_eq!(rig.gossip_envelope(&signed), Feedback::Ignore);
+    assert!(!rig.sync_needs().contains(&SyncNeed::missing_envelope(root, rig.proposal.slot)));
+
+    rig.lap_the_ring();
+    rig.next_slot();
+    assert_eq!(rig.gossip_envelope(&signed), Feedback::Ignore);
+    assert!(engine_requests(&mut rig.sink).is_empty());
+}
+
+#[test]
+fn unanswered_envelope_lapped_in_its_ring_is_fetched_again() {
+    let (mut rig, _, root) = ProductionRig::gossiped_envelope_without_blobs();
+    rig.new_payload_verdict(root, PayloadValidationStatus::Unanswered);
+    rig.sync_needs();
+    engine_requests(&mut rig.sink);
+
+    rig.lap_the_ring();
+    rig.next_slot();
+    assert!(engine_requests(&mut rig.sink).is_empty());
+    assert!(rig.sync_needs().contains(&SyncNeed::missing_envelope(root, rig.proposal.slot)));
+    assert!(!rig.tile.pending_envelopes.awaits_verdict(&root));
+}
+
 /// Peers can keep serving a rejected envelope back, and each copy would
 /// otherwise cost an EL call.
 #[test]
@@ -551,31 +623,38 @@ fn copy_of_a_rejected_envelope_never_reaches_the_el_again() {
     assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept, "the real one still gets through");
 }
 
-/// A null latest valid hash is the EL rejecting the body before execution.
-/// A named one means the body hashed correctly and failed execution, and
-/// the block hash admits no other body, so nothing is fetched again.
+/// The body hashes to the bid's block hash, which admits no other body, so
+/// the verdict is the payload's whatever latest valid hash the EL names, and
+/// nothing is fetched again.
 #[test]
 fn payload_that_fails_execution_is_not_fetched_again() {
-    let (mut rig, signed, _) = ProductionRig::self_build_for_publication(0);
-    let root = *ExecutionPayloadEnvelopeView::beacon_block_root(
-        SignedExecutionPayloadEnvelopeView::message(&signed),
-    );
-    rig.gossip_envelope(&signed);
-    rig.sync_needs();
-    engine_requests(&mut rig.sink);
+    for latest_valid_hash in [None, Some([0x11; 32])] {
+        let (mut rig, signed, _) = ProductionRig::self_build_for_publication(0);
+        let root = *ExecutionPayloadEnvelopeView::beacon_block_root(
+            SignedExecutionPayloadEnvelopeView::message(&signed),
+        );
+        rig.gossip_envelope(&signed);
+        rig.sync_needs();
+        engine_requests(&mut rig.sink);
 
-    rig.execution_failure(root, [0x11; 32]);
-    let refetch = SyncNeed::missing_envelope(root, rig.proposal.slot);
-    assert!(!rig.sync_needs().contains(&refetch));
+        rig.engine_verdict(EngineNewPayloadResp {
+            block_root: root,
+            status: PayloadValidationStatus::Invalid,
+            latest_valid_hash,
+        });
+        assert!(rig.tile.fork_choice.is_payload_invalid(&root), "{latest_valid_hash:?}");
+        let refetch = SyncNeed::missing_envelope(root, rig.proposal.slot);
+        assert!(!rig.sync_needs().contains(&refetch));
 
-    let forged = rig.forge_body(&signed);
-    assert_eq!(rig.gossip_envelope(&forged), Feedback::AlreadySeen);
-    assert!(engine_requests(&mut rig.sink).is_empty());
-    assert!(rig.available_envelopes().is_empty(), "nothing to persist for an invalid payload");
-    assert!(
-        rig.tile.fork_choice.is_payload_verified(&root),
-        "a vote for the payload is judged against its verdict, not sent to fetch it"
-    );
+        let forged = rig.forge_body(&signed);
+        assert_eq!(rig.gossip_envelope(&forged), Feedback::AlreadySeen);
+        assert!(engine_requests(&mut rig.sink).is_empty());
+        assert!(rig.available_envelopes().is_empty(), "nothing to persist for an invalid payload");
+        assert!(
+            rig.tile.fork_choice.is_payload_verified(&root),
+            "a vote for the payload is judged against its verdict, not sent to fetch it"
+        );
+    }
 }
 
 #[test]
@@ -850,6 +929,20 @@ impl ProductionRig {
         let root = *ExecutionPayloadEnvelopeView::beacon_block_root(message);
         assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept);
         (rig, signed, root)
+    }
+
+    fn gossiped_envelope_without_blobs() -> (Self, Vec<u8>, B256) {
+        let (mut rig, signed, _) = Self::self_build_for_publication(0);
+        let message = SignedExecutionPayloadEnvelopeView::message(&signed);
+        let root = *ExecutionPayloadEnvelopeView::beacon_block_root(message);
+        assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept);
+        (rig, signed, root)
+    }
+
+    fn next_slot(&mut self) {
+        let slot = self.tile.ticker.current_slot() + 1;
+        self.tile.ticker.set_current_slot(slot);
+        self.tile.loop_body(&mut self.adapter);
     }
 
     fn columns_available(&mut self, root: B256) {

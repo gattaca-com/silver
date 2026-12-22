@@ -152,9 +152,9 @@ fn handle_new_payload_common(
         Ok((b, _)) => b,
         Err(e) => {
             silver_log::warn!("failed to read {kind} data: {e}");
-            producers
-                .engine_resps
-                .produce(&EngineResp::NewPayload(invalid_new_payload_resp(block_root)).into());
+            producers.engine_resps.produce(
+                &EngineResp::NewPayload(EngineNewPayloadResp::unanswered(block_root)).into(),
+            );
             return;
         }
     };
@@ -163,7 +163,7 @@ fn handle_new_payload_common(
         silver_log::warn!("failed to encode {kind}: {e}");
         producers
             .engine_resps
-            .produce(&EngineResp::NewPayload(invalid_new_payload_resp(block_root)).into());
+            .produce(&EngineResp::NewPayload(EngineNewPayloadResp::refused(block_root)).into());
     }
 }
 
@@ -221,27 +221,4 @@ fn handle_prepare_payload(
 fn handle_get_payload(client: &mut EngineClient, r: EngineGetPayloadReq) {
     silver_log::info!(payload_id = %hex::encode(r.payload_id), id = r.id, "fetchPayload ← spine");
     get_payload(client, r.payload_id, r.id, r.fork);
-}
-
-#[inline]
-fn invalid_new_payload_resp(block_root: [u8; 32]) -> EngineNewPayloadResp {
-    // Internal error (TCache read/decode failure) — use SYNCING, not INVALID.
-    // INVALID tells the CL the block is definitively bad; we don't know that here.
-    EngineNewPayloadResp {
-        block_root,
-        status: PayloadValidationStatus::Syncing,
-        latest_valid_hash: None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn invalid_new_payload_resp_fields() {
-        let resp = invalid_new_payload_resp([0u8; 32]);
-        assert_eq!(resp.status, PayloadValidationStatus::Syncing);
-        assert_eq!(resp.latest_valid_hash, None);
-    }
 }

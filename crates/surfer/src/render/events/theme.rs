@@ -102,7 +102,9 @@ impl Verdicts {
             Some(PayloadValidationStatus::Syncing | PayloadValidationStatus::Accepted) => {
                 self.optimistic
             }
-            None => self.pending,
+            Some(PayloadValidationStatus::Unanswered | PayloadValidationStatus::Refused) | None => {
+                self.pending
+            }
         }
     }
 }
