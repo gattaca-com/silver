@@ -48,6 +48,10 @@ Each item: what it is, then why it waits or the signal that it is needed.
   Its steps are prose in `implement.md` and in the `design-drafter brief` text; the extractor needs them as numbered steps.
 - **A second in-box line for a leaf's purpose.** A step's purpose reaches no reader today.
   Signal: six words cannot hold a step's result.
+- **`kind: type` with 3 cases fails `ROUTE/ENDS`.** `CASE_OFFSETS[3] = [-44, 28, 100]` puts two cases below the dot on one vertical run.
+  A case with 2 `then` items and no `back` overlaps its labels the same way. Seen in designs/state-residency L2 (2026-12-09), worked around with 2 cases.
+- **A focus view whose canvas is not a tile still draws the `TILE` label**, such as `ValidatorsGroup` in pq-registry-rekey L2-VG.
+  The newcomer reader flagged it twice. The grid legend also says "message" for in-tile calls unless `legend.message` is set.
 
 ## Checks and rules
 

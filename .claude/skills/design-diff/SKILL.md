@@ -1,6 +1,6 @@
 ---
 name: design-diff
-description: Draw a proposed change to a design as box-and-arrow views with goals, decisions and the proposed parts in orange, adjust it on request, and build the approved version as a pull request. Use when the user asks to see or visualise a proposal or a discussed design, wants to move, rename, add or drop parts of a design they have seen, or asks to implement an approved design. What exists today, with nothing proposed, is drawn with design-current. While a design is only discussed, nothing is drawn or written.
+description: Draw a proposed change to a design as box-and-arrow views with goals, decisions and the proposed parts in orange, adjust it on request, and build the approved version as a pull request. Use when the user asks to see or visualise a proposal or a discussed design, wants to move, rename, add or drop parts of a design they have seen, or asks to implement an approved design. Use also when the Agent, or an agent it delegated, proposes a design change. What exists today, with nothing proposed, is drawn with design-current. While a design is only discussed, nothing is drawn or written; a proposal is drawn before it is presented.
 ---
 
 # Design diff
@@ -19,7 +19,7 @@ A change is in one state at a time. The state is what is on disk, and `design-dr
 
 | State | On disk | Event | Runs | Next | Guard |
 | --- | --- | --- | --- | --- | --- |
-| Discussed | nothing | `diff`: the user agrees in conversation, or asks to see it | [diff.md](diff.md) **Design** | Shown | `FLOW/DISCUSS`, the user |
+| Discussed | nothing | `diff`: the user agrees in conversation, or asks to see it, or an agent brings a proposal | [diff.md](diff.md) **Design** | Shown | `FLOW/DISCUSS`, the user |
 | Shown | `base.*`; the sources; `<design>.goals.yaml`; `v<N>.md` and its SVGs; the read receipt | `change`: the user asks for a change | [diff.md](diff.md) **Design** | Shown | `FLOW/DISCUSS`, the user |
 | Shown | | `build`: the user asks to build it | [implement.md](implement.md) from **Brief** | Built | `design-drafter agree` refuses an unread doc, or ungraded goals |
 | Built | code; `<design>.decisions.yaml`; `built.*`; `<design>-drift.*`; the agreed, brief and drift receipts | `accept`: the user accepts a decision | [diff.md](diff.md) **Design**, then `design-drafter agree` and [implement.md](implement.md) **Drift** | Built | `IMPL/SHOW`, the user |
@@ -33,7 +33,7 @@ The implementer never stops to ask. It makes each call the design left open and 
 
 1. Proposed parts are orange; nothing else marks them (`BUDGET/COLOUR`). The status of each node and link in the merged facts decides it.
 2. Every other invariant of [design-current](../design-current/SKILL.md) holds: facts from code, one question per diagram, `design-drafter check` exits 0, the newcomer read before showing, the reader's result first.
-3. Nothing is written while a design is only discussed (`FLOW/DISCUSS`). The sources are written when the user asks to see the design, or says it is agreed.
+3. Nothing is written while a design is only discussed (`FLOW/DISCUSS`). The sources are written when the user asks to see the design, or says it is agreed. A proposal, from the Agent or a delegated agent, is drawn before it is presented.
 4. A command refuses out of state (`FLOW/STATE`).
 
 ## Files of one design
@@ -87,7 +87,7 @@ diff and implement share one record of the design: the design file, or the inven
 
 | Mode | When | Does |
 | --- | --- | --- |
-| [diff.md](diff.md) | the user asks to see a discussed design, says it is agreed, or wants a drawn design changed | starts the Design Architect with the user's words, and replies with its doc |
+| [diff.md](diff.md) | the user asks to see a discussed design, says it is agreed, or wants a drawn design changed; an agent brings a proposal | starts the Design Architect with the user's words, and replies with its doc |
 | [implement.md](implement.md) | the user wants an agreed design built | records the agreement, briefs the implementer, finds the drift, runs two reviews, shows all of it to the user, then writes the PR on the user's go |
 
 diff ends with `<design>.v<N>.md` and one SVG per view. implement ends with the drift reply, then the pull request. The user reviews a doc layer by layer in the T3 side viewer and folds each settled layer.
