@@ -12,10 +12,11 @@ use silver_beacon_state_data::{
     bls::{self, CheckedSignature, PublicKey, Signature, VerifiedSingleAttestation},
 };
 use silver_common::{
-    BeaconStateEvent, BlockSource, BroadcastValidation, EngineNewPayloadEnvelopeReq, EngineReq,
-    ExecutionBlockHeader, GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure,
-    MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus, PeerConnectionId, PeerEvent,
-    Pending, SyncNeed, TCacheRead, compute_subnet_for_attestation, hex32,
+    BeaconStateEvent, BlockSource, BroadcastValidation, EngineNewPayloadEnvelopeReq,
+    EngineNewPayloadResp, EngineReq, ExecutionBlockHeader, GossipTopic, LOCAL_GOSSIP_STREAM_ID,
+    LocalGossipFailure, MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus,
+    PeerConnectionId, PeerEvent, Pending, SyncNeed, TCacheRead, compute_subnet_for_attestation,
+    hex32,
     metrics::timed,
     routes::{BeaconState, BlockPin, ControlGossip, EnvelopePin, PayloadCaches, PersistCaches},
     ssz_view::{
@@ -1764,10 +1765,61 @@ impl BeaconStateTile {
             .insert(block_root, stf::envelope_execution_requests(signed));
     }
 
-    /// Only gossip ties an envelope's body to its block hash, so a rejected
-    /// body says nothing about the committed payload: another envelope may
+    pub(super) fn on_new_payload_verdict(
+        &mut self,
+        r: EngineNewPayloadResp,
+        producers: &mut Producers,
+    ) {
+        let awaited = self.pending_envelopes.awaits_verdict(&r.block_root);
+        let verdict = EnvelopeBlocker::Verdict(r.block_root);
+        let envelope = self.pending_envelopes.unblock(verdict, producers);
+        // Gossip hashed its copy on arrival.
+        let committed = |envelope: &Pending<EnvelopeMeta, EnvelopePin>| {
+            envelope.meta.arrival == EnvelopeArrival::Network(BlockSource::Gossip) ||
+                envelope.read.buffer().is_ok_and(|(ssz, _)| envelope_block_hash_matches(ssz))
+        };
+        match r.status {
+            // A lapped copy cannot be hashed, and `unblock` has already asked
+            // for it again.
+            PayloadValidationStatus::Invalid
+                if awaited && !envelope.as_ref().is_some_and(committed) =>
+            {
+                if let Some(envelope) = &envelope {
+                    self.refetch_forged_envelope(r.block_root, envelope, producers);
+                }
+                return;
+            }
+            PayloadValidationStatus::Refused => {
+                if let Some(envelope) = &envelope {
+                    self.remember_el_rejected_envelope(r.block_root, envelope);
+                }
+                return;
+            }
+            PayloadValidationStatus::Unanswered => {
+                if let Some(envelope) = envelope {
+                    self.pending_envelopes.park_unanswered(r.block_root, envelope, producers);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        self.on_payload_verdict(&r.block_root, r.latest_valid_hash, r.status, |event| {
+            producers.produce(event)
+        });
+        match envelope {
+            Some(envelope) => self.on_envelope_verdict(r.block_root, envelope, r.status, producers),
+            None if r.status == PayloadValidationStatus::Valid => {
+                self.promote_unknown_root_votes(producers)
+            }
+            None => {}
+        }
+    }
+
+    /// A body that does not hash to the bid's block hash is not the committed
+    /// payload, so its rejection says nothing about it: another envelope may
     /// carry it.
-    pub(super) fn refetch_forged_envelope(
+    fn refetch_forged_envelope(
         &mut self,
         block_root: B256,
         envelope: &Pending<EnvelopeMeta, EnvelopePin>,
@@ -1777,7 +1829,7 @@ impl BeaconStateTile {
         self.pending_envelopes.request(block_root, envelope.meta.slot, producers);
     }
 
-    pub(super) fn remember_el_rejected_envelope(
+    fn remember_el_rejected_envelope(
         &mut self,
         block_root: B256,
         envelope: &Pending<EnvelopeMeta, EnvelopePin>,
@@ -2855,7 +2907,7 @@ fn new_payload_envelope_req(
     })
 }
 
-/// Spec #5770: gossip recomputes the execution block hash, so a builder
+/// Spec #5770: the payload's block hash, recomputed from its body. A builder
 /// cannot sign several bodies under one hash.
 pub(super) fn envelope_block_hash_matches(signed: &[u8]) -> bool {
     let envelope = SignedPayload::message(signed);
