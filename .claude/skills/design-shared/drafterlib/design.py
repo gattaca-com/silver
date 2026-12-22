@@ -1,4 +1,5 @@
 """One design on disk: the inventory, the doc spec and the view specs, plus the spec schema."""
+import copy
 import hashlib
 import json
 import re
@@ -70,7 +71,8 @@ SCHEMAS = {
     "pipeline": {
         "program": str, "mode": str, "label?": str, "status?": DRAWN,
         "steps": [{"name": str, "passes?": str, "exit?": str, "status?": DRAWN}],
-        "nodes": [{"name": str, "label?": str, "role?": str, "copies?": str, "status?": DRAWN}],
+        # `LEVEL/OWNER`: `home` is the level a component lives at, on a box the opened component does not own.
+        "nodes": [{"name": str, "label?": str, "role?": str, "copies?": str, "home?": str, "status?": DRAWN}],
         "reads": [{"from": str, "to": str, "status?": DRAWN}],
         "outs": [{"from": str, "carries": str, "status?": DRAWN}],
         "asks": [{"from": str, "to": str, "carries?": str, "answer?": str, "status?": DRAWN}],
@@ -78,7 +80,7 @@ SCHEMAS = {
 }
 PART = {"name": str, "purpose": str}
 VIEW_SCHEMA = {
-    "view": str, "kind": set(SCHEMAS), "caption": str, "aria": str,
+    "view": str, "kind": set(SCHEMAS), "caption": str, "aria": str, "folders?": [str],
     # A diff doc's view carries its decisions (`LEVEL/DECISION`); a current-design doc's view says what it shows (`CURRENT/LINES`).
     # A drift doc's view adds what differs from the agreed design (`DRIFT/*`), and the decisions that touch it (`IMPL/DECISIONS`).
     # `parts` is the list under the picture: what a box is for (`DOC/PARTS`).
@@ -138,6 +140,11 @@ def box_names(spec):
     return list(dict.fromkeys(names + [o["name"] for o in p.get("owners", [])]))
 
 
+def far_ends(spec):
+    """The names a view gives at the far end of its outgoing lines; a step view draws a component its steps ask no other way."""
+    return [plain(o["far"].split("→")[-1]).strip() for o in spec["picture"].get("out", []) if "→" in o.get("far", "")]
+
+
 def component_boxes(spec):
     """`DOC/CLOSED`: the components and parts a view draws as boxes. A step or a state is a leaf: below it is code."""
     p = spec["picture"]
@@ -147,7 +154,8 @@ def component_boxes(spec):
 
 
 class Zoom:
-    """`DOC/ZOOM`: which view opens which box. A view opens the box its caption names, drawn in a view of a higher level."""
+    """`DOC/ZOOM`: which view opens which box. A view opens the box its caption names, drawn in a view of a higher level,
+    or named at a line's far end when no view draws it as a box."""
 
     def __init__(self, specs):
         self.up, self.down = {}, {spec["view"]: {} for spec in specs}
@@ -160,6 +168,7 @@ class Zoom:
                 continue
             hint = fold(parts[2]).removeprefix("in ") if len(parts) > 2 else ""
             holders = [(other, name) for other in specs if level(other) < level(spec) for name in box_names(other) if fold(name) == fold(parts[1])]
+            holders = holders or [(other, name) for other in specs if level(other) < level(spec) for name in far_ends(other) if fold(name) == fold(parts[1])]
             named = [h for h in holders if len(segments[h[0]["view"]]) > 1 and fold(segments[h[0]["view"]][1]) == hint]
             if holders:
                 parent, box = (named or holders)[-1]
@@ -314,6 +323,50 @@ class Inventory:
         return found[0] if found else None
 
 
+class GoalTexts:
+    """`<design>.goals.yaml`: the goal and Problem texts design-goals writes, apart from the design file, and the grades of the goals.
+
+    `written` keeps each text as design-goals saved it, so a goal edited since is ungraded (`GOAL/GRADED`).
+    """
+    FIELDS = {"goals": ("title", "problem", "decision", "gain"), "problems": ("problem", "decision")}
+    GRADED = ("title", "problem", "decision")
+
+    def __init__(self, path, read=True):
+        self.path = Path(path)
+        self.data = self.load() if read and self.path.exists() else None
+
+    @classmethod
+    def beside(cls, design_path, read=True):
+        return cls(Path(design_path).with_name(Path(design_path).name.replace(".design.yaml", ".goals.yaml")), read)
+
+    def load(self):
+        try:
+            return yaml.safe_load(self.path.read_text()) or {}
+        except yaml.YAMLError as error:
+            raise Refusal("GOAL/GRADED", f"{self.path} is no YAML ({' '.join(str(error).split())}); fix it")
+
+    def merged_goals(self, goals):
+        """The design file's goals, each with its texts laid over it."""
+        texts = (self.data or {}).get("goals") or {}
+        return {key: {**goal, **{f: texts[key][f] for f in self.FIELDS["goals"] if (texts.get(key) or {}).get(f)}} for key, goal in goals.items()}
+
+    def merged_problems(self, problems):
+        texts = (self.data or {}).get("problems") or {}
+        return [{**p, **{f: texts[p.get("id")][f] for f in self.FIELDS["problems"] if (texts.get(p.get("id")) or {}).get(f)}} for p in problems]
+
+    def ungraded(self, goals):
+        """The numbers of the goals whose title, problem and decision no graded, saved text holds; none when design-goals never ran."""
+        if self.data is None:
+            return []
+        written = self.data.get("written") or {}
+        graded = [{f: (written.get(key) or {}).get(f) for f in self.GRADED} for key in self.data.get("grades") or {}]
+        return [n for n, goal in enumerate(goals, 1) if {f: goal.get(f) for f in self.GRADED} not in graded]
+
+    def save(self, goals, problems, grades, questions, inputs):
+        self.data = {"goals": goals, "problems": problems, "grades": grades, "questions": questions, "inputs": inputs, "written": copy.deepcopy(goals | problems)}
+        write_atomic(self.path, yaml.safe_dump(self.data, sort_keys=False, allow_unicode=True, width=200))
+
+
 class Design:
     def __init__(self, directory, name):
         self.dir, self.name = Path(directory).resolve(), name
@@ -409,6 +462,10 @@ class Design:
         lock.update(receipts)
         write_atomic(self.lock_path, yaml.safe_dump(lock, sort_keys=True))
 
+    def ungraded_goals(self):
+        """`GOAL/GRADED`: the goals of the doc whose current texts design-goals has not graded."""
+        return GoalTexts.beside(self.design_path).ungraded(self.doc.get("goals") or [])
+
     def read_stale(self):
         """The views, and `_doc` for the head, whose newcomer read is not recorded in their current form (`READ/NEWCOMER`)."""
         read, now = self.lock(), self.reader_hashes()
@@ -432,6 +489,8 @@ class Design:
             return None
         lock, now = self.lock(), self.inventory.agreed_hash()
         version = lock.get(AGREED_V, self.version)
+        if AGREED not in lock and self.ungraded_goals():
+            return f"Shown, goals ungraded → design-goals write {self.name}"
         if AGREED not in lock:
             return "Shown → ask the user whether it is agreed; design-drafter agree on a yes, or a change"
         if lock[AGREED] != now:
@@ -447,7 +506,8 @@ class Design:
         return "Built, reviewed → design-drafter pr on the user's go"
 
     def sources(self):
-        paths = [self.design_path, self.dir / f"{self.name}.design.md", self.doc_spec_path] + [self.spec_path(v) for v in self.doc.get("views", [])]
+        paths = [self.design_path, GoalTexts.beside(self.design_path, read=False).path, self.dir / f"{self.name}.design.md", self.doc_spec_path] \
+            + [self.spec_path(v) for v in self.doc.get("views", [])]
         return [p for p in paths if p.exists()]
 
     def specs(self):

@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""design-goals: the goal and Problem texts of one design, drafted, checked, graded and rewritten once.
+
+  design-goals write <design>   draft, check, grade, rewrite, regrade, then save <design>.goals.yaml;
+                                prints each text still failing, and the Writer's questions
+
+<design> is the path prefix of its files, as for design-drafter: `dir/bprime` for `dir/bprime.design.yaml`.
+A run works only on pending texts: new, edited since the last run, or whose inputs in the design file changed.
+It drafts only the new ones and those with changed inputs; a text that passes and is unchanged keeps its words and grade.
+"""
+import argparse
+import re
+import sys
+from pathlib import Path
+
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parents[2] / "design-shared")]
+from agents import AgentError, Agents, blocks, goals_table, grades, rule_sections  # noqa: E402
+from rules import GoalRules  # noqa: E402
+from drafterlib.check import identifiers  # noqa: E402
+from drafterlib.design import GoalTexts  # noqa: E402
+from drafterlib.facts import DesignFile  # noqa: E402
+from drafterlib.svg import Refusal  # noqa: E402
+
+PASS = 7
+REPO = HERE.parents[4]
+LINE = re.compile(r"^(Title|Problem|Decision|Gain|Question): *(.*)$")
+
+
+class Texts:
+    """The goal texts by goal key and the Problem texts by Problem id, as the Writer last wrote them."""
+
+    def __init__(self, goals, problems):
+        self.goals, self.problems = goals, problems
+
+    def __getitem__(self, key):
+        return self.goals[key] if key in self.goals else self.problems[key]
+
+    def heading(self, key):
+        return f"### {key} · {self.goals[key].get('title') or 'goal'}" if key in self.goals else f"### {key} · Problem"
+
+    def table(self, keys):
+        return goals_table((self.heading(k), self[k]["problem"], self[k]["decision"]) for k in keys)
+
+    def over(self, rewrites):
+        """These texts with `rewrites`, a `Texts` of some keys, laid over them."""
+        return Texts(self.goals | rewrites.goals, self.problems | rewrites.problems)
+
+    def take(self, reply, keys):
+        """The Writer's texts for `keys` and its questions. A goal with no title yet needs a `Title:` line."""
+        found, goals, problems, questions = blocks(reply), {}, {}, []
+        for key in keys:
+            lines = fields_of(found.get(key, ""))
+            fields = {name.lower(): text.strip().replace("|", "/") for name, text in lines if name != "Question"}
+            questions += [f"{key}: {text.strip()}" for name, text in lines if name == "Question"]
+            needed = {"problem", "decision"} | ({"title"} if key in self.goals and not self.goals[key].get("title") else set())
+            if missing := needed - set(fields):
+                raise SystemExit(f"design-goals: the Writer's reply for {key} has no {' and '.join(sorted(missing))} line: {reply[:300]}")
+            if key in self.goals:
+                gain = fields.get("gain", self.goals[key].get("gain"))
+                goals[key] = {f: fields.get(f, self.goals[key].get(f, "")) for f in GoalTexts.GRADED} | ({"gain": "effect"} if gain == "effect" else {})
+            else:
+                problems[key] = {f: fields[f] for f in GoalTexts.FIELDS["problems"]}
+        return Texts(goals, problems), questions
+
+
+def fields_of(block):
+    """(name, text) per field line of a Writer block; a line that starts no field continues the one above."""
+    found = []
+    for line in block.splitlines():
+        if field := LINE.match(line):
+            found.append((field[1], field[2].strip()))
+        elif found and line.strip():
+            found[-1] = (found[-1][0], f"{found[-1][1]} {line.strip()}")
+    return found
+
+
+class Write:
+    """`write`: one design's pending texts. Draft, Check, Grade, Rewrite, Regrade, Save, each once."""
+
+    def __init__(self, design, agents):
+        self.agents = agents
+        prefix = Path(design).resolve()
+        self.design_path = prefix.with_name(f"{prefix.name}.design.yaml")
+        if not self.design_path.exists():
+            raise SystemExit(f"design-goals: no {self.design_path}; the Design Architect writes the structure first")
+        self.file = GoalTexts.beside(self.design_path)
+        dfile = DesignFile(self.design_path)
+        self.sources = {key: goal.get("source", "") for key, goal in (dfile.data.get("goals") or {}).items()}
+        self.problem_ids = [p["id"] for p in dfile.data.get("problems") or []]
+        self.inputs = inputs_of(dfile.data)
+        nodes = dfile.over_base().facts.nodes.values()
+        self.rules = GoalRules(identifiers(" ".join([node["name"] for node in nodes] + [dfile.data.get("title") or ""])),
+                               [node["name"] for node in nodes if node.get("status") == "proposed" and node["kind"] != "channel"])
+        self.questions, self.rewritten, self.kept = [], [], []
+
+    def ask_writer(self, task, blocks):
+        prompt = (f"{(HERE / 'writer.md').read_text()}\n<rules>\n{rule_sections('GOAL', 'LEVEL')}</rules>\n\n"
+                  f"The design file is `{self.design_path}`. Read it, and the code it names under `{REPO}`. {task}\n\n{blocks}\n")
+        return self.agents.ask(prompt, read=[REPO, self.design_path.parent])
+
+    def draft(self, texts, keys):
+        """`texts` with a new draft for each of `keys`."""
+        blocks = "\n".join(f"### {key} · goal\nsource: {self.sources[key]}" if key in self.sources else f"### {key} · Problem" for key in keys)
+        empty = Texts({key: {} for key in keys if key in self.sources}, {key: {} for key in keys if key not in self.sources})
+        drafts, questions = empty.take(self.ask_writer("Draft every text below.", blocks), keys)
+        self.questions = [q for q in self.questions if q.split(":")[0] not in keys] + questions
+        return texts.over(drafts)
+
+    def check(self, texts):
+        return self.rules.broken(texts.goals, texts.problems, self.sources)
+
+    def grade(self, texts, keys):
+        if not keys:
+            return {}
+        found = grades(self.agents.grade(texts.table(keys)))
+        if missing := [key for key in keys if not {"problem", "decision"} <= set(found.get(key, {}))]:
+            raise SystemExit(f"design-goals: the Grader graded no problem and decision for {', '.join(missing)}")
+        return {key: found[key] for key in keys}
+
+    def rewrite(self, texts, failures, graded, pending):
+        """The Writer's new texts for each pending text that breaks a rule or grades low; an empty `Texts` when none does."""
+        keys = [key for key in pending if key in failures or (key in graded and low(graded[key]))]
+        if not keys:
+            return Texts({}, {})
+        blocks = "\n\n".join(f"{texts.heading(key)}\nProblem: {texts[key]['problem']}\nDecision: {texts[key]['decision']}"
+                             + "".join(f"\nBreaks: {failure}" for failure in failures.get(key, [])) for key in keys)
+        rewrites, questions = texts.take(self.ask_writer("Rewrite each text below, and fix each rule it breaks.", blocks), keys)
+        self.questions += questions
+        return rewrites
+
+    def regrade(self, texts, rewrites, graded):
+        """Each rewrite, checked and graded. The text that breaks fewer rules is kept; at equal rules, the one whose lower grade is higher, and the rewrite on a tie."""
+        before, after = self.check(texts), self.check(texts.over(rewrites))
+        regraded = self.grade(rewrites, list(rewrites.goals))
+        goals, problems = dict(texts.goals), dict(texts.problems)
+        for key in [*rewrites.goals, *rewrites.problems]:
+            if rank(after.get(key, []), regraded.get(key)) <= rank(before.get(key, []), graded.get(key)):
+                (goals if key in goals else problems)[key] = rewrites[key]
+                graded = graded | ({key: regraded[key]} if key in regraded else {})
+                self.kept.append(key)
+        return Texts(goals, problems), graded
+
+    def save(self, texts, graded):
+        self.file.save(texts.goals, texts.problems, graded, self.questions, self.inputs)
+
+    def plan(self):
+        """The saved texts and grades, the keys to draft, and the pending keys: new, edited since saved, ungraded, or with changed inputs."""
+        data = self.file.data or {}
+        saved, saved_grades = Texts(data.get("goals") or {}, data.get("problems") or {}), data.get("grades") or {}
+        inputs, written = data.get("inputs") or {}, data.get("written") or {}
+        drafts, pending = [], []
+        for key in [*self.sources, *self.problem_ids]:
+            text = saved.goals.get(key) if key in self.sources else saved.problems.get(key)
+            fields = GoalTexts.GRADED if key in self.sources else GoalTexts.FIELDS["problems"]
+            if not text or not all(text.get(f) for f in fields) or inputs.get(key) != self.inputs[key]:
+                drafts.append(key)
+            elif {f: text.get(f) for f in fields} == {f: (written.get(key) or {}).get(f) for f in fields} and (key in saved_grades or key not in self.sources):
+                continue
+            pending.append(key)
+        self.questions = [q for q in data.get("questions") or [] if q.split(":")[0] in self.inputs]
+        texts = Texts({key: saved.goals.get(key) or {} for key in self.sources}, {key: saved.problems.get(key) or {} for key in self.problem_ids})
+        return texts, {key: g for key, g in saved_grades.items() if key in self.sources and key not in pending}, drafts, pending
+
+    def report(self, texts, graded, saved=True):
+        failures = self.check(texts)
+        failing = [key for key in [*texts.goals, *texts.problems] if key in failures or (key in graded and low(graded[key]))]
+        sources = [key for key in failures if key.endswith(" source")]
+        for key in failing:
+            print(f"still failing: {texts.heading(key)[4:]}\n  problem: {texts[key]['problem']}\n  decision: {texts[key]['decision']}")
+        for key in sources:
+            print(f"still failing: {key}: {self.sources[key.split()[0]]!r} is neither a quote nor an issue ID; fix it in {self.design_path.name}")
+        for question in self.questions:
+            print(f"question: {question}")
+        print(f"{'saved' if saved else 'unchanged, no agent called:'} {self.file.path}: {len(texts.goals)} goals, {len(texts.problems)} Problems, "
+              f"{len(self.kept)} of {len(self.rewritten)} rewrites kept, {len(failing) + len(sources)} still failing, {len(self.questions)} questions")
+
+    def run(self):
+        texts, graded, drafts, pending = self.plan()
+        if not pending:
+            if set(texts.goals) | set(texts.problems) != set((self.file.data or {}).get("goals") or {}) | set((self.file.data or {}).get("problems") or {}):
+                self.save(texts, graded)
+            self.report(texts, graded, saved=False)
+            return 0
+        if drafts:
+            texts = self.draft(texts, drafts)
+        graded = graded | self.grade(texts, [key for key in pending if key in texts.goals])
+        rewrites = self.rewrite(texts, self.check(texts), graded, pending)
+        self.rewritten = [*rewrites.goals, *rewrites.problems]
+        texts, graded = self.regrade(texts, rewrites, graded)
+        self.save(texts, graded)
+        self.report(texts, graded)
+        return 0
+
+
+def inputs_of(design):
+    """What each text is written from, copied from the design file: a goal's source and the changes of the Problems that claim it,
+    a Problem's goals and the full delta entry of each change, so a part changed in place makes its Problem pending.
+    A copy, not a hash, so that `design-drafter rename` keeps it equal to the design file."""
+    problems, entries = design.get("problems") or [], delta_entries(design)
+    found = {key: {"source": goal.get("source", ""), "problems": {p["id"]: p.get("changes") or [] for p in problems if key in (p.get("goal") or [])}}
+             for key, goal in (design.get("goals") or {}).items()}
+    return found | {p["id"]: {"goal": p.get("goal") or [], "changes": [{"change": change, "entries": entries.get(change_name(change), [])} for change in p.get("changes") or []]}
+                    for p in problems}
+
+
+def delta_entries(design):
+    """Each entry of the design file's delta, by name: a part's id, or `from > to` for a link."""
+    found = {}
+    for delta in [design.get("system") or {}, *(design.get("inside") or {}).values()]:
+        for section in ("add", "change", "remove", "links"):
+            for entry in (delta or {}).get(section) or []:
+                if isinstance(entry, dict):
+                    found.setdefault(entry.get("id") or f"{entry.get('from')} > {entry.get('to')}", []).append(entry)
+    return found
+
+
+def change_name(change):
+    name = change.get("id", "") if isinstance(change, dict) else str(change)
+    return name if " > " in name else name.rsplit("/", 1)[-1]
+
+
+def min_grade(graded):
+    return min(graded["problem"], graded["decision"])
+
+
+def low(graded):
+    return min_grade(graded) < PASS
+
+
+def rank(failures, graded):
+    """Smaller is better: fewer broken rules, then a higher lower grade. A one-point grade drop is within the Grader's noise, so rules come first."""
+    return len(failures), -min_grade(graded) if graded else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="design-goals", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    p = commands.add_parser("write")
+    p.add_argument("design")
+    p.add_argument("--model", default="claude-opus-5-5")
+    p.add_argument("--claude", default="claude", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    agents = Agents(args.claude, args.model)
+    try:
+        return Write(args.design, agents).run()
+    except (AgentError, Refusal) as error:
+        raise SystemExit(f"design-goals: {error}")
+    finally:
+        print(f"agents: {len(agents.calls)} calls, {agents.usage() or 'none'}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

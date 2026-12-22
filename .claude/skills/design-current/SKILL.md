@@ -29,8 +29,8 @@ A design is a tree you zoom into, the way magic-trace zooms a trace from the who
 | Level | View | `kind` | Boxes | Interfaces between boxes |
 | --- | --- | --- | --- | --- |
 | L0 | who | `focus` on the system; in a diff, `system` | components: what runs in its own session (tiles; agents, programs); a diff adds shared stores | who asks whom; a diff adds spine queue messages and tcache byte layouts |
-| L1 | inside one component | `focus` | its parts: a tile's subcomponents; an agent's skills | methods the tile loop calls, queue ports in and out; requests in, replies and prompts out |
-| L2 | one part | `type`; `focus` with `layout: steps` for a skill | a subcomponent's type, states and data; a skill's steps in order | public method signatures, invariants as `debug_assert!`; each step's commands and files |
+| L1 | inside one component | `focus`; `pipeline` for a component with one pipeline | its parts: a tile's subcomponents; one owned box opened, or a root agent's skills | methods the tile loop calls, queue ports in and out; requests in, replies and prompts out |
+| L2 | one part | `type`; `focus` with `layout: steps` for a skill | a subcomponent's type, states and data; an owned box of L1 opened, or a root agent's skill as its steps | public method signatures, invariants as `debug_assert!`; each step's commands and files |
 | L3 | leaf | — | function bodies | none: this is the code, linked by `file:line` |
 
 People settle L0–L2; agents implement L3. The `LEVEL` rules in [rules.md](../design-shared/rules.md) say how a view sits in the tree.
@@ -43,7 +43,7 @@ A current design is in one state at a time. The state is what is on disk, and `d
 | --- | --- | --- | --- | --- | --- |
 | Undrawn | nothing | `current`: the user asks how it works | [current.md](current.md) from **Draw**, then [show.md](../design-shared/show.md) | Drawn | `CURRENT/EXTRACTOR`: `design-drafter draw-from-code` reads a skill folder or a silver checkout, and refuses any other folder |
 | Drawn | facts, notes, inventory, specs, doc, SVGs, the read receipt | `stale`: the code changed | [current.md](current.md) from **Draw** | Drawn | `CURRENT/NOTES`: `design-drafter draw-from-code` prints `STALE` |
-| Drawn | | `diff`: the user asks for a change | design-diff's [diff.md](../design-diff/diff.md) from **Baseline** | a change, Shown | `FLOW/DISCUSS`, the user |
+| Drawn | | `diff`: the user asks for a change | design-diff's [diff.md](../design-diff/diff.md) **Design** | a change, Shown | `FLOW/DISCUSS`, the user |
 
 Failure paths stay inside a run. The state does not change until the step's gate passes.
 Inside a run, `design-drafter draw-from-code` prints `Gaps N` until the notes are complete, then `Worded` until the newcomer read ([current.md](current.md)).
@@ -105,7 +105,7 @@ Run [design-drafter](../design-shared/design-drafter) from any folder. It needs 
 | Mode | When | Does |
 | --- | --- | --- |
 | [current.md](current.md) | the user wants to understand what exists today | runs `design-drafter draw-from-code`, words the notes, shows the current design with nothing proposed |
-| [show.md](../design-shared/show.md) | a current design or a change has sources to show | renders, looks, has a newcomer read it, replies |
+| [show.md](../design-shared/show.md) | a current design has sources to show | renders, looks, has a newcomer read it, replies |
 
 "How does it work", "current design", "what exists today" and "draw what exists" mean this skill. "Show a proposal", "move", "rename", "add", "drop", "what if" and "implement" mean design-diff.
 

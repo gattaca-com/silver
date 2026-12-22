@@ -5,7 +5,7 @@ Each agent here replies only to you, and you bring every result to the user. The
 
 1. **Brief.** Run `design-drafter agree <design>`, then `design-drafter brief <design>`. The user's "build it", given after seeing the doc, is their agreement (`IMPL/FROZEN`).
    - `design-drafter agree` records the agreed design: its parts, interfaces and statuses.
-   - It refuses a link between two components without its signature (`DESIGN/SIG`). Fill it in [diff.md](diff.md) **Change**, then run it again.
+   - It refuses a link between two components without its signature (`DESIGN/SIG`), and ungraded goals (`GOAL/GRADED`). Have it fixed through [diff.md](diff.md), then run it again.
    - The output of `design-drafter brief` is the whole brief: the surface, the paths, the log entry format and the report lines (`IMPL/CONTRACT`).
    - It lists the allowed surface: add or widen only what it lists. Each signed link prints its exact signature.
    - It tells the implementer never to stop to ask, to log each open call, and to make one commit per `PRs` unit.

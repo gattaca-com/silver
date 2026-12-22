@@ -1,6 +1,6 @@
 # Diff design file and doc spec
 
-A skill diff is one file you write, `<design>.design.yaml`. design-drafter merges it over `base.facts.yaml` and `base.notes.yaml`, and writes every other source from the result: the view specs, `<design>.doc.yaml` and `<design>.design.md`.
+A skill diff is one file the Design Architect writes, `<design>.design.yaml`, and one design-goals writes, `<design>.goals.yaml`. design-drafter merges both over `base.facts.yaml` and `base.notes.yaml`, and writes every other source from the result: the view specs, `<design>.doc.yaml` and `<design>.design.md`.
 The inventory `<design>.design.md` is then a generated record. Never edit it.
 
 ## Design file: `<design>.design.yaml`
@@ -10,11 +10,12 @@ The inventory `<design>.design.md` is then a generated record. Never edit it.
 ```yaml
 title: "design-current + design-diff: a planned design · layered design"
 base: base.facts.yaml
-goals:                       # GOAL/*; one row each in the doc's goals table
-  G1: {title: size, source: "pq-silver#93", problem: "What the reviewer saw. What it costs.", decision: "What the design does. The gain, with a number."}
+goals:                       # GOAL/*; one row each in the doc's goals table; design-goals writes the texts
+  G1: {source: "pq-silver#93"}
 system:                      # parts with a system kind: process (agent, program), external, store (file, tree)
   add:
-    - {id: Planner, kind: process, form: agent, role: splits the design into pieces, purpose: "One sentence of at most 20 words."}
+    - {id: Planner, kind: process, form: agent, folder: design-diff/planner, role: splits the design into pieces, purpose: "One sentence of at most 20 words."}
+    - {id: Estimator, kind: process, form: agent, folder: design-diff/planner, brief: estimator.md, role: prices one piece, purpose: "…"}   # owned by Planner, drawn in its view
     - {id: work plan, kind: store, form: file, path: <design>.plan.yaml, role: "…", purpose: "…"}
   links:
     - {from: Planner, to: work plan, kind: write, signature: "pieces[<id>]: {owner, files, budget}"}
@@ -32,8 +33,6 @@ inside:                      # any other part, under its owner's path, at any de
 problems:
   - id: P1
     goal: [G1]
-    problem: "What goes wrong today, at this Problem's home."
-    decision: "What changes and who gains."
     changes: [Planner, work plan, Planner > work plan, {id: Code, what: "starts one implementer per piece"}]
 layers:                      # keyed by view id; the build adds a MISSING slot for each drawn view
   L0: {expected: "What improves at this view."}
@@ -55,19 +54,47 @@ versions:
 | `passes` | on a program's step, what it hands the next step, drawn on the arrow between them |
 | `exit` | on a program's step, the flag that ends the run after it, such as `--grader-only` |
 | `copies` | on a link to an agent, how many copies run and how many at once, such as `1 per goal, 6 at once` |
+| `folder` | on a process, its folder from the skills directory, such as `design-diff/architect`; a component with no `brief` owns that folder |
+| `brief` | on a leaf agent, its one file in its owner's folder, such as `reader.md`; it opens no view |
+| `under` | on a process, the component that owns it, such as `Planner`, never a skill; only for a part with no folder, or a folder that cannot move yet |
 | `changes` | each item the Problem pays for: a part's `id`, a link as `A > B`, or `{id, what}` when two Problems share it |
 | `layers` | per drawn view, its `expected` line, and one to four `pairs` when no Problem is homed there |
 
 A word left empty is a `MISSING` slot. The build lists each with its format.
+Goal and Problem texts are never slots here: `<design>.goals.yaml` holds them, and its texts win over any in the design file. Until it exists, the build prints `GOALS NOT RUN` once; then a text it lacks is `MISSING` until `design-goals write` runs.
 A silver diff still has no cut. Write its inventory and view specs by hand, as below.
+
+## Goal texts: `<design>.goals.yaml`
+
+`design-goals write` writes it ([goals.md](architect/goals/goals.md)). The user may edit a text; the Design Architect never does. `design-drafter build` merges its texts into the goals and Problems of the design file.
+
+```yaml
+goals:
+  G1: {title: size, problem: "What the reviewer saw. What it costs.", decision: "What the design does. The gain, with a number."}
+  G2: {title: isolation, problem: "…", decision: "… An effect a person can observe.", gain: effect}
+problems:
+  P1: {problem: "What goes wrong today, at this Problem's home.", decision: "What changes and who gains."}
+grades:                      # GOAL/GRADED: each grade keeps the text it graded
+  G1: {problem: 8, decision: 7, notes: {problem: "…", decision: "…"}}
+questions: ["P1: the Writer's question, when a reason is missing"]
+inputs:                      # what each text was written from, copied from the design file; a change makes the text pending
+  G1: {source: '"the quote"', problems: {P1: [run, Read]}}
+  P1: {goal: [G1], changes: [{change: run, entries: [{id: run, kind: part, role: …, purpose: …}]}, …]}
+written: {G1: {title: size, problem: "…", decision: "…"}, P1: {problem: "…", decision: "…"}}   # each text as saved and graded, so a user's edit is seen
+```
+
+A goal whose title, problem or decision differs from every `written` copy of a graded goal is ungraded. The build then prints `GRADER NOT RUN`, and `design-drafter agree` refuses it.
+A design with no such file, such as a silver diff or one agreed before design-goals, is never ungraded.
+The build does not check the texts from this file: design-goals checks them, and prints each one still failing.
 
 ## Design file rules
 
-`design-drafter build` refuses on the first three; `design-drafter check` fails the rest.
+`design-drafter build` refuses on the first four; `design-drafter check` fails the rest.
 
 - **[C] DESIGN/KIND.** A part with a system kind sits under `system`, any other under an owner path. Its `form` is one its kind allows.
 - **[C] DESIGN/OWNER.** Every owner path, link end and removed item names a part of the base or of the file.
 - **[C] DESIGN/PRECISE.** A `change` entry names at least one field it changes.
+- **[C] DESIGN/FOLDER.** One component per folder has no `brief`, and a `brief` needs a `folder`. A `folder` or `brief` the design writes sits in a known root. A folder no component owns only groups others, as in the base, so the part starts at the nearest owned folder up. Each other component keeps the owner of its nearest owned folder up. The check runs after the removals.
 - **[C] DESIGN/ONCE.** A part or a link is written once, at its deepest ends.
 - **[C] DESIGN/CLAIM.** Every added, changed or removed item is claimed by a Problem, and each claim names such an item.
 - **[C] DESIGN/SHARE.** Two Problems that claim one item each say what they change there, as `{id, what}`.
@@ -78,8 +105,10 @@ A silver diff still has no cut. Write its inventory and view specs by hand, as b
 
 ## How the cut reads it
 
-- A Problem's home is the lowest owner of all its changes. Its view is that owner's: `L2-<MODE>`, `L1-<PROCESS>`, or L0 for the system.
-- The doc draws one view per home, and L0 too when a link between components changes.
+- A Problem's home is the lowest owner of all its changes. Its view is `L<level>-<the box it opens>`, or L0 for the system.
+- The owners of a component come from its folder and its callers (`LEVEL/OWNER`). A component with one pipeline opens straight into it.
+- The build refuses an `under` that a caller sits outside of, that no step of its owner asks, or that puts a component inside itself (`LEVEL/OWNER`).
+- The doc draws one view per home, each view between L0 and a home, and L0 when a link between components changes.
 - A view shows the pair of each Problem homed there, or else its own `layers` pairs, then its `expected`.
 - An owner with a change inside, drawn as a box, gets an orange dashed outline, "changed inside".
 
@@ -126,7 +155,7 @@ The implementer writes it while it codes, beside the inventory (`IMPL/DECISIONS`
 - decided: "`Version` treats a second removal of one part as done"
   why: "the design never says what removing a removed part does"
   instead: "refuse the second removal"
-  at: design-diff/diff.md:57
+  at: design-diff/architect/architect.md:44
   parts: [Version]            # inventory Ids, or code names the design lacks; an interface is `From → To via Via`
   views: [L2-DIFF]             # optional when `parts` places it
 ```
@@ -140,7 +169,7 @@ The implementer writes it while it codes, beside the inventory (`IMPL/DECISIONS`
 | `parts`, `views` | the parts and views it touches; at least one of the two |
 
 An entry is `D<n>` by its position. It covers a drift finding when `parts` names its part, by code name or `Id`, or its interface.
-An accepted entry moves to the design file's `decisions`, or the inventory's for silver, through [diff.md](diff.md). A redone one leaves the log with its code.
+An accepted entry moves to the design file's `decisions`, or the inventory's for silver, through [diff.md](diff.md) and the Design Architect. A redone one leaves the log with its code.
 
 ## Doc spec: `<design>.doc.yaml`
 

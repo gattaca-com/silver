@@ -2,6 +2,8 @@
 
 A file a step reads sits above it, and what a step prints leaves up. A component a step asks and waits for sits below:
 under its step when one step asks it, as one wide box in the bottom row when several do, and its line has a head at each end.
+A second shared component whose steps interleave with the first sits as a wide box above the steps instead.
+A box the opened component does not own carries the level it lives at after its kind label: `PROGRAM · L0`.
 """
 import math
 from collections import defaultdict
@@ -13,7 +15,8 @@ STEP_H, BOX_H = 48, 44
 COPY = 6                  # each copy behind a stacked box sits this far down and right
 TITLE_H = 34              # the frame's title row, above the steps
 BAND = 40                 # under the frame, the two lines of an ask's words, above the boxes asked
-LEGEND = {"then": "then, passing", "asks": "asks and waits for the answer", "copies": "one copy per item, several at once", "exit": "exit by flag"}
+LEGEND = {"then": "then, passing", "asks": "asks and waits for the answer", "copies": "one copy per item, several at once", "exit": "exit by flag",
+          "home": "· {home}: lives at {home}, not owned here"}
 
 
 class Box:
@@ -52,7 +55,8 @@ class PipelineView:
         self.by_step = {b.name: b for b in self.steps}
         for step, item in zip(self.steps, p["steps"]):
             step.passes, step.exit = item.get("passes"), item.get("exit")
-        self.nodes = {n["name"]: Box(n["name"], n.get("copies") or design.role(n), design.proposed(n), n.get("label"), n.get("copies")) for n in p["nodes"]}
+        label = lambda n: " · ".join(x for x in (n.get("label"), n.get("home")) if x) or None
+        self.nodes = {n["name"]: Box(n["name"], n.get("copies") or design.role(n), design.proposed(n), label(n), n.get("copies")) for n in p["nodes"]}
         ends = [(r["to"], self.by_step) for r in p["reads"]] + [(r["from"], self.nodes) for r in p["reads"]] + [(o["from"], self.by_step) for o in p["outs"]]
         for name, known in ends + [(a["from"], self.by_step) for a in p["asks"]] + [(a["to"], self.nodes) for a in p["asks"]]:
             if name not in known:
@@ -63,33 +67,59 @@ class PipelineView:
             self.by_step[item["from"]].top.append(id(item))
         self.askers = defaultdict(list)
         for item in p["asks"]:
-            self.by_step[item["from"]].under.append(id(item))
             self.askers[item["to"]].append(item)
+        self.over = self.overlapping()
+        for item in p["asks"]:
+            self.side(item).append(id(item))
         for step in (s for s in self.steps if s.exit):
             step.under.append("exit")           # rightmost, so its label runs right of every ask line
         files = {r["from"] for r in p["reads"]}
         if files & set(self.askers) or set(self.nodes) - files - set(self.askers):
             raise Refusal("PIPELINE/FIT", "each box is a file a step reads, drawn above, or a component steps ask, drawn below; never both or neither")
         self.middle = [self.nodes[name] for name, items in self.askers.items() if len(items) == 1]
-        self.bottom = [self.nodes[name] for name, items in self.askers.items() if len(items) > 1]
+        self.bottom = [self.nodes[name] for name, items in self.askers.items() if len(items) > 1 and name not in self.over]
         self.place()
 
+    def overlapping(self):
+        """The shared components drawn above: each one whose span of asking steps interleaves with one kept below."""
+        order = {b.name: k for k, b in enumerate(self.steps)}
+        span = lambda name: (min(order[i["from"]] for i in self.askers[name]), max(order[i["from"]] for i in self.askers[name]))
+        below, over = [], []
+        for name in sorted((n for n, items in self.askers.items() if len(items) > 1), key=span):
+            (over if any(span(name)[0] <= span(kept)[1] for kept in below) else below).append(name)
+        if len(over) > 1 or over and (self.p["reads"] or self.p["outs"]):
+            raise Refusal("PIPELINE/FIT", f"{', '.join(over)}: only one shared component fits above the steps, and only with no file or printout there")
+        return set(over)
+
+    def side(self, item):
+        return self.by_step[item["from"]].top if item["to"] in self.over else self.by_step[item["from"]].under
+
     def ask_x(self, item):
-        return self.by_step[item["from"]].port(self.by_step[item["from"]].under, id(item))
+        return self.by_step[item["from"]].port(self.side(item), id(item))
 
     def place(self):
         p = self.p
         above = bool(p["reads"] or p["outs"])
         width = max(b.natural_width for b in self.steps)
-        self.frame_y = MARGIN + (BOX_H + 24 if above else 0)
+        self.frame_y = MARGIN + (BOX_H + BAND if self.over else BOX_H + 24 if above else 0)
         x = MARGIN + 16
         for step in self.steps:
             step.x, step.y, step.w, step.h = x, self.frame_y + TITLE_H, width, STEP_H
             x = step.right + max(40, even(text_width(step.passes or "", "lbl") + 12))
         steps_bottom = self.steps[0].bottom
         self.top_lines = [s.port(s.top, id(i)) for s, i in [(self.by_step[r["to"]], r) for r in p["reads"]] + [(self.by_step[o["from"]], o) for o in p["outs"]]]
-        title_w = text_width(self.title, "name") + 24 + text_width(p.get("label", ""), "kind")
-        self.frame_right = max(self.steps[-1].right + 16, MARGIN + 32 + title_w)
+        self.top_lines += [self.ask_x(i) for name in self.over for i in self.askers[name]]
+        for name in self.over:
+            box, steps = self.nodes[name], [self.by_step[i["from"]] for i in self.askers[name]]
+            box.x, box.y = min(s.x for s in steps), MARGIN
+            box.w = max(max(s.right for s in steps) - box.x, box.natural_width)
+        name_w, label_w = text_width(self.title, "name"), text_width(p.get("label", ""), "kind")
+        self.frame_right = max(self.steps[-1].right + 16, MARGIN + 32 + name_w + 24 + label_w)
+        self.title_x = self.free_x(MARGIN + 16, name_w, 4)
+        self.label_x = self.free_x(self.frame_right - 16 - label_w, label_w, -4)
+        if self.label_x < self.title_x + name_w + 16:      # a line pushed the title right and the label left onto it
+            self.label_x = self.free_x(self.title_x + name_w + 16, label_w, 4)
+            self.frame_right = max(self.frame_right, self.label_x + label_w + 16)
         self.frame_bottom = steps_bottom + (32 if any(s.exit for s in self.steps) else 16)
         for item in p["reads"]:
             box, step = self.nodes[item["from"]], self.by_step[item["to"]]
@@ -131,10 +161,9 @@ class PipelineView:
         s, p = self.svg, self.p
         proposed = self.design.proposed(p, p["mode"])
         s.rect("tileP" if proposed else "tile", MARGIN, self.frame_y, self.frame_right - MARGIN, self.frame_bottom - self.frame_y, 12)
-        s.text("name", self.free_x(MARGIN + 16, text_width(self.title, "name"), 4), self.frame_y + 20, self.title)
+        s.text("name", self.title_x, self.frame_y + 20, self.title)
         if p.get("label"):
-            w = text_width(p["label"], "kind")
-            s.text("kind", self.free_x(self.frame_right - 16 - w, w, -4), self.frame_y + 20, p["label"])
+            s.text("kind", self.label_x, self.frame_y + 20, p["label"])
         for step in self.steps:
             self.draw_box(step, "areaP" if step.proposed else "area")
         for box in self.nodes.values():
@@ -156,11 +185,13 @@ class PipelineView:
             s.text("far", x - 8 if far else x + 8, tip + 8, item["carries"], anchor="end" if far else None)
         for item in p["asks"]:
             step, box = self.by_step[item["from"]], self.nodes[item["to"]]
-            x = step.port(step.under, id(item))
-            s.path("duoP" if self.design.proposed(item, "") else "duo", (x, step.bottom + 2), (x, box.y - 2))
-            words = [f"{item['carries']} →"] * bool(item.get("carries")) + [f"← {item['answer']}"] * bool(item.get("answer"))
+            x, up = self.ask_x(item), item["to"] in self.over
+            ends = ((x, step.y - 2), (x, box.bottom + 2)) if up else ((x, step.bottom + 2), (x, box.y - 2))
+            s.path("duoP" if self.design.proposed(item, "") else "duo", *ends)
+            words = ([f"{item['carries']} →"] if item.get("carries") else []) + ([f"← {item['answer']}"] if item.get("answer") else [])
+            self.width = max([self.width] + [even(x + 6 + text_width(text, "lbl") + MARGIN) for text in words])     # the last step's labels widen the canvas
             for row, text in enumerate(words):
-                s.text("lbl onBg", x + 6, self.frame_bottom + 17 + 12 * row, text)
+                s.text("lbl onBg", x + 6, (box.bottom + 15 if up else self.frame_bottom + 17) + 12 * row, text)
         for step in (s for s in self.steps if s.exit):
             x = step.port(step.under, "exit")
             s.path("exitP" if step.proposed else "exit", (x, step.bottom), (x, step.bottom + 14))
@@ -184,6 +215,7 @@ class PipelineView:
         entries += [("duo", LEGEND["asks"])] if p["asks"] else []
         entries += [("stack", LEGEND["copies"])] if any(b.copies for b in self.nodes.values()) else []
         entries += [("exit", LEGEND["exit"])] if any(s.exit for s in self.steps) else []
+        entries += [(None, LEGEND["home"].format(home=home)) for home in sorted({n["home"] for n in p["nodes"] if n.get("home")})]
         boxes = self.steps + list(self.nodes.values())
         lines = p["reads"] + p["outs"] + p["asks"]
         any_proposed = self.design.proposed(p, p["mode"]) or any(b.proposed for b in boxes) or any(self.design.proposed(i, "") for i in lines)

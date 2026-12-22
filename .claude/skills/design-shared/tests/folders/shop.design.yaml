@@ -1,0 +1,27 @@
+title: 'shop: every plan line priced · layered design'
+base: base.facts.yaml
+goals:
+  G1:
+    title: prices
+    source: '#3'
+    problem: A planner copied each price from an old plan by hand.
+    decision: The pricer asks an Estimator for each line.
+system:
+  add:
+  - {id: Estimator, kind: process, form: agent, folder: shop/plan/price, brief: estimator.md, role: guesses one line's price, purpose: A fresh agent that returns the price of one line.}
+inside:
+  pricer/run:
+    links:
+    - {from: Load, to: Estimator, via: estimate, carries: one line, answer: a price, signature: 'claude -p: estimator.md, one line'}
+problems:
+- id: P1
+  goal: [G1]
+  problem: The pricer copies each price from an old plan.
+  decision: The pricer asks the Estimator for the price of each line.
+  changes: [Estimator, Load > Estimator]
+prs:
+- {id: 1, problems: [P1], purpose: priced plans}
+decisions: []
+open: []
+versions:
+- {v: 1, why: the user asked for priced plans}

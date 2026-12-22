@@ -1,6 +1,6 @@
 # Goal scores: reader 1
 
-The score rules are in [README.md](../README.md).
+The score rules are in [goals.md](../goals.md).
 The reader labelled each goal in words. The label is kept as written under each goal, and the two scores were set from it: clear 10, clear with notes 8, partly 6, unclear 3.
 A score is rough: the reader may be 2 points off either way.
 

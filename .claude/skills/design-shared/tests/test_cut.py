@@ -114,6 +114,66 @@ class Cut(unittest.TestCase):
         self.assertIn("`tiny tool` | system | proposed |", (folder / "tiny.design.md").read_text())
 
 
+class GoalTexts(unittest.TestCase):
+    """`GOAL/GRADED`: design-goals keeps the texts in `tiny.goals.yaml`, and a copy of each as it saved and graded it."""
+
+    def drafter(self, folder, *args):
+        run = subprocess.run([sys.executable, str(DRAFTER), *args, str(folder / "tiny")], capture_output=True, text=True)
+        self.assertNotIn("Traceback", run.stderr)
+        return run
+
+    def texts(self, graded_problem):
+        folder = Cut.copy(self)
+        goal = {"title": "safety", "problem": "A user saw a bad file go out. It cost a day.", "decision": "Each run checks the file first. A bad file stops in 1 step."}
+        (folder / "tiny.goals.yaml").write_text(yaml.safe_dump({"goals": {"G1": goal}, "problems": {"P2": {"problem": "The Tool takes no job.", "decision": "A run reads each job."}},
+                                                                "grades": {"G1": {"problem": 8, "decision": 8}}, "written": {"G1": dict(goal, problem=graded_problem)}}))
+        return folder
+
+    def test_the_build_draws_the_saved_texts_and_names_an_ungraded_goal(self):
+        folder = self.texts(graded_problem="A user saw a bad file go out. It cost a day.")
+        run = self.drafter(folder, "build", "--no-png")
+        self.assertEqual(yaml.safe_load((folder / "tiny.doc.yaml").read_text())["goals"][0]["problem"], "A user saw a bad file go out. It cost a day.")
+        self.assertEqual(yaml.safe_load((folder / "tiny.L2-RUN.view.yaml").read_text())["lines"]["problem"], "The Tool takes no job.")
+        self.assertNotIn("GRADER NOT RUN", run.stdout)
+        self.assertNotIn("It cost a day", (folder / "tiny.design.yaml").read_text())
+        stale = self.texts(graded_problem="An older text.")
+        self.assertIn("GRADER NOT RUN for Goal 1", self.drafter(stale, "build", "--no-png").stdout)
+
+    def test_agree_refuses_an_ungraded_goal(self):
+        folder = self.texts(graded_problem="An older text.")
+        self.drafter(folder, "build", "--no-png")
+        self.drafter(folder, "explained")
+        run = self.drafter(folder, "agree")
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("GOAL/GRADED", run.stderr)
+
+    def test_a_design_with_no_goals_file_agrees(self):
+        folder = Cut.copy(self)
+        self.assertNotIn("GRADER NOT RUN", self.drafter(folder, "build", "--no-png").stdout)
+        self.drafter(folder, "explained")
+        self.assertEqual(self.drafter(folder, "agree").returncode, 0)
+
+    def test_a_build_before_the_first_goals_run_says_so_once_and_writes_no_text(self):
+        def strip(data):
+            data["goals"]["G1"] = {"source": "#1"}
+            for problem in data["problems"]:
+                del problem["problem"], problem["decision"]
+        folder = Cut.copy(self, strip)
+        run = self.drafter(folder, "build", "--no-png")
+        self.assertEqual(run.stdout.count("GOALS NOT RUN"), 1)
+        self.assertNotIn("MISSING goal", run.stdout)
+        self.assertNotIn("problem: ''", (folder / "tiny.design.yaml").read_text())
+
+    def test_a_problem_text_still_failing_fails_no_build(self):
+        folder = self.texts(graded_problem="A user saw a bad file go out. It cost a day.")
+        path = folder / "tiny.goals.yaml"
+        data = yaml.safe_load(path.read_text())
+        data["problems"]["P2"]["problem"] = "The Tool takes no job, and a `Zorgon` waits."
+        path.write_text(yaml.safe_dump(data))
+        run = self.drafter(folder, "build", "--no-png")
+        self.assertNotEqual(run.returncode, 1)
+
+
 class Pipeline(unittest.TestCase):
     """A program's mode is drawn as a pipeline; the fixture's `Batch/run` has five steps."""
 
@@ -122,8 +182,8 @@ class Pipeline(unittest.TestCase):
         cls.folder = Path(tempfile.mkdtemp())
         shutil.copytree(HERE / "pipeline", cls.folder, dirs_exist_ok=True)
         cls.result = subprocess.run([sys.executable, str(DRAFTER), "build", str(cls.folder / "batch"), "--no-png"], capture_output=True, text=True)
-        cls.spec = yaml.safe_load((cls.folder / "batch.L2-RUN.view.yaml").read_text())
-        cls.svg = ET.parse(cls.folder / "batch.v1.L2-RUN.svg").getroot()
+        cls.spec = yaml.safe_load((cls.folder / "batch.L1-BATCH.view.yaml").read_text())
+        cls.svg = ET.parse(cls.folder / "batch.v1.L1-BATCH.svg").getroot()
 
     @classmethod
     def tearDownClass(cls):
@@ -159,6 +219,96 @@ class Pipeline(unittest.TestCase):
     def test_store_and_printout_sit_above(self):
         self.assertEqual(self.spec["picture"]["reads"], [{"from": "jobs", "to": "Load", "status": "proposed"}])
         self.assertIn("prints a summary", self.texts())
+
+
+class Folders(unittest.TestCase):
+    """`LEVEL/OWNER` and `DESIGN/FOLDER` on a skill whose Planner owns `plan/` and whose program `pricer` owns `plan/price/`.
+    The current design is drawn from the skill; a diff builds `folders/shop.design.yaml` over it."""
+
+    def shop(self, plan, ask):
+        root = Path(tempfile.mkdtemp()) / "shop"
+        self.addCleanup(shutil.rmtree, root.parent)
+        (root / "plan" / "price").mkdir(parents=True)
+        (root / "SKILL.md").write_text("# shop\n\n## Modes\n\n| Mode | When | Does |\n| --- | --- | --- |\n| [ask.md](ask.md) | the user asks for a plan | plans |\n"
+                                       "\n## Where agents remain\n\n| Agent | Count | For | Gets | Returns |\n| --- | --- | --- | --- | --- |\n"
+                                       "| Agent | 1 | the reply | — | — |\n| Planner | 1 | a plan | `order` | `plan` |\n")
+        (root / "ask.md").write_text(f"# ask\n\n1. **Plan.** {ask}\n")
+        (root / "plan" / "plan.md").write_text(f"# Planner\n\n{plan}")
+        (root / "plan" / "price" / "price.md").write_text("# Pricer\n\n1. **Load.** Read the order.\n2. **Save.** Write the prices.\n")
+        (root / "plan" / "price" / "pricer").write_text("#!/bin/sh\n")
+        (root / "plan" / "price" / "pricer").chmod(0o755)
+        return root
+
+    def current(self, plan="1. **Split.** Run `pricer price <order>`.\n2. **Write.** Run `design-drafter check <plan>`.\n",
+                ask="Start one Planner agent with the order."):
+        root = self.shop(plan, ask)
+        out = root.parent / "out"
+        out.mkdir()
+        run = subprocess.run([sys.executable, str(DRAFTER), "draw-from-code", str(root), str(out / "shop"), "--with", str(HERE.parent), "--no-png"],
+                             capture_output=True, text=True)
+        self.assertNotIn("Traceback", run.stderr)
+        views = next(line for line in run.stdout.splitlines() if line.startswith("current ")).split(" → ")[1].split(", ")
+        return run, views, out
+
+    def diff(self, edit=None):
+        _, _, out = self.current()
+        for kind in ("facts", "notes"):
+            (out / f"shop.{kind}.yaml").rename(out / f"base.{kind}.yaml")
+        data = yaml.safe_load((HERE / "folders" / "shop.design.yaml").read_text())
+        if edit:
+            edit(data)
+        (out / "shop.design.yaml").write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+        run = subprocess.run([sys.executable, str(DRAFTER), "build", str(out / "shop"), "--no-png"], capture_output=True, text=True)
+        self.assertNotIn("Traceback", run.stderr)
+        return run, out
+
+    @staticmethod
+    def spec(out, view):
+        return yaml.safe_load((out / f"shop.{view}.view.yaml").read_text())
+
+    def test_the_level_comes_from_the_folder(self):
+        run, views, out = self.current()
+        self.assertEqual(views, ["L0", "L1-AGENT", "L1-PLANNER", "L2-ASK", "L2-PRICER"], run.stdout)
+        planner = self.spec(out, "L1-PLANNER")
+        self.assertEqual(planner["kind"], "pipeline")
+        self.assertEqual({n["name"]: n.get("home") for n in planner["picture"]["nodes"]}, {"pricer": None, "design-drafter": "L0"})
+        self.assertNotIn("LEVEL/OWNER", run.stdout)
+
+    def test_a_caller_outside_lifts_the_part(self):
+        run, views, _ = self.current(ask="Start one Planner agent with the order, then run `pricer price <order>`.")
+        self.assertIn("WARN LEVEL/OWNER pricer: drawn at L0, its folder says L1, because Agent calls it. Move its folder up.", run.stdout)
+        self.assertIn("L1-PRICER", views)
+
+    def test_an_orphan_draws_no_view(self):
+        run, views, _ = self.current(plan="1. **Split.** Split the order.\n2. **Write.** Write the plan.\n")
+        self.assertIn("WARN LEVEL/OWNER pricer: no view of Planner draws its box, so none of its views is drawn: no step of Planner asks it.", run.stdout)
+        self.assertNotIn("L2-PRICER", views)
+
+    def test_a_diff_draws_the_views_between_l0_and_a_home(self):
+        run, out = self.diff()
+        self.assertEqual(yaml.safe_load((out / "shop.doc.yaml").read_text())["views"], ["L1-PLANNER", "L2-PRICER"], run.stdout)
+        self.assertIn("P1 home: Planner/pricer → L2-PRICER", run.stdout)
+
+    def test_a_part_placed_too_high_stays_and_is_told_to_move_down(self):
+        def checker(data):
+            data["system"]["add"].append({"id": "Checker", "kind": "process", "form": "agent", "role": "checks one price", "purpose": "A fresh agent that checks one price."})
+            data["inside"]["pricer/run"]["links"].append({"from": "Save", "to": "Checker", "via": "check", "carries": "prices", "answer": "a verdict", "signature": "claude -p: one price"})
+            data["problems"][0]["changes"] += ["Checker", "Save > Checker"]
+        run, _ = self.diff(checker)
+        self.assertIn("WARN LEVEL/OWNER Checker: at L0, but only pricer (L1) calls it. Move its folder there, or write `under: pricer`.", run.stdout)
+
+    def test_a_folder_sits_in_a_known_root_and_may_sit_in_a_grouping_folder(self):
+        def place(folder):
+            def edit(data):
+                data["system"]["add"].append({"id": "Maker", "kind": "process", "form": "agent", "folder": folder, "brief": "maker.md", "role": "makes one plan", "purpose": "Makes one plan."})
+                data["inside"]["Planner/run"] = {"links": [{"from": "Split", "to": "Maker", "via": "make", "carries": "a plan", "signature": "claude -p: a plan"}]}
+                data["problems"][0]["changes"] += ["Maker", "Split > Maker"]
+            return edit
+        run, _ = self.diff(place("shpo/agents"))
+        self.assertIn("REFUSED DESIGN/FOLDER Maker: shpo is no known root", run.stdout)
+        run, out = self.diff(place("shop/plan/agents"))
+        self.assertNotIn("DESIGN/FOLDER", run.stdout)
+        self.assertIn("→ Maker", str(self.spec(out, "L2-RUN")["picture"]))
 
 
 if __name__ == "__main__":

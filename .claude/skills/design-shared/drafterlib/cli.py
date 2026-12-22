@@ -95,7 +95,8 @@ def template(args):
 
 
 def cut(design):
-    """`DESIGN/*`: merge the design file over the base, cut views, doc spec and inventory from it, and list each word still missing."""
+    """`DESIGN/*`: merge the design file over the base, cut views, doc spec and inventory from it, and list each word still missing.
+    Returns the words still missing, and the goal and Problem texts that wait for the first `design-goals write`."""
     from .facts import DesignFile
     from .mapgen import DiffDesign
     dfile = DesignFile(design.design_path).over_base()
@@ -104,7 +105,7 @@ def cut(design):
         print("\n".join(f"  REFUSED {error}" for error in errors))
         raise Refusal("DESIGN", f"{len(errors)} refusals above; fix {dfile.path.name}, then build")
     drawn = DiffDesign(dfile.facts, dfile.notes, design.dir / design.name, dfile)
-    views = drawn.write()
+    views = write_views(drawn, f"fix {dfile.path.name}, then build")
     print(f"design {dfile.path.name}: {len(dfile.items)} changes, {len(dfile.problems)} Problems → {', '.join(views)}")
     for id, (chain, view) in drawn.homes.items():
         print(f"  {id} home: {'/'.join(drawn.node(x)['name'] for x in chain) or 'system'} → {view}")
@@ -115,13 +116,33 @@ def cut(design):
         dfile.write()
     for line in dict.fromkeys(missing):
         print(f"  MISSING {line}; write it in {dfile.path.name}")
-    return len(set(missing))
+    if dfile.unwritten and dfile.texts.data is None:
+        return len(set(missing)), len(dfile.unwritten)
+    for line in dfile.unwritten:
+        print(f"  MISSING {line}; run `design-goals write {design.name}`, which writes it in {dfile.texts.path.name}")
+    return len(set(missing)) + len(dfile.unwritten), 0
+
+
+def write_views(cut, fix):
+    """`LEVEL/OWNER`: each warning prints before anything is drawn, so a build the drawing stops still says why a box moved.
+    A refusal stops the build. An orphan only the drawing finds prints after it."""
+    for line in cut.owners.warnings:
+        print(f"  WARN {line}")
+    if cut.owners.refusals:
+        print("\n".join(f"  REFUSED {line}" for line in cut.owners.refusals))
+        raise Refusal("LEVEL/OWNER", f"{len(cut.owners.refusals)} refusals above; {fix}")
+    views = cut.write()
+    print("".join(f"  WARN {line}\n" for line in cut.folded), end="")
+    return views
 
 
 def build(args):
     design, started = Design.at(args.design), time.perf_counter()
     if design.design_path.exists():
-        args.gaps = cut(design)
+        args.gaps, waiting = cut(design)
+        if waiting:
+            print(f"GOALS NOT RUN: {waiting} goal and Problem texts wait for `design-goals write {design.name}`; the build draws and checks after it")
+            return 2
         design = Design.at(args.design)
     specs = [load_spec(design.spec_path(view)) for view in design.doc.get("views", [])]
     if not specs:
@@ -337,7 +358,7 @@ def build_current(root, prefix, also, accept, no_png, strict=True):
     if accept:
         notes.accept(facts)
     cut = CurrentDesign(facts, notes, prefix)
-    views = cut.write()
+    views = write_views(cut, "move the folders, then draw again")
     notes.write()
     print(f"current {len(facts.nodes)} nodes, {len(facts.edges)} edges → {', '.join(views)}")
     for line in cut.folds:
