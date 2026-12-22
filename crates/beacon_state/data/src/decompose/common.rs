@@ -19,10 +19,8 @@ pub enum DecomposeError {
     TruncatedFixedPart { len: usize, need: usize },
     #[error("first variable-field offset {off} < FIXED_PART {fixed}")]
     FirstOffsetBeforeFixedPart { off: usize, fixed: usize },
-    #[error("non-monotonic variable-field offsets at pair {i}: {a} > {b}")]
-    NonMonotonicOffsets { i: usize, a: usize, b: usize },
-    #[error("variable-field offset {off} past end {len}")]
-    OffsetPastEnd { off: usize, len: usize },
+    #[error("variable-field offset {off} past the field's end {end}")]
+    OffsetPastEnd { off: usize, end: usize },
     #[error(transparent)]
     Validators(#[from] ValidatorsDecodeError),
     #[error(transparent)]

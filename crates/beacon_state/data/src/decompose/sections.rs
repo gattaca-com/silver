@@ -44,14 +44,18 @@ impl<'a> Sections<'a> {
         if len < need {
             return Err(DecomposeError::TruncatedFixedPart { len, need });
         }
-        let [_fixed_part, fields @ ..] = layout.sections() else { unreachable!() };
-        let starts = || fields.iter().map(|&field| u32_le(ssz, layout.offset_of(field)) as usize);
-        validate_offsets(starts(), need, len)?;
 
+        // From the last field back, so each one ends where the next starts.
         let mut bodies = [&[][..]; _];
-        let ends = starts().skip(1).chain([len]);
-        for (&field, (start, end)) in fields.iter().zip(starts().zip(ends)) {
-            bodies[field as usize] = &ssz[start..end];
+        let mut end = len;
+        for &field in layout.sections()[1..].iter().rev() {
+            let off = u32_le(ssz, layout.offset_of(field)) as usize;
+            bodies[field as usize] =
+                ssz.get(off..end).ok_or(DecomposeError::OffsetPastEnd { off, end })?;
+            end = off;
+        }
+        if end < need {
+            return Err(DecomposeError::FirstOffsetBeforeFixedPart { off: end, fixed: need });
         }
         Ok(Self { ssz, layout, bodies })
     }
@@ -67,31 +71,5 @@ impl<'a> Sections<'a> {
 
     pub(crate) fn body(&self, section: Section) -> &'a [u8] {
         self.bodies[section as usize]
-    }
-}
-
-/// Checks variable-field offsets, in serialization order, start after the
-/// fixed part, never decrease and end within `len`.
-fn validate_offsets(
-    offsets: impl IntoIterator<Item = usize>,
-    fixed: usize,
-    len: usize,
-) -> Result<(), DecomposeError> {
-    let mut last = None;
-    for (i, off) in offsets.into_iter().enumerate() {
-        match last {
-            None if off < fixed => {
-                return Err(DecomposeError::FirstOffsetBeforeFixedPart { off, fixed });
-            }
-            Some(prev) if prev > off => {
-                return Err(DecomposeError::NonMonotonicOffsets { i: i - 1, a: prev, b: off });
-            }
-            _ => {}
-        }
-        last = Some(off);
-    }
-    match last {
-        Some(off) if off > len => Err(DecomposeError::OffsetPastEnd { off, len }),
-        _ => Ok(()),
     }
 }
