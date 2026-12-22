@@ -178,6 +178,8 @@ impl IntoIterator for PayloadWithdrawals {
 }
 
 impl Withdrawal {
+    pub(crate) const SSZ_SIZE: usize = 44;
+
     pub(crate) fn from_ssz(s: &[u8]) -> Self {
         Self {
             index: u64_le(s, 0),

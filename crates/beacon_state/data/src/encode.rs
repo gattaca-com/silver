@@ -21,10 +21,10 @@ use crate::{
         common::{ETH1_DATA_SSZ_SIZE, HISTORICAL_SUMMARY_SSZ_SIZE},
         position,
     },
+    gloas::Withdrawal,
 };
 
 const VALIDATOR_SSZ: usize = 121;
-const WITHDRAWAL_SSZ: usize = 44;
 
 pub const FULU_CHECKPOINT_SECTIONS: usize = StateLayout::Fulu.sections().len();
 
@@ -88,7 +88,7 @@ impl BeaconState {
             Section::Builders => (1, self.builders.finalized().ssz_len()),
             Section::LatestExecutionPayloadBid => (1, slot.latest_execution_payload_bid.ssz_len()),
             Section::PayloadExpectedWithdrawals => {
-                (1, slot.payload_expected_withdrawals.len() * WITHDRAWAL_SSZ)
+                (1, slot.payload_expected_withdrawals.len() * Withdrawal::SSZ_SIZE)
             }
         }
     }
@@ -126,31 +126,31 @@ impl BeaconState {
     /// Write chunk `chunk` of `section` to `w`, returning `true` when the
     /// section is complete. A chunk holds at most `chunk_bytes`, or one record
     /// when a record is larger.
-    pub(crate) fn write_section_chunk<W: Write>(
+    pub(crate) fn write_section_chunk(
         &self,
         section: Section,
         chunk: usize,
         offsets: &SectionOffsets,
         chunk_bytes: usize,
-        w: &mut W,
+        w: &mut Vec<u8>,
     ) -> io::Result<bool> {
         let (count, size) = self.records(section);
         let size = size.max(1);
         // Values smaller than a hashed leaf chunk are cut between two of those.
         let align = (32 / size).max(1);
         let per_chunk = (chunk_bytes / size / align).max(1) * align;
-        let start = (chunk * per_chunk).min(count);
-        let end = (start + per_chunk).min(count);
+        let start = chunk.saturating_mul(per_chunk).min(count);
+        let end = start.saturating_add(per_chunk).min(count);
         self.write_records(section, start..end, offsets, w)?;
         Ok(end == count)
     }
 
-    fn write_records<W: Write>(
+    fn write_records(
         &self,
         section: Section,
         Range { start, end }: Range<usize>,
         offsets: &SectionOffsets,
-        w: &mut W,
+        w: &mut Vec<u8>,
     ) -> io::Result<()> {
         let Self { pending, pq_registrations, .. } = self;
         let slot = self.slot_states.finalized().state();
@@ -195,9 +195,9 @@ impl BeaconState {
         }
     }
 
-    fn write_fixed_part<W: Write>(&self, offsets: &SectionOffsets, w: &mut W) -> io::Result<()> {
+    fn write_fixed_part(&self, offsets: &SectionOffsets, w: &mut Vec<u8>) -> io::Result<()> {
         let epoch = self.epoch.finalized();
-        let mut fixed = FixedPart::new(self.finalized_layout(), offsets);
+        let mut fixed = FixedPart::append(self.finalized_layout(), offsets, w);
         fixed.put_u64s(position::GENESIS_TIME, [&self.immutable.genesis_time]);
         fixed.put(position::GENESIS_VALIDATORS_ROOT, &self.immutable.genesis_validators_root);
         self.slot_states.finalized().state().write_fixed(&mut fixed)?;
@@ -207,8 +207,7 @@ impl BeaconState {
         self.block_roots.write_ssz(&mut fixed.at(position::BLOCK_ROOTS))?;
         self.state_roots.write_ssz(&mut fixed.at(position::STATE_ROOTS))?;
         self.randao_mixes.write_ssz(&mut fixed.at(position::RANDAO_MIXES))?;
-        self.slashings.write_ssz(&mut fixed.at(position::SLASHINGS))?;
-        w.write_all(fixed.bytes())
+        self.slashings.write_ssz(&mut fixed.at(position::SLASHINGS))
     }
 
     // A `<slot>.pubkeys` file written next to `<slot>.ssz` holding the

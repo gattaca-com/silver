@@ -18,9 +18,6 @@ use crate::{
     },
 };
 
-// SSZ-serialised sizes of the Gloas fixed-width records.
-const WITHDRAWAL_SSZ: usize = 44;
-
 // size: ~1 KB inline — the `SlotState` scalars.
 #[derive(Default)]
 pub struct SlotStateFinalized {
@@ -105,7 +102,7 @@ impl SlotStateFinalized {
         for withdrawal in split_records(
             "payload_expected_withdrawals",
             sections.body(Section::PayloadExpectedWithdrawals),
-            WITHDRAWAL_SSZ,
+            Withdrawal::SSZ_SIZE,
             MAX_WITHDRAWALS_PER_PAYLOAD,
         )? {
             slot.payload_expected_withdrawals.push(Withdrawal::from_ssz(withdrawal));
@@ -115,7 +112,7 @@ impl SlotStateFinalized {
 }
 
 impl SlotState {
-    pub(crate) fn write_fixed(&self, fixed: &mut FixedPart) -> io::Result<()> {
+    pub(crate) fn write_fixed(&self, fixed: &mut FixedPart<'_>) -> io::Result<()> {
         fixed.put_u64s(position::SLOT, [&self.slot]);
         fixed.put(position::LATEST_BLOCK_HEADER, &self.latest_block_header.to_ssz());
         fixed.put_u64s(position::NEXT_WITHDRAWAL_INDEX, [

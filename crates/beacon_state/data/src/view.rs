@@ -10,6 +10,7 @@ use flux_profiler::timed;
 
 use crate::{
     BeaconState, ForkWriter, StateId, StateReadView, StateView,
+    decompose::Section,
     encode::{PERSIST_CHUNK_BYTES, SectionOffsets},
 };
 
@@ -279,17 +280,16 @@ impl BeaconStateReader {
 
             let state = self.state.get();
             buf.clear();
-            let pubkeys_stage = cursor.section >= cursor.section_count;
-            let complete = if pubkeys_stage {
-                state.write_pubkeys_chunk(cursor.chunk, buf)?
-            } else {
-                state.write_section_chunk(
-                    state.checkpoint_sections()[cursor.section],
+            let section = cursor.sections.get(cursor.section);
+            let complete = match section {
+                Some(&section) => state.write_section_chunk(
+                    section,
                     cursor.chunk,
                     &cursor.offsets,
                     cursor.chunk_bytes,
                     buf,
-                )?
+                )?,
+                None => state.write_pubkeys_chunk(cursor.chunk, buf)?,
             };
 
             // Validate before handing out: bytes encoded across a finalize
@@ -299,7 +299,7 @@ impl BeaconStateReader {
                 continue;
             }
 
-            if pubkeys_stage {
+            if section.is_none() {
                 cursor.done = complete;
                 cursor.chunk += 1;
                 return Ok(CheckpointChunk::Pubkeys);
@@ -328,7 +328,7 @@ impl BeaconStateReader {
             sync::atomic::fence(Ordering::Acquire);
             let state = self.state.get();
             let offsets = state.checkpoint_offsets();
-            let section_count = state.checkpoint_sections().len();
+            let sections = state.checkpoint_sections();
             let slot = state.slot_states.finalized().state().slot;
             sync::atomic::fence(Ordering::Acquire);
             if self.finalize_version() == Some(version) {
@@ -336,7 +336,7 @@ impl BeaconStateReader {
                     version,
                     slot,
                     offsets,
-                    section_count,
+                    sections,
                     section: 0,
                     chunk: 0,
                     chunk_bytes: cursor.chunk_bytes,
@@ -377,8 +377,8 @@ pub struct CheckpointCursor {
     version: u64,
     slot: u64,
     offsets: SectionOffsets,
-    section_count: usize,
-    // Section index; pubkeys stage once past `section_count`.
+    sections: &'static [Section],
+    // Index into `sections`; pubkeys stage once past them.
     section: usize,
     // Chunk index within `section` — only the per-validator lists and the
     // pubkeys span >1.
@@ -397,7 +397,7 @@ impl CheckpointCursor {
     /// Index of the section the next chunk comes from (canonical SSZ order);
     /// `None` once in the pubkeys stage. Diagnostics only.
     pub fn section_index(&self) -> Option<usize> {
-        (self.section < self.section_count).then_some(self.section)
+        (self.section < self.sections.len()).then_some(self.section)
     }
 }
 

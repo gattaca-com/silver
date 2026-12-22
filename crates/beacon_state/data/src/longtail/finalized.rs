@@ -144,7 +144,7 @@ pub(super) fn hash_summaries<'a>(
 }
 
 impl SyncCommittees {
-    pub(crate) fn write_fixed(&self, fixed: &mut FixedPart) {
+    pub(crate) fn write_fixed(&self, fixed: &mut FixedPart<'_>) {
         for (at, committee) in [
             (position::CURRENT_SYNC_COMMITTEE, self.current()),
             (position::NEXT_SYNC_COMMITTEE, self.next()),

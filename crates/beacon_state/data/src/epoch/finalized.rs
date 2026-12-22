@@ -84,7 +84,7 @@ impl EpochStateFinalized {
 }
 
 impl EpochState {
-    pub(crate) fn write_fixed(&self, fixed: &mut FixedPart) {
+    pub(crate) fn write_fixed(&self, fixed: &mut FixedPart<'_>) {
         fixed.put(position::FORK, &self.fork.previous_version);
         fixed.put(position::FORK + 4, &self.fork.current_version);
         fixed.put_u64s(position::FORK + 8, [&self.fork.epoch]);
@@ -104,7 +104,7 @@ impl EpochState {
 }
 
 impl PtcWindow {
-    pub(crate) fn write_fixed(&self, fixed: &mut FixedPart) {
+    pub(crate) fn write_fixed(&self, fixed: &mut FixedPart<'_>) {
         if fixed.layout != StateLayout::Fulu {
             fixed.put_u64s(position::PTC_WINDOW, self.committees().as_flattened());
         }

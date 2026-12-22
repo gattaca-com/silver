@@ -9,7 +9,7 @@ const DEPOSIT_REQUESTS_START_INDEX: usize =
 
 pub(super) const fn at(position: usize) -> usize {
     assert!(
-        position <= position::ETH1_DATA || position >= position::VALIDATORS,
+        position < position::ETH1_DATA || position >= position::VALIDATORS,
         "eth1 fields have no Heze position"
     );
     let mut pos = position;
