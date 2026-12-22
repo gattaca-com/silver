@@ -1,7 +1,7 @@
 # Diff
 
 Have a design drawn, or a drawn one changed, and bring it to the user. The Design Architect draws it, in a context of its own ([architect.md](architect/architect.md)).
-Run it when the user asks to see the design, says it is agreed, or wants a drawn design changed (`FLOW/DISCUSS`). Before that, answer in conversation and write nothing.
+Run it when the user asks to see the design, says it is agreed, or wants a drawn design changed (`FLOW/DISCUSS`). Run it too before presenting a proposal, yours or a delegated agent's. Before that, answer in conversation and write nothing.
 
 1. **Design.** Start one Design Architect agent with the design brief: the design's folder, the user's request, and the user's words for each goal, verbatim (`FLOW/DISCUSS`).
    - It never sees the conversation, so quote the user, and do not summarise. A goal's source is the user's own words.

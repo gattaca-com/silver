@@ -39,6 +39,7 @@ design-goals writes every goal and Problem text by these rules, checks them and 
 ## FLOW — when a design is written
 
 - **[L·user] FLOW/DISCUSS.** Nothing is written while a design is only discussed. The design file is written when the user asks to see the design, or says it is agreed. A question, an option or a "what if" is answered in conversation.
+  **[L·user]** A proposal is drawn before it reaches the user. A proposal is a change that adds, moves, merges or drops parts, by the Agent or by an agent it delegated. The user sees it as a design diff, never as prose or a table of counts.
 - **[L·user] FLOW/JUDGE.** Before a change is drawn, judge it against `/design-review`'s rules and against code facts. A broken rule is a finding for the user, never a silent fix.
 - **[C] FLOW/STATE.** The state of a design is read from its files and its receipts, and `design-drafter build` prints it. `design-drafter agree` refuses an unread doc. `design-drafter brief` and `design-drafter drift` refuse a design that is not agreed, or that changed since. `design-drafter pr` refuses while a finding is unlogged or a call waits in the log.
 
