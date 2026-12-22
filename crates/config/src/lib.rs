@@ -14,8 +14,7 @@ pub use peer_score_params::ScoreParams;
 use serde::{Deserialize, Serialize};
 pub use silver_common::cell_store::PartialColumnsMode;
 use silver_common::{
-    ATTESTATION_SUBNETS, DEFAULT_CONGESTION_DELAY_ROUNDS, DEFAULT_CONGESTION_DELAY_SCALE,
-    DEFAULT_GOSSIP_BACKLOG_HIGH_MS, DEFAULT_GOSSIP_BACKLOG_LOW_MS,
+    ATTESTATION_SUBNETS, DEFAULT_GOSSIP_BACKLOG_HIGH_MS, DEFAULT_GOSSIP_BACKLOG_LOW_MS,
     DEFAULT_GOSSIP_MAX_BYTES_PER_SECOND, Enr, Error, GossipTopic, Identify, Keypair,
     MAX_BLOBS_PER_BLOCK, PeerId, SAMPLES_PER_SLOT, SYNC_COMMITTEE_SUBNETS, StreamProtocol,
     rpc_rate_limit::DEFAULT_MAX_INBOUND_STREAMS_PER_SECOND,
@@ -47,10 +46,6 @@ const fn default_u32<const V: u32>() -> u32 {
 }
 
 const fn default_u64<const V: u64>() -> u64 {
-    V
-}
-
-const fn default_bool<const V: bool>() -> bool {
     V
 }
 
@@ -165,18 +160,6 @@ pub struct Config {
     attestation_subnet_count: u8,
     #[serde(default)]
     partial_columns: PartialColumnsMode,
-    /// Round trips in a row a path's delay must stay over the congestion
-    /// controller's threshold before its window steps down.
-    #[serde(default = "default_u32::<DEFAULT_CONGESTION_DELAY_ROUNDS>")]
-    congestion_delay_rounds: u32,
-    /// Each such round trip after scales the window by the path's base delay
-    /// over its smoothed delay. Off: it takes a fixed step off the window.
-    #[serde(default = "default_bool::<DEFAULT_CONGESTION_DELAY_SCALE>")]
-    congestion_delay_scale: bool,
-    /// Follow each path's own part of the delay, separating the part common
-    /// to the node's sending connections.
-    #[serde(default)]
-    congestion_delay_common: bool,
     /// A peer's send queue is behind once its oldest message has waited this
     /// long to be taken by the transport, in milliseconds.
     #[serde(default = "default_u64::<DEFAULT_GOSSIP_BACKLOG_HIGH_MS>")]
@@ -607,18 +590,6 @@ impl Config {
 
     pub fn partial_columns(&self) -> PartialColumnsMode {
         self.partial_columns
-    }
-
-    pub fn congestion_delay_rounds(&self) -> u32 {
-        self.congestion_delay_rounds
-    }
-
-    pub fn congestion_delay_scale(&self) -> bool {
-        self.congestion_delay_scale
-    }
-
-    pub fn congestion_delay_common(&self) -> bool {
-        self.congestion_delay_common
     }
 
     pub fn gossip_backlog_high(&self) -> Duration {

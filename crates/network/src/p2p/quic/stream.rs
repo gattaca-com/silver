@@ -1,6 +1,9 @@
-use std::io::{Error, Write};
+use std::{
+    io::{Error, Write},
+    slice,
+};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use quinn_proto::{Connection, StreamId, WriteError};
 
 use crate::{
@@ -33,10 +36,16 @@ impl StreamByteCounters {
     }
 }
 
+/// The most one write hands the transport. Quinn counts a write against its
+/// send buffer until all of it is acknowledged. A larger write holds that
+/// room past the flight that carried it, and the next write waits on it.
+const WRITE_SEGMENT: usize = 16 << 10;
+
 pub struct StreamIoImpl<'a> {
     pub connection: &'a mut Connection,
     pub outbound: &'a mut OutboundBuffer,
     pub byte_counters: Option<StreamByteCounters>,
+    pub write_refused: bool,
 }
 
 impl StreamIoImpl<'_> {
@@ -46,6 +55,19 @@ impl StreamIoImpl<'_> {
             c.sent.add(n as u64);
         }
     }
+
+    /// Hands the transport up to `WRITE_SEGMENT` of `chunk`, and takes what
+    /// it accepts off the chunk's front.
+    fn write_segment(&mut self, id: StreamId, chunk: &mut Bytes) -> Result<usize, WriteError> {
+        let mut stream = self.connection.send_stream(id);
+        if chunk.len() <= WRITE_SEGMENT {
+            return stream.write_chunks(slice::from_mut(chunk)).map(|wrote| wrote.bytes);
+        }
+        let mut segment = chunk.slice(..WRITE_SEGMENT);
+        let wrote = stream.write_chunks(slice::from_mut(&mut segment))?.bytes;
+        chunk.advance(wrote);
+        Ok(wrote)
+    }
 }
 
 impl<'a> StreamIo for StreamIoImpl<'a> {
@@ -53,18 +75,21 @@ impl<'a> StreamIo for StreamIoImpl<'a> {
         // As `write_chunks`: a write taken in part is tried again.
         let mut written = 0;
         loop {
-            match self.connection.send_stream(id).write(&data[written..]) {
+            let segment = &data[written..data.len().min(written + WRITE_SEGMENT)];
+            match self.connection.send_stream(id).write(segment) {
                 Ok(wrote) => {
                     self.count_sent(wrote);
                     written += wrote;
                     if wrote == 0 || written == data.len() {
-                        return Ok(written);
+                        break;
                     }
                 }
-                Err(WriteError::Blocked) => return Ok(written),
+                Err(WriteError::Blocked) => break,
                 Err(e) => return Err(e.into()),
             }
         }
+        self.write_refused |= written < data.len();
+        Ok(written)
     }
 
     fn read_from_stream(&mut self, id: StreamId, data: &mut [u8]) -> Result<usize, StreamError> {
@@ -107,19 +132,20 @@ impl<'a> StreamIo for StreamIoImpl<'a> {
         // A write the transport takes part of is tried again: only a write it
         // refuses puts the stream among those it wakes when it has room.
         let mut written = 0;
-        loop {
-            match self.connection.send_stream(id).write_chunks(chunks) {
-                Ok(wrote) => {
-                    self.count_sent(wrote.bytes);
-                    written += wrote.bytes;
-                    if wrote.bytes == 0 || chunks.iter().all(|chunk| chunk.is_empty()) {
-                        return Ok(written);
+        'chunks: for chunk in chunks.iter_mut() {
+            while !chunk.is_empty() {
+                match self.write_segment(id, chunk) {
+                    Ok(0) | Err(WriteError::Blocked) => break 'chunks,
+                    Ok(wrote) => {
+                        self.count_sent(wrote);
+                        written += wrote;
                     }
+                    Err(e) => return Err(e.into()),
                 }
-                Err(WriteError::Blocked) => return Ok(written),
-                Err(e) => return Err(e.into()),
             }
         }
+        self.write_refused |= chunks.iter().any(|chunk| !chunk.is_empty());
+        Ok(written)
     }
 
     fn close_write(&mut self, id: StreamId) -> Result<(), StreamError> {

@@ -19,7 +19,7 @@ use silver_common::{
 use silver_discovery::Discovery;
 use silver_network::{
     BacklogMarks, Context, InboundLimits, NetEvent, NetworkTileEvent, NetworkTileInner, P2p,
-    SendResult, TolerantCubicConfig,
+    SendResult,
 };
 use tracing_subscriber::filter::LevelFilter;
 
@@ -65,10 +65,8 @@ pub fn broadcast(c: &mut Criterion) {
                             let key_bytes: [u8; 32] = secret.secret_bytes();
                             let keypair = Keypair::from_secret(&key_bytes).unwrap();
                             let server_id = keypair.peer_id();
-                            let congestion = TolerantCubicConfig::default();
                             let server_config =
-                                silver_network::create_server_config(&keypair, &congestion)
-                                    .unwrap();
+                                silver_network::create_server_config(&keypair).unwrap();
                             let server_endpoint = Endpoint::new(
                                 Arc::new(EndpointConfig::default()),
                                 Some(Arc::new(server_config)),
@@ -94,7 +92,6 @@ pub fn broadcast(c: &mut Criterion) {
                                 1024,
                                 Default::default(),
                                 InboundLimits::UNLIMITED,
-                                congestion,
                                 BacklogMarks::default(),
                             );
                             {
@@ -174,7 +171,6 @@ pub fn broadcast(c: &mut Criterion) {
                                 1024,
                                 Default::default(),
                                 InboundLimits::UNLIMITED,
-                                TolerantCubicConfig::default(),
                                 BacklogMarks::default(),
                             );
                             p2p.connect(

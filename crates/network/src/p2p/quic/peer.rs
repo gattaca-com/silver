@@ -26,6 +26,7 @@ use crate::{
         inbound_rate_limits::{InboundLimits, InboundRateLimits},
         quic::{
             Leased, OutboundGossip, SegmentedGossipLimits, SendResult,
+            congestion::CurrentPathSignal,
             leased::OutboundLeaseWheel,
             stream::{StreamByteCounters, StreamIoImpl},
         },
@@ -61,12 +62,23 @@ const ALLOC_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 /// The transport holds no more stream data than the path's congestion window
 /// and a cushion over it: what it may send now, and some to write into. The
 /// rest of what is to go to a peer waits in its queues here, where it is
-/// counted and may still be dropped. The cushion is at most half the window,
-/// so a small window does not hide a queue larger than itself.
+/// counted and may still be dropped. The cushion is at most half of what it
+/// is over, so a small window does not hide a queue larger than itself.
 const SEND_WINDOW_CUSHION: u64 = 64 << 10;
+/// Room over the window for what is acknowledged in part. Quinn counts a
+/// write until all of it is acknowledged, so a buffer of the window alone
+/// empties the flight before it takes the next write.
+const SEND_WINDOW_WRITES: u64 = 64 << 10;
+/// After a loss quinn holds what was acknowledged past the lost packet until
+/// that packet is delivered again. For `HOLE_ROUND_TRIPS` after one, the
+/// buffer is this many times as large, so that writes go on over the hole.
+const HOLE_SEND_WINDOWS: u64 = 3;
+const HOLE_ROUND_TRIPS: u32 = 3;
 
-fn send_window(cwnd: u64) -> u64 {
-    cwnd + SEND_WINDOW_CUSHION.min(cwnd / 2)
+fn send_window(cwnd: u64, holes: bool) -> u64 {
+    let held = cwnd + SEND_WINDOW_WRITES;
+    let cushion = SEND_WINDOW_CUSHION.min(held / 2);
+    if holes { HOLE_SEND_WINDOWS * held + cushion } else { held + cushion }
 }
 
 /// High and low wait marks for a peer's outbound gossip queue.
@@ -150,6 +162,7 @@ pub(crate) struct Peer {
     handle: ConnectionHandle,
     connection: Connection,
     gossip_backlog: Backlog,
+    path_signal: CurrentPathSignal,
     streams: FxHashMap<StreamId, Stream>,
     inbound_gossip: Option<StreamId>,
     outbound_gossip: Option<StreamId>,
@@ -214,6 +227,7 @@ impl Peer {
             cluster_stream: None,
             cluster_overwrites: 0,
             gossip_backlog: Backlog::new(backlog_marks),
+            path_signal: CurrentPathSignal::default(),
             created_at: now,
             handshake_completed: false,
             awaiting_inbound_handshake: inbound,
@@ -678,6 +692,7 @@ impl Peer {
             rpc_codec: None,
             out_buffer,
             needs_spin: true,
+            write_refused: false,
             setup_deadline: None,
             created_at: Instant::now(),
             last_activity: Instant::now(),
@@ -709,8 +724,11 @@ impl Peer {
         while self.connection.poll_timeout().is_some_and(|t| t <= now) {
             self.connection.handle_timeout(now);
         }
+        let holes = self.path_signal.of(&self.connection).is_some_and(|signal| {
+            signal.lost_within(HOLE_ROUND_TRIPS * self.connection.rtt(), now)
+        });
         let window = self.connection.congestion_state().window();
-        self.connection.set_send_window(send_window(window));
+        self.connection.set_send_window(send_window(window, holes));
         self.watch_gossip_backlog(now, on_event);
 
         if self.pending_shutdown.is_some_and(|(_, at)| now >= at) {
@@ -861,6 +879,9 @@ impl Peer {
         // Re-check after stream writes so a queue drained in this pass reports
         // its low crossing promptly instead of waiting for the next peer wake.
         self.watch_gossip_backlog(now, on_event);
+        if let Some(signal) = self.path_signal.of(&self.connection) {
+            signal.set_backlogged(self.streams.values().any(|stream| stream.write_refused));
+        }
     }
 
     /// Spin one stream and re-arm its bookkeeping: the `needs_spin` flag
@@ -955,6 +976,7 @@ impl Peer {
                         rpc_codec: None,
                         out_buffer: OutboundBuffer::Unset,
                         needs_spin: true,
+                        write_refused: false,
                         setup_deadline: None,
                         created_at: Instant::now(),
                         last_activity: Instant::now(),
@@ -1203,6 +1225,9 @@ struct Stream {
     /// credit). Fresh streams are born flagged — the initial negotiate
     /// write, and bytes delivered with `Opened`, emit no event.
     needs_spin: bool,
+    /// The transport refused part of a write at the last spin, and the data
+    /// still waits.
+    write_refused: bool,
     setup_deadline: Option<Instant>,
     created_at: Instant,
     /// Last observed progress (event-driven only — the periodic sweep must
@@ -1264,6 +1289,7 @@ impl Stream {
             connection,
             outbound: &mut self.out_buffer,
             byte_counters: StreamByteCounters::for_state(&state),
+            write_refused: false,
         };
 
         let result = state.spin(
@@ -1309,6 +1335,7 @@ impl Stream {
             }
             result => result,
         };
+        self.write_refused = io.write_refused;
 
         match result {
             Ok(StreamState::Finished) => {
@@ -1706,7 +1733,7 @@ mod backlog_tests {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, io::Write, net::SocketAddr, sync::Arc, time::Instant};
+    use std::{collections::HashMap, io::Write, net::SocketAddr, slice, sync::Arc, time::Instant};
 
     use mio::{Poll, Token};
     use quinn_proto::{DatagramEvent, Endpoint, EndpointConfig};
@@ -1726,6 +1753,7 @@ mod tests {
                 CONNECTION_RECEIVE_WINDOW,
                 leased::{GOSSIP_DELIVERY_TIMEOUT, OUTBOUND_LEASE_TICK},
             },
+            streams::StreamIo,
         },
         socket::Socket,
     };
@@ -2000,7 +2028,6 @@ mod tests {
                 16,
                 FxHashMap::default(),
                 InboundLimits::default(),
-                super::super::TolerantCubicConfig::default(),
                 BacklogMarks::default(),
             );
             endpoint.peers.insert(self.client_peer.handle, self.client_peer);
@@ -2014,10 +2041,8 @@ mod tests {
 
             let server_kp = Keypair::from_secret(&[1u8; 32]).unwrap();
             let client_kp = Keypair::from_secret(&[2u8; 32]).unwrap();
-            let congestion = super::super::TolerantCubicConfig::default();
 
-            let server_config =
-                super::super::create_server_config(&server_kp, &congestion).unwrap();
+            let server_config = super::super::create_server_config(&server_kp).unwrap();
             let mut server_ep = Endpoint::new(
                 Arc::new(EndpointConfig::default()),
                 Some(Arc::new(server_config)),
@@ -2028,12 +2053,8 @@ mod tests {
             let mut client_ep =
                 Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
 
-            let client_config = super::super::create_client_config(
-                &client_kp,
-                Some(server_kp.peer_id()),
-                &congestion,
-            )
-            .unwrap();
+            let client_config =
+                super::super::create_client_config(&client_kp, Some(server_kp.peer_id())).unwrap();
             let (client_handle, client_conn) =
                 client_ep.connect(now, client_config, server_addr, "x").unwrap();
             let mut client_peer = Peer::new(
@@ -2524,7 +2545,6 @@ mod tests {
                 16,
                 FxHashMap::default(),
                 InboundLimits::default(),
-                super::super::TolerantCubicConfig::default(),
                 BacklogMarks::default(),
             );
             p2p.peers.insert(handle, client_peer);
@@ -2569,7 +2589,6 @@ mod tests {
             16,
             FxHashMap::default(),
             InboundLimits::default(),
-            super::super::TolerantCubicConfig::default(),
             BacklogMarks::default(),
         );
         p2p.peers.insert(handle, client_peer);
@@ -4018,5 +4037,99 @@ mod tests {
             }
         }
         assert!(saw_low, "stopping the gossip stream must clear the active backlog");
+    }
+
+    #[test]
+    fn the_send_buffer_is_the_window_and_room_to_write_into() {
+        let small = 4 * 1200;
+        assert_eq!(send_window(small, false), (small + SEND_WINDOW_WRITES) * 3 / 2);
+        let held = (1 << 20) + SEND_WINDOW_WRITES;
+        assert_eq!(send_window(1 << 20, false), held + SEND_WINDOW_CUSHION);
+        assert_eq!(send_window(1 << 20, true), HOLE_SEND_WINDOWS * held + SEND_WINDOW_CUSHION);
+    }
+
+    /// A stream of `pair`'s client, with room for `ROOM` bytes in the
+    /// transport.
+    const ROOM: usize = 40 << 10;
+
+    fn stream_with_room(pair: &mut PeerPair) -> (StreamId, Vec<u8>) {
+        let connection = &mut pair.client_peer.connection;
+        connection.set_send_window(ROOM as u64);
+        let payload = (0..100 << 10).map(|i| i as u8).collect();
+        (connection.streams().open(Dir::Bi).unwrap(), payload)
+    }
+
+    #[test]
+    fn a_chunk_resumes_where_the_transport_refused_it() {
+        let mut pair = PeerPair::new();
+        let (id, payload) = stream_with_room(&mut pair);
+        let mut outbound = OutboundBuffer::Unset;
+        let mut io = StreamIoImpl {
+            connection: &mut pair.client_peer.connection,
+            outbound: &mut outbound,
+            byte_counters: None,
+            write_refused: false,
+        };
+        let mut chunk = Bytes::from(payload.clone());
+
+        assert_eq!(io.write_chunks(id, slice::from_mut(&mut chunk)).unwrap(), ROOM);
+        assert!(io.write_refused);
+        assert_eq!(&chunk[..], &payload[ROOM..]);
+
+        io.connection.set_send_window(u64::MAX);
+        io.write_refused = false;
+        let rest = io.write_chunks(id, slice::from_mut(&mut chunk)).unwrap();
+        assert_eq!(rest, payload.len() - ROOM);
+        assert!(!io.write_refused);
+        assert!(chunk.is_empty());
+    }
+
+    #[test]
+    fn a_slice_is_written_up_to_what_the_transport_refuses() {
+        let mut pair = PeerPair::new();
+        let (id, payload) = stream_with_room(&mut pair);
+        let mut outbound = OutboundBuffer::Unset;
+        let mut io = StreamIoImpl {
+            connection: &mut pair.client_peer.connection,
+            outbound: &mut outbound,
+            byte_counters: None,
+            write_refused: false,
+        };
+
+        assert_eq!(io.write_to_stream(id, &payload).unwrap(), ROOM);
+        assert!(io.write_refused);
+
+        io.connection.set_send_window(u64::MAX);
+        io.write_refused = false;
+        assert_eq!(io.write_to_stream(id, &payload[ROOM..]).unwrap(), payload.len() - ROOM);
+        assert!(!io.write_refused);
+    }
+
+    /// The controller is told of data the transport refused, and again once
+    /// it has taken all of it.
+    #[test]
+    fn the_peer_tells_its_paths_controller_of_waiting_data() {
+        let mut client_h = PeerHarness::new();
+        let mut server_h = PeerHarness::new();
+        let now = Instant::now();
+        let mut pair = PeerPair::new();
+        let backlogged = |peer: &mut Peer| {
+            peer.path_signal.of(&peer.connection).expect("the path's controller").backlogged()
+        };
+        assert!(!backlogged(&mut pair.client_peer));
+
+        fill_outbound_gossip(&mut pair, &mut client_h, &mut server_h, now, 0xEF);
+        assert!(backlogged(&mut pair.client_peer));
+
+        let queue_empty = |peer: &Peer| peer.gossip_queue().is_none_or(|q| q.oldest().is_none());
+        for _ in 0..200 {
+            pair.step(now, &mut client_h, &mut server_h, &mut |_| {}, &mut |_| {});
+            server_h.drain_inbound();
+            if queue_empty(&pair.client_peer) {
+                break;
+            }
+        }
+        assert!(queue_empty(&pair.client_peer));
+        assert!(!backlogged(&mut pair.client_peer));
     }
 }

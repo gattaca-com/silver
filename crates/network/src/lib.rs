@@ -5,8 +5,8 @@ mod tile;
 use std::net::SocketAddr;
 
 pub use p2p::{
-    BacklogMarks, ClusterNodes, Context, InboundLimits, NetEvent, P2p, SendResult,
-    TolerantCubicConfig, create_endpoint, create_server_config,
+    BacklogMarks, ClusterNodes, Context, InboundLimits, NetEvent, P2p, SendResult, create_endpoint,
+    create_server_config,
 };
 use silver_common::{PeerConnectionId, PeerId};
 pub use tile::{Event as NetworkTileEvent, NetworkTile, NetworkTileInner};

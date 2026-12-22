@@ -16,8 +16,7 @@ use silver_common::{
 use silver_config::DiscoveryConfig;
 use silver_discovery::DiscV5;
 use silver_network::{
-    BacklogMarks, Context, InboundLimits, NetworkTile, P2p, TolerantCubicConfig, create_endpoint,
-    create_server_config,
+    BacklogMarks, Context, InboundLimits, NetworkTile, P2p, create_endpoint, create_server_config,
 };
 
 use crate::probe::InboundFrame;
@@ -86,8 +85,7 @@ impl Node {
             Enr::empty(keypair.secret_key()).map_err(io::Error::other)?,
             [0, 0, 0, 0],
         );
-        let congestion = TolerantCubicConfig::default();
-        let server_config = create_server_config(&keypair, &congestion)?;
+        let server_config = create_server_config(&keypair)?;
         let endpoint = create_endpoint(Some(Arc::new(server_config)))?;
         // Measure transport throughput without the node's inbound rate caps.
         let p2p = P2p::new(
@@ -96,7 +94,6 @@ impl Node {
             1024,
             Default::default(),
             InboundLimits::UNLIMITED,
-            congestion,
             BacklogMarks::default(),
         );
         let mut network = NetworkTile::new(discovery_addr, discovery, listen, p2p, context)
