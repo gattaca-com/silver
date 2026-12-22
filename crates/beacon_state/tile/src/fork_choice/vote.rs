@@ -1,6 +1,6 @@
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, Epoch, SLOTS_PER_EPOCH, ShufflingId, Slot, validator_capacity,
+    B256, Epoch, SLOTS_PER_EPOCH, ShufflingId, Slot, ValidatorsView, validator_capacity,
 };
 use silver_ssz::ssz_view::{MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTING_INDICES};
 
@@ -383,6 +383,21 @@ impl ForkChoice {
 
     pub fn mark_equivocating(&mut self, idx: usize) {
         self.vote_tracker.mark_equivocating(idx);
+    }
+
+    /// Spec `is_head_weak` counts equivocators at their raw effective balance,
+    /// slashed or not, so `JustifiedBalances` cannot serve here.
+    pub fn weigh_boost_parent_equivocators(
+        &mut self,
+        committees: impl Iterator<Item = u32>,
+        justified: ValidatorsView<'_>,
+    ) {
+        let weight = committees
+            .map(|vi| vi as usize)
+            .filter(|&vi| self.vote_tracker.is_equivocating(vi))
+            .map(|vi| justified.effective_balance(vi))
+            .sum();
+        self.boost_parent_equivocators = Some(weight);
     }
 
     /// Spec `on_attestation` folds a vote only once `current_slot >= slot + 1`;

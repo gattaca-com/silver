@@ -890,6 +890,8 @@ fn status_event_carries_the_head_s_execution_status() {
         payload_verified: true,
         is_gloas: false,
         timely: true,
+        ptc_timely: true,
+        proposer_index: 0,
     });
     assert_eq!(tile.fork_choice.find_head(), CHILD_ROOT);
     assert!(head_optimistic(&mut tile));
@@ -1169,6 +1171,8 @@ impl HeadRig {
             payload_verified: payload.verified,
             is_gloas: payload.is_gloas,
             timely: true,
+            ptc_timely: true,
+            proposer_index: 0,
         });
         self.tile.last_applied = state_id;
         self.tile.recompute_head(|_| {});
@@ -1727,6 +1731,27 @@ fn a_ptc_majority_returns_the_head_to_the_parent_with_its_full_payload() {
     assert_eq!(events.reorgs(), [71], "the head left B for its parent");
 }
 
+/// Slashings arriving after the boost still make its parent strong.
+#[test]
+fn equivocators_marked_after_the_boost_release_it() {
+    const SIBLING_ROOT: B256 = [0x0C; 32];
+    let mut rig = HeadRig::new();
+    let a = rig.import_gloas(A_ROOT, 71, A_PREVIOUS, A_CURRENT, true);
+    rig.import_gloas(SIBLING_ROOT, 71, A_PREVIOUS, A_CURRENT, true);
+    rig.advance_to_slot(72);
+    let _ = rig.crank();
+    rig.import_empty_child(B_ROOT, 72, A_ROOT, a, B_PREVIOUS, B_CURRENT);
+    rig.tile.fork_choice.set_proposer_boost(B_ROOT);
+    assert_eq!(voted_weight(&mut rig.tile, B_ROOT), 0, "withheld on a weak parent");
+
+    for validator in 0..8 {
+        rig.tile.fork_choice.mark_equivocating(validator);
+    }
+    let boost = rig.tile.fork_choice.proposer_boost_score();
+    assert_ne!(boost, 0);
+    assert_eq!(voted_weight(&mut rig.tile, B_ROOT), boost);
+}
+
 /// Votes take effect when the next slot tick recomputes the head.
 #[test]
 fn a_vote_driven_reorg_publishes_the_new_head_and_reports_the_reorg() {
@@ -1965,6 +1990,8 @@ fn anchor_child(block_root: B256, state_id: StateId) -> BlockImport {
         payload_verified: true,
         is_gloas: false,
         timely: true,
+        ptc_timely: true,
+        proposer_index: 0,
     }
 }
 
@@ -4168,6 +4195,8 @@ fn import_test_block(
         payload_verified: true,
         is_gloas: false,
         timely: true,
+        ptc_timely: true,
+        proposer_index: 0,
     });
 }
 
@@ -5628,7 +5657,7 @@ fn votes_weigh_justified_effective_balances() {
     tile.fork_choice.set_proposer_boost(anchor);
     let committee_weight = 8 * MAX_EFFECTIVE_BALANCE / SLOTS_PER_EPOCH;
     assert_eq!(
-        tile.fork_choice.proposer_boost_score,
+        tile.fork_choice.proposer_boost_score(),
         committee_weight * PROPOSER_SCORE_BOOST_PERCENT / 100
     );
 }
@@ -6390,6 +6419,8 @@ impl ThreeForks {
             payload_verified: true,
             is_gloas: false,
             timely: true,
+            ptc_timely: true,
+            proposer_index: 0,
         });
     }
 
@@ -6852,6 +6883,8 @@ fn finalize_promotes_every_tier_into_checkpoint_encode() {
         payload_verified: true,
         is_gloas: false,
         timely: true,
+        ptc_timely: true,
+        proposer_index: 0,
     });
     tile.last_applied = f_id;
     tile.fork_choice.set_finalized_checkpoint(f_cp);

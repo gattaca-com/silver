@@ -35,9 +35,11 @@ pub(super) const ROOT: usize = 0;
 pub(super) const GENESIS_EPOCH: Epoch = 0;
 
 pub const PROPOSER_SCORE_BOOST_PERCENT: u64 = 40;
+const REORG_HEAD_WEIGHT_THRESHOLD: u64 = 20;
 
-fn proposer_boost_score(total_weight: u64) -> u64 {
-    (total_weight / SLOTS_PER_EPOCH) * PROPOSER_SCORE_BOOST_PERCENT / 100
+/// Spec `calculate_committee_fraction`.
+fn committee_fraction(total_weight: u64, percent: u64) -> u64 {
+    (total_weight / SLOTS_PER_EPOCH) * percent / 100
 }
 
 #[derive(Default)]
@@ -49,14 +51,16 @@ pub struct ForkChoice {
     unrealized_justified_checkpoint: Checkpoint,
     unrealized_finalized_checkpoint: Checkpoint,
 
-    // Spec proposer boost. `*_root`/`*_score` is the *current* target, set on a
-    // timely current-slot block import and zeroed at the next slot boundary.
+    // Spec proposer boost. `proposer_boost_root` is the *current* target, set on
+    // a timely current-slot block import and zeroed at the next slot boundary.
     // `applied_*` is what the last `apply_score_changes` folded into weights, so
     // the next call can net the previous boost out before applying the current.
     pub proposer_boost_root: B256,
-    pub proposer_boost_score: u64,
     pub(super) applied_boost_root: B256,
     pub(super) applied_boost_score: u64,
+    /// Weight of the equivocators in the boosted parent's committees. `None`
+    /// when the boost applies whatever the parent weighs.
+    boost_parent_equivocators: Option<u64>,
 
     vote_tracker: VoteTracker,
     /// Eligible gossip and block votes waiting for their slot to pass.
@@ -99,6 +103,8 @@ pub struct BlockImport {
     pub payload_verified: bool,
     pub is_gloas: bool,
     pub timely: bool,
+    pub ptc_timely: bool,
+    pub proposer_index: u64,
 }
 
 impl ForkChoice {
@@ -151,6 +157,9 @@ impl ForkChoice {
             },
             ptc: PtcVotes::default(),
             timely: true,
+            ptc_timely: true,
+            // Unknown, and no other stored block shares the anchor's slot.
+            proposer_index: u64::MAX,
         });
         lookup.insert(finalized_block_root, 0);
 
@@ -162,9 +171,9 @@ impl ForkChoice {
             unrealized_justified_checkpoint: justified_checkpoint,
             unrealized_finalized_checkpoint: finalized_checkpoint,
             proposer_boost_root: [0u8; 32],
-            proposer_boost_score: 0,
             applied_boost_root: [0u8; 32],
             applied_boost_score: 0,
+            boost_parent_equivocators: None,
             vote_tracker: VoteTracker::with_capacity(capacity, gloas_fork_epoch),
             pending_votes: VoteBatch::with_capacity(capacity / SLOTS_PER_EPOCH as usize),
             pending_block_votes: VoteBatch::default(),
@@ -215,6 +224,8 @@ impl ForkChoice {
             },
             ptc: PtcVotes::default(),
             timely: b.timely,
+            ptc_timely: b.ptc_timely,
+            proposer_index: b.proposer_index,
         });
         self.lookup.insert(b.block_root, node_idx);
         self.retry_block_votes(&b.block_root);
@@ -334,7 +345,7 @@ impl ForkChoice {
 
     pub fn set_proposer_boost(&mut self, root: B256) {
         self.proposer_boost_root = root;
-        self.proposer_boost_score = proposer_boost_score(self.justified.total_weight());
+        self.boost_parent_equivocators = self.extends_equivocation(&root).then_some(0);
         self.head_moved = true;
     }
 

@@ -17,7 +17,10 @@ use silver_common::{
 };
 use silver_ssz::ssz_view::PAYLOAD_ATTESTATION_MESSAGE_SIZE;
 
-use super::{BeaconStateTile, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, SelectedHead};
+use super::{
+    BeaconStateTile, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, SelectedHead,
+    shuffling_cache::ShufflingRequest,
+};
 use crate::{
     fork_choice::PTC_MASK_WORDS,
     stf,
@@ -62,11 +65,15 @@ impl BeaconStateTile {
             return;
         }
 
-        // Justified is lifted only to resident roots; fall back to the head if
-        // somehow absent (boot before the anchor node is wired).
-        let sid = self.checkpoint_state(jc).unwrap_or(self.last_applied);
+        let sid = self.justified_state();
         let validators = self.state.read_view(sid).validators;
         self.fork_choice.justified.install(jc, validators);
+    }
+
+    /// Justified is lifted only to resident roots; fall back to the head if
+    /// somehow absent (boot before the anchor node is wired).
+    fn justified_state(&mut self) -> StateId {
+        self.checkpoint_state(self.fork_choice.justified_checkpoint).unwrap_or(self.last_applied)
     }
 
     /// `false` when none is pending.
@@ -118,9 +125,26 @@ impl BeaconStateTile {
         // checkpoint and fold weight against the new balances in this same pass.
         self.lift_checkpoints();
         self.refresh_justified_balances();
+        self.weigh_boost_parent_equivocators();
         self.fork_choice.recompute_head();
         self.follow_head(emit);
         self.shuffling_cache.protect_head(&self.state.read_view(self.last_applied));
+    }
+
+    /// Runs on every recompute: a slashing can add equivocators mid-slot.
+    fn weigh_boost_parent_equivocators(&mut self) {
+        let Some(parent) = self.fork_choice.equivocated_boost_parent() else { return };
+        let justified = self.justified_state();
+        let node = self.fork_choice.node(parent);
+        let slot = node.slot;
+        let view = self.state.read_view(node.state_id);
+        let request = ShufflingRequest::new(&view, slot / SLOTS_PER_EPOCH)
+            .expect("shuffling decision is in the block's state history");
+        let shuffling = self.shuffling_cache.get(request);
+        let committees = (0..shuffling.committees_per_slot)
+            .flat_map(|index| shuffling.committee(slot, index).iter().copied());
+        let validators = self.state.read_view(justified).validators;
+        self.fork_choice.weigh_boost_parent_equivocators(committees, validators);
     }
 
     /// A block that lost fork choice, or a reorg by weight alone, leaves

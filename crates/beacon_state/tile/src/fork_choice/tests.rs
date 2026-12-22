@@ -73,6 +73,8 @@ fn block(
         payload_verified: true,
         is_gloas: false,
         timely: true,
+        ptc_timely: true,
+        proposer_index: 0,
     }
 }
 
@@ -1019,8 +1021,9 @@ fn proposer_boost_flips_then_expires() {
     assert_eq!(fc.find_head(), root(3));
 
     // Boost root(2) above root(3): head flips.
+    let (group, id) = registry(&[32_000_000_000]);
+    install(&mut fc, &group, id);
     fc.proposer_boost_root = root(2);
-    fc.proposer_boost_score = 150;
     fc.weight_deltas = vec![WeightDelta::default(); fc.nodes.len()];
     fc.apply_score_changes();
     assert_eq!(fc.find_head(), root(2));
@@ -1610,8 +1613,9 @@ fn gloas_boost_is_pending_not_empty() {
     );
     // Boosted current-slot block, envelope not yet revealed.
     fc.on_block(gloas_block(1, root(2), root(1), g, g, PayloadStatus::Full, false));
+    let (group, id) = registry(&[32_000_000_000]);
+    install(&mut fc, &group, id);
     fc.proposer_boost_root = root(2);
-    fc.proposer_boost_score = 1000;
     fc.weight_deltas = vec![WeightDelta::default(); fc.nodes.len()];
     fc.apply_score_changes();
     // Unverified → EMPTY; the heavy boost (pending) does not force a branch.
@@ -1868,10 +1872,11 @@ fn proposer_boost_on_an_invalid_block_does_not_weigh_its_ancestors() {
     let (j, f) = (fc.justified_checkpoint, fc.finalized_checkpoint());
     fc.on_block(block(1, root(2), root(1), j, f));
     fc.on_block(block(2, root(4), root(2), j, f));
+    let (group, id) = registry(&[32_000_000_000]);
+    install(&mut fc, &group, id);
     fc.proposer_boost_root = root(4);
-    fc.proposer_boost_score = 100;
     fc.recompute_head();
-    assert_eq!(weight(&fc, root(2)), 100);
+    assert_ne!(weight(&fc, root(2)), 0);
 
     fc.on_payload_invalid(&root(4), None);
     fc.recompute_head();
@@ -1879,7 +1884,6 @@ fn proposer_boost_on_an_invalid_block_does_not_weigh_its_ancestors() {
     assert_eq!(weight(&fc, root(1)), 0);
 
     fc.proposer_boost_root = [0; 32];
-    fc.proposer_boost_score = 0;
     fc.recompute_head();
     assert_eq!(weight(&fc, root(1)), 0, "withdrawing the boost removes nothing twice");
 }
@@ -1937,4 +1941,98 @@ fn repeated_ptc_observations_replace_only_the_selected_positions() {
     assert_eq!((votes.present_count(), votes.da_count()), (1, 0));
     votes.record(1, false, true);
     assert_eq!((votes.present_count(), votes.da_count()), (0, 1));
+}
+
+/// The boost follows the justified balances of each recompute, not those at
+/// the boosted block's import.
+#[test]
+fn proposer_boost_follows_a_justified_move() {
+    let mut fc = anchored(0);
+    let (j, f) = (fc.justified_checkpoint, fc.finalized_checkpoint());
+    fc.on_block(block(1, root(2), root(1), j, f));
+    fc.set_proposer_boost(root(2));
+    for validators in [1, 3, 2] {
+        let (group, id) = registry(&vec![32_000_000_000; validators]);
+        install(&mut fc, &group, id);
+        fc.recompute_head();
+        assert_eq!(weight(&fc, root(1)), 400_000_000 * validators as u64);
+    }
+}
+
+/// Gloas `root(4)` at `child_slot` is boosted on `root(2)` at slot 1. `root(3)`
+/// is another block of `root(2)`'s proposer at slot 1. 32 validators of 32 ETH
+/// leave a weak head below 6.4 ETH.
+fn boosted_child_of_an_equivocation(child_slot: Slot, sibling_ptc_timely: bool) -> ForkChoice {
+    let fin = cp(0, 1);
+    let (group, id) = registry(&[32_000_000_000; 32]);
+    let mut fc = anchored_with_gloas(32, 0);
+    install(&mut fc, &group, id);
+    const EQUIVOCATING_PROPOSER: u64 = 7;
+    let gloas = |slot, block_root, ptc_timely| BlockImport {
+        ptc_timely,
+        proposer_index: EQUIVOCATING_PROPOSER,
+        ..gloas_block(slot, block_root, root(1), fin, fin, PayloadStatus::Empty, false)
+    };
+    fc.on_block(gloas(1, root(2), true));
+    fc.on_block(gloas(1, root(3), sibling_ptc_timely));
+    fc.on_block(BlockImport {
+        proposer_index: 0,
+        ..gloas_block(child_slot, root(4), root(2), fin, fin, PayloadStatus::Empty, false)
+    });
+    fc.set_proposer_boost(root(4));
+    fc
+}
+
+fn boost_applied(fc: &mut ForkChoice) -> bool {
+    fc.recompute_head();
+    let boosted = weight(fc, root(4));
+    assert!(boosted == 0 || boosted == fc.proposer_boost_score());
+    boosted != 0
+}
+
+#[test]
+fn proposer_boost_is_withheld_from_the_child_of_a_weak_equivocating_parent() {
+    let mut fc = boosted_child_of_an_equivocation(2, true);
+    assert!(!boost_applied(&mut fc));
+    assert_eq!(weight(&fc, root(2)), 0, "nothing reaches the ancestors either");
+}
+
+#[test]
+fn proposer_boost_applies_when_the_equivocation_missed_the_ptc_deadline() {
+    let mut fc = boosted_child_of_an_equivocation(2, false);
+    assert!(boost_applied(&mut fc));
+}
+
+#[test]
+fn proposer_boost_applies_on_a_parent_two_slots_back() {
+    let mut fc = boosted_child_of_an_equivocation(3, true);
+    assert!(boost_applied(&mut fc));
+}
+
+#[test]
+fn proposer_boost_applies_on_a_strong_parent() {
+    let mut fc = boosted_child_of_an_equivocation(2, true);
+    vote(&mut fc, 0, root(2), 0);
+    assert!(boost_applied(&mut fc));
+}
+
+/// Spec `is_head_weak` adds the parent slot's equivocators to its weight, also
+/// those slashed in the justified state.
+#[test]
+fn parent_slot_equivocators_count_toward_the_parent() {
+    let mut fc = boosted_child_of_an_equivocation(2, true);
+    let (mut group, id) = registry(&[32_000_000_000; 32]);
+    let mut slashed = group.roll_from(id);
+    slashed.set_slashed(5, true);
+    let id = slashed.commit();
+    assert!(!boost_applied(&mut fc));
+
+    fc.mark_equivocating(5);
+    fc.weigh_boost_parent_equivocators([4, 6].into_iter(), group.view(id));
+    assert!(!boost_applied(&mut fc), "equivocators of other slots do not count");
+    fc.weigh_boost_parent_equivocators([4, 5, 6].into_iter(), group.view(id));
+    assert!(boost_applied(&mut fc));
+
+    fc.on_tick(3);
+    assert_eq!(fc.equivocated_boost_parent(), None, "the boost expired");
 }
