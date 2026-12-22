@@ -5,11 +5,16 @@ use flux_profiler::timed;
 use super::sync_committees::SyncCommittees;
 use crate::{
     DecomposeError, FinalizedValidators,
-    decompose::common::{F22, F23, HISTORICAL_SUMMARY_SSZ_SIZE, Offsets, b256},
+    decompose::{
+        Section, Sections,
+        common::{HISTORICAL_SUMMARY_SSZ_SIZE, b256, split_records},
+        position,
+    },
+    encode::FixedPart,
     merkle::{B256, MerkleStack, hash_list},
     reanchor::drain_promoted_prefix,
     ring::Reset,
-    types::{HISTORICAL_ROOTS_LIMIT, HistoricalSummary, SYNC_COMMITTEE_SIZE, SyncCommittee},
+    types::{BLSPubkey, HISTORICAL_ROOTS_LIMIT, HistoricalSummary, SyncCommittee},
 };
 
 /// Used as BOTH the finalized base AND the per-fork delta entry — for the base
@@ -74,37 +79,27 @@ impl LongtailState {
 impl LongtailState {
     #[timed]
     pub(crate) fn from_ssz(
-        ssz: &[u8],
-        o: &Offsets,
+        sections: &Sections<'_>,
         validators: &FinalizedValidators,
     ) -> Result<Self, DecomposeError> {
         let mut lt = Self::default();
 
         lt.committees.fill_rehashing(|current, next| {
-            read_sync_committee(ssz, o.layout.at(F22), "current", current)?;
-            read_sync_committee(ssz, o.layout.at(F23), "next", next)
-        })?;
+            read_sync_committee(sections.at(position::CURRENT_SYNC_COMMITTEE), current);
+            read_sync_committee(sections.at(position::NEXT_SYNC_COMMITTEE), next);
+        });
 
-        let hs_bytes = &ssz[o.hist_summaries..o.pending_deposits];
-        if !hs_bytes.len().is_multiple_of(HISTORICAL_SUMMARY_SSZ_SIZE) {
-            return Err(DecomposeError::HistoricalSummariesLenNotMultiple { len: hs_bytes.len() });
-        }
-        let hs_count = hs_bytes.len() / HISTORICAL_SUMMARY_SSZ_SIZE;
-        if hs_count > HISTORICAL_ROOTS_LIMIT {
-            return Err(DecomposeError::TooManyHistoricalSummaries {
-                n: hs_count,
-                max: HISTORICAL_ROOTS_LIMIT,
-            });
-        }
-        lt.historical_summaries.reserve_exact(hs_count);
-        for i in 0..hs_count {
-            let s = &hs_bytes[i * HISTORICAL_SUMMARY_SSZ_SIZE..];
-            lt.historical_summaries.push(HistoricalSummary {
-                block_summary_root: b256(s, 0),
-                state_summary_root: b256(s, 32),
-            });
-        }
-
+        let summaries = split_records(
+            "historical_summaries",
+            sections.body(Section::HistoricalSummaries),
+            HISTORICAL_SUMMARY_SSZ_SIZE,
+            HISTORICAL_ROOTS_LIMIT,
+        )?;
+        lt.historical_summaries.reserve_exact(summaries.len());
+        lt.historical_summaries.extend(summaries.map(|s| HistoricalSummary {
+            block_summary_root: b256(s, 0),
+            state_summary_root: b256(s, 32),
+        }));
         lt.historical_summaries_root = hash_summaries(&lt.historical_summaries);
 
         lt.committees.set_indices(std::array::from_fn(|i| {
@@ -116,31 +111,10 @@ impl LongtailState {
     }
 }
 
-fn read_sync_committee(
-    s: &[u8],
-    off: usize,
-    which: &'static str,
-    sc: &mut SyncCommittee,
-) -> Result<(), DecomposeError> {
-    const SC_SIZE: usize = SYNC_COMMITTEE_SIZE * 48 + 48;
-    let end = off.checked_add(SC_SIZE).ok_or(DecomposeError::SyncCommitteeOutOfBounds {
-        which,
-        off,
-        end: 0,
-        len: s.len(),
-    })?;
-    let bytes = s.get(off..end).ok_or(DecomposeError::SyncCommitteeOutOfBounds {
-        which,
-        off,
-        end,
-        len: s.len(),
-    })?;
-    for i in 0..SYNC_COMMITTEE_SIZE {
-        sc.pubkeys[i].copy_from_slice(&bytes[i * 48..(i + 1) * 48]);
-    }
-    sc.aggregate_pubkey
-        .copy_from_slice(&bytes[SYNC_COMMITTEE_SIZE * 48..SYNC_COMMITTEE_SIZE * 48 + 48]);
-    Ok(())
+fn read_sync_committee(ssz: &[u8], committee: &mut SyncCommittee) {
+    let (pubkeys, rest) = ssz.split_at(size_of_val(&committee.pubkeys));
+    committee.pubkeys.as_flattened_mut().copy_from_slice(pubkeys);
+    committee.aggregate_pubkey.copy_from_slice(&rest[..size_of::<BLSPubkey>()]);
 }
 
 impl Reset for LongtailState {
@@ -167,4 +141,17 @@ pub(super) fn hash_summaries<'a>(
         MerkleStack::new(HISTORICAL_ROOTS_LIMIT),
         summaries.into_iter().map(HistoricalSummary::leaf),
     )
+}
+
+impl SyncCommittees {
+    pub(crate) fn write_fixed(&self, fixed: &mut FixedPart) {
+        for (at, committee) in [
+            (position::CURRENT_SYNC_COMMITTEE, self.current()),
+            (position::NEXT_SYNC_COMMITTEE, self.next()),
+        ] {
+            let pubkeys = committee.pubkeys.as_flattened();
+            fixed.put(at, pubkeys);
+            fixed.put(at + pubkeys.len(), &committee.aggregate_pubkey);
+        }
+    }
 }

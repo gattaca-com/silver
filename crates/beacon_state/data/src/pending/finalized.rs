@@ -170,6 +170,10 @@ impl<Q: QueueItem> Queue<Q> {
         self.entries.len()
     }
 
+    pub(crate) fn ssz_len(&self) -> usize {
+        self.len() * Q::SSZ_SIZE
+    }
+
     /// Entries in order — indexed by the delta's reads, iterated by SSZ encode.
     #[inline]
     pub(crate) fn entries(&self) -> &[Q] {

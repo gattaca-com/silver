@@ -6,7 +6,7 @@
 use std::{fs, path::Path};
 
 use silver_beacon_state_data::{
-    BeaconState, EpochGroup, LongtailGroup, SpecConfig, StateId, StateWriterView,
+    BeaconState, EpochGroup, ForkName, LongtailGroup, SpecConfig, StateId, StateWriterView,
 };
 
 /// Snappy-decompress a file.
@@ -46,15 +46,25 @@ pub fn load_state(path: &Path) -> LoadedState {
 /// routing in `BeaconState::decompose`; the harness knows the layout is Gloas.
 pub fn load_state_gloas(path: &Path) -> LoadedState {
     anchor(
-        BeaconState::decompose_gloas(&snappy_decode(path), &SpecConfig::reference(), None)
-            .unwrap_or_else(|e| panic!("{}: decompose_gloas failed: {e}", path.display())),
+        BeaconState::decompose_as(
+            ForkName::Gloas,
+            &snappy_decode(path),
+            &SpecConfig::reference(),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{}: decompose as Gloas failed: {e}", path.display())),
     )
 }
 
 pub fn load_state_heze(path: &Path) -> LoadedState {
     anchor(
-        BeaconState::decompose_heze(&snappy_decode(path), &SpecConfig::reference(), None)
-            .unwrap_or_else(|e| panic!("{}: decompose_heze failed: {e}", path.display())),
+        BeaconState::decompose_as(
+            ForkName::Heze,
+            &snappy_decode(path),
+            &SpecConfig::reference(),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{}: decompose as Heze failed: {e}", path.display())),
     )
 }
 

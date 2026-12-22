@@ -5,11 +5,13 @@ use super::{
 };
 use crate::{
     decompose::{
-        common::{F17, F18, F19, F20, F29, F37, StateLayout, read_checkpoint, read_fork, u64_le},
-        gloas::{G_DEPOSIT_BALANCE_TO_CONSUME, G_PROPOSER_LOOKAHEAD, G_PTC_WINDOW},
+        Sections, StateLayout,
+        common::{read_checkpoint, u64_le},
+        position,
     },
+    encode::FixedPart,
     gloas::zeroed_ptc_window,
-    types::{EpochState, PTC_SIZE},
+    types::{EpochState, Fork},
 };
 
 // size: ~680 B stack (Box headers + EpochState); the 393 KB PTC window and its
@@ -46,45 +48,65 @@ impl EpochStateFinalized {
     }
 
     #[timed]
-    pub(crate) fn from_ssz_fulu(ssz: &[u8]) -> Self {
-        Self { state: read_epoch_state(ssz, StateLayout::Fulu, F37, F29), ..Default::default() }
-    }
-
-    pub(crate) fn from_ssz_gloas(ssz: &[u8], layout: StateLayout) -> Self {
-        let ptc_window_at = layout.at(G_PTC_WINDOW);
-        let mut ptc_window = zeroed_ptc_window();
-        for (c, committee) in ptc_window.iter_mut().enumerate() {
-            for (j, v) in committee.iter_mut().enumerate() {
-                *v = u64_le(ssz, ptc_window_at + (c * PTC_SIZE + j) * 8);
-            }
-        }
-
-        Self {
-            state: read_epoch_state(
-                ssz,
-                layout,
-                layout.at(G_PROPOSER_LOOKAHEAD),
-                layout.at(G_DEPOSIT_BALANCE_TO_CONSUME),
+    pub(crate) fn from_ssz(sections: &Sections<'_>) -> Self {
+        let state = EpochState {
+            proposer_lookahead: std::array::from_fn(|i| {
+                sections.u64_at(position::PROPOSER_LOOKAHEAD + i * 8)
+            }),
+            justification_bits: sections.at(position::JUSTIFICATION_BITS)[0] & 0x0F,
+            previous_justified_checkpoint: read_checkpoint(
+                sections.at(position::PREVIOUS_JUSTIFIED_CHECKPOINT),
+                0,
             ),
-            ptc_window: PtcWindow::new(ptc_window),
-            increments: EffectiveIncrements::default(),
+            current_justified_checkpoint: read_checkpoint(
+                sections.at(position::CURRENT_JUSTIFIED_CHECKPOINT),
+                0,
+            ),
+            finalized_checkpoint: read_checkpoint(sections.at(position::FINALIZED_CHECKPOINT), 0),
+            deposit_balance_to_consume: sections.u64_at(position::DEPOSIT_BALANCE_TO_CONSUME),
+            fork: Fork {
+                previous_version: sections.at(position::FORK)[..4].try_into().unwrap(),
+                current_version: sections.at(position::FORK)[4..8].try_into().unwrap(),
+                epoch: sections.u64_at(position::FORK + 8),
+            },
+        };
+        if sections.layout == StateLayout::Fulu {
+            return Self::from_state(state);
         }
+
+        let mut ptc_window = zeroed_ptc_window();
+        let indices = sections.at(position::PTC_WINDOW).chunks_exact(8);
+        for (index, ssz) in ptc_window.as_flattened_mut().iter_mut().zip(indices) {
+            *index = u64_le(ssz, 0);
+        }
+        Self { state, ptc_window: PtcWindow::new(ptc_window), ..Default::default() }
     }
 }
 
-fn read_epoch_state(
-    ssz: &[u8],
-    layout: StateLayout,
-    lookahead_off: usize,
-    deposit_balance_off: usize,
-) -> EpochState {
-    EpochState {
-        proposer_lookahead: std::array::from_fn(|i| u64_le(ssz, lookahead_off + i * 8)),
-        justification_bits: ssz[layout.at(F17)] & 0x0F,
-        previous_justified_checkpoint: read_checkpoint(ssz, layout.at(F18)),
-        current_justified_checkpoint: read_checkpoint(ssz, layout.at(F19)),
-        finalized_checkpoint: read_checkpoint(ssz, layout.at(F20)),
-        deposit_balance_to_consume: u64_le(ssz, deposit_balance_off),
-        fork: read_fork(ssz),
+impl EpochState {
+    pub(crate) fn write_fixed(&self, fixed: &mut FixedPart) {
+        fixed.put(position::FORK, &self.fork.previous_version);
+        fixed.put(position::FORK + 4, &self.fork.current_version);
+        fixed.put_u64s(position::FORK + 8, [&self.fork.epoch]);
+        fixed.put(position::JUSTIFICATION_BITS, &[self.justification_bits & 0x0F]);
+        fixed.put_checkpoint(
+            position::PREVIOUS_JUSTIFIED_CHECKPOINT,
+            &self.previous_justified_checkpoint,
+        );
+        fixed.put_checkpoint(
+            position::CURRENT_JUSTIFIED_CHECKPOINT,
+            &self.current_justified_checkpoint,
+        );
+        fixed.put_checkpoint(position::FINALIZED_CHECKPOINT, &self.finalized_checkpoint);
+        fixed.put_u64s(position::DEPOSIT_BALANCE_TO_CONSUME, [&self.deposit_balance_to_consume]);
+        fixed.put_u64s(position::PROPOSER_LOOKAHEAD, &self.proposer_lookahead);
+    }
+}
+
+impl PtcWindow {
+    pub(crate) fn write_fixed(&self, fixed: &mut FixedPart) {
+        if fixed.layout != StateLayout::Fulu {
+            fixed.put_u64s(position::PTC_WINDOW, self.committees().as_flattened());
+        }
     }
 }

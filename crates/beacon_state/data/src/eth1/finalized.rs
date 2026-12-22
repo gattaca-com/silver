@@ -5,8 +5,10 @@ use flux::utils::ArrayVec;
 use super::delta::Eth1VotesDelta;
 use crate::{
     DecomposeError,
-    decompose::common::{ETH1_DATA_SSZ_SIZE, Offsets},
-    encode::write_eth1_data,
+    decompose::{
+        Section, Sections,
+        common::{ETH1_DATA_SSZ_SIZE, split_records},
+    },
     merkle::MerkleStack,
     types::{Eth1Data, MAX_ETH1_VOTES},
 };
@@ -60,7 +62,7 @@ impl Eth1Votes {
     /// SSZ-encode the vote list — checkpoint section body.
     pub(crate) fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
         for e in self.votes.iter() {
-            write_eth1_data(w, e)?;
+            w.write_all(&e.to_ssz())?;
         }
         Ok(())
     }
@@ -75,22 +77,11 @@ impl Eth1Votes {
 }
 
 impl Eth1Votes {
-    pub(crate) fn from_ssz(ssz: &[u8], o: &Offsets) -> Result<Self, DecomposeError> {
-        let Some(start) = o.eth1_votes else {
-            return Ok(Self::default());
-        };
-        let votes_bytes = &ssz[start..o.validators];
-        if !votes_bytes.len().is_multiple_of(ETH1_DATA_SSZ_SIZE) {
-            return Err(DecomposeError::Eth1VotesLenNotMultiple { len: votes_bytes.len() });
-        }
-        let vote_count = votes_bytes.len() / ETH1_DATA_SSZ_SIZE;
-        if vote_count > MAX_ETH1_VOTES {
-            return Err(DecomposeError::TooManyEth1Votes { n: vote_count, max: MAX_ETH1_VOTES });
-        }
+    pub(crate) fn from_ssz(sections: &Sections<'_>) -> Result<Self, DecomposeError> {
+        let body = sections.body(Section::Eth1Votes);
         let mut votes = Self::default();
-        for i in 0..vote_count {
-            votes.push(Eth1Data::from_ssz(&votes_bytes[i * ETH1_DATA_SSZ_SIZE..]));
-        }
+        split_records("eth1_data_votes", body, ETH1_DATA_SSZ_SIZE, MAX_ETH1_VOTES)?
+            .for_each(|vote| votes.push(Eth1Data::from_ssz(vote)));
         Ok(votes)
     }
 }

@@ -4,6 +4,7 @@ use silver_state_memory::RetainedVec;
 
 use crate::{
     DecomposeError,
+    decompose::common::split_records,
     gloas::{BUILDER_REGISTRY_LIMIT, Builder, builder_capacity},
 };
 
@@ -25,26 +26,12 @@ impl Default for FinalizedBuilders {
 
 impl FinalizedBuilders {
     pub(crate) fn from_ssz(bytes: &[u8]) -> Result<Self, DecomposeError> {
-        if !bytes.len().is_multiple_of(BUILDER_SSZ) {
-            return Err(DecomposeError::GloasFieldLen {
-                field: "builders",
-                len: bytes.len(),
-                size: BUILDER_SSZ,
-            });
-        }
-        let count = bytes.len() / BUILDER_SSZ;
-        if count > BUILDER_REGISTRY_LIMIT {
-            return Err(DecomposeError::GloasTooMany {
-                field: "builders",
-                n: count,
-                max: BUILDER_REGISTRY_LIMIT,
-            });
-        }
+        let records = split_records("builders", bytes, BUILDER_SSZ, BUILDER_REGISTRY_LIMIT)?;
 
         // One allocation: the capacity-sized registry, filled in place from the
         // SSZ bytes (no intermediate parsed buffer).
-        let mut builders = RetainedVec::with_capacity(builder_capacity(count));
-        builders.extend(bytes.chunks_exact(BUILDER_SSZ).map(|s| Builder {
+        let mut builders = RetainedVec::with_capacity(builder_capacity(records.len()));
+        builders.extend(records.map(|s| Builder {
             pubkey: s[0..48].try_into().unwrap(),
             version: s[48],
             execution_address: s[49..69].try_into().unwrap(),

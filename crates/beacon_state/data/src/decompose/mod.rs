@@ -1,16 +1,34 @@
-use common::F3;
+use blst::min_pk::PublicKey;
+use common::{RANDAO_RING_SSZ, ROOT_RING_SSZ, SLASHINGS_SSZ, split_records};
 use flux_profiler::timed;
 
-use crate::{BeaconState, SpecConfig, decode_checkpoint_pubkeys};
+use crate::{
+    BalancesGroup, BeaconState, BlockRootsGroup, BuildersGroup, CurrentParticipationGroup,
+    EpochGroup, EpochStateFinalized, Eth1Group, Eth1Votes, FinalizedBuilders, FinalizedValidators,
+    ForkName, InactivityScoresGroup, LongtailGroup, LongtailState, PendingGroup,
+    PqRegistrationsGroup, PreviousParticipationGroup, QueueItem, RandaoMixesGroup, SlashingsGroup,
+    SlotStateFinalized, SlotStateGroup, SpecConfig, StateRootsGroup, ValidatorsGroup,
+    decode_checkpoint_pubkeys,
+    gloas::BuilderPendingWithdrawal,
+    types::{
+        HashFormat, Immutable, PendingConsolidation, PendingDeposit, PendingPartialWithdrawal,
+        SLOTS_PER_EPOCH,
+    },
+};
 
 pub(crate) mod common;
 mod fulu;
-pub(crate) mod gloas;
+mod gloas;
 mod heze;
 mod indices;
+mod layout;
+pub(crate) mod position;
+pub(crate) mod sections;
 
 pub use common::DecomposeError;
-pub(crate) use common::{FULU_FIXED_PART, StateLayout, u64_le};
+pub(crate) use common::u64_le;
+pub(crate) use layout::StateLayout;
+pub(crate) use sections::{Section, Sections};
 
 impl BeaconState {
     pub fn from_checkpoint(
@@ -36,45 +54,145 @@ impl BeaconState {
     pub fn decompose(
         ssz: &[u8],
         cfg: &SpecConfig,
-        pubkeys: Option<&[blst::min_pk::PublicKey]>,
+        pubkeys: Option<&[PublicKey]>,
     ) -> Result<Self, DecomposeError> {
-        // `fork.current_version` sits at F3 + 4 (after `previous_version`).
-        let version = ssz.get(F3 + 4..F3 + 8);
-        if version == Some(cfg.heze_fork_version.as_slice()) {
-            return gloas::decompose(ssz, cfg, pubkeys, StateLayout::Heze);
-        }
-        if version == Some(cfg.gloas_fork_version.as_slice()) {
-            return gloas::decompose(ssz, cfg, pubkeys, StateLayout::Gloas);
-        }
-        Self::decompose_fulu(ssz, cfg, pubkeys)
+        // `fork.current_version` sits at position::FORK + 4 (after `previous_version`).
+        let version = ssz.get(position::FORK + 4..position::FORK + 8);
+        let fork = if version == Some(cfg.heze_fork_version.as_slice()) {
+            ForkName::Heze
+        } else if version == Some(cfg.gloas_fork_version.as_slice()) {
+            ForkName::Gloas
+        } else {
+            ForkName::Fulu
+        };
+        Self::decompose_as(fork, ssz, cfg, pubkeys)
     }
 
-    /// Force the Gloas decoder regardless of the SSZ `fork.current_version`.
+    /// Decodes the SSZ as `fork`'s, whatever version it names: EF vectors
+    /// mutate that field.
     #[doc(hidden)]
-    pub fn decompose_gloas(
+    pub fn decompose_as(
+        fork: ForkName,
         ssz: &[u8],
         cfg: &SpecConfig,
-        pubkeys: Option<&[blst::min_pk::PublicKey]>,
+        pubkeys: Option<&[PublicKey]>,
     ) -> Result<Self, DecomposeError> {
-        gloas::decompose(ssz, cfg, pubkeys, StateLayout::Gloas)
+        let sections = Sections::read(ssz, StateLayout::of(fork))?;
+        let slot = SlotStateFinalized::from_ssz(&sections)?;
+        let epoch = EpochStateFinalized::from_ssz(&sections);
+        let builders = FinalizedBuilders::from_ssz(sections.body(Section::Builders))?;
+        let pq_registrations = PqRegistrationsGroup::from_ssz(
+            sections.body(Section::ValidatorPqRegistrations),
+            sections.body(Section::BuilderPqRegistrations),
+        )?;
+
+        let immutable = Immutable::from_ssz(&sections, cfg)?;
+        let is_gloas = immutable.fork_name(epoch.state().fork.current_version).since_gloas();
+        let format = if is_gloas { HashFormat::Progressive } else { HashFormat::Fixed };
+
+        let eth1 = Eth1Group::new(Eth1Votes::from_ssz(&sections)?);
+
+        let val_bytes = sections.body(Section::Validators);
+        let validators =
+            ValidatorsGroup::new(FinalizedValidators::try_new(val_bytes, pubkeys)?, format);
+
+        // Per-validator columns size to the validators' capacity/count; each
+        // constructor length-checks against the count (construction =
+        // validation).
+        let (cap, n) =
+            (validators.finalized().capacity(), validators.finalized().validator_count());
+        let balances = BalancesGroup::new(cap, n, sections.body(Section::Balances), format)?;
+
+        let prev_participation_bytes = sections.body(Section::PreviousParticipation);
+        let previous_participation =
+            PreviousParticipationGroup::new(cap, n, prev_participation_bytes, format)?;
+        let curr_participation_bytes = sections.body(Section::CurrentParticipation);
+        let current_participation =
+            CurrentParticipationGroup::new(cap, n, curr_participation_bytes, format)?;
+
+        let inactivity =
+            InactivityScoresGroup::new(cap, n, sections.body(Section::InactivityScores), format)?;
+
+        // Longtail's sync-committee → validator-index resolution reads the
+        // registry.
+        let longtail =
+            LongtailGroup::new(LongtailState::from_ssz(&sections, validators.finalized())?);
+
+        let mut pending = decode_pending(&sections)?;
+        if is_gloas {
+            pending.mark_gloas_base();
+        }
+
+        let current_epoch = slot.state().slot / SLOTS_PER_EPOCH;
+        let epoch_balances = validators.finalized().sweep_epoch_balances(
+            prev_participation_bytes,
+            curr_participation_bytes,
+            current_epoch,
+        );
+        let slot = slot.with_epoch_balances(epoch_balances);
+
+        let epoch = epoch.with_increments(validators.finalized().effective_balances());
+        let state = Self {
+            immutable,
+            validators,
+            balances,
+            eth1,
+            pending,
+            previous_participation,
+            current_participation,
+            inactivity,
+            slashings: SlashingsGroup::vector(&sections.at(position::SLASHINGS)[..SLASHINGS_SSZ])?,
+            block_roots: BlockRootsGroup::vector(
+                &sections.at(position::BLOCK_ROOTS)[..ROOT_RING_SSZ],
+            )?,
+            state_roots: StateRootsGroup::vector(
+                &sections.at(position::STATE_ROOTS)[..ROOT_RING_SSZ],
+            )?,
+            randao_mixes: RandaoMixesGroup::vector(
+                &sections.at(position::RANDAO_MIXES)[..RANDAO_RING_SSZ],
+            )?,
+            slot_states: SlotStateGroup::new(slot),
+            epoch: EpochGroup::new(epoch),
+            longtail,
+            builders: BuildersGroup::new(builders),
+            pq_registrations,
+        };
+        debug_assert_eq!(state.is_finalized_post_gloas(), is_gloas);
+        Ok(state)
+    }
+}
+
+/// The queues' own readers take whole records within the list's limit.
+fn decode_pending(sections: &Sections<'_>) -> Result<PendingGroup, DecomposeError> {
+    fn checked<'a, Q: QueueItem>(
+        field: &'static str,
+        body: &'a [u8],
+    ) -> Result<&'a [u8], DecomposeError> {
+        split_records(field, body, Q::SSZ_SIZE, Q::SSZ_LIMIT).map(|_| body)
     }
 
-    /// Force the Heze decoder regardless of the SSZ `fork.current_version`.
-    #[doc(hidden)]
-    pub fn decompose_heze(
-        ssz: &[u8],
-        cfg: &SpecConfig,
-        pubkeys: Option<&[blst::min_pk::PublicKey]>,
-    ) -> Result<Self, DecomposeError> {
-        gloas::decompose(ssz, cfg, pubkeys, StateLayout::Heze)
-    }
+    Ok(PendingGroup::from_ssz(
+        checked::<PendingDeposit>("pending_deposits", sections.body(Section::PendingDeposits))?,
+        checked::<PendingPartialWithdrawal>(
+            "pending_partial_withdrawals",
+            sections.body(Section::PendingPartialWithdrawals),
+        )?,
+        checked::<PendingConsolidation>(
+            "pending_consolidations",
+            sections.body(Section::PendingConsolidations),
+        )?,
+        checked::<BuilderPendingWithdrawal>(
+            "builder_pending_withdrawals",
+            sections.body(Section::BuilderPendingWithdrawals),
+        )?,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::common::{F2, FULU_FIXED_PART, u64_le};
+    use super::{common::u64_le, fulu, position};
     use crate::{BeaconState, SpecConfig, types::SLOTS_PER_EPOCH};
 
     // EF fixture: a known-valid Fulu pre-state from sanity/blocks tests.
@@ -93,7 +211,7 @@ mod tests {
             return;
         };
         let ssz = snap::raw::Decoder::new().decompress_vec(&compressed).expect("snappy decode");
-        assert!(ssz.len() >= FULU_FIXED_PART);
+        assert!(ssz.len() >= fulu::FIXED_PART);
 
         let cfg = SpecConfig::mainnet();
         let bs = BeaconState::decompose(&ssz, &cfg, None).expect("decompose");
@@ -103,7 +221,7 @@ mod tests {
         let validators = bs.validators.finalized();
 
         // Re-read the raw slot from the SSZ fixed part to cross-check.
-        let raw_slot = u64_le(&ssz, F2);
+        let raw_slot = u64_le(&ssz, position::SLOT);
         let slot_view = bs.slot_states.finalized_view();
         assert_eq!(slot_view.slot_number(), raw_slot);
         let cur_epoch = raw_slot / SLOTS_PER_EPOCH;
