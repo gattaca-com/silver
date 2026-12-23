@@ -321,7 +321,7 @@ pub(crate) mod tests {
 
     use silver_beacon_state_data::{
         BeaconState, BeaconStateOwner, EpochStateFinalized, Immutable, SLOTS_PER_EPOCH,
-        ShufflingId, SpecConfig, ValSeed,
+        ShufflingId, SpecConfig, Validator,
         bls::{
             self,
             test_keys::{privkey, sign},
@@ -338,10 +338,10 @@ pub(crate) mod tests {
     /// `ACTIVE` validators that sign with [`validator_signature`].
     pub(crate) fn signing_state(slot: u64) -> BeaconStateOwner {
         let seeds: Vec<_> = (0..ACTIVE)
-            .map(|index| ValSeed {
+            .map(|index| Validator {
                 pubkey: privkey(index).sk_to_pk().to_bytes(),
                 activation_epoch: 0,
-                ..ValSeed::default()
+                ..Validator::default()
             })
             .collect();
         let mut owner = BeaconStateOwner::new(BeaconState::for_test(

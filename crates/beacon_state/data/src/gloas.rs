@@ -76,6 +76,28 @@ impl Default for Builder {
 }
 
 impl Builder {
+    pub(crate) const SSZ_SIZE: usize = 48 + 1 + 20 + 3 * 8;
+
+    pub(crate) fn from_ssz(s: &[u8]) -> Self {
+        Self {
+            pubkey: s[..48].try_into().unwrap(),
+            version: s[48],
+            execution_address: s[49..69].try_into().unwrap(),
+            balance: u64_le(s, 69),
+            deposit_epoch: u64_le(s, 77),
+            withdrawable_epoch: u64_le(s, 85),
+        }
+    }
+
+    pub(crate) fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        w.write_all(&self.pubkey)?;
+        w.write_all(&[self.version])?;
+        w.write_all(&self.execution_address)?;
+        w.write_all(&self.balance.to_le_bytes())?;
+        w.write_all(&self.deposit_epoch.to_le_bytes())?;
+        w.write_all(&self.withdrawable_epoch.to_le_bytes())
+    }
+
     pub fn is_active(&self, finalized_epoch: Epoch) -> bool {
         self.deposit_epoch < finalized_epoch && self.withdrawable_epoch == FAR_FUTURE_EPOCH
     }

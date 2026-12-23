@@ -1,6 +1,6 @@
 use blst::min_pk::SecretKey;
 use silver_beacon_state_data::{
-    EpochStateFinalized, ValSeed,
+    EpochStateFinalized, Validator,
     types::{EpochState, Fork, PROPOSER_LOOKAHEAD_SIZE},
 };
 use silver_common::{
@@ -149,7 +149,7 @@ impl Rig {
                 proposer_lookahead: [lookahead_proposer; PROPOSER_LOOKAHEAD_SIZE],
                 ..Default::default()
             }),
-            &[ValSeed { pubkey: key.sk_to_pk().to_bytes(), ..Default::default() }],
+            &[Validator { pubkey: key.sk_to_pk().to_bytes(), ..Default::default() }],
             0,
         );
         let mut owner = BeaconStateOwner::new(state);

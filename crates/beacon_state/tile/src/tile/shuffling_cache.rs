@@ -319,7 +319,7 @@ impl ShufflingCache {
 #[cfg(test)]
 mod tests {
     use silver_beacon_state_data::{
-        BeaconState, BeaconStateOwner, EpochStateFinalized, StateId, ValSeed,
+        BeaconState, BeaconStateOwner, EpochStateFinalized, StateId, Validator,
     };
 
     use super::*;
@@ -327,7 +327,7 @@ mod tests {
 
     fn state(branch: u8, active: usize, count: usize) -> (BeaconStateOwner, StateId) {
         let seeds = (0..count)
-            .map(|i| ValSeed {
+            .map(|i| Validator {
                 pubkey: test_signing::pubkey_pk(i % test_signing::PRIVKEY_HEX.len()).to_bytes(),
                 activation_epoch: if i < active { 0 } else { u64::MAX },
                 ..Default::default()

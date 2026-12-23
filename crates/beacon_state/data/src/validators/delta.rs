@@ -3,7 +3,8 @@ use flux_profiler::timed;
 use silver_state_memory::RetainedVec;
 
 use super::{
-    FinalizedValidators, ValidatorsGroup, ValidatorsId, finalized::slashed_bit, validator_hash,
+    FinalizedValidators, ValidatorsGroup, ValidatorsId, finalized::slashed_bit,
+    validator::Validator,
 };
 use crate::{
     B256, Withdrawals,
@@ -276,6 +277,19 @@ impl<'a> ValidatorsView<'a> {
         if ix < self.delta.base_count { from_base(self.base, ix) } else { appended_default }
     }
 
+    fn get(&self, ix: usize) -> Validator {
+        Validator {
+            pubkey: *self.pubkey(ix),
+            withdrawal_credentials: *self.credentials(ix),
+            effective_balance: self.effective_balance(ix),
+            slashed: self.is_slashed(ix),
+            activation_eligibility_epoch: self.activation_eligibility_epoch(ix),
+            activation_epoch: self.activation_epoch(ix),
+            exit_epoch: self.exit_epoch(ix),
+            withdrawable_epoch: self.withdrawable_epoch(ix),
+        }
+    }
+
     #[inline]
     pub fn effective_balance(&self, ix: usize) -> u64 {
         self.delta
@@ -354,23 +368,6 @@ impl<'a> ValidatorsView<'a> {
     #[inline]
     pub fn find_by_finalized_pubkey(&self, pk: &BLSPubkey) -> Option<u32> {
         self.base.find_by_pubkey(pk).map(|i| i as u32)
-    }
-
-    /// Recompute the Validator-container hash leaf for `idx` from the current
-    /// effective state (overlay + base) — the write view calls this after each
-    /// edit to keep the overlay consistent with the field edits.
-    fn recompute_leaf(&self, idx: u32) -> B256 {
-        let ix = idx as usize;
-        validator_hash(
-            self.pubkey(ix),
-            self.credentials(ix),
-            self.effective_balance(ix),
-            self.is_slashed(ix),
-            self.activation_eligibility_epoch(ix),
-            self.activation_epoch(ix),
-            self.exit_epoch(ix),
-            self.withdrawable_epoch(ix),
-        )
     }
 
     /// The finalized base (for callers that must read the pre-fork registry).
@@ -716,7 +713,7 @@ impl<'a> ValidatorsWriteView<'a> {
     /// Recompute and store the hash leaf for `idx` — every mutator calls this
     /// so the hash column stays consistent with the field edits.
     fn refresh_leaf(&mut self, idx: u32) {
-        let leaf = self.reader().recompute_leaf(idx);
+        let leaf = self.reader().get(idx as usize).hash_tree_root();
         self.hash.set(idx, leaf);
     }
 

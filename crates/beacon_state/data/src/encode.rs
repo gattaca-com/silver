@@ -11,7 +11,6 @@ use std::{
     ops::Range,
 };
 
-use blst::min_pk::PublicKey;
 pub(crate) use fixed_part::FixedPart;
 
 use crate::{
@@ -22,9 +21,8 @@ use crate::{
         position,
     },
     gloas::Withdrawal,
+    validators::Validator,
 };
-
-const VALIDATOR_SSZ: usize = 121;
 
 pub const FULU_CHECKPOINT_SECTIONS: usize = StateLayout::Fulu.sections().len();
 
@@ -34,17 +32,16 @@ pub(crate) type SectionOffsets = [u32; Section::COUNT];
 /// Validators emitted per checkpoint chunk, one chunk per `file_io` turn:
 /// `32_768 * 121 B ≈ 3.8 MiB` of SSZ, or `32_768 * 96 B = 3 MiB` of pubkeys.
 /// Sized for a stack, where a long Storage turn delays every other member.
-const VALIDATORS_PER_CHUNK: usize = 1 << 15;
+pub(crate) const VALIDATORS_PER_CHUNK: usize = 1 << 15;
 
 /// The persist's chunk budget; other readers pass a smaller one.
-pub const PERSIST_CHUNK_BYTES: usize = VALIDATORS_PER_CHUNK * VALIDATOR_SSZ;
+pub const PERSIST_CHUNK_BYTES: usize = VALIDATORS_PER_CHUNK * Validator::SSZ_SIZE;
 
 impl BeaconState {
     fn finalized_layout(&self) -> StateLayout {
         StateLayout::of(self.finalized_fork())
     }
 
-    /// Fork-selected checkpoint section list for the streaming cursor.
     pub(crate) fn checkpoint_sections(&self) -> &'static [Section] {
         self.finalized_layout().sections()
     }
@@ -56,7 +53,7 @@ impl BeaconState {
         let slot = self.slot_states.finalized().state();
         let validators = self.validators.finalized().validator_count();
         match section {
-            Section::Validators => (validators, VALIDATOR_SSZ),
+            Section::Validators => (validators, Validator::SSZ_SIZE),
             Section::Balances | Section::InactivityScores => (validators, 8),
             Section::PreviousParticipation | Section::CurrentParticipation => (validators, 1),
             Section::ValidatorPqRegistrations => {
@@ -98,7 +95,6 @@ impl BeaconState {
         count * size
     }
 
-    /// Total SSZ length of the encoded state.
     pub fn ssz_len(&self) -> usize {
         self.checkpoint_sections().iter().map(|&section| self.section_len(section)).sum()
     }
@@ -209,91 +205,13 @@ impl BeaconState {
         self.randao_mixes.write_ssz(&mut fixed.at(position::RANDAO_MIXES))?;
         self.slashings.write_ssz(&mut fixed.at(position::SLASHINGS))
     }
-
-    // A `<slot>.pubkeys` file written next to `<slot>.ssz` holding the
-    // validators' decompressed pubkeys (96-B uncompressed G1 points). Reloading
-    // from it skips the per-validator decompression sqrt (`from_bytes` on the
-    // 48-B compressed form), the dominant cost of a checkpoint load. Layout:
-    // `PUBKEYS_HEADER` (magic + version + count) then `count × 96 B` in
-    // validator-index order.
-    pub(crate) fn write_pubkeys_chunk<W: Write>(
-        &self,
-        chunk: usize,
-        w: &mut W,
-    ) -> io::Result<bool> {
-        let v = self.validators.finalized();
-        let n = v.validator_count();
-        if chunk == 0 {
-            w.write_all(&PUBKEYS_MAGIC)?;
-            w.write_all(&PUBKEYS_VERSION.to_le_bytes())?;
-            w.write_all(&(n as u64).to_le_bytes())?;
-        }
-        let start = chunk * PUBKEYS_PER_CHUNK;
-        let end = (start + PUBKEYS_PER_CHUNK).min(n);
-        v.write_pubkeys_range(start, end, w)?;
-        Ok(end >= n)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pubkeys_sidecar_len(&self) -> usize {
-        PUBKEYS_HEADER + self.validators.finalized().validator_count() * PUBKEY_SER
-    }
-}
-
-const PUBKEYS_MAGIC: [u8; 4] = *b"SVPK";
-const PUBKEYS_VERSION: u32 = 1;
-const PUBKEY_SER: usize = 96;
-/// Header: magic[4] + version: u32 + validator_count: u64.
-const PUBKEYS_HEADER: usize = 4 + 4 + 8;
-/// Records per sidecar chunk — aligned with the validators-section chunking so
-/// chunk `k` covers the same validator indices (3 MiB at 96 B).
-const PUBKEYS_PER_CHUNK: usize = VALIDATORS_PER_CHUNK;
-
-#[derive(Debug, thiserror::Error)]
-pub enum PubkeysDecodeError {
-    #[error("pubkeys sidecar shorter than header: {len} < {PUBKEYS_HEADER}")]
-    Truncated { len: usize },
-    #[error("pubkeys sidecar bad magic")]
-    BadMagic,
-    #[error("pubkeys sidecar version {got} != {PUBKEYS_VERSION}")]
-    BadVersion { got: u32 },
-    #[error("pubkeys body {body} != count {count} × {PUBKEY_SER}")]
-    LenMismatch { body: usize, count: usize },
-    #[error("pubkey {idx} failed to deserialize (not on curve)")]
-    InvalidPubkey { idx: usize },
-}
-
-pub fn decode_checkpoint_pubkeys(bytes: &[u8]) -> Result<Vec<PublicKey>, PubkeysDecodeError> {
-    if bytes.len() < PUBKEYS_HEADER {
-        return Err(PubkeysDecodeError::Truncated { len: bytes.len() });
-    }
-    if bytes[..4] != PUBKEYS_MAGIC {
-        return Err(PubkeysDecodeError::BadMagic);
-    }
-    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    if version != PUBKEYS_VERSION {
-        return Err(PubkeysDecodeError::BadVersion { got: version });
-    }
-    let count = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
-    let body = &bytes[PUBKEYS_HEADER..];
-    // Divide, not multiply: an untrusted `count` must not wrap.
-    if !body.len().is_multiple_of(PUBKEY_SER) || body.len() / PUBKEY_SER != count {
-        return Err(PubkeysDecodeError::LenMismatch { body: body.len(), count });
-    }
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let pk = PublicKey::deserialize(&body[i * PUBKEY_SER..][..PUBKEY_SER])
-            .map_err(|_| PubkeysDecodeError::InvalidPubkey { idx: i })?;
-        out.push(pk);
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{
         BeaconState, EpochGroup, EpochStateFinalized, ForkName, PqRegistrationsGroup, SpecConfig,
-        ValSeed, decode_checkpoint_pubkeys, encode::PERSIST_CHUNK_BYTES,
+        Validator, encode::PERSIST_CHUNK_BYTES,
     };
 
     /// `encode → decompose → encode` must be a byte-exact fixed point, and the
@@ -331,8 +249,9 @@ mod tests {
     /// to one record per chunk and across hashed leaf chunk boundaries.
     #[test]
     fn per_validator_lists_stream_in_any_chunk_budget() {
-        let seeds: Vec<_> =
-            (0..301u64).map(|i| ValSeed { balance: i * 1_000 + 7, ..ValSeed::default() }).collect();
+        let seeds: Vec<_> = (0..301u64)
+            .map(|i| Validator { effective_balance: i * 1_000 + 7, ..Validator::default() })
+            .collect();
         let bs = BeaconState::for_test(EpochStateFinalized::default(), &seeds, 0);
         let mut once = Vec::with_capacity(bs.ssz_len());
         bs.encode_ssz(&mut once).expect("encode");
@@ -441,33 +360,5 @@ mod tests {
             }
             assert_eq!(once, streamed, "chunk budget {chunk_bytes}");
         }
-    }
-
-    /// Write the decompressed-pubkey sidecar, decode it, rebuild the validators
-    /// from SSZ + sidecar, and confirm the pubkeys match. Also that a corrupted
-    /// sidecar is rejected (never silently accepted).
-    #[test]
-    fn pubkeys_sidecar_round_trip() {
-        let bs = BeaconState::empty_test(0);
-        let mut sidecar = Vec::with_capacity(bs.pubkeys_sidecar_len());
-        let mut chunk = 0;
-        while !bs.write_pubkeys_chunk(chunk, &mut sidecar).expect("pubkeys chunk") {
-            chunk += 1;
-        }
-        let decoded = decode_checkpoint_pubkeys(&sidecar).expect("decode");
-        assert_eq!(decoded.len(), bs.validators.finalized().validator_count());
-    }
-
-    /// `count × 96` wraps to 0 for this count, which once let an empty body
-    /// through to a `Vec::with_capacity(count)` abort.
-    #[test]
-    fn pubkeys_sidecar_rejects_a_count_that_overflows() {
-        let mut sidecar = super::PUBKEYS_MAGIC.to_vec();
-        sidecar.extend_from_slice(&super::PUBKEYS_VERSION.to_le_bytes());
-        sidecar.extend_from_slice(&(1u64 << 59).to_le_bytes());
-        assert!(matches!(
-            decode_checkpoint_pubkeys(&sidecar),
-            Err(super::PubkeysDecodeError::LenMismatch { body: 0, .. })
-        ));
     }
 }

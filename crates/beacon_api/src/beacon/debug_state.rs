@@ -31,7 +31,7 @@ pub(crate) fn debug_state(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'
     if ctx.downloads >= MAX_DOWNLOADS {
         return resp.error(503, "too many downloads in progress");
     }
-    let Some(cursor) = ctx.state.begin_checkpoint_in(PART_BYTES) else {
+    let Some(cursor) = CheckpointCursor::with_chunk_bytes(&ctx.state, PART_BYTES) else {
         return resp.error(503, "no finalized state published yet");
     };
     if !requested.names(cursor.slot(), &ctx.state) {
@@ -103,7 +103,7 @@ impl StateStream {
             if self.cursor.section_index().is_none() {
                 return Batch::Last;
             }
-            match state.checkpoint_chunk(&mut self.cursor, &mut self.part) {
+            match self.cursor.next_chunk(state, &mut self.part) {
                 Ok(CheckpointChunk::Ssz) => self.sent = 0,
                 Ok(CheckpointChunk::Pubkeys | CheckpointChunk::Done) => return Batch::Last,
                 Ok(CheckpointChunk::Restarted) | Err(_) => return Batch::Superseded,
@@ -119,7 +119,7 @@ impl StateStream {
 #[cfg(test)]
 mod tests {
     use silver_beacon_state_data::{
-        BeaconState, BeaconStateOwner, EpochStateFinalized, SpecConfig, ValSeed,
+        BeaconState, BeaconStateOwner, EpochStateFinalized, SpecConfig, Validator,
     };
     use silver_httpcore::ParsedRequest;
 
@@ -134,8 +134,9 @@ mod tests {
     const FULU_SLOT: u64 = 411_392 * 32;
 
     fn owner() -> BeaconStateOwner {
-        let seeds: Vec<_> =
-            (0..301u64).map(|i| ValSeed { balance: i * 1_000 + 7, ..ValSeed::default() }).collect();
+        let seeds: Vec<_> = (0..301u64)
+            .map(|i| Validator { effective_balance: i * 1_000 + 7, ..Validator::default() })
+            .collect();
         let mut owner = BeaconStateOwner::new(BeaconState::for_test(
             EpochStateFinalized::default(),
             &seeds,
@@ -205,7 +206,7 @@ mod tests {
     fn genesis_names_a_finalized_state_at_slot_zero() {
         let mut owner = BeaconStateOwner::new(BeaconState::for_test(
             EpochStateFinalized::default(),
-            &[ValSeed::default()],
+            &[Validator::default()],
             0,
         ));
         let anchor = owner.roll_fresh();

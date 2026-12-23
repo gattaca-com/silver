@@ -112,7 +112,7 @@ impl ProposerPreparation<'_> {
 #[cfg(test)]
 mod tests {
     use silver_beacon_state_data::{
-        BeaconState, BeaconStateOwner, EpochStateFinalized, SLOTS_PER_EPOCH, SpecConfig, ValSeed,
+        BeaconState, BeaconStateOwner, EpochStateFinalized, SLOTS_PER_EPOCH, SpecConfig, Validator,
     };
     use silver_common::TCacheProducer;
     use silver_httpcore::ParsedRequest;
@@ -251,7 +251,7 @@ mod tests {
     }
 
     fn ctx_with_validators(count: usize) -> ApiCtx {
-        let seeds: Vec<_> = (0..count).map(|_| ValSeed::default()).collect();
+        let seeds: Vec<_> = (0..count).map(|_| Validator::default()).collect();
         let state = BeaconState::for_test(EpochStateFinalized::default(), &seeds, 0);
         let mut owner = BeaconStateOwner::new(state);
         let anchor = owner.roll_fresh();

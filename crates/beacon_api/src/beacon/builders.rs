@@ -154,7 +154,7 @@ mod tests {
     use serde_json::{Value, json};
     use silver_beacon_state_data::{
         BeaconState, BeaconStateOwner, Checkpoint, EpochState, EpochStateFinalized, Fork,
-        SpecConfig, ValSeed, gloas::GLOAS_FORK_VERSION,
+        SpecConfig, Validator, gloas::GLOAS_FORK_VERSION,
     };
     use silver_common::SyncUpdate;
 
@@ -185,7 +185,7 @@ mod tests {
             finalized_checkpoint: Checkpoint { epoch: FINALIZED_EPOCH, ..Checkpoint::default() },
             ..EpochState::default()
         };
-        let seeds = [ValSeed::default()];
+        let seeds = [Validator::default()];
         let state = BeaconState::for_test(EpochStateFinalized::from_state(epoch_state), &seeds, 0);
         let mut owner = BeaconStateOwner::new(state);
         let anchor = owner.roll_fresh();

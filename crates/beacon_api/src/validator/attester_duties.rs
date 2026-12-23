@@ -96,7 +96,7 @@ impl AttesterDuty {
 mod tests {
     use silver_beacon_state_data::{
         BeaconBlockHeader, BeaconState, BeaconStateOwner, EpochStateFinalized, SlotState,
-        SlotStateFinalized, SlotStateGroup, SpecConfig, StateId, ValSeed, committee_range,
+        SlotStateFinalized, SlotStateGroup, SpecConfig, StateId, Validator, committee_range,
         committees_per_slot,
     };
     use silver_common::SyncUpdate;
@@ -138,7 +138,7 @@ mod tests {
     fn ctx_at(state_slot: Slot) -> (ApiCtx, BeaconStateOwner, StateId) {
         let state_epoch = state_slot / SLOTS_PER_EPOCH;
         let seeds: Vec<_> =
-            (0..=ACTIVE).map(|i| ValSeed { pubkey: pubkey(i), ..ValSeed::default() }).collect();
+            (0..=ACTIVE).map(|i| Validator { pubkey: pubkey(i), ..Validator::default() }).collect();
         let mut state = BeaconState::for_test(EpochStateFinalized::default(), &seeds, state_slot);
         state.slot_states = SlotStateGroup::new(SlotStateFinalized::new(SlotState {
             slot: state_slot,

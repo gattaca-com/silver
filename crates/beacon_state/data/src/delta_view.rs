@@ -151,7 +151,7 @@ mod tests {
     use super::*;
     use crate::{
         BeaconState, EpochGroup, EpochStateFinalized, LongtailGroup, PendingGroup, QueueItem,
-        types::PendingDeposit, validators::ValSeed,
+        types::PendingDeposit, validators::Validator,
     };
 
     /// Finalized slot the test harness anchors at (lives in the slot group's
@@ -174,10 +174,7 @@ mod tests {
             Self::with_validators(&[])
         }
 
-        /// Anchored state whose registry and balances column are seeded from
-        /// `seeds` (the balances column takes each seed's `balance`), anchored
-        /// at `TEST_FIN_SLOT`.
-        fn with_validators(seeds: &[ValSeed]) -> Self {
+        fn with_validators(seeds: &[Validator]) -> Self {
             let mut bs =
                 BeaconState::for_test(EpochStateFinalized::default(), seeds, TEST_FIN_SLOT);
             let state_id = bs.roll_fresh();
@@ -218,7 +215,7 @@ mod tests {
 
     #[test]
     fn balance_edit_overrides_base() {
-        let seeds = [ValSeed { balance: 1_000, ..ValSeed::default() }];
+        let seeds = [Validator { effective_balance: 1_000, ..Validator::default() }];
         let mut state = TestState::with_validators(&seeds);
         {
             let (v, _, _) = state.view();
@@ -270,8 +267,9 @@ mod tests {
 
     #[test]
     fn iter_balances_merges_in_order() {
-        let seeds: Vec<ValSeed> =
-            (0..5u64).map(|i| ValSeed { balance: i * 100, ..ValSeed::default() }).collect();
+        let seeds: Vec<Validator> = (0..5u64)
+            .map(|i| Validator { effective_balance: i * 100, ..Validator::default() })
+            .collect();
         let mut state = TestState::with_validators(&seeds);
         state.set_balances(&[(1, 999), (3, 333)]);
         let (v, _, _) = state.view();
@@ -309,7 +307,7 @@ mod tests {
     fn find_by_pubkey_hits_base_index_then_appended() {
         let pk_a = [0xA; 48];
         let pk_b = [0xB; 48];
-        let seeds = [ValSeed { pubkey: pk_a, ..ValSeed::default() }];
+        let seeds = [Validator { pubkey: pk_a, ..Validator::default() }];
         let mut state = TestState::with_validators(&seeds);
         state.append(pk_b, Default::default());
 
@@ -321,7 +319,7 @@ mod tests {
 
     #[test]
     fn set_slashed_round_trips() {
-        let mut state = TestState::with_validators(&[ValSeed::default()]);
+        let mut state = TestState::with_validators(&[Validator::default()]);
 
         {
             let (v, _, _) = state.view();
@@ -340,7 +338,7 @@ mod tests {
 
     #[test]
     fn append_validator_returns_idx_and_grows_count() {
-        let seeds = [ValSeed::default(), ValSeed::default()];
+        let seeds = [Validator::default(), Validator::default()];
         let mut state = TestState::with_validators(&seeds);
 
         {
@@ -374,7 +372,7 @@ mod tests {
     /// slicing breaks, those return 0.
     #[test]
     fn iter_epoch_fields_yield_far_future_for_appended_no_edit() {
-        let seeds = [ValSeed::default(), ValSeed::default()];
+        let seeds = [Validator::default(), Validator::default()];
         let mut state = TestState::with_validators(&seeds);
 
         // Append two validators with no follow-up set_*. They should appear
@@ -420,11 +418,10 @@ mod tests {
     fn iter_validator_credentials_covers_all_cases() {
         let base_creds_0 = Withdrawals([0xA1; 32]);
         let base_creds_1 = Withdrawals([0xA2; 32]);
-        let seeds =
-            [ValSeed { withdrawal_credentials: base_creds_0, ..ValSeed::default() }, ValSeed {
-                withdrawal_credentials: base_creds_1,
-                ..ValSeed::default()
-            }];
+        let seeds = [
+            Validator { withdrawal_credentials: base_creds_0, ..Validator::default() },
+            Validator { withdrawal_credentials: base_creds_1, ..Validator::default() },
+        ];
         let mut state = TestState::with_validators(&seeds);
 
         // Append two with distinct credentials at construction.

@@ -1,8 +1,15 @@
+use std::{
+    cell::UnsafeCell,
+    io,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+};
+
 use blst::min_pk::{PublicKey, SecretKey};
 
 use super::{
-    FinalizedValidators, ValSeed, ValidatorsDecodeError, ValidatorsGroup, finalized::DECODE_CHUNK,
-    validator_hash,
+    FinalizedValidators, PubkeysFile, Validator, ValidatorsDecodeError, ValidatorsGroup,
+    finalized::DECODE_CHUNK,
 };
 use crate::{
     B256, Withdrawals,
@@ -23,53 +30,37 @@ fn empty_validators() -> FinalizedValidators {
     FinalizedValidators::try_new(&[], None).unwrap()
 }
 
-/// A registry group over an empty base — the entry point for all delta tests,
-/// which drive through [`ValidatorsWriteView`] / [`ValidatorsView`] only.
 fn group() -> ValidatorsGroup {
     ValidatorsGroup::new(empty_validators(), HashFormat::Fixed)
 }
 
-/// Independent reference impl of `validator_hash`: merkleize 8 chunks
-/// following SSZ Validator container layout. This duplicates `merkleize`
-/// but builds the chunks inline (no shared chunk helpers) so it catches
-/// chunk-order or packing bugs.
-fn reference_validator_hash(
-    pubkey: &BLSPubkey,
-    credentials: &Withdrawals,
-    effective_balance: u64,
-    slashed: bool,
-    activation_eligibility_epoch: u64,
-    activation_epoch: u64,
-    exit_epoch: u64,
-    withdrawable_epoch: u64,
-) -> [u8; 32] {
-    // pubkey: 48 B → 2 32-byte chunks (second chunk zero-padded), merkleized.
+/// Written out without the shared chunk helpers, so it catches a wrong chunk
+/// order or packing.
+fn reference_validator_hash(validator: &Validator) -> B256 {
     let mut pk_chunks = [[0u8; 32]; 2];
-    pk_chunks[0].copy_from_slice(&pubkey[..32]);
-    pk_chunks[1][..16].copy_from_slice(&pubkey[32..48]);
+    pk_chunks[0].copy_from_slice(&validator.pubkey[..32]);
+    pk_chunks[1][..16].copy_from_slice(&validator.pubkey[32..48]);
     let pk_leaf = hash_concat(&pk_chunks[0], &pk_chunks[1]);
 
-    // basic-type chunks: value left-aligned in low bytes, rest zero.
     let mut eff_balance_chunk = [0u8; 32];
-    eff_balance_chunk[..8].copy_from_slice(&effective_balance.to_le_bytes());
+    eff_balance_chunk[..8].copy_from_slice(&validator.effective_balance.to_le_bytes());
 
     let mut slashed_chunk = [0u8; 32];
-    slashed_chunk[0] = u8::from(slashed);
+    slashed_chunk[0] = u8::from(validator.slashed);
 
     let mut eligibility_chunk = [0u8; 32];
-    eligibility_chunk[..8].copy_from_slice(&activation_eligibility_epoch.to_le_bytes());
+    eligibility_chunk[..8].copy_from_slice(&validator.activation_eligibility_epoch.to_le_bytes());
 
     let mut activation_chunk = [0u8; 32];
-    activation_chunk[..8].copy_from_slice(&activation_epoch.to_le_bytes());
+    activation_chunk[..8].copy_from_slice(&validator.activation_epoch.to_le_bytes());
 
     let mut exit_chunk = [0u8; 32];
-    exit_chunk[..8].copy_from_slice(&exit_epoch.to_le_bytes());
+    exit_chunk[..8].copy_from_slice(&validator.exit_epoch.to_le_bytes());
 
     let mut withdrawable_chunk = [0u8; 32];
-    withdrawable_chunk[..8].copy_from_slice(&withdrawable_epoch.to_le_bytes());
+    withdrawable_chunk[..8].copy_from_slice(&validator.withdrawable_epoch.to_le_bytes());
 
-    // 8 chunks → 3 levels of pair-hash.
-    let lvl1_0 = hash_concat(&pk_leaf, &credentials.0);
+    let lvl1_0 = hash_concat(&pk_leaf, &validator.withdrawal_credentials.0);
     let lvl1_1 = hash_concat(&eff_balance_chunk, &slashed_chunk);
     let lvl1_2 = hash_concat(&eligibility_chunk, &activation_chunk);
     let lvl1_3 = hash_concat(&exit_chunk, &withdrawable_chunk);
@@ -82,47 +73,40 @@ fn reference_validator_hash(
 
 #[test]
 fn validator_hash_matches_reference_impl() {
-    // Several field combinations to catch chunk-order or packing bugs.
-    let cases: &[(BLSPubkey, Withdrawals, u64, bool, u64, u64, u64, u64)] = &[
-        ([0u8; 48], Withdrawals([0u8; 32]), 0, false, 0, 0, 0, 0),
-        ([0xAA; 48], Withdrawals([0xBB; 32]), 32_000_000_000, false, 100, 200, u64::MAX, u64::MAX),
-        ([1u8; 48], Withdrawals([2u8; 32]), 1, true, 3, 4, 5, 6),
-        (
-            [0xFF; 48],
-            Withdrawals([0xFF; 32]),
-            u64::MAX,
-            true,
-            u64::MAX,
-            u64::MAX,
-            u64::MAX,
-            u64::MAX,
-        ),
+    let cases = [
+        Validator::default(),
+        Validator {
+            pubkey: [1; 48],
+            withdrawal_credentials: Withdrawals([2; 32]),
+            effective_balance: 1,
+            slashed: true,
+            activation_eligibility_epoch: 3,
+            activation_epoch: 4,
+            exit_epoch: 5,
+            withdrawable_epoch: 6,
+        },
+        Validator {
+            pubkey: [0xFF; 48],
+            withdrawal_credentials: Withdrawals([0xFF; 32]),
+            effective_balance: u64::MAX,
+            slashed: true,
+            ..Validator::default()
+        },
     ];
-    for (i, &(pk, cr, effective_balance, slashed, elig, act, exit, withdr)) in
-        cases.iter().enumerate()
-    {
-        let got = validator_hash(&pk, &cr, effective_balance, slashed, elig, act, exit, withdr);
-        let want =
-            reference_validator_hash(&pk, &cr, effective_balance, slashed, elig, act, exit, withdr);
-        assert_eq!(got, want, "case {i}");
+    for (i, validator) in cases.iter().enumerate() {
+        assert_eq!(validator.hash_tree_root(), reference_validator_hash(validator), "case {i}");
     }
 }
 
 #[test]
 fn validator_hash_uses_pubkey_two_chunk_layout() {
-    // The pubkey field root must merkleize 2 chunks (pubkey[0..32],
-    // pubkey[32..48] padded to 32). Catches a "merkleize raw 48 bytes
-    // as a single chunk" mistake.
     let pk_all_ff = [0xFF; 48];
     let other = [0u8; 32];
 
-    // Reference: merkleize the SSZ field-encoded pubkey: 2 chunks where
-    // chunk1 = [0xFF; 32] and chunk2 = first 16 = 0xFF, last 16 = 0x00.
     let mut chunk2 = [0u8; 32];
     chunk2[..16].copy_from_slice(&[0xFF; 16]);
     let want_pk_field = hash_concat(&[0xFF; 32], &chunk2);
 
-    // Cross-check against the ssz_hash primitive.
     assert_eq!(want_pk_field, hash_fixed_bytes(&pk_all_ff));
 
     let want_leaf = merkleize(&[
@@ -130,27 +114,30 @@ fn validator_hash_uses_pubkey_two_chunk_layout() {
         other, // credentials
         uint64_chunk(0),
         other, // slashed
-        uint64_chunk(0),
-        uint64_chunk(0),
-        uint64_chunk(0),
-        uint64_chunk(0),
+        uint64_chunk(FAR_FUTURE_EPOCH),
+        uint64_chunk(FAR_FUTURE_EPOCH),
+        uint64_chunk(FAR_FUTURE_EPOCH),
+        uint64_chunk(FAR_FUTURE_EPOCH),
     ]);
-    let got = validator_hash(&pk_all_ff, &Withdrawals(other), 0, false, 0, 0, 0, 0);
-    assert_eq!(got, want_leaf);
+    let validator = Validator { pubkey: pk_all_ff, ..Validator::default() };
+    assert_eq!(validator.hash_tree_root(), want_leaf);
 }
 
 #[test]
 fn validator_hash_each_field_distinguishable() {
-    // Flipping any single field must produce a different leaf hash.
-    let base = validator_hash(&pk(0), &creds(0), 0, false, 0, 0, 0, 0);
-    assert_ne!(base, validator_hash(&pk(1), &creds(0), 0, false, 0, 0, 0, 0));
-    assert_ne!(base, validator_hash(&pk(0), &creds(1), 0, false, 0, 0, 0, 0));
-    assert_ne!(base, validator_hash(&pk(0), &creds(0), 1, false, 0, 0, 0, 0));
-    assert_ne!(base, validator_hash(&pk(0), &creds(0), 0, true, 0, 0, 0, 0));
-    assert_ne!(base, validator_hash(&pk(0), &creds(0), 0, false, 1, 0, 0, 0));
-    assert_ne!(base, validator_hash(&pk(0), &creds(0), 0, false, 0, 1, 0, 0));
-    assert_ne!(base, validator_hash(&pk(0), &creds(0), 0, false, 0, 0, 1, 0));
-    assert_ne!(base, validator_hash(&pk(0), &creds(0), 0, false, 0, 0, 0, 1));
+    let base = Validator::default();
+    for changed in [
+        Validator { pubkey: pk(1), ..base },
+        Validator { withdrawal_credentials: creds(1), ..base },
+        Validator { effective_balance: 1, ..base },
+        Validator { slashed: true, ..base },
+        Validator { activation_eligibility_epoch: 1, ..base },
+        Validator { activation_epoch: 1, ..base },
+        Validator { exit_epoch: 1, ..base },
+        Validator { withdrawable_epoch: 1, ..base },
+    ] {
+        assert_ne!(changed.hash_tree_root(), base.hash_tree_root());
+    }
 }
 
 #[test]
@@ -160,7 +147,6 @@ fn empty_validators_is_empty_and_well_formed() {
     assert!(f.find_by_pubkey(&pk(7)).is_none());
     assert!(f.activation_epoch.is_empty(), "no slot is readable past the count");
 
-    // An appended slot is spec-default: not slashed, epochs FAR_FUTURE.
     f.extend_to(1);
     assert_eq!(f.validator_count(), 1);
     assert!(!f.is_slashed(0));
@@ -176,11 +162,9 @@ fn append_then_read_returns_baked_defaults() {
     let idx = wv.append(pk, PublicKey::default(), creds);
     assert_eq!(idx, 0);
 
-    // Identity from the appended record.
     assert_eq!(wv.pubkey(0), &pk);
     assert_eq!(wv.credentials(0), &creds);
 
-    // Baked-in spec defaults.
     assert_eq!(wv.effective_balance(0), 0);
     assert!(!wv.is_slashed(0));
     assert_eq!(wv.activation_eligibility_epoch(0), FAR_FUTURE_EPOCH);
@@ -238,10 +222,10 @@ fn set_effective_balance_reproduces_independent_root() {
 
     // Same validator decoded straight into a base; a fresh fork over it reads the
     // base's registry root with no edits.
-    let base = FinalizedValidators::with_validators(&[ValSeed {
+    let base = FinalizedValidators::with_validators(&[Validator {
         pubkey: pk(0),
         effective_balance: 32_000_000_000,
-        ..ValSeed::default()
+        ..Validator::default()
     }]);
     let mut g2 = ValidatorsGroup::new(base, HashFormat::Fixed);
     assert_eq!(wv.hash_root(), g2.roll_fresh().hash_root());
@@ -250,8 +234,18 @@ fn set_effective_balance_reproduces_independent_root() {
 #[test]
 fn active_count_and_balance_follow_activation_and_exit_on_each_fork() {
     let base = FinalizedValidators::with_validators(&[
-        ValSeed { pubkey: pk(1), activation_epoch: 1, effective_balance: 32, ..ValSeed::default() },
-        ValSeed { pubkey: pk(2), activation_epoch: 2, effective_balance: 64, ..ValSeed::default() },
+        Validator {
+            pubkey: pk(1),
+            activation_epoch: 1,
+            effective_balance: 32,
+            ..Validator::default()
+        },
+        Validator {
+            pubkey: pk(2),
+            activation_epoch: 2,
+            effective_balance: 64,
+            ..Validator::default()
+        },
     ]);
     let mut group = ValidatorsGroup::new(base, HashFormat::Fixed);
     let mut writer = group.roll_fresh();
@@ -357,16 +351,13 @@ fn finalize_grows_base_past_capacity() {
 
 /// Spec-default leaf of an appended-then-maybe-edited validator.
 fn default_leaf(pk_byte: u8, effective_balance: u64) -> B256 {
-    validator_hash(
-        &pk(pk_byte),
-        &creds(pk_byte),
+    Validator {
+        pubkey: pk(pk_byte),
+        withdrawal_credentials: creds(pk_byte),
         effective_balance,
-        false,
-        FAR_FUTURE_EPOCH,
-        FAR_FUTURE_EPOCH,
-        FAR_FUTURE_EPOCH,
-        FAR_FUTURE_EPOCH,
-    )
+        ..Validator::default()
+    }
+    .hash_tree_root()
 }
 
 fn gloas_reference_root(leaves: &[B256]) -> B256 {
@@ -486,7 +477,7 @@ fn valid_pubkey(secret: u64) -> PublicKey {
 
 fn registry_ssz(pubkeys: &[BLSPubkey]) -> Vec<u8> {
     let seeds: Vec<_> =
-        pubkeys.iter().map(|&pubkey| ValSeed { pubkey, ..ValSeed::default() }).collect();
+        pubkeys.iter().map(|&pubkey| Validator { pubkey, ..Validator::default() }).collect();
     let mut ssz = Vec::new();
     FinalizedValidators::with_validators(&seeds).write_ssz_range(0, seeds.len(), &mut ssz).unwrap();
     ssz
@@ -551,30 +542,79 @@ fn try_new_rejects_invalid_pubkeys_in_batches() {
 }
 
 #[test]
+fn a_pubkeys_file_replaces_decompression_only_for_its_own_validators() {
+    let keys: Vec<_> = (1..=3).map(valid_pubkey).collect();
+    let ssz = registry_ssz(&keys.iter().map(PublicKey::compress).collect::<Vec<_>>());
+    let file = |keys: &[PublicKey]| {
+        let mut file = Vec::new();
+        assert!(PubkeysFile::write_chunk(keys, 0, &mut file).unwrap());
+        file
+    };
+
+    let own = file(&keys);
+    let base = FinalizedValidators::try_new(&ssz, Some(PubkeysFile::parse(&own).unwrap())).unwrap();
+    assert_eq!(base.decompressed_pubkeys(), keys);
+
+    for other in [file(&keys[..2]), file(&[keys[0], keys[2], keys[1]])] {
+        let other = PubkeysFile::parse(&other).unwrap();
+        assert!(matches!(
+            FinalizedValidators::try_new(&ssz, Some(other)),
+            Err(ValidatorsDecodeError::PubkeysMismatch)
+        ));
+    }
+}
+
+#[test]
 fn leaf_hashes_match_validator_hash() {
     let seeds: Vec<_> = (0..37u8)
-        .map(|i| ValSeed {
+        .map(|i| Validator {
             pubkey: pk(i + 1),
             withdrawal_credentials: creds(i),
             effective_balance: 32_000_000_000 + u64::from(i),
             exit_epoch: u64::from(i),
-            ..ValSeed::default()
+            ..Validator::default()
         })
         .collect();
     let f = FinalizedValidators::with_validators(&seeds);
     for range in [0..0, 0..37, 5..21] {
         for (i, root) in range.clone().zip(f.leaf_hashes(range)) {
-            let expected = validator_hash(
-                &f.val_pubkey[i],
-                &f.val_withdrawal_credentials[i],
-                f.effective_balance[i],
-                f.is_slashed(i),
-                f.activation_eligibility_epoch[i],
-                f.activation_epoch[i],
-                f.exit_epoch[i],
-                f.withdrawable_epoch[i],
-            );
-            assert_eq!(root, expected, "validator {i}");
+            assert_eq!(root, seeds[i].hash_tree_root(), "validator {i}");
         }
     }
+}
+
+/// The checkpoint indexes every column with the validator count while a
+/// finalize appends validators. Miri rejects the `&`/`&mut` overlap itself.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_racing_reader_finds_every_validator_it_counts() {
+    struct Shared(UnsafeCell<FinalizedValidators>);
+    // SAFETY: test-only single writer racing optimistic readers.
+    unsafe impl Sync for Shared {}
+    impl Shared {
+        fn get(&self) -> *mut FinalizedValidators {
+            self.0.get()
+        }
+    }
+
+    let shared = Shared(UnsafeCell::new(empty_validators()));
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    // SAFETY: shared read under the optimistic discipline.
+                    let validators = unsafe { &*shared.get() };
+                    let count = validators.validator_count();
+                    let newest = count.saturating_sub(1)..count;
+                    validators.write_ssz_range(newest.start, newest.end, &mut io::sink()).unwrap();
+                }
+            });
+        }
+        for count in 1..=500_000 {
+            // SAFETY: the only writer.
+            unsafe { &mut *shared.get() }.extend_to(count);
+        }
+        done.store(true, Ordering::Relaxed);
+    });
 }

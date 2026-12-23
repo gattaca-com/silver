@@ -8,7 +8,7 @@ use silver_beacon_state_data::{
     EPOCHS_PER_SYNC_COMMITTEE_PERIOD, EpochState, EpochStateFinalized, Eth1Data, HistoricalSummary,
     Id, Immutable, PROPOSER_LOOKAHEAD_SIZE, PendingDeposit, PendingPartialWithdrawal,
     SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE, SYNC_SUBCOMMITTEE_SIZE, ShufflingId, StateView,
-    SyncCommittee, TreeGroup, TreeSpec, ValSeed, Withdrawals, hash_tree_root_block_header,
+    SyncCommittee, TreeGroup, TreeSpec, Validator, Withdrawals, hash_tree_root_block_header,
 };
 use silver_common::{
     BeaconApiResponse, BidPolicy, BlockStage, EngineFcuResp, EngineGetPayloadResp,
@@ -307,9 +307,9 @@ fn epoch_base_with(justified: Checkpoint, finalized: Checkpoint) -> EpochStateFi
 /// install spec BLS test pubkeys (+ BLS-prefix withdrawal creds) so
 /// signature-checking handlers accept; otherwise collision-free
 /// placeholder pubkeys.
-fn build_seed_finalized(n: usize, real_keys: bool) -> (EpochStateFinalized, Vec<ValSeed>) {
+fn build_seed_finalized(n: usize, real_keys: bool) -> (EpochStateFinalized, Vec<Validator>) {
     let cp_fin = Checkpoint { epoch: 0, root: ANCHOR_ROOT };
-    let seeds: Vec<ValSeed> = (0..n)
+    let seeds: Vec<Validator> = (0..n)
         .map(|i| {
             let (pubkey, withdrawal_credentials) = if real_keys {
                 let sk_idx = i % test_signing::PRIVKEY_HEX.len();
@@ -321,11 +321,10 @@ fn build_seed_finalized(n: usize, real_keys: bool) -> (EpochStateFinalized, Vec<
             } else {
                 (placeholder_pubkey(i), Withdrawals::default())
             };
-            ValSeed {
+            Validator {
                 pubkey,
                 withdrawal_credentials,
                 effective_balance: MAX_EFFECTIVE_BALANCE,
-                balance: MAX_EFFECTIVE_BALANCE,
                 activation_epoch: 0,
                 ..Default::default()
             }
@@ -344,7 +343,7 @@ fn build_seed_finalized(n: usize, real_keys: bool) -> (EpochStateFinalized, Vec<
 fn arm_tile(
     tile: &mut BeaconStateTile,
     epoch_base: EpochStateFinalized,
-    seeds: &[ValSeed],
+    seeds: &[Validator],
     start_slot: Slot,
 ) {
     // Test-built state: epoch base from `epoch_base`, registry + balances
@@ -359,7 +358,7 @@ fn arm_tile(
 fn arm_tile_state(
     tile: &mut BeaconStateTile,
     mut bs: BeaconState,
-    seeds: &[ValSeed],
+    seeds: &[Validator],
     start_slot: Slot,
 ) {
     // Anchor each tier's fork at the base (the slot tier at `start_slot`);
@@ -581,9 +580,13 @@ fn justified_balances_wait_for_their_own_step_when_following() {
 #[test]
 fn justified_balances_cross_a_skipped_boundary_slot() {
     let mut tile = make_tile();
-    let (epoch_base, mut seeds) = build_seed_finalized(4, false);
-    seeds[0].balance = MAX_EFFECTIVE_BALANCE / 2;
-    arm_tile(&mut tile, epoch_base, &seeds, 31);
+    let (epoch_base, seeds) = build_seed_finalized(4, false);
+    let mut bs = BeaconState::for_test(epoch_base, &seeds, 31);
+    let mut balances = bs.balances.roll_fresh();
+    balances.set(0, MAX_EFFECTIVE_BALANCE / 2);
+    let halved = balances.commit();
+    bs.balances.finalize(halved, &[halved], |&id| id);
+    arm_tile_state(&mut tile, bs, &seeds, 31);
 
     tile.fork_choice.justified_checkpoint = Checkpoint { epoch: 1, root: ANCHOR_ROOT };
     tile.refresh_justified_balances();
@@ -3777,12 +3780,11 @@ fn bls_change_wrong_prefix_rejected() {
     // canonical head (anchor over the base) then rejects the change.
     let mut eth1 = Withdrawals([0u8; 32]);
     eth1.0[0] = 0x01;
-    let seeds: Vec<ValSeed> = (0..4)
-        .map(|i| ValSeed {
+    let seeds: Vec<Validator> = (0..4)
+        .map(|i| Validator {
             pubkey: placeholder_pubkey(i),
             withdrawal_credentials: if i == 0 { eth1 } else { Withdrawals::default() },
             effective_balance: MAX_EFFECTIVE_BALANCE,
-            balance: MAX_EFFECTIVE_BALANCE,
             activation_epoch: 0,
             ..Default::default()
         })

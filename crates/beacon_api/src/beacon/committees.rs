@@ -81,7 +81,7 @@ impl CommitteeSelection {
 mod tests {
     use silver_beacon_state_data::{
         BeaconBlockHeader, BeaconState, BeaconStateOwner, EpochStateFinalized, SlotState,
-        SlotStateFinalized, SlotStateGroup, SpecConfig, ValSeed, committee_range,
+        SlotStateFinalized, SlotStateGroup, SpecConfig, Validator, committee_range,
         committees_per_slot,
     };
     use silver_httpcore::ParsedRequest;
@@ -103,7 +103,7 @@ mod tests {
 
     /// Shufflings posted for the state's epoch and the next, not the previous.
     fn ctx() -> ApiCtx {
-        let seeds: Vec<_> = (0..ACTIVE).map(|_| ValSeed::default()).collect();
+        let seeds: Vec<_> = (0..ACTIVE).map(|_| Validator::default()).collect();
         let mut state = BeaconState::for_test(EpochStateFinalized::default(), &seeds, STATE_SLOT);
         state.slot_states = SlotStateGroup::new(SlotStateFinalized::new(SlotState {
             slot: STATE_SLOT,

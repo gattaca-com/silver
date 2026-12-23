@@ -1,5 +1,5 @@
 use blst::min_pk::SecretKey;
-use silver_beacon_state_data::{BeaconState, EpochStateFinalized, ValSeed};
+use silver_beacon_state_data::{BeaconState, EpochStateFinalized, Validator};
 use silver_common::cell_store::{CommitmentContext, ContextData, HeaderValidationRequest};
 
 use super::*;
@@ -47,7 +47,7 @@ fn full_and_partial_keep_missing_snapshot_and_unresolved_proposer_policies() {
     for published in [false, true] {
         let state = BeaconState::for_test(
             EpochStateFinalized::default(),
-            &[ValSeed { pubkey: key.sk_to_pk().to_bytes(), ..Default::default() }],
+            &[Validator { pubkey: key.sk_to_pk().to_bytes(), ..Default::default() }],
             0,
         );
         let mut owner = BeaconStateOwner::new(state);

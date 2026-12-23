@@ -1736,7 +1736,7 @@ mod tests {
     use serde_json::Value;
     use silver_beacon_state_data::{
         BeaconState, BeaconStateOwner, BodyFork, EpochStateFinalized, FAR_FUTURE_EPOCH,
-        SLOTS_PER_EPOCH, ValSeed,
+        SLOTS_PER_EPOCH, Validator,
     };
     use silver_common::{
         BlockLookup, BlockSource, ColumnOrigin, EngineNewPayloadResp, ForkName, GossipDomain,
@@ -4798,13 +4798,12 @@ mod tests {
     fn whole_registry_downloads_in_chunks_and_closes() {
         const VALIDATORS: u64 = 1500;
         let seeds: Vec<_> = (0..VALIDATORS)
-            .map(|i| ValSeed {
+            .map(|i| Validator {
                 pubkey: [i as u8; 48],
                 effective_balance: 32_000_000_000,
-                balance: 32_000_000_000,
                 activation_epoch: i % 2,
                 exit_epoch: FAR_FUTURE_EPOCH,
-                ..ValSeed::default()
+                ..Validator::default()
             })
             .collect();
         let state = BeaconState::for_test(EpochStateFinalized::default(), &seeds, 0);

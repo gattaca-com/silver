@@ -74,7 +74,7 @@ fn process_builder_pq_registration_request(
 #[cfg(test)]
 mod tests {
     use silver_beacon_state_data::{
-        Builder, EpochStateFinalized, SpecConfig, ValSeed, Withdrawals,
+        Builder, EpochStateFinalized, SpecConfig, Validator, Withdrawals,
     };
 
     use super::*;
@@ -106,11 +106,11 @@ mod tests {
 
     #[test]
     fn validator_registration_follows_the_request_rules() {
-        let seed = |pubkey, withdrawal_credentials, exit_epoch| ValSeed {
+        let seed = |pubkey, withdrawal_credentials, exit_epoch| Validator {
             pubkey: [pubkey; 48],
             withdrawal_credentials,
             exit_epoch,
-            ..ValSeed::default()
+            ..Validator::default()
         };
         let mut state = TestState::new(EpochStateFinalized::default(), &[
             seed(1, credentials(Withdrawals::COMPOUNDING_PREFIX), FAR_FUTURE_EPOCH),

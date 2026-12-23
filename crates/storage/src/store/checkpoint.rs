@@ -173,7 +173,7 @@ impl CheckpointWriter {
 
     fn stream(&mut self) -> Result<(), Error> {
         let mut buf = self.buffers.pop().expect("step streams only with a free buffer");
-        let file = match self.reader.checkpoint_chunk(&mut self.cursor, &mut buf) {
+        let file = match self.cursor.next_chunk(&self.reader, &mut buf) {
             Ok(CheckpointChunk::Ssz) => self.ssz,
             Ok(CheckpointChunk::Pubkeys) => self.pubkeys,
             Ok(CheckpointChunk::Restarted) => {
@@ -330,7 +330,7 @@ impl Store {
         }
         // `None` only pre-snapshot — a checkpoint trigger can't usefully fire
         // before bootstrap publishes.
-        let Some(cursor) = reader.begin_checkpoint() else {
+        let Some(cursor) = CheckpointCursor::new(&reader) else {
             silver_log::warn!("checkpoint requested before the first beacon state snapshot");
             return;
         };
@@ -390,7 +390,7 @@ mod tests {
     use crate::tile::IoEvent;
 
     /// Owner over a decomposed state with its anchor published — the minimal
-    /// setup for `reader.begin_checkpoint()` to return a stream.
+    /// setup for `CheckpointCursor::new` to return a cursor.
     fn published_owner(bs: BeaconState) -> BeaconStateOwner {
         let mut owner = BeaconStateOwner::new(bs);
         let anchor = owner.roll_fresh();
@@ -626,7 +626,7 @@ mod tests {
     /// streams and commits it, and the committed files round-trip.
     #[test]
     fn streamed_checkpoint_persist_via_file_io() {
-        use silver_beacon_state_data::decode_checkpoint_pubkeys;
+        use silver_beacon_state_data::PubkeysFile;
 
         let temp = TempDir::new().unwrap();
         let dir = temp.path().to_str().unwrap().to_owned();
@@ -654,6 +654,6 @@ mod tests {
 
         // Sidecar committed alongside; zero validators => empty pubkey vec.
         let pk = std::fs::read(slot_dir.join("64.pubkeys")).unwrap();
-        assert!(decode_checkpoint_pubkeys(&pk).unwrap().is_empty());
+        assert_eq!(PubkeysFile::parse(&pk).unwrap().count(), 0);
     }
 }

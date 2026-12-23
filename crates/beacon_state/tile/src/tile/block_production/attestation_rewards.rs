@@ -137,7 +137,7 @@ impl<'a> AttestationRewards<'a> {
 mod tests {
     use silver_beacon_state_data::{
         BeaconState, EpochState, EpochStateFinalized, Fork, StateId, TIMELY_HEAD_FLAG,
-        TIMELY_SOURCE_FLAG, ValSeed, gloas::GLOAS_FORK_VERSION,
+        TIMELY_SOURCE_FLAG, Validator, gloas::GLOAS_FORK_VERSION,
     };
     use silver_common::ssz_view::ATTESTATION_DATA_SIZE;
 
@@ -168,7 +168,7 @@ mod tests {
     /// Validator `i` holds `i + 1` increments of effective balance.
     fn state_at_fork(participation: &[(u32, u8)], fork: Fork) -> (BeaconState, StateId) {
         let seeds: Vec<_> = (0..VALIDATORS as u64)
-            .map(|i| ValSeed {
+            .map(|i| Validator {
                 effective_balance: (i + 1) * EFFECTIVE_BALANCE_INCREMENT,
                 activation_epoch: 0,
                 ..Default::default()
