@@ -1,9 +1,8 @@
-use std::{
-    mem,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
-use super::{ACK_HOLD, Batch};
+use super::{ACK_HOLD, BURST_PACKETS, BURST_SWING_MAX, clock::Stamp, nanos, secs};
 
 /// Ack batches that show a swing of the RTT.
 const SWING_BATCHES: u32 = 4;
@@ -12,33 +11,52 @@ const SWING_BATCHES: u32 = 4;
 /// have spaced them.
 const BUNCHED_SENT: Duration = Duration::from_millis(1);
 const BUNCHED_ACKED: Duration = Duration::from_micros(100);
+const BUNCHED_SPAN: Duration = ACK_HOLD.saturating_mul(2);
 /// One ACK frame covers what arrived within `ACK_HOLD`. This many packets,
 /// sent over twice that at `rate` or more, were let go together too.
 const BUNCHED_PACKETS: u64 = 4;
 
-/// The largest rise and the largest fall of the RTT over some ack batches.
-#[derive(Debug, Clone, Default)]
+/// The swing that pacing makes at `rate`, in nanoseconds.
+#[inline(never)]
+fn clean_swing(rate: f64, mtu: u64) -> u64 {
+    if rate == 0.0 {
+        return nanos(ACK_HOLD);
+    }
+    let burst = (BURST_PACKETS * mtu) as f64 / rate;
+    if burst <= ACK_HOLD.as_secs_f64() {
+        return nanos(ACK_HOLD);
+    }
+    nanos(Duration::from_secs_f64(burst.min(BURST_SWING_MAX.as_secs_f64())))
+}
+
+/// The largest rise and the largest fall of the RTT over some ack batches, in
+/// nanoseconds.
+#[derive(Debug, Clone)]
 struct Swing {
+    least: u64,
+    most: u64,
+    rise: u64,
+    fall: u64,
     batches: u32,
-    least: Duration,
-    most: Duration,
-    rise: Duration,
-    fall: Duration,
+}
+
+impl Default for Swing {
+    fn default() -> Self {
+        Self { least: u64::MAX, most: 0, rise: 0, fall: 0, batches: 0 }
+    }
 }
 
 impl Swing {
-    fn add(&mut self, rtt: Duration) {
-        if self.batches == 0 {
-            (self.least, self.most) = (rtt, rtt);
-        }
+    #[inline]
+    fn add_nanos(&mut self, rtt: u64) {
         self.batches += 1;
-        (self.least, self.most) = (self.least.min(rtt), self.most.max(rtt));
-        (self.rise, self.fall) = (self.rise.max(rtt - self.least), self.fall.max(self.most - rtt));
+        self.least = self.least.min(rtt);
+        self.most = self.most.max(rtt);
+        self.rise = self.rise.max(rtt - self.least);
+        self.fall = self.fall.max(self.most - rtt);
     }
 
-    /// What the RTT both rose and fell by: a queue that fills or drains does
-    /// one of the two.
-    fn get(&self) -> Duration {
+    fn nanos(&self) -> u64 {
         self.rise.min(self.fall)
     }
 }
@@ -50,22 +68,133 @@ impl Swing {
 /// queue, that delay cuts the window, which delivers less, and is cut again.
 /// A queue also swings the RTT, but its packets arrive at the pace of the
 /// bottleneck. So a swing counts as noise only where packets arrive bunched.
-#[derive(Debug, Clone, Default)]
+///
+/// Times are as `Stamp::nanos` reads them.
+#[derive(Debug, Clone)]
 pub(super) struct JitterGuard {
-    /// Smoothed swing over what a clean path shows. Zero on a clean path.
-    pub(super) noise: Duration,
+    last_acked: i64,
+    /// When the newest packet of the last batch was sent. So late before the
+    /// first that none is sent after it.
+    last_sent: i64,
     /// Taken over rounds until it has `SWING_BATCHES`: a small window gets
     /// two or three a round.
     swing: Swing,
     /// A bit per round, the last one lowest: packets arrived bunched.
     bunched_rounds: u8,
-    /// When the last batch was acknowledged, and its newest packet sent.
-    last_batch: Option<(Instant, Instant)>,
+    /// Smoothed swing over what a clean path shows. Zero on a clean path.
+    pub(super) noise: Duration,
+}
+
+impl Default for JitterGuard {
+    fn default() -> Self {
+        Self {
+            last_acked: 0,
+            last_sent: i64::MAX / 2,
+            swing: Swing::default(),
+            bunched_rounds: 0,
+            noise: Duration::ZERO,
+        }
+    }
 }
 
 impl JitterGuard {
-    /// True if `batch` shows packets held and let go together.
-    pub(super) fn on_batch(
+    /// True if a batch of `acked` bytes shows packets held and let go together.
+    #[inline]
+    pub(super) fn on_batch_at(
+        &mut self,
+        now: i64,
+        (oldest_sent, newest_sent): (Stamp, i64),
+        acked: u64,
+        rtt: u64,
+        rate: f64,
+        mtu: u64,
+    ) -> bool {
+        self.swing.add_nanos(rtt);
+        let with_last = now - self.last_acked <= nanos(BUNCHED_ACKED) as i64 &&
+            newest_sent - self.last_sent >= nanos(BUNCHED_SENT) as i64;
+        (self.last_acked, self.last_sent) = (now, newest_sent);
+        // A sender that paused while a queue drained also has packets sent
+        // far apart in one frame, but few of them for `rate`.
+        if with_last || acked <= (BUNCHED_PACKETS - 1) * mtu {
+            return with_last;
+        }
+        let span = (newest_sent - oldest_sent.nanos()) as u64;
+        span > nanos(BUNCHED_SPAN) && acked as f64 >= rate * secs(span)
+    }
+
+    #[inline]
+    pub(super) fn on_round_at_rate(
+        &mut self,
+        batches: u32,
+        bunched: bool,
+        rate: f64,
+        mtu: u64,
+        queued_run: bool,
+    ) {
+        self.finish_round(batches, bunched, queued_run, || clean_swing(rate, mtu));
+    }
+
+    /// During a queue trial, widening the window would undo the cuts under
+    /// test.
+    #[inline]
+    fn finish_round(
+        &mut self,
+        batches: u32,
+        bunched: bool,
+        queued_run: bool,
+        clean_swing: impl FnOnce() -> u64,
+    ) {
+        if batches >= SWING_BATCHES || bunched {
+            self.bunched_rounds = self.bunched_rounds << 1 | u8::from(bunched);
+        }
+        if self.swing.batches < SWING_BATCHES {
+            return;
+        }
+        let swing = self.swing.nanos();
+        let over = if self.bunched_rounds == 0 || swing <= nanos(ACK_HOLD) {
+            0
+        } else {
+            swing.saturating_sub(clean_swing())
+        };
+        self.swing = Swing::default();
+        if over != 0 || !self.noise.is_zero() {
+            self.follow(over, queued_run);
+        }
+    }
+
+    #[inline(never)]
+    fn follow(&mut self, swing: u64, queued_run: bool) {
+        let noise = nanos(self.noise);
+        if swing <= noise {
+            self.noise = Duration::from_nanos((noise * 7 + swing) / 8);
+        } else if !queued_run {
+            self.noise = Duration::from_nanos((noise + swing) / 2);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Swing {
+    fn add(&mut self, rtt: Duration) {
+        self.add_nanos(nanos(rtt));
+    }
+
+    fn get(&self) -> Duration {
+        Duration::from_nanos(self.nanos())
+    }
+}
+
+/// A batch as the tests describe one.
+#[cfg(test)]
+struct Batch {
+    acked: u64,
+    newest_sent: Option<Instant>,
+    oldest_sent: Option<Instant>,
+}
+
+#[cfg(test)]
+impl JitterGuard {
+    fn on_batch(
         &mut self,
         now: Instant,
         batch: &Batch,
@@ -74,45 +203,14 @@ impl JitterGuard {
         rate: f64,
         mtu: u64,
     ) -> bool {
-        self.swing.add(rtt);
-        let with_last = self.last_batch.replace((now, newest_sent)).is_some_and(|(acked, sent)| {
-            newest_sent.saturating_duration_since(sent) >= BUNCHED_SENT &&
-                now.saturating_duration_since(acked) <= BUNCHED_ACKED
-        });
-        let sent_over = batch
-            .oldest_sent
-            .map_or(Duration::ZERO, |oldest| newest_sent.saturating_duration_since(oldest));
-        // A sender that paused while a queue drained also has packets sent
-        // far apart in one frame, but few of them for `rate`.
-        let within = sent_over > 2 * ACK_HOLD &&
-            batch.acked > (BUNCHED_PACKETS - 1) * mtu &&
-            batch.acked as f64 >= rate * sent_over.as_secs_f64();
-        with_last || within
+        assert_eq!(batch.newest_sent, Some(newest_sent));
+        let oldest_sent = Stamp::of(batch.oldest_sent.expect("a batch of packets"));
+        let sent = (oldest_sent, Stamp::of(newest_sent).nanos());
+        self.on_batch_at(Stamp::of(now).nanos(), sent, batch.acked, nanos(rtt), rate, mtu)
     }
 
-    /// Takes the swing of a round of `batches` into `noise`. In a
-    /// `queued_run`, `noise` does not grow: wider, the window would undo the
-    /// cuts that the run tests.
-    pub(super) fn on_round(
-        &mut self,
-        batches: u32,
-        bunched: bool,
-        clean_swing: Duration,
-        queued_run: bool,
-    ) {
-        if batches >= SWING_BATCHES || bunched {
-            self.bunched_rounds = self.bunched_rounds << 1 | u8::from(bunched);
-        }
-        if self.swing.batches < SWING_BATCHES {
-            return;
-        }
-        let swing = mem::take(&mut self.swing).get().saturating_sub(clean_swing);
-        let swing = if self.bunched_rounds == 0 { Duration::ZERO } else { swing };
-        if swing <= self.noise {
-            self.noise = (self.noise * 7 + swing) / 8;
-        } else if !queued_run {
-            self.noise = (self.noise + swing) / 2;
-        }
+    fn on_round(&mut self, batches: u32, bunched: bool, clean_swing: Duration, queued_run: bool) {
+        self.finish_round(batches, bunched, queued_run, || nanos(clean_swing));
     }
 }
 
