@@ -279,3 +279,17 @@ fn a_clone_shares_its_signal() {
     path.controller.signal.set_backlogged(true);
     assert!(clone.signal.backlogged());
 }
+
+#[test]
+fn a_stale_estimate_does_not_keep_the_window_of_a_burst_that_collapsed() {
+    let mut path = Path::new();
+    path.round(RATE, RTT, Flight::Full);
+    assert!(path.controller.startup && path.controller.slow_start_window > 0);
+
+    path.now += STALE + STEP;
+    path.controller.on_congestion_event(path.now, path.now - RTT, true, MTU);
+    path.controller.on_sent(path.now, MTU, 0);
+    path.batch(MTU, RTT, MTU);
+    let window = Path::window_for(path.controller.rate, RTT, HEADROOM_MAX);
+    assert_near(path.controller.window() as f64, (window / 2.0).max((MIN_PACKETS * MTU) as f64));
+}

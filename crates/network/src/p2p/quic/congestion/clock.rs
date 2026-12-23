@@ -1,7 +1,4 @@
-use std::{
-    hash::{Hash, Hasher},
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
@@ -27,67 +24,12 @@ pub(super) fn scaled(span: u64, by: f64) -> u64 {
     nanos(Duration::from_secs_f64(secs(span) * by))
 }
 
-/// An `Instant` packed into a word: whole seconds over `NANOS_BITS` bits of
-/// nanoseconds. Packs with one instruction and keeps the order.
-///
-/// `Instant` offers only arithmetic to get at its reading, which the standard
-/// library does not inline: a subtraction costs more than all else a call to
-/// the controller does. An `Instant` hashes as its seconds and nanoseconds, and
-/// that inlines to nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Stamp(i64);
-
-const NANOS_BITS: u32 = 30;
-const _: () = assert!(NANOS_PER_SEC <= 1 << NANOS_BITS);
-
-impl Stamp {
-    #[inline]
-    pub(super) fn of(instant: Instant) -> Self {
-        let mut reading = Reading::default();
-        instant.hash(&mut reading);
-        Self((reading.secs << NANOS_BITS) + i64::from(reading.nanos))
-    }
-
-    #[inline]
-    pub(super) const fn plus_secs(self, secs: u64) -> Self {
-        Self(self.0 + ((secs as i64) << NANOS_BITS))
-    }
-
-    /// Nanoseconds on the clock that `Instant` reads.
-    #[inline]
-    pub(super) const fn nanos(self) -> i64 {
-        self.0 - (self.0 >> NANOS_BITS) * ((1 << NANOS_BITS) - NANOS_PER_SEC as i64)
-    }
-}
-
-/// What an `Instant` hashes: seconds, then nanoseconds.
-#[derive(Default)]
-struct Reading {
-    secs: i64,
-    nanos: u32,
-}
-
-impl Hasher for Reading {
-    #[inline]
-    fn write_i64(&mut self, secs: i64) {
-        self.secs = secs;
-    }
-
-    /// Of the `Duration` that an `Instant` is on some systems.
-    #[inline]
-    fn write_u64(&mut self, secs: u64) {
-        self.write_i64(secs as i64);
-    }
-
-    #[inline]
-    fn write_u32(&mut self, nanos: u32) {
-        self.nanos = nanos;
-    }
-
-    fn write(&mut self, _: &[u8]) {}
-
-    fn finish(&self) -> u64 {
-        0
+/// Negative for an `instant` before `epoch`.
+#[inline]
+pub(super) fn nanos_since(epoch: Instant, instant: Instant) -> i64 {
+    match instant.checked_duration_since(epoch) {
+        Some(span) => nanos(span) as i64,
+        None => -(nanos(epoch.duration_since(instant)) as i64),
     }
 }
 
@@ -96,22 +38,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn readings_are_as_far_apart_as_their_instants() {
-        let from = Instant::now();
-        let nanosecond = Duration::from_nanos(1);
-        assert_eq!(Stamp::of(from + Duration::from_secs(60)), Stamp::of(from).plus_secs(60));
-        for span in [
-            Duration::ZERO,
-            nanosecond,
-            Duration::from_micros(700),
-            Duration::from_secs(1) - nanosecond,
-            Duration::from_secs(1),
-            Duration::from_secs(12_000_000) + nanosecond,
-        ] {
-            let (stamp, later) = (Stamp::of(from), Stamp::of(from + span));
-            assert_eq!(later.nanos() - stamp.nanos(), nanos(span) as i64);
-            assert_eq!(later > stamp, !span.is_zero());
-        }
+    fn an_instant_reads_on_both_sides_of_the_epoch() {
+        let epoch = Instant::now();
+        let span = Duration::new(1, 1);
+        assert_eq!(nanos_since(epoch, epoch), 0);
+        assert_eq!(nanos_since(epoch, epoch + span), 1_000_000_001);
+        assert_eq!(nanos_since(epoch + span, epoch), -1_000_000_001);
     }
 
     #[test]

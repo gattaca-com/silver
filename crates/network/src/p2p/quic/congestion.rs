@@ -56,8 +56,8 @@ mod clock;
 mod jitter;
 
 use base_rtt::BaseRtt;
-use clock::{Stamp, nanos, scaled, secs};
-use jitter::JitterGuard;
+use clock::{nanos, nanos_since, scaled, secs};
+use jitter::{JitterGuard, clean_swing};
 
 /// The window before any round showed the path full. Two of the peer's ack
 /// units of 16 packets.
@@ -94,6 +94,9 @@ const LOSS_FLOOR_PACKETS: u64 = 3;
 /// The share of a round's bytes lost past which the round is lossy: three
 /// times the 2 % of random loss that is to move nothing.
 const LOSS_MARK: f64 = 1.0 / 16.0;
+/// The share of the window a round's flight reaches when the window held it
+/// back.
+const WINDOW_LIMITED: f64 = 0.75;
 /// The least a flagged round leaves of `rate`.
 const RATE_DOWN: f64 = 0.7;
 /// Rounds without loss before the headroom doubles back.
@@ -195,10 +198,9 @@ enum BatchState {
 }
 
 /// The span a delivery sample is taken over: from one ack batch to the first
-/// that is a round trip later. Times are as `Stamp::nanos` reads them.
+/// that is a round trip later. Times are in nanoseconds from the path's epoch.
 #[derive(Debug, Clone, Copy, Default)]
 struct Interval {
-    /// `NOT_OPEN` between flights. What else is here then means nothing.
     started: i64,
     /// When the newest packet acknowledged by `started` was sent.
     sent_from: i64,
@@ -216,9 +218,6 @@ struct Interval {
     lost: u64,
     window_at_start: u64,
 }
-
-/// So long ago that any span since is over.
-const NOT_OPEN: i64 = i64::MIN / 2;
 
 /// `queued_rounds` in a row: a trial of whether the queue is this
 /// connection's. Holds what the first round found, to compare and to put
@@ -257,10 +256,10 @@ struct ProvenRate {
     /// `open_window`, or what persistent congestion leaves of it.
     window: u64,
     batch_acked: u64,
-    batch_newest: Stamp,
-    batch_oldest: Stamp,
+    batch_newest: Instant,
+    batch_oldest: Instant,
     /// `STALE` after a sample last raised, lowered or confirmed `rate`.
-    stale_after: Stamp,
+    stale_after: Instant,
     batch: BatchState,
     /// Persistent congestion, until the next acknowledgement.
     collapsed: bool,
@@ -276,7 +275,8 @@ struct ProvenRate {
     /// Quinn's smoothed RTT as of the last `on_ack`: one batch stale.
     srtt: u64,
     signal: Arc<PathSignal>,
-    interval: Interval,
+    /// `None` between flights.
+    interval: Option<Interval>,
     jitter: JitterGuard,
     base: BaseRtt,
     /// Bytes per second. Zero until the first sample.
@@ -314,9 +314,9 @@ impl ProvenRate {
         Self {
             window: INITIAL_PACKETS * mtu,
             batch_acked: 0,
-            batch_newest: Stamp::of(now),
-            batch_oldest: Stamp::of(now),
-            stale_after: stale_after(now),
+            batch_newest: now,
+            batch_oldest: now,
+            stale_after: now + STALE,
             batch: BatchState::Empty,
             collapsed: false,
             flight_was_empty: true,
@@ -326,7 +326,7 @@ impl ProvenRate {
             mtu,
             srtt: 0,
             signal: Arc::new(PathSignal::new(now)),
-            interval: Interval { started: NOT_OPEN, ..Default::default() },
+            interval: None,
             jitter: JitterGuard::default(),
             base: BaseRtt::default(),
             rate: 0.0,
@@ -469,36 +469,42 @@ impl ProvenRate {
     }
 
     #[inline(never)]
-    fn end_interval(&mut self, now: Instant, elapsed: u64, in_flight: u64, rtt: u64) {
-        self.judge(now, elapsed);
-        self.open_interval(Stamp::of(now).nanos(), in_flight, rtt);
+    fn end_interval(
+        &mut self,
+        now: Instant,
+        now_nanos: i64,
+        newest_sent: i64,
+        elapsed: u64,
+        in_flight: u64,
+        rtt: u64,
+    ) {
+        if let Some(closed) = self.interval.take() {
+            self.judge(now, now_nanos, closed, elapsed);
+        }
+        self.open_interval(now_nanos, newest_sent, in_flight, rtt);
         if self.window_may_move(in_flight) {
             self.move_window(in_flight, rtt);
         }
     }
 
     #[inline]
-    fn open_interval(&mut self, now: i64, in_flight: u64, rtt: u64) {
-        if in_flight == 0 {
-            // Less than a round trip of delivery is no sample.
-            self.interval.started = NOT_OPEN;
-            return;
-        }
-        self.interval = Interval {
-            started: now,
-            sent_from: self.batch_newest.nanos(),
+    fn open_interval(&mut self, started: i64, sent_from: i64, in_flight: u64, rtt: u64) {
+        // Less than a round trip of delivery is no sample.
+        self.interval = (in_flight != 0).then(|| Interval {
+            started,
+            sent_from,
             peak_flight: in_flight + self.batch_acked,
             least_rtt: rtt,
             backlogged: self.signal.backlogged(),
             window_at_start: self.open_window,
             ..Default::default()
-        };
+        });
     }
 
     #[inline]
     fn window_may_move(&self, in_flight: u64) -> bool {
-        let in_burst = in_flight != 0 || self.slow_start_window != 0 || self.queued_batches != 0;
-        !self.is_steady || self.startup && in_burst
+        let ends_burst = self.slow_start_window != 0 || self.queued_batches != 0;
+        !self.is_steady || ends_burst || self.startup && in_flight != 0
     }
 
     #[inline(never)]
@@ -530,8 +536,7 @@ impl ProvenRate {
         }
         self.batch = BatchState::Open;
         self.batch_acked = bytes;
-        self.batch_newest = Stamp::of(sent);
-        self.batch_oldest = self.batch_newest;
+        (self.batch_newest, self.batch_oldest) = (sent, sent);
         self.srtt = nanos(srtt);
         if self.base.observe(srtt, min_rtt) {
             self.forget_delays();
@@ -543,10 +548,9 @@ impl ProvenRate {
         (self.collapsed, self.window, self.batch) = (false, self.open_window, BatchState::Open);
     }
 
-    /// The only place `rate` moves. The interval delivered over `elapsed`.
+    /// The only place `rate` moves. `interval` delivered over `elapsed`.
     #[inline]
-    fn judge(&mut self, now: Instant, elapsed: u64) {
-        let interval = self.interval;
+    fn judge(&mut self, now: Instant, now_nanos: i64, interval: Interval, elapsed: u64) {
         let sample = interval.acked as f64 / secs(elapsed);
         let before = (self.rate, self.startup);
         // Held back by the window, or by anything else under the peer's
@@ -559,12 +563,11 @@ impl ProvenRate {
         let sent_under = self.last_round_window;
         self.last_round_window = interval.window_at_start;
         if !lossy && !interval.marked {
-            self.jitter.on_round_at_rate(
+            self.jitter.on_round(
                 interval.batches,
                 interval.bunched,
-                self.rate,
-                self.mtu,
                 self.queued_rounds > 0,
+                || clean_swing(self.rate, self.mtu),
             );
         }
         // Both marks are over the start of a queue.
@@ -591,7 +594,7 @@ impl ProvenRate {
         // A held-back round that raised no flag found nothing against
         // `rate`, though at half the window it cannot deliver it.
         if confirmed || held_back {
-            (self.stale_after, self.halved) = (stale_after(now), false);
+            (self.stale_after, self.halved) = (now + STALE, false);
         }
         if self.startup && (flagged || self.flat_rounds >= FLAT_ROUNDS) {
             (self.startup, has_moved) = (false, true);
@@ -623,13 +626,7 @@ impl ProvenRate {
             self.queued_rounds > 0 &&
             interval.least_rtt >= self.queue_held_mark_over(noise_over);
         if queued || still_queued {
-            self.count_queued_round(
-                Stamp::of(now).nanos(),
-                &interval,
-                before,
-                sent_under,
-                noise_over,
-            );
+            self.count_queued_round(now_nanos, &interval, before, sent_under, noise_over);
         } else {
             self.queued_rounds = 0;
         }
@@ -691,22 +688,17 @@ impl ProvenRate {
     }
 }
 
-fn stale_after(now: Instant) -> Stamp {
-    const { assert!(STALE.subsec_nanos() == 0) };
-    Stamp::of(now).plus_secs(STALE.as_secs())
-}
-
 /// A flight that the window held back.
 #[inline]
 fn reaches_limit(flight: u64, window: u64) -> bool {
-    4 * flight >= 3 * window
+    flight as f64 >= WINDOW_LIMITED * window as f64
 }
 
 impl Controller for ProvenRate {
     fn on_sent(&mut self, now: Instant, _bytes: u64, _last_packet_number: u64) {
         // Quinn reports ack-only packets as sent, so no idle time shows
         // here: the estimate's age does.
-        if Stamp::of(now) > self.stale_after && !self.halved && self.rate > 0.0 {
+        if now > self.stale_after && !self.halved && self.rate > 0.0 {
             self.halved = true;
             self.forget_rate_window();
             self.recompute();
@@ -730,7 +722,6 @@ impl Controller for ProvenRate {
             self.recover();
         }
         self.batch_acked += bytes;
-        let sent = Stamp::of(sent);
         if sent >= self.batch_newest {
             self.batch_newest = sent;
         } else if sent < self.batch_oldest {
@@ -749,8 +740,8 @@ impl Controller for ProvenRate {
             return;
         }
         self.batch = BatchState::Empty;
-        let now_nanos = Stamp::of(now).nanos();
-        let newest_sent = self.batch_newest.nanos();
+        let now_nanos = nanos_since(self.signal.epoch, now);
+        let newest_sent = nanos_since(self.signal.epoch, self.batch_newest);
         let rtt = (now_nanos - newest_sent).max(0) as u64;
         let acked = self.batch_acked;
         let flight = in_flight + acked;
@@ -758,32 +749,42 @@ impl Controller for ProvenRate {
 
         if self.flight_was_empty &&
             flight <= ALLOWANCE_PACKETS * self.mtu &&
-            self.base.observe_unloaded_nanos(rtt)
+            self.base.observe_unloaded(rtt)
         {
             self.forget_delays();
         }
         self.flight_was_empty = in_flight == 0;
 
-        let sent = (self.batch_oldest, newest_sent);
-        let bunched = self.jitter.on_batch_at(now_nanos, sent, acked, rtt, self.rate, self.mtu);
+        let sent_over = || nanos(self.batch_newest.duration_since(self.batch_oldest));
+        let bunched = self.jitter.on_batch(
+            now_nanos,
+            newest_sent,
+            sent_over,
+            acked,
+            rtt,
+            self.rate,
+            self.mtu,
+        );
 
-        let interval = &mut self.interval;
-        interval.acked += acked;
-        interval.batches += 1;
-        interval.peak_flight = interval.peak_flight.max(flight);
-        interval.least_rtt = interval.least_rtt.min(rtt);
-        interval.backlogged &= backlogged;
-        interval.bunched |= bunched;
-        // The longer of the two: acknowledgements that arrive in a clump do
-        // not time the packets they acknowledge.
-        let elapsed = (now_nanos - interval.started).max(newest_sent - interval.sent_from);
-        if elapsed >= self.srtt.max(nanos(SAMPLE_FLOOR)) as i64 {
-            if self.interval.started != NOT_OPEN {
-                return self.end_interval(now, elapsed as u64, in_flight, rtt);
+        if let Some(interval) = &mut self.interval {
+            interval.acked += acked;
+            interval.batches += 1;
+            interval.peak_flight = interval.peak_flight.max(flight);
+            interval.least_rtt = interval.least_rtt.min(rtt);
+            interval.backlogged &= backlogged;
+            interval.bunched |= bunched;
+            // The longer of the two: acknowledgements that arrive in a clump
+            // do not time the packets they acknowledge.
+            let elapsed = (now_nanos - interval.started).max(newest_sent - interval.sent_from);
+            if elapsed >= self.srtt.max(nanos(SAMPLE_FLOOR)) as i64 {
+                let elapsed = elapsed as u64;
+                return self.end_interval(now, now_nanos, newest_sent, elapsed, in_flight, rtt);
             }
-            self.open_interval(now_nanos, in_flight, rtt);
-        } else if in_flight == 0 {
-            self.interval.started = NOT_OPEN;
+            if in_flight == 0 {
+                self.interval = None;
+            }
+        } else {
+            self.open_interval(now_nanos, newest_sent, in_flight, rtt);
         }
         if self.window_may_move(in_flight) {
             self.move_window(in_flight, rtt);
@@ -803,7 +804,7 @@ impl Controller for ProvenRate {
         if is_persistent_congestion {
             self.rate /= 2.0;
             (self.startup, self.collapsed) = (false, true);
-            self.interval.started = NOT_OPEN;
+            self.interval = None;
             if self.batch == BatchState::Open {
                 self.batch = BatchState::Collapsed;
             }
@@ -813,12 +814,13 @@ impl Controller for ProvenRate {
             self.queued_rounds = 0;
             self.recompute();
             self.window = 2 * self.mtu;
-            // The next batch ends the burst in flight.
-            self.is_steady = false;
-        } else if lost_bytes == 0 {
-            self.interval.marked = true;
+            return;
+        }
+        let Some(interval) = &mut self.interval else { return };
+        if lost_bytes == 0 {
+            interval.marked = true;
         } else {
-            self.interval.lost += lost_bytes;
+            interval.lost += lost_bytes;
         }
     }
 

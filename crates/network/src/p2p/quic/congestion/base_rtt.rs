@@ -84,15 +84,10 @@ impl BaseRtt {
         self.queue_held_mark = self.base + self.share(QUEUE_HELD_OVER_HEADROOM * HEADROOM_MAX);
     }
 
-    #[cfg(test)]
-    fn observe_unloaded(&mut self, rtt: Duration) -> bool {
-        self.observe_unloaded_nanos(nanos(rtt))
-    }
-
     /// Steps up four times as fast as down: it settles where a third of the
     /// samples read over it.
     #[inline]
-    pub(super) fn observe_unloaded_nanos(&mut self, rtt: u64) -> bool {
+    pub(super) fn observe_unloaded(&mut self, rtt: u64) -> bool {
         let rtt = rtt.saturating_sub(nanos(ACK_HOLD));
         let previous = self.unloaded;
         let unloaded = if previous == UNKNOWN {
@@ -167,16 +162,16 @@ mod tests {
         let mut base = BaseRtt::default();
         base.observe(RTT, RTT);
         // Under the least: the least stands.
-        base.observe_unloaded(RTT);
+        base.observe_unloaded(nanos(RTT));
         assert_eq!(base.get(), Some(RTT));
         for _ in 0..64 {
-            base.observe_unloaded(RTT * 3 / 2 + ACK_HOLD);
+            base.observe_unloaded(nanos(RTT * 3 / 2 + ACK_HOLD));
         }
         let raised = base.get().unwrap();
         assert!(raised > RTT * 5 / 4 && raised <= RTT * 3 / 2, "{raised:?}");
         // No further than twice the least.
         for _ in 0..64 {
-            base.observe_unloaded(RTT * 10);
+            base.observe_unloaded(nanos(RTT * 10));
         }
         assert_eq!(base.get(), Some(RTT * 2));
     }
