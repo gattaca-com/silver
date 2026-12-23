@@ -184,6 +184,14 @@ fn run_handler(fork: &str, handler: &str) {
     eprintln!("{fork}/{handler}: {} run", cases.len());
 }
 
+/// Upstream generates the `should_apply_proposer_boost` vectors for the minimal
+/// preset only.
+fn run_should_apply_proposer_boost(fork: &str) {
+    if silver_preset::PRESET_BASE == "minimal" {
+        run_handler(fork, "should_apply_proposer_boost");
+    }
+}
+
 #[test]
 fn fulu_fork_choice_ex_ante() {
     run_handler("fulu", "ex_ante");
@@ -217,6 +225,11 @@ fn gloas_fork_choice_on_block() {
 #[test]
 fn gloas_fork_choice_on_execution_payload_envelope() {
     run_handler("gloas", "on_execution_payload_envelope");
+}
+
+#[test]
+fn gloas_fork_choice_should_apply_proposer_boost() {
+    run_should_apply_proposer_boost("gloas");
 }
 
 #[test]
@@ -257,4 +270,9 @@ fn heze_fork_choice_payload_data_availability() {
 #[test]
 fn heze_fork_choice_payload_timeliness() {
     run_handler("heze", "payload_timeliness");
+}
+
+#[test]
+fn heze_fork_choice_should_apply_proposer_boost() {
+    run_should_apply_proposer_boost("heze");
 }

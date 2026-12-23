@@ -4,7 +4,10 @@ use silver_beacon_state_data::{
 };
 use silver_common::PayloadResolution;
 
-use super::{ExecutionStatus, ForkChoice, GENESIS_EPOCH, NULL, PayloadStatus, ROOT};
+use super::{
+    ExecutionStatus, ForkChoice, GENESIS_EPOCH, NULL, PROPOSER_SCORE_BOOST_PERCENT, PayloadStatus,
+    REORG_HEAD_WEIGHT_THRESHOLD, ROOT, WeightDelta, committee_fraction,
+};
 
 impl ForkChoice {
     /// Fold `self.weight_deltas` (staged by the caller) into the node weights.
@@ -12,13 +15,23 @@ impl ForkChoice {
     pub fn apply_score_changes(&mut self) {
         debug_assert!(self.weight_deltas.len() >= self.nodes.len());
         self.add_proposer_boost(self.applied_boost_root, -(self.applied_boost_score as i64));
-        self.add_proposer_boost(self.proposer_boost_root, self.proposer_boost_score as i64);
-
+        let withheld = self.boost_parent_is_weak();
         self.applied_boost_root = self.proposer_boost_root;
-        self.applied_boost_score = self.proposer_boost_score;
+        self.applied_boost_score = if withheld { 0 } else { self.proposer_boost_score() };
+        self.add_proposer_boost(self.applied_boost_root, self.applied_boost_score as i64);
+        self.fold_weight_deltas();
 
-        let len = self.nodes.len();
-        for i in (0..len).rev() {
+        for i in (0..self.nodes.len()).rev() {
+            let parent = self.nodes[i].parent_ix;
+            if parent != NULL {
+                self.maybe_update_best_branch(parent, i);
+            }
+        }
+        self.head_moved = true;
+    }
+
+    fn fold_weight_deltas(&mut self) {
+        for i in (0..self.nodes.len()).rev() {
             let n = &mut self.nodes[i];
             let passed_up = n.apply_weight_delta(self.weight_deltas[i]);
             let (parent, edge) = (n.parent_ix, n.payload.parent_status);
@@ -31,14 +44,6 @@ impl ForkChoice {
                 }
             }
         }
-
-        for i in (0..len).rev() {
-            let parent = self.nodes[i].parent_ix;
-            if parent != NULL {
-                self.maybe_update_best_branch(parent, i);
-            }
-        }
-        self.head_moved = true;
     }
 
     fn add_proposer_boost(&mut self, root: B256, score: i64) {
@@ -47,6 +52,50 @@ impl ForkChoice {
         {
             self.weight_deltas[i].pending = self.weight_deltas[i].pending.saturating_add(score);
         }
+    }
+
+    /// Spec `get_proposer_score`.
+    pub fn proposer_boost_score(&self) -> u64 {
+        committee_fraction(self.justified.total_weight(), PROPOSER_SCORE_BOOST_PERCENT)
+    }
+
+    /// Spec Gloas `is_head_weak` on the equivocated parent, if any. It weighs
+    /// the parent without the boost, so the votes fold first.
+    fn boost_parent_is_weak(&mut self) -> bool {
+        let Some((parent, equivocators)) =
+            self.equivocated_boost_parent().zip(self.boost_parent_equivocators)
+        else {
+            return false;
+        };
+        self.fold_weight_deltas();
+        self.weight_deltas.fill(WeightDelta::default());
+
+        let threshold =
+            committee_fraction(self.justified.total_weight(), REORG_HEAD_WEIGHT_THRESHOLD);
+        self.nodes[parent].weight + equivocators < threshold
+    }
+
+    /// The boosted block's parent, when the boost applies only if it is strong.
+    pub fn equivocated_boost_parent(&self) -> Option<usize> {
+        self.boost_parent_equivocators?;
+        Some(self.nodes[self.find_node_idx(&self.proposer_boost_root)?].parent_ix)
+    }
+
+    /// The conditions of spec Gloas `should_apply_proposer_boost` that hold for
+    /// the whole boost: PTC-timely blocks of the parent's slot arrived before
+    /// the boosted block's slot began.
+    pub(super) fn extends_equivocation(&self, root: &B256) -> bool {
+        let Some(idx) = self.find_node_idx(root) else { return false };
+        let Some(parent) = self.parent(idx) else { return false };
+        let node = &self.nodes[idx];
+        node.payload.is_gloas &&
+            parent.slot + 1 == node.slot &&
+            self.nodes.iter().any(|n| {
+                n.slot == parent.slot &&
+                    n.proposer_index == parent.proposer_index &&
+                    n.ptc_timely &&
+                    n.block_root != parent.block_root
+            })
     }
 
     pub fn find_head(&self) -> B256 {

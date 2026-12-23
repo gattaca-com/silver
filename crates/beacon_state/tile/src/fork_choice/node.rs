@@ -45,6 +45,8 @@ pub struct ForkChoiceNode {
     pub payload: PayloadAxis,
     pub(super) ptc: PtcVotes,
     pub timely: bool,
+    pub ptc_timely: bool,
+    pub proposer_index: u64,
 }
 
 impl ForkChoiceNode {

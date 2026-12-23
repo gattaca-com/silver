@@ -661,8 +661,10 @@ impl BeaconStateTile {
 
         let current_slot = self.ticker.current_slot();
         self.fork_choice.on_tick(current_slot);
-        let timely = parsed.header.slot == current_slot &&
-            self.ticker.is_before_attesting_interval(is_gloas);
+        let is_current_slot = parsed.header.slot == current_slot;
+        let timely = is_current_slot && self.ticker.is_before_attesting_interval(is_gloas);
+        let ptc_timely =
+            is_current_slot && self.ticker.is_before_payload_attestation_due(current_slot);
 
         let view = self.state.read_view(new_id);
         for (vote, validators) in votes.votes.iter() {
@@ -693,6 +695,8 @@ impl BeaconStateTile {
             payload_verified,
             is_gloas,
             timely,
+            ptc_timely,
+            proposer_index: parsed.header.proposer_index,
         });
 
         for &idx in &votes.equivocators {
@@ -713,7 +717,6 @@ impl BeaconStateTile {
         };
 
         if timely && self.fork_choice.proposer_boost_root == [0u8; 32] && same_dependent_root() {
-            self.refresh_justified_balances();
             self.fork_choice.set_proposer_boost(parsed.block_root);
         }
 
