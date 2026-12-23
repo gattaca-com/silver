@@ -1,5 +1,4 @@
 use std::{
-    convert::Infallible,
     io::{self, Write},
     ops::Range,
 };
@@ -8,119 +7,39 @@ use blst::{blst_p1_affine, min_pk::PublicKey};
 use flux_profiler::timed;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
-use silver_crypto_simd::bls::{G1Point, uncompress_in_g1};
+use silver_crypto_simd::bls::uncompress_in_g1;
 use silver_state_memory::RetainedVec;
 
-use super::validator::Validator;
+use super::{pubkeys_file::PubkeysFile, validator::Validator};
 use crate::{
     Withdrawals,
-    merkle::{merkleize_each, uint64_chunk},
+    merkle::merkleize_each,
     slot_state::{EpochBalances, EpochBalancesRow},
     types::{B256, BLSPubkey, Epoch, FAR_FUTURE_EPOCH, validator_capacity},
 };
 
 pub type PubkeyIndex = FxHashMap<BLSPubkey, u32>;
 
-/// SSZ-serialised size of a single `Validator` container (Fulu).
-const VALIDATOR_SSZ_SIZE: usize = 121;
-
-/// Byte offset of each field within a 121-byte SSZ `Validator` record. Fixed
-/// layout, packed contiguously: `pubkey[48] | withdrawal_credentials[32] |
-/// effective_balance:u64 | slashed:bool | 4 × epoch:u64`, ending at
-/// [`VALIDATOR_SSZ_SIZE`]. Shared by the decode (`try_new`) and encode
-/// (`write_ssz_range`) paths so the layout lives in one place.
-mod offset {
-    pub const PUBKEY: usize = 0;
-    pub const CREDENTIALS: usize = 48;
-    pub const EFFECTIVE_BALANCE: usize = 80;
-    pub const SLASHED: usize = 88;
-    pub const ACTIVATION_ELIGIBILITY_EPOCH: usize = 89;
-    pub const ACTIVATION_EPOCH: usize = 97;
-    pub const EXIT_EPOCH: usize = 105;
-    pub const WITHDRAWABLE_EPOCH: usize = 113;
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum ValidatorsDecodeError {
-    #[error("validators bytes {len} not a multiple of {VALIDATOR_SSZ_SIZE}")]
+    #[error("validators bytes {len} not a multiple of {}", Validator::SSZ_SIZE)]
     LenNotMultiple { len: usize },
     #[error("validator {idx} pubkey failed BLS decompression")]
     InvalidPubkey { idx: usize },
-    #[error("pubkey sidecar count {sidecar} != validator count {validators}")]
-    PubkeyCountMismatch { sidecar: usize, validators: usize },
-    #[error("validator {idx} sidecar pubkey does not match the canonical compressed pubkey")]
-    PubkeyMismatch { idx: usize },
-    #[error("validator count {n} exceeds the u32 index space")]
-    TooMany { n: usize },
-}
-
-#[inline]
-fn u64_at(s: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes(s[off..off + 8].try_into().unwrap())
+    #[error("the pubkeys file does not match the validators")]
+    PubkeysMismatch,
 }
 
 /// A multiple of the decoder's eight lanes, so only the final batch can have
 /// a scalar tail.
-pub(super) const DECODE_CHUNK: usize = 1024;
-
-/// Validates record pubkeys in batches as `build` reads them in order,
-/// avoiding a temporary key buffer for the whole registry.
-struct RecordKeys<'a> {
-    val_bytes: &'a [u8],
-    start: usize,
-    compressed: Vec<BLSPubkey>,
-    decoded: Vec<Option<G1Point>>,
-}
-
-impl<'a> RecordKeys<'a> {
-    fn new(val_bytes: &'a [u8]) -> Self {
-        Self {
-            val_bytes,
-            start: 0,
-            compressed: Vec::with_capacity(DECODE_CHUNK),
-            decoded: vec![None; DECODE_CHUNK],
-        }
-    }
-
-    fn key(&mut self, idx: usize) -> Result<PublicKey, ValidatorsDecodeError> {
-        debug_assert!(idx >= self.start, "records are read in order");
-        if idx >= self.start + self.compressed.len() {
-            self.decode_batch(idx);
-        }
-        // Decoding checks G1 membership; `KeyValidate` also rejects infinity,
-        // represented by blst as the all-zero point.
-        match self.decoded[idx - self.start] {
-            Some(point) if *point.as_blst() != blst_p1_affine::default() => {
-                Ok(PublicKey::from(point.into_blst()))
-            }
-            _ => Err(ValidatorsDecodeError::InvalidPubkey { idx }),
-        }
-    }
-
-    fn decode_batch(&mut self, start: usize) {
-        let records = &self.val_bytes[start * VALIDATOR_SSZ_SIZE..];
-        let records = &records[..records.len().min(DECODE_CHUNK * VALIDATOR_SSZ_SIZE)];
-        self.compressed.clear();
-        self.compressed.extend(
-            records
-                .chunks_exact(VALIDATOR_SSZ_SIZE)
-                .map(|v| BLSPubkey::try_from(&v[offset::PUBKEY..offset::CREDENTIALS]).unwrap()),
-        );
-        self.start = start;
-        uncompress_in_g1(&self.compressed, &mut self.decoded[..self.compressed.len()]);
-    }
-}
+pub(super) const DECODE_CHUNK: usize = 64;
 
 #[inline]
 pub(super) fn slashed_bit(slashed: &[u8], i: usize) -> bool {
     slashed[i / 8] & (1u8 << (i % 8)) != 0
 }
 
-#[inline]
-fn put(buf: &mut [u8], off: usize, src: &[u8]) {
-    buf[off..off + src.len()].copy_from_slice(src);
-}
-
+#[derive(Default)]
 pub struct FinalizedValidators {
     pub(super) val_pubkey: RetainedVec<BLSPubkey>,
     pub(super) val_pubkey_decompressed: RetainedVec<PublicKey>,
@@ -137,175 +56,139 @@ pub struct FinalizedValidators {
 }
 
 impl FinalizedValidators {
-    fn build<E>(
-        capacity: usize,
-        n: usize,
-        mut field_at: impl FnMut(usize) -> Result<(Validator, PublicKey), E>,
-    ) -> Result<Self, E> {
-        debug_assert!(n <= capacity);
-        let mut this = Self {
-            val_pubkey: RetainedVec::with_capacity(capacity),
-            val_pubkey_decompressed: RetainedVec::with_capacity(capacity),
-            val_withdrawal_credentials: RetainedVec::with_capacity(capacity),
-            effective_balance: RetainedVec::with_capacity(capacity),
-            slashed: RetainedVec::with_capacity(capacity.div_ceil(8)),
-            activation_eligibility_epoch: RetainedVec::with_capacity(capacity),
-            activation_epoch: RetainedVec::with_capacity(capacity),
-            exit_epoch: RetainedVec::with_capacity(capacity),
-            withdrawable_epoch: RetainedVec::with_capacity(capacity),
-            index: RwLock::new(PubkeyIndex::with_capacity_and_hasher(n, Default::default())),
-        };
-        this.extend_to(n);
+    /// `count` spec-default validators, for the caller to fill in.
+    fn with_count(count: usize) -> Self {
+        let mut this = Self::default();
+        this.extend_to(count);
+        this
+    }
 
-        let index = this.index.get_mut();
-        for i in 0..n {
-            let (f, pubkey_decompressed) = field_at(i)?;
-            this.val_pubkey[i] = f.pubkey;
-            this.val_pubkey_decompressed[i] = pubkey_decompressed;
-            this.val_withdrawal_credentials[i] = f.withdrawal_credentials;
-            this.effective_balance[i] = f.effective_balance;
-            if f.slashed {
-                this.slashed[i / 8] |= 1u8 << (i % 8);
-            }
-            this.activation_eligibility_epoch[i] = f.activation_eligibility_epoch;
-            this.activation_epoch[i] = f.activation_epoch;
-            this.exit_epoch[i] = f.exit_epoch;
-            this.withdrawable_epoch[i] = f.withdrawable_epoch;
-            index.insert(f.pubkey, i as u32);
-        }
-        Ok(this)
+    fn fill(&mut self, i: usize, validator: &Validator) {
+        self.val_pubkey[i] = validator.pubkey;
+        self.val_withdrawal_credentials[i] = validator.withdrawal_credentials;
+        self.effective_balance[i] = validator.effective_balance;
+        self.slashed[i / 8] |= u8::from(validator.slashed) << (i % 8);
+        self.activation_eligibility_epoch[i] = validator.activation_eligibility_epoch;
+        self.activation_epoch[i] = validator.activation_epoch;
+        self.exit_epoch[i] = validator.exit_epoch;
+        self.withdrawable_epoch[i] = validator.withdrawable_epoch;
+    }
+
+    fn build_index(&mut self) {
+        self.index
+            .get_mut()
+            .extend(self.val_pubkey.iter().zip(0..).map(|(&pubkey, i)| (pubkey, i)));
     }
 
     /// Appends spec-default validators up to `count`. Each column's length is
     /// the validator count, so a racing reader's slice never covers slots its
     /// block has not filled.
     pub(super) fn extend_to(&mut self, count: usize) {
-        if count > self.capacity() {
-            self.grow(count);
+        let mut capacity = self.capacity();
+        if count >= capacity {
+            capacity = validator_capacity(count);
+            silver_log::info!(validators = count, capacity, "finalized validator columns grow");
         }
-        self.val_pubkey.resize(count, [0u8; 48]);
-        self.val_pubkey_decompressed.resize(count, PublicKey::default());
-        self.val_withdrawal_credentials.resize(count, Withdrawals::default());
-        self.effective_balance.resize(count, 0);
-        self.slashed.resize(count.div_ceil(8), 0);
-        self.activation_eligibility_epoch.resize(count, FAR_FUTURE_EPOCH);
-        self.activation_epoch.resize(count, FAR_FUTURE_EPOCH);
-        self.exit_epoch.resize(count, FAR_FUTURE_EPOCH);
-        self.withdrawable_epoch.resize(count, FAR_FUTURE_EPOCH);
+        fn extend<T: Copy>(column: &mut RetainedVec<T>, capacity: usize, count: usize, new: T) {
+            if capacity > column.capacity() {
+                column.grow_to(capacity);
+            }
+            column.resize(count, new);
+        }
+        extend(&mut self.val_pubkey, capacity, count, [0; 48]);
+        extend(&mut self.val_pubkey_decompressed, capacity, count, PublicKey::default());
+        extend(&mut self.val_withdrawal_credentials, capacity, count, Withdrawals::default());
+        extend(&mut self.effective_balance, capacity, count, 0);
+        extend(&mut self.slashed, capacity.div_ceil(8), count.div_ceil(8), 0);
+        extend(&mut self.activation_eligibility_epoch, capacity, count, FAR_FUTURE_EPOCH);
+        extend(&mut self.activation_epoch, capacity, count, FAR_FUTURE_EPOCH);
+        extend(&mut self.exit_epoch, capacity, count, FAR_FUTURE_EPOCH);
+        extend(&mut self.withdrawable_epoch, capacity, count, FAR_FUTURE_EPOCH);
     }
 
-    /// Deposits outgrow the boot-time headroom on a long-running node.
-    #[cold]
-    fn grow(&mut self, needed: usize) {
-        let capacity = validator_capacity(needed);
-        self.val_pubkey.grow_to(capacity);
-        self.val_pubkey_decompressed.grow_to(capacity);
-        self.val_withdrawal_credentials.grow_to(capacity);
-        self.effective_balance.grow_to(capacity);
-        self.slashed.grow_to(capacity.div_ceil(8));
-        self.activation_eligibility_epoch.grow_to(capacity);
-        self.activation_epoch.grow_to(capacity);
-        self.exit_epoch.grow_to(capacity);
-        self.withdrawable_epoch.grow_to(capacity);
-        silver_log::info!(
-            validators = self.validator_count(),
-            capacity,
-            "finalized validator columns grew"
-        );
-    }
-}
-
-impl FinalizedValidators {
-    /// Decode the SSZ `validators` byte range (layout per [`offset`]); capacity
-    /// is derived from the count, and `try_new(&[], None)` is the empty base.
-    /// With `Some(decompressed)`, each sidecar key is bound to its record's
-    /// canonical compressed pubkey; with `None`, valid pubkeys are decompressed
-    /// from the records and invalid are rejected. The sidecar is optional.
+    /// Decodes [`Validator`]s. The keys in `pubkeys` must match their
+    /// records; without them, the records' own keys are decompressed.
     #[timed]
     pub fn try_new(
-        val_bytes: &[u8],
-        decompressed: Option<&[PublicKey]>,
+        ssz: &[u8],
+        pubkeys: Option<PubkeysFile<'_>>,
     ) -> Result<Self, ValidatorsDecodeError> {
-        if !val_bytes.len().is_multiple_of(VALIDATOR_SSZ_SIZE) {
-            return Err(ValidatorsDecodeError::LenNotMultiple { len: val_bytes.len() });
-        }
-        let n = val_bytes.len() / VALIDATOR_SSZ_SIZE;
-        if u32::try_from(n).is_err() {
-            return Err(ValidatorsDecodeError::TooMany { n });
-        }
-        if let Some(d) = decompressed {
-            if d.len() != n {
-                return Err(ValidatorsDecodeError::PubkeyCountMismatch {
-                    sidecar: d.len(),
-                    validators: n,
-                });
-            }
+        let records = ssz.chunks_exact(Validator::SSZ_SIZE);
+        if !records.remainder().is_empty() {
+            return Err(ValidatorsDecodeError::LenNotMultiple { len: ssz.len() });
         }
 
-        let mut record_keys = RecordKeys::new(val_bytes);
-        Self::build(validator_capacity(n), n, |i| {
-            let v = &val_bytes[i * VALIDATOR_SSZ_SIZE..];
-            let pubkey: BLSPubkey = v[offset::PUBKEY..offset::CREDENTIALS].try_into().unwrap();
-            let pubkey_decompressed = match decompressed {
-                Some(d) if d[i].compress() != pubkey => {
-                    return Err(ValidatorsDecodeError::PubkeyMismatch { idx: i });
-                }
-                Some(d) => d[i],
-                None => record_keys.key(i)?,
-            };
-            let validator = Validator {
-                pubkey,
-                withdrawal_credentials: Withdrawals(
-                    v[offset::CREDENTIALS..offset::EFFECTIVE_BALANCE].try_into().unwrap(),
-                ),
-                effective_balance: u64_at(v, offset::EFFECTIVE_BALANCE),
-                slashed: v[offset::SLASHED] != 0,
-                activation_eligibility_epoch: u64_at(v, offset::ACTIVATION_ELIGIBILITY_EPOCH),
-                activation_epoch: u64_at(v, offset::ACTIVATION_EPOCH),
-                exit_epoch: u64_at(v, offset::EXIT_EPOCH),
-                withdrawable_epoch: u64_at(v, offset::WITHDRAWABLE_EPOCH),
-            };
-            Ok((validator, pubkey_decompressed))
-        })
+        let mut this = Self::with_count(records.len());
+        for (i, record) in records.enumerate() {
+            this.fill(i, &Validator::from_ssz(record));
+        }
+        match pubkeys {
+            Some(file) => this.read_pubkeys(file)?,
+            None => this.decompress_pubkeys()?,
+        }
+        this.build_index();
+        Ok(this)
     }
 
-    #[inline]
-    /// SSZ-encode validators `[start, end)` (one 121-B record each) — the
-    /// checkpoint persist's section body, called in bounded slices.
+    fn read_pubkeys(&mut self, file: PubkeysFile<'_>) -> Result<(), ValidatorsDecodeError> {
+        if file.count() != self.validator_count() {
+            return Err(ValidatorsDecodeError::PubkeysMismatch);
+        }
+        let keys = self.val_pubkey_decompressed.iter_mut().zip(&self.val_pubkey[..]);
+        for ((key, compressed), read) in keys.zip(file.keys()) {
+            *key = read
+                .filter(|read| read.compress() == *compressed)
+                .ok_or(ValidatorsDecodeError::PubkeysMismatch)?;
+        }
+        Ok(())
+    }
+
+    fn decompress_pubkeys(&mut self) -> Result<(), ValidatorsDecodeError> {
+        let mut points = [const { None }; DECODE_CHUNK];
+        let batches = self.val_pubkey.chunks(DECODE_CHUNK);
+        let mut keys = self.val_pubkey_decompressed.iter_mut().enumerate();
+        for compressed in batches {
+            let points = &mut points[..compressed.len()];
+            uncompress_in_g1(compressed, points);
+            for (point, (idx, key)) in points.iter().zip(&mut keys) {
+                // Decoding checks G1 membership; `KeyValidate` also rejects
+                // infinity, represented by blst as the all-zero point.
+                *key = match point {
+                    Some(point) if *point.as_blst() != blst_p1_affine::default() => {
+                        PublicKey::from(point.into_blst())
+                    }
+                    _ => return Err(ValidatorsDecodeError::InvalidPubkey { idx }),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn get(&self, i: usize) -> Validator {
+        Validator {
+            pubkey: self.val_pubkey[i],
+            withdrawal_credentials: self.val_withdrawal_credentials[i],
+            effective_balance: self.effective_balance[i],
+            slashed: self.is_slashed(i),
+            activation_eligibility_epoch: self.activation_eligibility_epoch[i],
+            activation_epoch: self.activation_epoch[i],
+            exit_epoch: self.exit_epoch[i],
+            withdrawable_epoch: self.withdrawable_epoch[i],
+        }
+    }
+
+    /// The SSZ of validators `[start, end)`.
     pub(crate) fn write_ssz_range<W: Write>(
         &self,
         start: usize,
         end: usize,
         w: &mut W,
     ) -> io::Result<()> {
-        let mut buf = [0u8; VALIDATOR_SSZ_SIZE];
-        for i in start..end {
-            put(&mut buf, offset::PUBKEY, &self.val_pubkey[i]);
-            put(&mut buf, offset::CREDENTIALS, &self.val_withdrawal_credentials[i].0);
-            put(&mut buf, offset::EFFECTIVE_BALANCE, &self.effective_balance[i].to_le_bytes());
-            buf[offset::SLASHED] = self.is_slashed(i) as u8;
-            let elig = self.activation_eligibility_epoch[i].to_le_bytes();
-            put(&mut buf, offset::ACTIVATION_ELIGIBILITY_EPOCH, &elig);
-            put(&mut buf, offset::ACTIVATION_EPOCH, &self.activation_epoch[i].to_le_bytes());
-            put(&mut buf, offset::EXIT_EPOCH, &self.exit_epoch[i].to_le_bytes());
-            put(&mut buf, offset::WITHDRAWABLE_EPOCH, &self.withdrawable_epoch[i].to_le_bytes());
-            w.write_all(&buf)?;
-        }
-        Ok(())
+        (start..end).try_for_each(|i| self.get(i).write_ssz(w))
     }
 
-    /// Write the decompressed (96-B serialized) pubkeys `[start, end)` — the
-    /// checkpoint sidecar's body, called in bounded slices.
-    pub(crate) fn write_pubkeys_range<W: Write>(
-        &self,
-        start: usize,
-        end: usize,
-        w: &mut W,
-    ) -> io::Result<()> {
-        for i in start..end {
-            w.write_all(&self.val_pubkey_decompressed[i].serialize())?;
-        }
-        Ok(())
+    pub(crate) fn decompressed_pubkeys(&self) -> &[PublicKey] {
+        &self.val_pubkey_decompressed
     }
 
     pub fn validator_count(&self) -> usize {
@@ -374,31 +257,22 @@ impl FinalizedValidators {
             [self.val_pubkey[i][..32].try_into().unwrap(), tail]
         });
         let pubkey_roots = merkleize_each(pubkey_chunks.collect(), 2);
-        let fields = range.zip(pubkey_roots).flat_map(|(i, pubkey_root)| {
-            let mut slashed = [0u8; 32];
-            slashed[0] = u8::from(self.is_slashed(i));
-            [
-                pubkey_root,
-                self.val_withdrawal_credentials[i].0,
-                uint64_chunk(self.effective_balance[i]),
-                slashed,
-                uint64_chunk(self.activation_eligibility_epoch[i]),
-                uint64_chunk(self.activation_epoch[i]),
-                uint64_chunk(self.exit_epoch[i]),
-                uint64_chunk(self.withdrawable_epoch[i]),
-            ]
-        });
+        let fields = range
+            .zip(pubkey_roots)
+            .flat_map(|(i, pubkey_root)| self.get(i).field_roots(pubkey_root));
         merkleize_each(fields.collect(), 8)
     }
 
     /// For tests: accepts pubkeys that are not valid BLS points, which
     /// [`Self::try_new`] rejects.
     pub(crate) fn with_validators(validators: &[Validator]) -> Self {
-        Self::build(validator_capacity(validators.len()), validators.len(), |i| {
-            let validator = validators[i];
-            let pubkey_decompressed = PublicKey::from_bytes(&validator.pubkey).unwrap_or_default();
-            Ok::<_, Infallible>((validator, pubkey_decompressed))
-        })
-        .unwrap()
+        let mut this = Self::with_count(validators.len());
+        for (i, validator) in validators.iter().enumerate() {
+            this.fill(i, validator);
+            this.val_pubkey_decompressed[i] =
+                PublicKey::from_bytes(&validator.pubkey).unwrap_or_default();
+        }
+        this.build_index();
+        this
     }
 }

@@ -9,7 +9,7 @@ use flux::communication::Seqlock;
 use flux_profiler::timed;
 
 use crate::{
-    BeaconState, ForkWriter, StateId, StateReadView, StateView,
+    BeaconState, ForkWriter, PubkeysFile, StateId, StateReadView, StateView,
     decompose::Section,
     encode::{PERSIST_CHUNK_BYTES, SectionOffsets},
 };
@@ -289,7 +289,11 @@ impl BeaconStateReader {
                     cursor.chunk_bytes,
                     buf,
                 )?,
-                None => state.write_pubkeys_chunk(cursor.chunk, buf)?,
+                None => PubkeysFile::write_chunk(
+                    state.validators.finalized().decompressed_pubkeys(),
+                    cursor.chunk,
+                    buf,
+                )?,
             };
 
             // Validate before handing out: bytes encoded across a finalize

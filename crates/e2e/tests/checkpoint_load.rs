@@ -10,8 +10,8 @@ use std::{
 
 use silver_beacon_state::tile::{BeaconStateTile, Feedback, ValidatorCustody};
 use silver_beacon_state_data::{
-    BeaconState, BeaconStateOwner, CheckpointChunk, CheckpointState, SpecConfig,
-    decode_checkpoint_pubkeys, hash_tree_root_block_header,
+    BeaconState, BeaconStateOwner, CheckpointChunk, CheckpointState, PubkeysFile, SpecConfig,
+    hash_tree_root_block_header,
 };
 use silver_common::{NodeId, TCache, TCacheId, TCacheProducer, TCacheTable, ticker::SlotTicker};
 use silver_e2e::{mainnet_api::fetch_canonical_state_root, perf::BlockFixtures};
@@ -65,8 +65,8 @@ fn checkpoint_with_pubkeys_loads() {
 
         match std::fs::read(dir.join(format!("{slot}.pubkeys"))) {
             Ok(raw) => {
-                let pubkeys = decode_checkpoint_pubkeys(&raw).expect("decode pubkeys");
-                BeaconState::decompose(&ssz, &SpecConfig::mainnet(), Some(&pubkeys))
+                let pubkeys = PubkeysFile::parse(&raw).expect("decode pubkeys");
+                BeaconState::decompose(&ssz, &SpecConfig::mainnet(), Some(pubkeys))
                     .expect("decompose with pubkeys");
                 eprintln!("slot {slot}: ok (with pubkeys)");
             }
@@ -105,17 +105,17 @@ fn decompose_pubkeys_bench() {
     // Prepare the decompressed-pubkey sidecar once (untimed): decompose, then
     // pull the sidecar bytes back out through the checkpoint cursor and decode
     // them — exactly the bytes the persist path would write/read.
-    let pubkeys = {
+    let sidecar = {
         let bs = BeaconState::decompose(&ssz, &spec, None).expect("prep decompose");
-        let (_, sidecar) = checkpoint_via_cursor(bs);
-        decode_checkpoint_pubkeys(&sidecar).expect("decode pubkeys")
+        checkpoint_via_cursor(bs).1
     };
-    eprintln!("bench: {} validators, ssz {} MiB, {iters} iters", pubkeys.len(), ssz.len() >> 20,);
+    let pubkeys = PubkeysFile::parse(&sidecar).expect("decode pubkeys");
+    eprintln!("bench: {} validators, ssz {} MiB, {iters} iters", pubkeys.count(), ssz.len() >> 20,);
 
     let bench = |with_pubkeys: bool| {
         let mut total = Duration::ZERO;
         for _ in 0..iters {
-            let sidecar = with_pubkeys.then_some(pubkeys.as_slice());
+            let sidecar = with_pubkeys.then_some(pubkeys);
             let t = Instant::now();
             BeaconState::decompose(&ssz, &spec, sidecar).expect("decompose");
             total += t.elapsed();

@@ -1,4 +1,3 @@
-use blst::min_pk::PublicKey;
 use common::{RANDAO_RING_SSZ, ROOT_RING_SSZ, SLASHINGS_SSZ, split_records};
 use flux_profiler::timed;
 
@@ -6,9 +5,9 @@ use crate::{
     BalancesGroup, BeaconState, BlockRootsGroup, BuildersGroup, CurrentParticipationGroup,
     EpochGroup, EpochStateFinalized, Eth1Group, Eth1Votes, FinalizedBuilders, FinalizedValidators,
     ForkName, InactivityScoresGroup, LongtailGroup, LongtailState, PendingGroup,
-    PqRegistrationsGroup, PreviousParticipationGroup, QueueItem, RandaoMixesGroup, SlashingsGroup,
-    SlotStateFinalized, SlotStateGroup, SpecConfig, StateRootsGroup, ValidatorsGroup,
-    decode_checkpoint_pubkeys,
+    PqRegistrationsGroup, PreviousParticipationGroup, PubkeysFile, QueueItem, RandaoMixesGroup,
+    SlashingsGroup, SlotStateFinalized, SlotStateGroup, SpecConfig, StateRootsGroup,
+    ValidatorsGroup,
     gloas::BuilderPendingWithdrawal,
     types::{
         HashFormat, Immutable, PendingConsolidation, PendingDeposit, PendingPartialWithdrawal,
@@ -37,8 +36,8 @@ impl BeaconState {
         pubkey_sidecar: &[u8],
     ) -> Result<Self, DecomposeError> {
         if !pubkey_sidecar.is_empty() {
-            if let Ok(pubkeys) = decode_checkpoint_pubkeys(pubkey_sidecar) &&
-                let Ok(state) = Self::decompose(ssz, cfg, Some(&pubkeys))
+            if let Some(pubkeys) = PubkeysFile::parse(pubkey_sidecar) &&
+                let Ok(state) = Self::decompose(ssz, cfg, Some(pubkeys))
             {
                 state.check_indices()?;
                 return Ok(state);
@@ -54,7 +53,7 @@ impl BeaconState {
     pub fn decompose(
         ssz: &[u8],
         cfg: &SpecConfig,
-        pubkeys: Option<&[PublicKey]>,
+        pubkeys: Option<PubkeysFile<'_>>,
     ) -> Result<Self, DecomposeError> {
         // `fork.current_version` sits at position::FORK + 4 (after `previous_version`).
         let version = ssz.get(position::FORK + 4..position::FORK + 8);
@@ -75,7 +74,7 @@ impl BeaconState {
         fork: ForkName,
         ssz: &[u8],
         cfg: &SpecConfig,
-        pubkeys: Option<&[PublicKey]>,
+        pubkeys: Option<PubkeysFile<'_>>,
     ) -> Result<Self, DecomposeError> {
         let sections = Sections::read(ssz, StateLayout::of(fork))?;
         let slot = SlotStateFinalized::from_ssz(&sections)?;

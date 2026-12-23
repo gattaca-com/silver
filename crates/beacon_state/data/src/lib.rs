@@ -9,7 +9,7 @@ pub use committee::{
 };
 pub use decompose::DecomposeError;
 pub use delta_view::{StateView, StateWriterView};
-pub use encode::{FULU_CHECKPOINT_SECTIONS, PubkeysDecodeError, decode_checkpoint_pubkeys};
+pub use encode::FULU_CHECKPOINT_SECTIONS;
 pub use epoch::{
     EffectiveIncrements, EpochGroup, EpochId, EpochReadView, EpochStateFinalized, EpochView,
     EpochWriteView, PtcWindow,
@@ -44,8 +44,8 @@ pub use state_read_view::StateReadView;
 pub use tree::*;
 pub use types::*;
 pub use validators::{
-    FinalizedValidators, Validator, ValidatorsDecodeError, ValidatorsGroup, ValidatorsId,
-    ValidatorsView, ValidatorsWriteView, validator_hash,
+    FinalizedValidators, PubkeysFile, Validator, ValidatorsDecodeError, ValidatorsGroup,
+    ValidatorsId, ValidatorsView, ValidatorsWriteView,
 };
 pub use view::{
     BeaconStateOwner, BeaconStateReader, CheckpointChunk, CheckpointCursor, PinnedState,

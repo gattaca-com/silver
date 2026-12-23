@@ -626,7 +626,7 @@ mod tests {
     /// streams and commits it, and the committed files round-trip.
     #[test]
     fn streamed_checkpoint_persist_via_file_io() {
-        use silver_beacon_state_data::decode_checkpoint_pubkeys;
+        use silver_beacon_state_data::PubkeysFile;
 
         let temp = TempDir::new().unwrap();
         let dir = temp.path().to_str().unwrap().to_owned();
@@ -654,6 +654,6 @@ mod tests {
 
         // Sidecar committed alongside; zero validators => empty pubkey vec.
         let pk = std::fs::read(slot_dir.join("64.pubkeys")).unwrap();
-        assert!(decode_checkpoint_pubkeys(&pk).unwrap().is_empty());
+        assert_eq!(PubkeysFile::parse(&pk).unwrap().count(), 0);
     }
 }

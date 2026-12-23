@@ -1,5 +1,6 @@
 mod delta;
 mod finalized;
+mod pubkeys_file;
 mod validator;
 
 #[cfg(test)]
@@ -9,15 +10,14 @@ use delta::ValidatorsDelta;
 pub use delta::{ValidatorsView, ValidatorsWriteView};
 pub use finalized::{FinalizedValidators, ValidatorsDecodeError};
 use flux_profiler::timed;
+pub use pubkeys_file::PubkeysFile;
 pub use validator::Validator;
 
 use crate::{
-    Withdrawals,
-    merkle::{hash_fixed_bytes, merkleize, uint64_chunk},
     reanchor::reanchor_survivors,
     ring::{Id, Ring, RingGroup},
     tree::{TreeGroup, TreeView, ValidatorsHash},
-    types::{B256, BLSPubkey, Epoch, HashFormat, SLOTS_RING_N},
+    types::{HashFormat, SLOTS_RING_N},
 };
 
 /// The data ring reanchors survivors into fresh slots at finalize while the
@@ -131,32 +131,4 @@ impl ValidatorsGroup {
 
         fresh
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub fn validator_hash(
-    pubkey: &BLSPubkey,
-    credentials: &Withdrawals,
-    effective_balance: u64,
-    slashed: bool,
-    activation_eligibility_epoch: Epoch,
-    activation_epoch: Epoch,
-    exit_epoch: Epoch,
-    withdrawable_epoch: Epoch,
-) -> B256 {
-    let mut slashed_chunk = [0u8; 32];
-    slashed_chunk[0] = u8::from(slashed);
-
-    let chunks = [
-        hash_fixed_bytes(pubkey),
-        credentials.0,
-        uint64_chunk(effective_balance),
-        slashed_chunk,
-        uint64_chunk(activation_eligibility_epoch),
-        uint64_chunk(activation_epoch),
-        uint64_chunk(exit_epoch),
-        uint64_chunk(withdrawable_epoch),
-    ];
-    merkleize(&chunks)
 }

@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use silver_beacon_state::ssz_hash::hash_tree_root_state;
 use silver_beacon_state_data::{
-    BeaconState, BeaconStateOwner, BeaconStateReader, CheckpointChunk, SpecConfig,
-    decode_checkpoint_pubkeys, hash_tree_root_block_header,
+    BeaconState, BeaconStateOwner, BeaconStateReader, CheckpointChunk, PubkeysFile, SpecConfig,
+    hash_tree_root_block_header,
 };
 use silver_common::{profiler::InProcessReader, ssz_view::StatusView};
 use silver_control::sync_engine::BATCH;
@@ -68,8 +68,8 @@ impl PersistedCheckpoint {
 /// live-correct — invisible to the head state-root check.
 fn verify_checkpoint_restart(harness: &PmBsHarness) {
     let checkpoint = PersistedCheckpoint::read(&harness.state_reader());
-    let pubkeys = decode_checkpoint_pubkeys(&checkpoint.pubkeys).expect("pubkeys sidecar");
-    let state = BeaconState::decompose(&checkpoint.ssz, &SpecConfig::mainnet(), Some(&pubkeys))
+    let pubkeys = PubkeysFile::parse(&checkpoint.pubkeys).expect("pubkeys sidecar");
+    let state = BeaconState::decompose(&checkpoint.ssz, &SpecConfig::mainnet(), Some(pubkeys))
         .expect("decompose persisted checkpoint");
     let mut owner = BeaconStateOwner::new(state);
     let anchor = owner.roll_fresh();
