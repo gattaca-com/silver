@@ -228,6 +228,7 @@ impl ForkChoice {
             proposer_index: b.proposer_index,
         });
         self.lookup.insert(b.block_root, node_idx);
+        self.inherit_invalid_payload(node_idx);
         self.retry_block_votes(&b.block_root);
         self.compute_pulled_up_tip(b.slot, b.unrealized_justified, b.unrealized_finalized);
 

@@ -1572,6 +1572,32 @@ fn latest_valid_hash_bounds_the_rejected_gloas_payload_chain() {
     assert_eq!(status(8), ExecutionStatus::Optimistic, "extends 3's payload");
 }
 
+/// A Gloas block on an EMPTY edge may import whatever its parent's payload is,
+/// so its payload chain can still lead to an invalid one.
+#[test]
+fn block_imported_onto_an_invalid_payload_is_invalid() {
+    let g = cp(0, 1);
+    let mut fc = anchored(0);
+    fc.on_block(block(1, root(2), root(1), g, g));
+    fc.on_payload_invalid(&root(2), None);
+    fc.on_block(block(2, root(3), root(2), g, g));
+    assert_eq!(status(&fc, root(3)), ExecutionStatus::Invalid);
+    fc.recompute_head();
+    assert_eq!(fc.find_head(), root(1));
+
+    let mut fc = anchored(0);
+    fc.on_block(gloas_block(1, root(2), root(1), g, g, PayloadStatus::Full, true));
+    fc.on_payload_invalid(&root(2), None);
+    fc.on_block(gloas_block(2, root(3), root(2), g, g, PayloadStatus::Full, true));
+    fc.on_block(gloas_block(2, root(4), root(2), g, g, PayloadStatus::Empty, true));
+    fc.on_block(gloas_block(3, root(5), root(3), g, g, PayloadStatus::Empty, true));
+    assert_eq!(status(&fc, root(3)), ExecutionStatus::Invalid);
+    assert_eq!(status(&fc, root(5)), ExecutionStatus::Invalid, "builds on 2's payload");
+    assert_eq!(status(&fc, root(4)), ExecutionStatus::Optimistic, "skips the invalid payload");
+    fc.recompute_head();
+    assert_eq!(fc.find_head(), root(4));
+}
+
 /// A valid payload vouches for every payload it builds on.
 #[test]
 fn the_latest_valid_payload_validates_its_payload_ancestors() {

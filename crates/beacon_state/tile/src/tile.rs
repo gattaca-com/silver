@@ -1012,15 +1012,22 @@ impl BeaconStateTile {
         match eng_resp {
             EngineResp::NewPayload(r) => {
                 match self.pending_blocks.on_payload_verdict(&r.block_root, r.status) {
-                    StagedVerdict::Rejected(source) => {
-                        silver_log::warn!(
-                            block = hex32(&r.block_root),
-                            "EL rejected a staged block; dropped"
-                        );
-                        producers.produce(BeaconStateEvent::BlockRejected {
-                            block_root: r.block_root,
-                            source,
-                        });
+                    StagedVerdict::Rejected { dropped_from, parent_root } => {
+                        if let Some(source) = dropped_from {
+                            silver_log::warn!(
+                                block = hex32(&r.block_root),
+                                "EL rejected a staged block; dropped"
+                            );
+                            producers.produce(BeaconStateEvent::BlockRejected {
+                                block_root: r.block_root,
+                                source,
+                            });
+                        }
+                        if let Some(latest_valid_hash) = r.latest_valid_hash {
+                            self.fork_choice
+                                .on_unimported_payload_invalid(&parent_root, latest_valid_hash);
+                            self.recompute_head(|event| producers.produce(event));
+                        }
                     }
                     StagedVerdict::Kept => {}
                     StagedVerdict::NotStaged => self.on_new_payload_verdict(r, producers),
@@ -1406,7 +1413,7 @@ impl BeaconStateTile {
     /// A setup block the vector declares failed: recorded as a failed
     /// transition, as importing it would.
     pub fn ef_mark_block_failed(&mut self, block_root: B256, slot: Slot) {
-        self.pending_blocks.reject(block_root, slot, RejectReason::FailedTransition);
+        self.pending_blocks.reject(block_root, slot, RejectReason::FailedTransition, None);
     }
 
     /// An envelope seen on gossip and verified against its bid, with the EL

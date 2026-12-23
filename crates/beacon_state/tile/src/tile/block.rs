@@ -529,14 +529,29 @@ impl BeaconStateTile {
                     head_slot = self.head_state_slot(),
                     "block rejected"
                 );
+                let payload_parent = self.payload_parent(parsed, data);
                 self.pending_blocks.reject(
                     parsed.block_root,
                     parsed.header.slot,
                     RejectReason::FailedTransition,
+                    payload_parent,
                 );
                 Err(Feedback::reject_block(parsed.block_root, "block failed transition"))
             }
         }
+    }
+
+    /// The parent, when the block's own payload builds on the parent's.
+    fn payload_parent(&self, parsed: &ParsedBlock, data: &[u8]) -> Option<B256> {
+        if parsed.fork.since_gloas() {
+            return None;
+        }
+        let body = SignedBeaconBlockView::body(data);
+        let offsets = BodyOffsets::new(body, parsed.fork.body_fork()).ok()?;
+        let parent_hash = ssz_view::ExecutionPayloadView::parent_hash(offsets.payload().bytes());
+        let parent =
+            self.fork_choice.node(self.fork_choice.find_node_idx(&parsed.header.parent_root)?);
+        (*parent_hash == parent.payload.bid_block_hash).then_some(parent.block_root)
     }
 
     pub(super) fn handle_data_columns_available(
@@ -552,6 +567,24 @@ impl BeaconStateTile {
             return;
         };
         let StagedBlock { parsed, applied, ssz, source, el_valid } = staged;
+
+        let BeaconBlockHeader { slot: block_slot, parent_root, .. } = parsed.header;
+        if self.fork_choice.is_payload_invalid(&parent_root) {
+            silver_log::warn!(
+                block = hex32(&block_root),
+                slot,
+                "staged block dropped: its parent's payload is invalid"
+            );
+            self.pending_blocks.reject(
+                block_root,
+                block_slot,
+                RejectReason::InvalidPayload,
+                Some(parent_root),
+            );
+            producers.produce(BeaconStateEvent::BlockRejected { block_root, source });
+            self.stf_scratch.votes.recycle(applied.votes);
+            return;
+        }
 
         // Only lag eviction of the pin can lose the bytes; counted as a fault.
         let Ok((data, _)) = ssz.buffer() else {

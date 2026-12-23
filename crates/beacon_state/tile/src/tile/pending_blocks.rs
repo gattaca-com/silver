@@ -1,7 +1,7 @@
 use std::collections::hash_map::Entry;
 
 use rustc_hash::FxHashMap;
-use silver_beacon_state_data::{B256, Slot, StateId};
+use silver_beacon_state_data::{B256, BeaconBlockHeader, Slot, StateId};
 use silver_common::{
     BlockSource, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, P2pStreamId, PayloadValidationStatus,
     Pending, Released, Waiting, hex32, routes::BlockPin,
@@ -89,12 +89,17 @@ struct Rejected {
     slot: Slot,
     reason: RejectReason,
     payload_processed: bool,
+    payload_parent: Option<B256>,
 }
 
 pub(super) enum StagedVerdict {
     NotStaged,
     Kept,
-    Rejected(BlockSource),
+    /// `dropped_from` is `None` when an earlier failure had dropped the block.
+    Rejected {
+        dropped_from: Option<BlockSource>,
+        parent_root: B256,
+    },
 }
 
 /// Blocks parked on a parent, keyed by its root.
@@ -348,10 +353,23 @@ impl PendingBlocks {
         self.rejected.get(block_root).is_some_and(|r| r.payload_processed)
     }
 
-    /// The block can never import, so neither can its orphans.
-    pub(super) fn reject(&mut self, block_root: B256, slot: Slot, reason: RejectReason) {
+    /// The block can never import, so neither can its orphans. `payload_parent`
+    /// is its parent, when its payload builds on the parent's: only then does
+    /// the EL's latest valid hash judge the parent's chain.
+    pub(super) fn reject(
+        &mut self,
+        block_root: B256,
+        slot: Slot,
+        reason: RejectReason,
+        payload_parent: Option<B256>,
+    ) {
         let payload_processed = reason == RejectReason::InvalidPayload;
-        self.rejected.insert(block_root, Rejected { slot, reason, payload_processed });
+        self.rejected.insert(block_root, Rejected {
+            slot,
+            reason,
+            payload_processed,
+            payload_parent,
+        });
         self.orphans.waiting.discard(&block_root);
     }
 
@@ -399,6 +417,11 @@ impl PendingBlocks {
                     status,
                     PayloadValidationStatus::Valid | PayloadValidationStatus::Invalid
                 );
+                if status == PayloadValidationStatus::Invalid &&
+                    let Some(parent_root) = rejected.payload_parent
+                {
+                    return StagedVerdict::Rejected { dropped_from: None, parent_root };
+                }
             }
             return StagedVerdict::NotStaged;
         };
@@ -406,9 +429,9 @@ impl PendingBlocks {
             PayloadValidationStatus::Valid => staged.get_mut().el_valid = true,
             PayloadValidationStatus::Invalid => {
                 let staged = staged.remove();
-                let slot = staged.parsed.header.slot;
-                self.reject(*block_root, slot, RejectReason::InvalidPayload);
-                return StagedVerdict::Rejected(staged.source);
+                let BeaconBlockHeader { slot, parent_root, .. } = staged.parsed.header;
+                self.reject(*block_root, slot, RejectReason::InvalidPayload, Some(parent_root));
+                return StagedVerdict::Rejected { dropped_from: Some(staged.source), parent_root };
             }
             PayloadValidationStatus::Syncing |
             PayloadValidationStatus::Accepted |
