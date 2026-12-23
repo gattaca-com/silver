@@ -1,30 +1,29 @@
 //! Canonical SSZ re-encoding of the finalized base: the checkpoint persist's
-//! write half; `decompose` is the read half. Growth-prone Vec bases (pending,
-//! longtail `historical_summaries`) are read under their group's promote
-//! barrier; all other bases are allocation-stable and rely on the checkpoint
-//! version protocol (`CheckpointCursor`) to discard torn bytes.
+//! write half; `read` is the other. Growth-prone Vec bases (pending,
+//! registrations, longtail `historical_summaries`) are read under their group's
+//! promote barrier; all other bases are allocation-stable and rely on the
+//! checkpoint version protocol (`CheckpointCursor`) to discard torn bytes.
 
+mod checkpoint_cursor;
 mod fixed_part;
+mod section_cursor;
 
 use std::{
     io::{self, Write},
     ops::Range,
 };
 
+pub use checkpoint_cursor::{CheckpointChunk, CheckpointCursor};
 pub(crate) use fixed_part::FixedPart;
+use section_cursor::SectionCursor;
 
 use crate::{
     BeaconState,
-    decompose::{
-        Section, StateLayout,
-        common::{ETH1_DATA_SSZ_SIZE, HISTORICAL_SUMMARY_SSZ_SIZE},
-        position,
-    },
     gloas::Withdrawal,
+    ssz::{Section, SszRecord, StateLayout, position},
+    types::{Eth1Data, HistoricalSummary},
     validators::Validator,
 };
-
-pub const FULU_CHECKPOINT_SECTIONS: usize = StateLayout::Fulu.sections().len();
 
 /// Where each section's body starts, by [`Section`].
 pub(crate) type SectionOffsets = [u32; Section::COUNT];
@@ -35,7 +34,7 @@ pub(crate) type SectionOffsets = [u32; Section::COUNT];
 pub(crate) const VALIDATORS_PER_CHUNK: usize = 1 << 15;
 
 /// The persist's chunk budget; other readers pass a smaller one.
-pub const PERSIST_CHUNK_BYTES: usize = VALIDATORS_PER_CHUNK * Validator::SSZ_SIZE;
+const PERSIST_CHUNK_BYTES: usize = VALIDATORS_PER_CHUNK * Validator::SSZ_SIZE;
 
 impl BeaconState {
     fn finalized_layout(&self) -> StateLayout {
@@ -64,11 +63,11 @@ impl BeaconState {
             }
             Section::FixedPart => (1, self.finalized_layout().fixed_part()),
             Section::HistoricalRoots => (1, self.immutable.historical_roots.len() * 32),
-            Section::Eth1Votes => (1, self.eth1.finalized().len() * ETH1_DATA_SSZ_SIZE),
+            Section::Eth1Votes => (1, self.eth1.finalized().len() * Eth1Data::SSZ_SIZE),
             Section::ExecutionPayloadHeader => (1, slot.latest_execution_payload_header.ssz_len()),
             Section::HistoricalSummaries => {
                 let count = self.longtail.with_finalized_locked(|lt| lt.historical_summaries_len());
-                (1, count * HISTORICAL_SUMMARY_SSZ_SIZE)
+                (1, count * HistoricalSummary::SSZ_SIZE)
             }
             Section::PendingDeposits => {
                 (1, pending.deposits.with_finalized_locked(|q| q.ssz_len()))
@@ -209,9 +208,10 @@ impl BeaconState {
 
 #[cfg(test)]
 mod tests {
+    use super::PERSIST_CHUNK_BYTES;
     use crate::{
         BeaconState, EpochGroup, EpochStateFinalized, ForkName, PqRegistrationsGroup, SpecConfig,
-        Validator, encode::PERSIST_CHUNK_BYTES,
+        Validator,
     };
 
     /// `encode → decompose → encode` must be a byte-exact fixed point, and the

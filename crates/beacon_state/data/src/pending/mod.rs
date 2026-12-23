@@ -11,6 +11,7 @@ use flux_profiler::timed;
 use group::QueueGroup;
 
 use crate::{
+    DecomposeError,
     gloas::BuilderPendingWithdrawal,
     ring::Id,
     types::{PendingConsolidation, PendingDeposit, PendingPartialWithdrawal},
@@ -44,20 +45,20 @@ pub struct PendingGroup {
 }
 
 impl PendingGroup {
-    /// Build from the four queues' SSZ byte ranges (validated by the caller);
-    /// empty ranges yield empty queues.
+    /// Build from the four queues' SSZ byte ranges; empty ranges yield empty
+    /// queues.
     pub fn from_ssz(
         deposits: &[u8],
         partial_withdrawals: &[u8],
         consolidations: &[u8],
         builder_withdrawals: &[u8],
-    ) -> Self {
-        Self {
-            deposits: QueueGroup::from_ssz(deposits),
-            partial_withdrawals: QueueGroup::from_ssz(partial_withdrawals),
-            consolidations: QueueGroup::from_ssz(consolidations),
-            builder_withdrawals: QueueGroup::from_ssz(builder_withdrawals),
-        }
+    ) -> Result<Self, DecomposeError> {
+        Ok(Self {
+            deposits: QueueGroup::from_ssz(deposits)?,
+            partial_withdrawals: QueueGroup::from_ssz(partial_withdrawals)?,
+            consolidations: QueueGroup::from_ssz(consolidations)?,
+            builder_withdrawals: QueueGroup::from_ssz(builder_withdrawals)?,
+        })
     }
 
     pub fn mark_gloas_base(&mut self) {

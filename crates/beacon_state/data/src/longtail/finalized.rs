@@ -5,15 +5,10 @@ use flux_profiler::timed;
 use super::sync_committees::SyncCommittees;
 use crate::{
     DecomposeError, FinalizedValidators,
-    decompose::{
-        Section, Sections,
-        common::{HISTORICAL_SUMMARY_SSZ_SIZE, b256, split_records},
-        position,
-    },
-    encode::FixedPart,
     merkle::{B256, MerkleStack, hash_list},
     reanchor::drain_promoted_prefix,
     ring::Reset,
+    ssz::{FixedPart, Section, Sections, SszRecord, position},
     types::{BLSPubkey, HISTORICAL_ROOTS_LIMIT, HistoricalSummary, SyncCommittee},
 };
 
@@ -50,11 +45,7 @@ impl LongtailState {
     /// section body. Callers hold the group's promote barrier
     /// (`with_finalized_locked`).
     pub(crate) fn write_historical_summaries_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
-        for hs in self.historical_summaries.iter() {
-            w.write_all(&hs.block_summary_root)?;
-            w.write_all(&hs.state_summary_root)?;
-        }
-        Ok(())
+        self.historical_summaries.iter().try_for_each(|summary| summary.write_ssz(w))
     }
 
     /// Fold a fork's delta into the base: sync committees + indices are
@@ -89,17 +80,8 @@ impl LongtailState {
             read_sync_committee(sections.at(position::NEXT_SYNC_COMMITTEE), next);
         });
 
-        let summaries = split_records(
-            "historical_summaries",
-            sections.body(Section::HistoricalSummaries),
-            HISTORICAL_SUMMARY_SSZ_SIZE,
-            HISTORICAL_ROOTS_LIMIT,
-        )?;
-        lt.historical_summaries.reserve_exact(summaries.len());
-        lt.historical_summaries.extend(summaries.map(|s| HistoricalSummary {
-            block_summary_root: b256(s, 0),
-            state_summary_root: b256(s, 32),
-        }));
+        lt.historical_summaries =
+            HistoricalSummary::read_list(sections.body(Section::HistoricalSummaries))?.collect();
         lt.historical_summaries_root = hash_summaries(&lt.historical_summaries);
 
         lt.committees.set_indices(std::array::from_fn(|i| {

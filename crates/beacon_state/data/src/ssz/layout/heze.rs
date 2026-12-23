@@ -1,4 +1,7 @@
-use super::{common::OFFSET, gloas, position, sections::Section};
+use super::{
+    Section, gloas,
+    position::{self, OFFSET},
+};
 
 /// EIP-8015 drops `eth1_data`, `eth1_data_votes` and `eth1_deposit_index`,
 /// which sit between `historical_roots` and `validators`, and

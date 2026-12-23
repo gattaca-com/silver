@@ -4,19 +4,14 @@ use super::{PendingGroup, QueueItem, delta::QueueView, group::QueueGroup};
 use crate::{
     merkle::uint64_chunk,
     ring::Id,
+    ssz::SszRecord,
     types::{B256, PendingConsolidation},
 };
 
-/// A lightweight `QueueItem` for the drain/rebase arithmetic tests — a 4-byte
-/// LE element with a shallow list limit, so the tests assert on queue contents
-/// (and hasher-root consistency) without a real 192-byte container.
-impl QueueItem for u32 {
+impl SszRecord for u32 {
+    const FIELD: &'static str = "queue";
     const SSZ_LIMIT: usize = 1 << 10;
     const SSZ_SIZE: usize = 4;
-
-    fn leaf(&self) -> B256 {
-        uint64_chunk(*self as u64)
-    }
 
     fn read_ssz(s: &[u8]) -> Self {
         u32::from_le_bytes(s[..4].try_into().unwrap())
@@ -24,6 +19,15 @@ impl QueueItem for u32 {
 
     fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
         w.write_all(&self.to_le_bytes())
+    }
+}
+
+/// A lightweight `QueueItem` for the drain/rebase arithmetic tests — a 4-byte
+/// LE element with a shallow list limit, so the tests assert on queue contents
+/// (and hasher-root consistency) without a real 192-byte container.
+impl QueueItem for u32 {
+    fn leaf(&self) -> B256 {
+        uint64_chunk(*self as u64)
     }
 }
 
@@ -36,7 +40,7 @@ fn pc(i: u64) -> PendingConsolidation {
 /// they were dropped and the drained entry resurrected).
 #[test]
 fn finalize_preserves_survivor_queue_after_inherited_drain() {
-    let mut g = PendingGroup::from_ssz(&[], &[], &[], &[]);
+    let mut g = PendingGroup::from_ssz(&[], &[], &[], &[]).unwrap();
 
     let winner = {
         let mut wv = g.roll_fresh();
@@ -68,7 +72,7 @@ type U32Id = Id<U32Group>;
 /// codec (4 LE bytes per element).
 fn group_from(base: &[u32]) -> U32Group {
     let bytes: Vec<u8> = base.iter().flat_map(|v| v.to_le_bytes()).collect();
-    QueueGroup::from_ssz(&bytes)
+    QueueGroup::from_ssz(&bytes).unwrap()
 }
 
 fn effective(v: &QueueView<'_, u32>) -> Vec<u32> {
@@ -262,7 +266,7 @@ fn adopt_gloas_after_drain_and_push_matches_reference() {
             v
         })
         .collect();
-    let mut g = PendingGroup::from_ssz(&[], &[], &base, &[]);
+    let mut g = PendingGroup::from_ssz(&[], &[], &base, &[]).unwrap();
 
     let mut wv = g.roll_fresh();
     wv.consolidations.drain(3);

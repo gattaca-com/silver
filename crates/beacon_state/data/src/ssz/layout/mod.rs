@@ -1,5 +1,38 @@
-use super::{fulu, gloas, heze, sections::Section};
+mod fulu;
+mod gloas;
+mod heze;
+pub(crate) mod position;
+
 use crate::ForkName;
+
+pub const FULU_CHECKPOINT_SECTIONS: usize = StateLayout::Fulu.sections().len();
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Section {
+    FixedPart,
+    HistoricalRoots,
+    Eth1Votes,
+    Validators,
+    Balances,
+    PreviousParticipation,
+    CurrentParticipation,
+    InactivityScores,
+    ExecutionPayloadHeader,
+    HistoricalSummaries,
+    PendingDeposits,
+    PendingPartialWithdrawals,
+    PendingConsolidations,
+    Builders,
+    BuilderPendingWithdrawals,
+    LatestExecutionPayloadBid,
+    PayloadExpectedWithdrawals,
+    ValidatorPqRegistrations,
+    BuilderPqRegistrations,
+}
+
+impl Section {
+    pub(crate) const COUNT: usize = Section::BuilderPqRegistrations as usize + 1;
+}
 
 /// Where each fork has its fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,7 +51,7 @@ impl StateLayout {
         }
     }
 
-    /// Where the fork has the field that [`position`](super::position) names.
+    /// Where the fork has the field that [`position`] names.
     pub(crate) const fn at(self, position: usize) -> usize {
         match self {
             Self::Fulu => fulu::at(position),

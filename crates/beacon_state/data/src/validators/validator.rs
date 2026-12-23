@@ -2,8 +2,8 @@ use std::io::{self, Write};
 
 use crate::{
     Withdrawals,
-    decompose::common::u64_le,
     merkle::{hash_fixed_bytes, merkleize, uint64_chunk},
+    ssz::u64_le,
     types::{B256, BLSPubkey, Epoch, FAR_FUTURE_EPOCH},
 };
 

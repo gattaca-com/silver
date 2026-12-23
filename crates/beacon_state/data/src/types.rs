@@ -19,11 +19,6 @@ use crate::{
     DecomposeError, EpochId, Eth1Id, ForkName, InactivityId, LongtailId, PayloadWithdrawals,
     PendingId, PreviousParticipationId, RandaoMixesId, SlashingsId, SlotStateId, SpecConfig,
     StateRootsId, ValidatorPqRegistrationsId, ValidatorsId,
-    decompose::{
-        Section, Sections,
-        common::{b256, split_records, u32_le, u64_le},
-        position,
-    },
     gloas::{
         BUILDER_PENDING_PAYMENTS_LEN, BuilderPendingPayment, EXECUTION_PAYLOAD_AVAILABILITY_BYTES,
         ExecutionPayloadBid, GLOAS_FORK_VERSION,
@@ -32,6 +27,7 @@ use crate::{
         MerkleStack, ZERO_HASHES, const_hash_concat, hash_concat, hash_fixed_bytes, hash_vector,
         merkleize, merkleize_padded, mix_in_length, uint64_chunk,
     },
+    ssz::{Section, Sections, SszRecord, b256, position, u32_le, u64_le},
 };
 
 const EPH_FIXED_PART: usize = 584;
@@ -264,10 +260,9 @@ impl Immutable {
         sections: &Sections<'_>,
         cfg: &SpecConfig,
     ) -> Result<Self, DecomposeError> {
-        let roots = sections.body(Section::HistoricalRoots);
         let historical_roots: Box<_> =
-            split_records("historical_roots", roots, size_of::<B256>(), HISTORICAL_ROOTS_LIMIT)?
-                .map(|root| b256(root, 0))
+            HistoricalRoot::read_list(sections.body(Section::HistoricalRoots))?
+                .map(|root| root.0)
                 .collect();
         let root = merkleize_padded(&historical_roots, HISTORICAL_ROOTS_LIMIT);
         Ok(Self {
@@ -313,13 +308,23 @@ pub struct Eth1Data {
     pub block_hash: B256,
 }
 
-impl Eth1Data {
-    pub(crate) fn from_ssz(s: &[u8]) -> Self {
+impl SszRecord for Eth1Data {
+    const FIELD: &'static str = "eth1_data_votes";
+    const SSZ_LIMIT: usize = MAX_ETH1_VOTES;
+    const SSZ_SIZE: usize = 72;
+
+    fn read_ssz(s: &[u8]) -> Self {
         Self { deposit_root: b256(s, 0), deposit_count: u64_le(s, 32), block_hash: b256(s, 40) }
     }
 
-    pub fn to_ssz(&self) -> [u8; 72] {
-        let mut out = [0; 72];
+    fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        w.write_all(&self.to_ssz())
+    }
+}
+
+impl Eth1Data {
+    pub fn to_ssz(&self) -> [u8; Self::SSZ_SIZE] {
+        let mut out = [0; _];
         out[..32].copy_from_slice(&self.deposit_root);
         out[32..40].copy_from_slice(&self.deposit_count.to_le_bytes());
         out[40..].copy_from_slice(&self.block_hash);
@@ -514,10 +519,41 @@ pub struct PendingConsolidation {
     pub target_index: u64,
 }
 
+struct HistoricalRoot(B256);
+
+impl SszRecord for HistoricalRoot {
+    const FIELD: &'static str = "historical_roots";
+    const SSZ_LIMIT: usize = HISTORICAL_ROOTS_LIMIT;
+    const SSZ_SIZE: usize = 32;
+
+    fn read_ssz(s: &[u8]) -> Self {
+        Self(b256(s, 0))
+    }
+
+    fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        w.write_all(&self.0)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct HistoricalSummary {
     pub block_summary_root: B256,
     pub state_summary_root: B256,
+}
+
+impl SszRecord for HistoricalSummary {
+    const FIELD: &'static str = "historical_summaries";
+    const SSZ_LIMIT: usize = HISTORICAL_ROOTS_LIMIT;
+    const SSZ_SIZE: usize = 64;
+
+    fn read_ssz(s: &[u8]) -> Self {
+        Self { block_summary_root: b256(s, 0), state_summary_root: b256(s, 32) }
+    }
+
+    fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        w.write_all(&self.block_summary_root)?;
+        w.write_all(&self.state_summary_root)
+    }
 }
 
 impl HistoricalSummary {

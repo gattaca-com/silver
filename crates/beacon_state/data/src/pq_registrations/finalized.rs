@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use rustc_hash::FxHashMap;
 
 use super::record::{PqRegistration, XmssPubkey};
-use crate::{DecomposeError, decompose::common::split_records, types::B256};
+use crate::{DecomposeError, types::B256};
 
 /// The finalized registration list, kept as slots. The live slots are always
 /// the first `live`, in SSZ list order, so a slot index is a list position.
@@ -31,9 +31,8 @@ impl<R: PqRegistration> Default for Registry<R> {
 
 impl<R: PqRegistration> Registry<R> {
     pub(crate) fn from_ssz(bytes: &[u8]) -> Result<Self, DecomposeError> {
-        let records = split_records(R::FIELD, bytes, R::SSZ_SIZE, usize::MAX)?;
         let mut registry = Self::default();
-        for registration in records.map(R::read_ssz) {
+        for registration in R::read_list(bytes)? {
             registry.push(registration);
         }
         registry.live = registry.slots.len();

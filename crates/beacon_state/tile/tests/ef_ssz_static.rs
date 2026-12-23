@@ -7,7 +7,8 @@ mod ef_common;
 use ef_common::{preset_tests_dir, snappy_decode};
 use silver_beacon_state::ssz_hash;
 use silver_beacon_state_data::{
-    BuilderPqRegistration, PqRegistration, ValidatorPqRegistration, hash_tree_root_block_header,
+    BuilderPqRegistration, PqRegistration, SszRecord, ValidatorPqRegistration,
+    hash_tree_root_block_header,
 };
 use silver_common::{
     merkle::FixedContainer,

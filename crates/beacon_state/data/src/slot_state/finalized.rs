@@ -3,19 +3,12 @@ use std::io;
 use super::{delta::SlotStateDelta, epoch_balances::EpochBalances};
 use crate::{
     DecomposeError,
-    decompose::{
-        Section, Sections, StateLayout,
-        common::{b256, split_records},
-        position,
-    },
-    encode::FixedPart,
     gloas::{
         BUILDER_PENDING_PAYMENT_SSZ, BuilderPendingPayment, EXECUTION_PAYLOAD_AVAILABILITY_BYTES,
         ExecutionPayloadBid, Withdrawal,
     },
-    types::{
-        BeaconBlockHeader, Eth1Data, ExecutionPayloadHeader, MAX_WITHDRAWALS_PER_PAYLOAD, SlotState,
-    },
+    ssz::{FixedPart, Section, Sections, SszRecord, StateLayout, b256, position},
+    types::{BeaconBlockHeader, Eth1Data, ExecutionPayloadHeader, SlotState},
 };
 
 // size: ~1 KB inline — the `SlotState` scalars.
@@ -75,7 +68,7 @@ impl SlotStateFinalized {
             ..Default::default()
         };
         if layout.has_eth1() {
-            slot.eth1_data = Eth1Data::from_ssz(sections.at(position::ETH1_DATA));
+            slot.eth1_data = Eth1Data::read_ssz(sections.at(position::ETH1_DATA));
             slot.eth1_deposit_index = sections.u64_at(position::ETH1_DEPOSIT_INDEX);
             slot.deposit_requests_start_index =
                 sections.u64_at(position::DEPOSIT_REQUESTS_START_INDEX);
@@ -99,14 +92,8 @@ impl SlotStateFinalized {
         });
         slot.latest_execution_payload_bid =
             ExecutionPayloadBid::from_ssz(sections.body(Section::LatestExecutionPayloadBid))?;
-        for withdrawal in split_records(
-            "payload_expected_withdrawals",
-            sections.body(Section::PayloadExpectedWithdrawals),
-            Withdrawal::SSZ_SIZE,
-            MAX_WITHDRAWALS_PER_PAYLOAD,
-        )? {
-            slot.payload_expected_withdrawals.push(Withdrawal::from_ssz(withdrawal));
-        }
+        Withdrawal::read_list(sections.body(Section::PayloadExpectedWithdrawals))?
+            .for_each(|withdrawal| slot.payload_expected_withdrawals.push(withdrawal));
         Ok(Self::new(slot))
     }
 }

@@ -1,6 +1,6 @@
 use silver_beacon_state_data::{
     BuilderPendingPayment, BuilderPendingWithdrawal, PayloadWithdrawals, ScheduledGasLimit,
-    StateWriterView, Withdrawal, bls,
+    SszRecord, StateWriterView, Withdrawal, bls,
 };
 use silver_common::{
     EnginePreparePayloadReq, PreparedPayloadAttributes,

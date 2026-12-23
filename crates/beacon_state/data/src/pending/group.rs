@@ -5,13 +5,14 @@ use super::{
     finalized::{Queue, QueueItem},
 };
 use crate::{
+    DecomposeError,
     reanchor::reanchor_survivors,
     ring::{Id, Reset, Ring, RingGroup},
     types::SLOTS_RING_N,
 };
 
 /// One isolated pending queue: its finalized base + a per-fork delta ring,
-/// generic over the element `Q`. The three queues are distinct instantiations
+/// generic over the element `Q`. The four queues are distinct instantiations
 /// (distinct ring-id types), bundled by [`PendingGroup`](super::PendingGroup).
 /// Mirrors [`TreeGroup`](crate::TreeGroup); the growable finalized `Vec` is
 /// read by the checkpoint-persist thread, so it's guarded by `persist_lock`.
@@ -27,15 +28,14 @@ impl<Q: QueueItem> RingGroup for QueueGroup<Q> {
 }
 
 impl<Q: QueueItem> QueueGroup<Q> {
-    /// Decode the finalized base from its SSZ byte range (validated by the
-    /// caller); the delta ring starts empty.
-    pub(super) fn from_ssz(bytes: &[u8]) -> Self {
-        Self {
-            finalized: Queue::from_ssz(bytes),
+    /// The delta ring starts empty.
+    pub(super) fn from_ssz(bytes: &[u8]) -> Result<Self, DecomposeError> {
+        Ok(Self {
+            finalized: Queue::from_ssz(bytes)?,
             deltas: Ring::new(SLOTS_RING_N),
             persist_lock: Mutex::new(()),
             base_gloas: false,
-        }
+        })
     }
 
     /// Birth-shape flip for a post-gloas checkpoint: fresh forks anchor

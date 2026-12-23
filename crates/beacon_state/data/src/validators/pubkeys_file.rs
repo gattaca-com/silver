@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use blst::min_pk::PublicKey;
 
-use crate::encode::VALIDATORS_PER_CHUNK;
+use crate::ssz::VALIDATORS_PER_CHUNK;
 
 const MAGIC: [u8; 4] = *b"SVPK";
 const VERSION: u32 = 1;

@@ -3,14 +3,11 @@ pub use builder_registry::{
     PAYLOAD_BUILDER_VERSION, bid_signing_root,
 };
 pub use builders::{BuildersGroup, BuildersId, BuildersView, BuildersWriteView, FinalizedBuilders};
-pub use checkpoint_cursor::{CheckpointChunk, CheckpointCursor};
 pub use checkpoint_state::CheckpointState;
 pub use committee::{
     CommitteeSlot, ShufflingId, committee_at_position, committee_range, committees_per_slot,
 };
-pub use decompose::DecomposeError;
 pub use delta_view::{StateView, StateWriterView};
-pub use encode::FULU_CHECKPOINT_SECTIONS;
 pub use epoch::{
     EffectiveIncrements, EpochGroup, EpochId, EpochReadView, EpochStateFinalized, EpochView,
     EpochWriteView, PtcWindow,
@@ -41,6 +38,9 @@ pub use slot_state::{
     EpochBalances, EpochBalancesRow, SlotStateFinalized, SlotStateGroup, SlotStateId,
     SlotStateView, SlotStateWriteView,
 };
+pub use ssz::{
+    CheckpointChunk, CheckpointCursor, DecomposeError, FULU_CHECKPOINT_SECTIONS, SszRecord,
+};
 pub use state_read_view::StateReadView;
 pub use tree::*;
 pub use types::*;
@@ -55,12 +55,9 @@ pub use self::ring::{Id, Reset};
 pub mod bls;
 mod builder_registry;
 mod builders;
-mod checkpoint_cursor;
 mod checkpoint_state;
 mod committee;
-mod decompose;
 mod delta_view;
-mod encode;
 mod epoch;
 mod eth1;
 mod finalize;
@@ -74,6 +71,7 @@ mod reanchor;
 pub mod ring;
 mod slot_state;
 pub(crate) mod sparse;
+mod ssz;
 mod state_read_view;
 mod tree;
 pub mod types;
@@ -261,7 +259,7 @@ impl BeaconState {
             validators,
             balances: BalancesGroup::new(cap, n, &balances, HashFormat::Fixed).unwrap(),
             eth1: Eth1Group::new(Eth1Votes::default()),
-            pending: PendingGroup::from_ssz(&[], &[], &[], &[]),
+            pending: PendingGroup::from_ssz(&[], &[], &[], &[]).unwrap(),
             previous_participation: PreviousParticipationGroup::new(
                 cap,
                 n,

@@ -1,4 +1,7 @@
-use super::{common::OFFSET, gloas, position, sections::Section};
+use super::{
+    Section, gloas,
+    position::{self, OFFSET},
+};
 
 pub(super) const SECTIONS: [Section; 13] = [
     Section::FixedPart,
