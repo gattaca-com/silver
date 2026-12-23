@@ -6735,16 +6735,19 @@ fn child_of_transition_failed_block_is_rejected() {
     ));
 }
 
-/// Below a finalized target nothing waits for its columns, and range sync
-/// re-delivers the staged slots; a copy left staged would answer that
-/// delivery with `AwaitingData` and the slot would never be covered.
+/// At or below a finalized target nothing waits for its columns, and range
+/// sync re-delivers the staged slots; a copy left staged would answer that
+/// delivery with `AwaitingData` and the slot would never be covered. Above
+/// the target the columns are still fetched, so the DA gate stays.
 #[test]
-fn a_finalized_target_drops_staged_blocks() {
+fn a_finalized_target_drops_staged_blocks_at_or_below_it() {
     const S_ROOT: B256 = [0x05; 32];
+    const T_ROOT: B256 = [0x06; 32];
     let mut forks = ThreeForks::new();
     let (_spine, mut adapter) = spine_adapter(&forks.tile);
     let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
     forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
+    forks.stage(&mut producer, T_ROOT, D_ROOT, forks.d_id, 2 * SLOTS_PER_EPOCH + 1);
 
     let head = SyncUpdate::SyncingHead { head_root: [9; 32], head_slot: 40 };
     forks.tile.on_sync_update(head, &mut adapter.producers);
@@ -6753,6 +6756,21 @@ fn a_finalized_target_drops_staged_blocks() {
     let finalized = SyncUpdate::SyncingFinalized { target_epoch: 2, target_root: [8; 32] };
     forks.tile.on_sync_update(finalized, &mut adapter.producers);
     assert!(!forks.tile.pending_blocks.is_staged(&S_ROOT), "a finalized target lifts it");
+    assert!(forks.tile.pending_blocks.is_staged(&T_ROOT), "but not above the target");
+}
+
+/// The columns tile and range sync still fetch columns above a finalized
+/// target, so a blob block there must wait for them.
+#[test]
+fn a_finalized_target_keeps_the_da_gate_above_it() {
+    let mut forks = ThreeForks::new();
+    let (_spine, mut adapter) = spine_adapter(&forks.tile);
+    let finalized = SyncUpdate::SyncingFinalized { target_epoch: 2, target_root: [8; 32] };
+    forks.tile.on_sync_update(finalized, &mut adapter.producers);
+
+    let floor = 2 * SLOTS_PER_EPOCH;
+    assert!(!forks.tile.columns_pending(&[0x05; 32], floor), "the target slot is settled");
+    assert!(forks.tile.columns_pending(&[0x05; 32], floor + 1));
 }
 
 /// A child parked on a staged block leaves with it when finalization prunes
