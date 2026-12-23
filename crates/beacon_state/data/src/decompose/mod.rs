@@ -33,16 +33,16 @@ impl BeaconState {
     pub fn from_checkpoint(
         ssz: &[u8],
         cfg: &SpecConfig,
-        pubkey_sidecar: &[u8],
+        pubkeys_file: &[u8],
     ) -> Result<Self, DecomposeError> {
-        if !pubkey_sidecar.is_empty() {
-            if let Some(pubkeys) = PubkeysFile::parse(pubkey_sidecar) &&
+        if !pubkeys_file.is_empty() {
+            if let Some(pubkeys) = PubkeysFile::parse(pubkeys_file) &&
                 let Ok(state) = Self::decompose(ssz, cfg, Some(pubkeys))
             {
                 state.check_indices()?;
                 return Ok(state);
             }
-            silver_log::warn!("checkpoint pubkey sidecar unusable; decompressing from SSZ");
+            silver_log::warn!("checkpoint pubkeys file unusable; decompressing from SSZ");
         }
         let state = Self::decompose(ssz, cfg, None)?;
         state.check_indices()?;

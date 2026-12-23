@@ -31,7 +31,7 @@ pub(crate) fn debug_state(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'
     if ctx.downloads >= MAX_DOWNLOADS {
         return resp.error(503, "too many downloads in progress");
     }
-    let Some(cursor) = ctx.state.begin_checkpoint_in(PART_BYTES) else {
+    let Some(cursor) = CheckpointCursor::with_chunk_bytes(&ctx.state, PART_BYTES) else {
         return resp.error(503, "no finalized state published yet");
     };
     if !requested.names(cursor.slot(), &ctx.state) {
@@ -103,7 +103,7 @@ impl StateStream {
             if self.cursor.section_index().is_none() {
                 return Batch::Last;
             }
-            match state.checkpoint_chunk(&mut self.cursor, &mut self.part) {
+            match self.cursor.next_chunk(state, &mut self.part) {
                 Ok(CheckpointChunk::Ssz) => self.sent = 0,
                 Ok(CheckpointChunk::Pubkeys | CheckpointChunk::Done) => return Batch::Last,
                 Ok(CheckpointChunk::Restarted) | Err(_) => return Batch::Superseded,

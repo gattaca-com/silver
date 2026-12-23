@@ -3,6 +3,7 @@ pub use builder_registry::{
     PAYLOAD_BUILDER_VERSION, bid_signing_root,
 };
 pub use builders::{BuildersGroup, BuildersId, BuildersView, BuildersWriteView, FinalizedBuilders};
+pub use checkpoint_cursor::{CheckpointChunk, CheckpointCursor};
 pub use checkpoint_state::CheckpointState;
 pub use committee::{
     CommitteeSlot, ShufflingId, committee_at_position, committee_range, committees_per_slot,
@@ -47,15 +48,14 @@ pub use validators::{
     FinalizedValidators, PubkeysFile, Validator, ValidatorsDecodeError, ValidatorsGroup,
     ValidatorsId, ValidatorsView, ValidatorsWriteView,
 };
-pub use view::{
-    BeaconStateOwner, BeaconStateReader, CheckpointChunk, CheckpointCursor, PinnedState,
-};
+pub use view::{BeaconStateOwner, BeaconStateReader, PinnedState};
 
 pub use self::ring::{Id, Reset};
 
 pub mod bls;
 mod builder_registry;
 mod builders;
+mod checkpoint_cursor;
 mod checkpoint_state;
 mod committee;
 mod decompose;

@@ -42,7 +42,6 @@ impl BeaconState {
         StateLayout::of(self.finalized_fork())
     }
 
-    /// Fork-selected checkpoint section list for the streaming cursor.
     pub(crate) fn checkpoint_sections(&self) -> &'static [Section] {
         self.finalized_layout().sections()
     }
@@ -96,7 +95,6 @@ impl BeaconState {
         count * size
     }
 
-    /// Total SSZ length of the encoded state.
     pub fn ssz_len(&self) -> usize {
         self.checkpoint_sections().iter().map(|&section| self.section_len(section)).sum()
     }

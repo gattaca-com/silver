@@ -45,8 +45,7 @@ pub struct FinalizedValidators {
     pub(super) val_pubkey_decompressed: RetainedVec<PublicKey>,
     pub(super) val_withdrawal_credentials: RetainedVec<Withdrawals>,
     pub(super) effective_balance: RetainedVec<u64>,
-    /// Bitset: validator `i` is slashed iff
-    /// `slashed[i / 8] & (1 << (i % 8)) != 0`. Length = `capacity / 8`.
+    /// One bit per validator.
     pub(super) slashed: RetainedVec<u8>,
     pub(super) activation_eligibility_epoch: RetainedVec<Epoch>,
     pub(super) activation_epoch: RetainedVec<Epoch>,
@@ -56,10 +55,10 @@ pub struct FinalizedValidators {
 }
 
 impl FinalizedValidators {
-    /// `count` spec-default validators, for the caller to fill in.
+    /// Spec-default validators, for the caller to fill in.
     fn with_count(count: usize) -> Self {
         let mut this = Self::default();
-        this.extend_to(count);
+        this.resize(validator_capacity(count), count);
         this
     }
 
@@ -75,27 +74,27 @@ impl FinalizedValidators {
     }
 
     fn build_index(&mut self) {
-        self.index
-            .get_mut()
-            .extend(self.val_pubkey.iter().zip(0..).map(|(&pubkey, i)| (pubkey, i)));
+        self.index.get_mut().extend(self.val_pubkey.iter().copied().zip(0..));
     }
 
-    /// Appends spec-default validators up to `count`. Each column's length is
-    /// the validator count, so a racing reader's slice never covers slots its
-    /// block has not filled.
+    /// Appends spec-default validators.
     pub(super) fn extend_to(&mut self, count: usize) {
+        debug_assert!(count >= self.validator_count(), "the registry only grows");
         let mut capacity = self.capacity();
-        if count >= capacity {
+        if count > capacity {
             capacity = validator_capacity(count);
             silver_log::info!(validators = count, capacity, "finalized validator columns grow");
         }
+        self.resize(capacity, count);
+    }
+
+    fn resize(&mut self, capacity: usize, count: usize) {
         fn extend<T: Copy>(column: &mut RetainedVec<T>, capacity: usize, count: usize, new: T) {
             if capacity > column.capacity() {
                 column.grow_to(capacity);
             }
             column.resize(count, new);
         }
-        extend(&mut self.val_pubkey, capacity, count, [0; 48]);
         extend(&mut self.val_pubkey_decompressed, capacity, count, PublicKey::default());
         extend(&mut self.val_withdrawal_credentials, capacity, count, Withdrawals::default());
         extend(&mut self.effective_balance, capacity, count, 0);
@@ -104,10 +103,11 @@ impl FinalizedValidators {
         extend(&mut self.activation_epoch, capacity, count, FAR_FUTURE_EPOCH);
         extend(&mut self.exit_epoch, capacity, count, FAR_FUTURE_EPOCH);
         extend(&mut self.withdrawable_epoch, capacity, count, FAR_FUTURE_EPOCH);
+        // Last: a racing reader takes the validator count from this column.
+        extend(&mut self.val_pubkey, capacity, count, [0; 48]);
     }
 
-    /// Decodes [`Validator`]s. The keys in `pubkeys` must match their
-    /// records; without them, the records' own keys are decompressed.
+    /// Without `pubkeys`, the validators' own keys are decompressed.
     #[timed]
     pub fn try_new(
         ssz: &[u8],
@@ -177,7 +177,6 @@ impl FinalizedValidators {
         }
     }
 
-    /// The SSZ of validators `[start, end)`.
     pub(crate) fn write_ssz_range<W: Write>(
         &self,
         start: usize,
@@ -204,9 +203,6 @@ impl FinalizedValidators {
         self.val_pubkey.capacity()
     }
 
-    /// `slashed` is a bitset (validator `i` at bit `i % 8` of byte `i / 8`), so
-    /// it keeps a reader rather than callers open-coding the mask. Every other
-    /// column is read directly through its `pub(super)` field.
     #[inline]
     pub(super) fn is_slashed(&self, i: usize) -> bool {
         slashed_bit(&self.slashed, i)
@@ -243,8 +239,6 @@ impl FinalizedValidators {
         self.index.read().get(pubkey).map(|&idx| idx as usize)
     }
 
-    /// Number of entries in the pubkey → idx index. Should equal
-    /// `validator_count` post-`decompose` / `promote_into_base`.
     #[inline]
     pub fn index_len(&self) -> usize {
         self.index.read().len()
@@ -263,8 +257,7 @@ impl FinalizedValidators {
         merkleize_each(fields.collect(), 8)
     }
 
-    /// For tests: accepts pubkeys that are not valid BLS points, which
-    /// [`Self::try_new`] rejects.
+    /// For tests: skips the pubkey checks of [`Self::try_new`].
     pub(crate) fn with_validators(validators: &[Validator]) -> Self {
         let mut this = Self::with_count(validators.len());
         for (i, validator) in validators.iter().enumerate() {

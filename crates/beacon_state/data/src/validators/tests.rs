@@ -1,3 +1,10 @@
+use std::{
+    cell::UnsafeCell,
+    io,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+};
+
 use blst::min_pk::{PublicKey, SecretKey};
 
 use super::{
@@ -23,24 +30,18 @@ fn empty_validators() -> FinalizedValidators {
     FinalizedValidators::try_new(&[], None).unwrap()
 }
 
-/// A registry group over an empty base — the entry point for all delta tests,
-/// which drive through [`ValidatorsWriteView`] / [`ValidatorsView`] only.
 fn group() -> ValidatorsGroup {
     ValidatorsGroup::new(empty_validators(), HashFormat::Fixed)
 }
 
-/// Independent reference impl of `Validator::hash_tree_root`: merkleize 8
-/// chunks following SSZ Validator container layout. This duplicates `merkleize`
-/// but builds the chunks inline (no shared chunk helpers) so it catches
-/// chunk-order or packing bugs.
+/// Written out without the shared chunk helpers, so it catches a wrong chunk
+/// order or packing.
 fn reference_validator_hash(validator: &Validator) -> B256 {
-    // pubkey: 48 B → 2 32-byte chunks (second chunk zero-padded), merkleized.
     let mut pk_chunks = [[0u8; 32]; 2];
     pk_chunks[0].copy_from_slice(&validator.pubkey[..32]);
     pk_chunks[1][..16].copy_from_slice(&validator.pubkey[32..48]);
     let pk_leaf = hash_concat(&pk_chunks[0], &pk_chunks[1]);
 
-    // basic-type chunks: value left-aligned in low bytes, rest zero.
     let mut eff_balance_chunk = [0u8; 32];
     eff_balance_chunk[..8].copy_from_slice(&validator.effective_balance.to_le_bytes());
 
@@ -59,7 +60,6 @@ fn reference_validator_hash(validator: &Validator) -> B256 {
     let mut withdrawable_chunk = [0u8; 32];
     withdrawable_chunk[..8].copy_from_slice(&validator.withdrawable_epoch.to_le_bytes());
 
-    // 8 chunks → 3 levels of pair-hash.
     let lvl1_0 = hash_concat(&pk_leaf, &validator.withdrawal_credentials.0);
     let lvl1_1 = hash_concat(&eff_balance_chunk, &slashed_chunk);
     let lvl1_2 = hash_concat(&eligibility_chunk, &activation_chunk);
@@ -73,7 +73,6 @@ fn reference_validator_hash(validator: &Validator) -> B256 {
 
 #[test]
 fn validator_hash_matches_reference_impl() {
-    // Several field combinations to catch chunk-order or packing bugs.
     let cases = [
         Validator::default(),
         Validator {
@@ -101,19 +100,13 @@ fn validator_hash_matches_reference_impl() {
 
 #[test]
 fn validator_hash_uses_pubkey_two_chunk_layout() {
-    // The pubkey field root must merkleize 2 chunks (pubkey[0..32],
-    // pubkey[32..48] padded to 32). Catches a "merkleize raw 48 bytes
-    // as a single chunk" mistake.
     let pk_all_ff = [0xFF; 48];
     let other = [0u8; 32];
 
-    // Reference: merkleize the SSZ field-encoded pubkey: 2 chunks where
-    // chunk1 = [0xFF; 32] and chunk2 = first 16 = 0xFF, last 16 = 0x00.
     let mut chunk2 = [0u8; 32];
     chunk2[..16].copy_from_slice(&[0xFF; 16]);
     let want_pk_field = hash_concat(&[0xFF; 32], &chunk2);
 
-    // Cross-check against the ssz_hash primitive.
     assert_eq!(want_pk_field, hash_fixed_bytes(&pk_all_ff));
 
     let want_leaf = merkleize(&[
@@ -132,7 +125,6 @@ fn validator_hash_uses_pubkey_two_chunk_layout() {
 
 #[test]
 fn validator_hash_each_field_distinguishable() {
-    // Flipping any single field must produce a different leaf hash.
     let base = Validator::default();
     for changed in [
         Validator { pubkey: pk(1), ..base },
@@ -155,7 +147,6 @@ fn empty_validators_is_empty_and_well_formed() {
     assert!(f.find_by_pubkey(&pk(7)).is_none());
     assert!(f.activation_epoch.is_empty(), "no slot is readable past the count");
 
-    // An appended slot is spec-default: not slashed, epochs FAR_FUTURE.
     f.extend_to(1);
     assert_eq!(f.validator_count(), 1);
     assert!(!f.is_slashed(0));
@@ -171,11 +162,9 @@ fn append_then_read_returns_baked_defaults() {
     let idx = wv.append(pk, PublicKey::default(), creds);
     assert_eq!(idx, 0);
 
-    // Identity from the appended record.
     assert_eq!(wv.pubkey(0), &pk);
     assert_eq!(wv.credentials(0), &creds);
 
-    // Baked-in spec defaults.
     assert_eq!(wv.effective_balance(0), 0);
     assert!(!wv.is_slashed(0));
     assert_eq!(wv.activation_eligibility_epoch(0), FAR_FUTURE_EPOCH);
@@ -592,4 +581,40 @@ fn leaf_hashes_match_validator_hash() {
             assert_eq!(root, seeds[i].hash_tree_root(), "validator {i}");
         }
     }
+}
+
+/// The checkpoint indexes every column with the validator count while a
+/// finalize appends validators. Miri rejects the `&`/`&mut` overlap itself.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_racing_reader_finds_every_validator_it_counts() {
+    struct Shared(UnsafeCell<FinalizedValidators>);
+    // SAFETY: test-only single writer racing optimistic readers.
+    unsafe impl Sync for Shared {}
+    impl Shared {
+        fn get(&self) -> *mut FinalizedValidators {
+            self.0.get()
+        }
+    }
+
+    let shared = Shared(UnsafeCell::new(empty_validators()));
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    // SAFETY: shared read under the optimistic discipline.
+                    let validators = unsafe { &*shared.get() };
+                    let count = validators.validator_count();
+                    let newest = count.saturating_sub(1)..count;
+                    validators.write_ssz_range(newest.start, newest.end, &mut io::sink()).unwrap();
+                }
+            });
+        }
+        for count in 1..=500_000 {
+            // SAFETY: the only writer.
+            unsafe { &mut *shared.get() }.extend_to(count);
+        }
+        done.store(true, Ordering::Relaxed);
+    });
 }

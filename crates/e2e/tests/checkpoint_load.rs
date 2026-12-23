@@ -10,25 +10,25 @@ use std::{
 
 use silver_beacon_state::tile::{BeaconStateTile, Feedback, ValidatorCustody};
 use silver_beacon_state_data::{
-    BeaconState, BeaconStateOwner, CheckpointChunk, CheckpointState, PubkeysFile, SpecConfig,
-    hash_tree_root_block_header,
+    BeaconState, BeaconStateOwner, CheckpointChunk, CheckpointCursor, CheckpointState, PubkeysFile,
+    SpecConfig, hash_tree_root_block_header,
 };
 use silver_common::{NodeId, TCache, TCacheId, TCacheProducer, TCacheTable, ticker::SlotTicker};
 use silver_e2e::{mainnet_api::fetch_canonical_state_root, perf::BlockFixtures};
 
 /// Pull the full checkpoint (state SSZ + pubkeys sidecar) out of `bs` through
 /// the production cursor path: publish an anchor so the reader has a
-/// snapshot, then step `checkpoint_chunk` to completion.
+/// snapshot, then step `next_chunk` to completion.
 fn checkpoint_via_cursor(bs: BeaconState) -> (Vec<u8>, Vec<u8>) {
     let mut owner = BeaconStateOwner::new(bs);
     let anchor = owner.roll_fresh();
     owner.publish_state_id(anchor);
     let reader = owner.reader();
 
-    let mut cursor = reader.begin_checkpoint().expect("snapshot published");
+    let mut cursor = CheckpointCursor::new(&reader).expect("snapshot published");
     let (mut state_out, mut pubkeys_out, mut buf) = (Vec::new(), Vec::new(), Vec::new());
     loop {
-        match reader.checkpoint_chunk(&mut cursor, &mut buf).expect("chunk") {
+        match cursor.next_chunk(&reader, &mut buf).expect("chunk") {
             CheckpointChunk::Ssz => state_out.extend_from_slice(&buf),
             CheckpointChunk::Pubkeys => pubkeys_out.extend_from_slice(&buf),
             CheckpointChunk::Restarted => {

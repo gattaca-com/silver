@@ -35,7 +35,7 @@ impl Default for Validator {
 }
 
 impl Validator {
-    pub(crate) const SSZ_SIZE: usize = 121;
+    pub(crate) const SSZ_SIZE: usize = 48 + 32 + 8 + 1 + 4 * 8;
 
     pub(super) fn from_ssz(s: &[u8]) -> Self {
         Self {

@@ -8,16 +8,14 @@ const MAGIC: [u8; 4] = *b"SVPK";
 const VERSION: u32 = 1;
 const KEY_SIZE: usize = 96;
 
-/// The `<slot>.pubkeys` file beside `<slot>.ssz`: the magic, the version and
-/// the validator count, then every decompressed pubkey. A load that has it
-/// skips the decompression, which is most of its time.
+/// The `<slot>.pubkeys` file: every validator's decompressed pubkey, so a
+/// checkpoint load can skip the decompression.
 #[derive(Clone, Copy)]
 pub struct PubkeysFile<'a> {
     keys: &'a [[u8; KEY_SIZE]],
 }
 
 impl<'a> PubkeysFile<'a> {
-    /// `None` for another format or a truncated file.
     pub fn parse(file: &'a [u8]) -> Option<Self> {
         let versioned = file.strip_prefix(&MAGIC)?;
         let (count, keys) = versioned.strip_prefix(&VERSION.to_le_bytes())?.split_first_chunk()?;
@@ -30,12 +28,11 @@ impl<'a> PubkeysFile<'a> {
         self.keys.len()
     }
 
-    /// `None` for bytes that are no curve point.
     pub(super) fn keys(self) -> impl Iterator<Item = Option<PublicKey>> + use<'a> {
         self.keys.iter().map(|key| PublicKey::deserialize(key).ok())
     }
 
-    /// `true` once `chunk` is the last one.
+    /// `true` for the last chunk.
     pub(crate) fn write_chunk<W: Write>(
         keys: &[PublicKey],
         chunk: usize,
@@ -57,8 +54,7 @@ impl<'a> PubkeysFile<'a> {
 mod tests {
     use super::*;
 
-    /// `count × 96` wraps to 0 for this count, which once let an empty body
-    /// through to a `Vec::with_capacity(count)` abort.
+    /// `count × 96` wraps to 0.
     #[test]
     fn a_count_that_overflows_is_rejected() {
         let mut file = MAGIC.to_vec();

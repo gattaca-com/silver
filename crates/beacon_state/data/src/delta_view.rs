@@ -174,9 +174,6 @@ mod tests {
             Self::with_validators(&[])
         }
 
-        /// Anchored state whose registry and balances column are seeded from
-        /// `seeds` (the balances column takes each seed's `balance`), anchored
-        /// at `TEST_FIN_SLOT`.
         fn with_validators(seeds: &[Validator]) -> Self {
             let mut bs =
                 BeaconState::for_test(EpochStateFinalized::default(), seeds, TEST_FIN_SLOT);

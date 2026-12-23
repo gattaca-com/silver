@@ -110,7 +110,8 @@ Tiers are append-only between finalizations, so a publish never invalidates an i
 Only the finalize window bumps the counter.
 
 `pin` + `read_pinned` reuse one head across many reads until the next finalize.
-Checkpoint encoding (`begin_checkpoint` / `checkpoint_chunk`) restarts when a finalize lands.
+`CheckpointCursor` reads the finalized state out over many turns.
+It restarts when a finalize lands before its last chunk.
 It also takes the groups' `with_finalized_locked` for pending queues and historical summaries.
 
 The state allocation is shared as `Arc<StateCell>`, the seqlock's one `unsafe`.

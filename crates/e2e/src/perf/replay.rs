@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use silver_beacon_state::ssz_hash::hash_tree_root_state;
 use silver_beacon_state_data::{
-    BeaconState, BeaconStateOwner, BeaconStateReader, CheckpointChunk, PubkeysFile, SpecConfig,
-    hash_tree_root_block_header,
+    BeaconState, BeaconStateOwner, BeaconStateReader, CheckpointChunk, CheckpointCursor,
+    PubkeysFile, SpecConfig, hash_tree_root_block_header,
 };
 use silver_common::{profiler::InProcessReader, ssz_view::StatusView};
 use silver_control::sync_engine::BATCH;
@@ -44,10 +44,10 @@ pub struct PersistedCheckpoint {
 
 impl PersistedCheckpoint {
     pub fn read(reader: &BeaconStateReader) -> Self {
-        let mut cursor = reader.begin_checkpoint().expect("published snapshot");
+        let mut cursor = CheckpointCursor::new(reader).expect("published snapshot");
         let (mut ssz, mut pubkeys, mut buf) = (Vec::new(), Vec::new(), Vec::new());
         loop {
-            match reader.checkpoint_chunk(&mut cursor, &mut buf).expect("checkpoint chunk") {
+            match cursor.next_chunk(reader, &mut buf).expect("checkpoint chunk") {
                 CheckpointChunk::Ssz => ssz.extend_from_slice(&buf),
                 CheckpointChunk::Pubkeys => pubkeys.extend_from_slice(&buf),
                 CheckpointChunk::Restarted => {

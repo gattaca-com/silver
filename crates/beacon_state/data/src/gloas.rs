@@ -76,7 +76,7 @@ impl Default for Builder {
 }
 
 impl Builder {
-    pub(crate) const SSZ_SIZE: usize = 93;
+    pub(crate) const SSZ_SIZE: usize = 48 + 1 + 20 + 3 * 8;
 
     pub(crate) fn from_ssz(s: &[u8]) -> Self {
         Self {
