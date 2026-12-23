@@ -12,6 +12,7 @@ use silver_common::MAX_CLUSTER_VOTERS;
 use super::super::{
     generated,
     lock_store::MAX_SNAPSHOT_BYTES,
+    log_entries::{LogEntries, TermBounds, check_snapshot_metadata},
     persistence::RecoveredStorage,
     raft_storage::validate_snapshot,
     voters::Voters,
@@ -102,10 +103,7 @@ pub(super) struct LogState {
 impl LogState {
     pub fn from_snapshot(snapshot: &Snapshot, hard_state: &HardState) -> io::Result<Self> {
         let metadata = snapshot.get_metadata();
-        if metadata.index == 0 ||
-            metadata.index == u64::MAX ||
-            metadata.term == 0 ||
-            metadata.term > hard_state.term ||
+        if check_snapshot_metadata(metadata, hard_state.term).is_err() ||
             metadata.index > hard_state.commit
         {
             return Err(invalid_data("Raft snapshot is inconsistent with hard state"));
@@ -139,21 +137,12 @@ impl LogState {
                     "Raft append overwrites committed entries or leaves a gap",
                 ));
             }
-            let mut index = first.index;
-            let mut term = if first.index > self.last_index { self.last_term } else { 0 };
-            for entry in entries {
-                if entry.index != index ||
-                    entry.term == 0 ||
-                    entry.term < term ||
-                    entry.term > hard_state.term
-                {
-                    return Err(invalid_data("invalid Raft entry index or term"));
-                }
-                index = index.checked_add(1).ok_or_else(|| invalid_data("Raft index overflow"))?;
-                term = entry.term;
-            }
-            next.last_index = index - 1;
-            next.last_term = term;
+            // An overwrite's preceding term is checked against the stored log on replay.
+            let floor = if first.index > self.last_index { self.last_term } else { 0 };
+            next.last_term = LogEntries(entries)
+                .check(first.index, TermBounds { floor, ceiling: hard_state.term })
+                .map_err(|error| invalid_data(format!("invalid Raft entry: {error:?}")))?;
+            next.last_index = first.index + (entries.len() as u64 - 1);
         }
         if next.hard_state.commit > next.last_index {
             return Err(invalid_data("Raft commit exceeds the stored log"));

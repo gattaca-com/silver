@@ -8,6 +8,7 @@ use silver_common::SLOTS_PER_EPOCH;
 use super::*;
 use crate::cluster::{
     AttestationKey, SlashingLockStore,
+    log_entries::LogError,
     membership::{ClusterMembership, member_ids},
     raft_storage::validate_snapshot,
     test_address,
@@ -181,10 +182,10 @@ fn forged_append_and_heartbeat_are_refused_on_a_follower() {
     };
     assert!(matches!(
         node.step(append, now, 100),
-        Err(ClusterError::MemberMessage(MemberMessageError::EntryIndexGap {
+        Err(ClusterError::MemberMessage(MemberMessageError::Log(LogError::IndexGap {
             expected: 11,
             actual: 5
-        }))
+        })))
     ));
     let heartbeat = Message { commit: 1_000, ..leader(MessageType::MsgHeartbeat) };
     assert!(matches!(
@@ -196,6 +197,151 @@ fn forged_append_and_heartbeat_are_refused_on_a_follower() {
     ));
     node.spin(now, 100, |_| {}).unwrap();
     assert!(!node.is_failed());
+}
+
+/// raft-rs persists a message's entries and snapshot under the message's
+/// term, and the journal refuses a term above it. Refused at ingress instead,
+/// the node keeps running.
+#[test]
+fn log_terms_outside_the_message_bounds_are_refused() {
+    let now = Instant::now();
+    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
+    node.set_startup_wall_slot(99);
+    node.step(snapshot_message(snapshot(10)), now, 100).unwrap();
+    node.spin(now, 100, |_| {}).unwrap();
+
+    let append = |term| Message {
+        msg_type: MessageType::MsgAppend,
+        from: 2,
+        to: 1,
+        term: 2,
+        index: 10,
+        log_term: 2,
+        entries: vec![Entry { index: 11, term, ..Entry::default() }].into(),
+        ..Message::default()
+    };
+    for (term, floor) in [(3, 2), (1, 2)] {
+        let result = node.step(append(term), now, 100);
+        let expected = LogError::Term { index: 11, term, floor, ceiling: 2 };
+        assert!(
+            matches!(result, Err(ClusterError::MemberMessage(MemberMessageError::Log(error)))
+                if error == expected),
+            "expected {expected:?}, got {result:?}"
+        );
+    }
+
+    let mut ahead = snapshot(20);
+    ahead.mut_metadata().term = 3;
+    assert!(matches!(
+        node.step(snapshot_message(ahead), now, 100),
+        Err(ClusterError::MemberMessage(MemberMessageError::Log(LogError::SnapshotMetadata {
+            index: 20,
+            term: 3,
+            ceiling: 2
+        })))
+    ));
+    node.spin(now, 100, |_| {}).unwrap();
+    assert!(!node.is_failed());
+    assert_eq!(node.node.raft.term, 2);
+}
+
+#[test]
+fn a_term_far_past_the_local_term_is_refused() {
+    let now = Instant::now();
+    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
+    node.set_startup_wall_slot(99);
+    node.step(snapshot_message(snapshot(10)), now, 100).unwrap();
+    node.spin(now, 100, |_| {}).unwrap();
+
+    let response = |term| Message {
+        msg_type: MessageType::MsgAppendResponse,
+        from: 3,
+        to: 1,
+        term,
+        ..Message::default()
+    };
+    let limit = 2 + (1 << 20);
+    assert!(matches!(
+        node.step(response(limit + 1), now, 100),
+        Err(ClusterError::MemberMessage(MemberMessageError::TermTooFar {
+            term,
+            local_term: 2
+        })) if term == limit + 1
+    ));
+    assert_eq!(node.node.raft.term, 2);
+    node.step(response(limit), now, 100).unwrap();
+    assert_eq!(node.node.raft.term, limit);
+}
+
+#[test]
+fn snapshot_below_the_local_floor_is_refused_before_raft() {
+    let now = Instant::now();
+    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
+    node.set_startup_wall_slot(99);
+    node.step(snapshot_message(snapshot(10)), now, 100).unwrap();
+    node.spin(now, 100, |_| {}).unwrap();
+
+    let members = ConfState { voters: vec![1, 2, 3], ..ConfState::default() };
+    assert!(matches!(
+        node.step(snapshot_message(snapshot_of(20, 60, members)), now, 100),
+        Err(ClusterError::MemberMessage(MemberMessageError::SnapshotFloorRegressed {
+            minimum_slot: 60,
+            local_minimum_slot: 68
+        }))
+    ));
+    node.spin(now, 100, |_| {}).unwrap();
+    assert!(!node.is_failed());
+}
+
+/// A committed floor waiting on the journal is applied before the snapshot is
+/// restored, so the snapshot is checked against it at ingress.
+#[test]
+fn snapshot_below_a_committed_but_unapplied_floor_is_refused() {
+    let now = Instant::now();
+    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
+    node.set_startup_wall_slot(99);
+    node.step(snapshot_message(snapshot(10)), now, 100).unwrap();
+    node.spin(now, 100, |_| {}).unwrap();
+
+    let advance = Message {
+        msg_type: MessageType::MsgAppend,
+        from: 2,
+        to: 1,
+        term: 2,
+        index: 10,
+        log_term: 2,
+        commit: 11,
+        entries: vec![Entry {
+            index: 11,
+            term: 2,
+            data: ReplicatedCommand::AdvanceMinimumSlot(69).encode().into(),
+            ..Entry::default()
+        }]
+        .into(),
+        ..Message::default()
+    };
+    node.persistence.paused = true;
+    node.step(advance, now, 100).unwrap();
+    node.spin(now, 100, |_| {}).unwrap();
+    node.persistence.paused = false;
+    node.poll_persistence(now, 100, &mut |_| {}).unwrap();
+    node.persistence.paused = true;
+    node.process_ready(now, &mut |_| {}).unwrap();
+    assert_eq!(node.state.locks.minimum_slot(), 68);
+    assert_eq!(node.persistence.pending_ready().and_then(PersistedReady::minimum_slot), Some(69));
+
+    let members = ConfState { voters: vec![1, 2, 3], ..ConfState::default() };
+    assert!(matches!(
+        node.step(snapshot_message(snapshot_of(20, 68, members)), now, 100),
+        Err(ClusterError::MemberMessage(MemberMessageError::SnapshotFloorRegressed {
+            minimum_slot: 68,
+            local_minimum_slot: 69
+        }))
+    ));
+    node.persistence.paused = false;
+    node.spin(now, 100, |_| {}).unwrap();
+    assert!(!node.is_failed());
+    assert_eq!(node.state.locks.minimum_slot(), 69);
 }
 
 /// A member's bad snapshot is refused before raft-rs restores it, so the node
