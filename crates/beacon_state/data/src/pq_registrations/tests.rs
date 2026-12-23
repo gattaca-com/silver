@@ -50,49 +50,21 @@ fn consolidation(validator_index: u64, target_index: u64) -> ValidatorPqRegistra
 }
 
 #[test]
-fn overwrite_keeps_position_and_removal_moves_the_last_in() {
+fn overwrite_keeps_position_and_frees_the_old_pubkey() {
     let mut group = Group::new(Registry::default());
     let mut fork = group.roll_fresh();
-    (0..4).for_each(|i| fork.register(registration(i, i as u16)));
+    (0..3).for_each(|i| fork.register(registration(i, i as u16)));
     assert!(fork.is_xmss_pubkey_taken(&xmss_pubkey(2), &NOBODY));
     assert!(!fork.is_xmss_pubkey_taken(&xmss_pubkey(2), &2));
 
     fork.register(registration(1, 9));
     assert!(!fork.is_xmss_pubkey_taken(&xmss_pubkey(1), &NOBODY));
-    fork.remove(&2);
-    assert!(!fork.is_xmss_pubkey_taken(&xmss_pubkey(2), &NOBODY));
-    fork.remove(&2);
-    fork.remove(&77);
 
-    let expected = [registration(0, 0), registration(1, 9), registration(3, 3)];
+    let expected = [registration(0, 0), registration(1, 9), registration(2, 2)];
     let id = fork.commit();
     let view = group.view(id);
     assert_eq!(view.iter().collect::<Vec<_>>(), expected);
     assert_eq!(view.hash_root(), naive_root(&expected));
-}
-
-/// A builder that withdrew and deposited again registers under the same key:
-/// it takes a new position at the tail, in the slot the removal emptied.
-#[test]
-fn removed_key_registers_again_at_the_tail() {
-    let mut group = Group::new(Registry::default());
-    let mut fork = group.roll_fresh();
-    (0..3).for_each(|i| fork.register(registration(i, i as u16)));
-    fork.remove(&0);
-    fork.register(registration(0, 7));
-    let first = fork.commit();
-
-    let expected = [registration(2, 2), registration(1, 1), registration(0, 7)];
-    assert_eq!(group.view(first).iter().collect::<Vec<_>>(), expected);
-
-    let [first] = group.finalize(first, &[first])[..] else { panic!("one survivor") };
-    let mut fork = group.roll_from(first);
-    assert!(fork.is_xmss_pubkey_taken(&xmss_pubkey(7), &NOBODY));
-    fork.register(registration(0, 8));
-    let second = fork.commit();
-    let expected = [registration(2, 2), registration(1, 1), registration(0, 8)];
-    assert_eq!(group.view(second).iter().collect::<Vec<_>>(), expected);
-    assert_eq!(group.view(second).hash_root(), naive_root(&expected));
 }
 
 /// `base 0 <- D1 (a) <- D2 (b) <- D3 (a)`: after finalizing `D1` then `D2`,
@@ -126,40 +98,25 @@ struct Fork {
     list: Vec<ValidatorPqRegistration>,
 }
 
-/// The spec's `process_validator_pq_registration_request` tail and
-/// `remove_validator_pq_registration`, over a plain list.
-fn apply_to_model(list: &mut Vec<ValidatorPqRegistration>, op: Op) {
-    match op {
-        Op::Register(new) => {
-            let taken = |held: &ValidatorPqRegistration| {
-                new.target_index == new.validator_index &&
-                    held.validator_index != new.validator_index &&
-                    held.pq_data.xmss_pubkey == new.pq_data.xmss_pubkey
-            };
-            if list.iter().any(taken) {
-                return;
-            }
-            match list.iter_mut().find(|held| held.validator_index == new.validator_index) {
-                Some(held) => *held = new,
-                None => list.push(new),
-            }
-        }
-        Op::Remove(validator_index) => {
-            if let Some(at) = list.iter().position(|held| held.validator_index == validator_index) {
-                list.swap_remove(at);
-            }
-        }
+/// The spec's `process_validator_pq_registration_request` tail, over a plain
+/// list.
+fn register_in_model(list: &mut Vec<ValidatorPqRegistration>, new: ValidatorPqRegistration) {
+    let taken = |held: &ValidatorPqRegistration| {
+        new.target_index == new.validator_index &&
+            held.validator_index != new.validator_index &&
+            held.pq_data.xmss_pubkey == new.pq_data.xmss_pubkey
+    };
+    if list.iter().any(taken) {
+        return;
+    }
+    match list.iter_mut().find(|held| held.validator_index == new.validator_index) {
+        Some(held) => *held = new,
+        None => list.push(new),
     }
 }
 
-#[derive(Clone, Copy)]
-enum Op {
-    Register(ValidatorPqRegistration),
-    Remove(u64),
-}
-
 /// Random forks, uncommitted rolls and finalizations against the list model:
-/// every live fork must read the model's list, root and public keys.
+/// every fork must read the model's list, root and public keys.
 #[test]
 fn forks_match_the_list_model_across_finalizations() {
     forks_match_the_list_model(0.0);
@@ -184,21 +141,14 @@ fn forks_match_the_list_model(consolidation_share: f64) {
             let mut list = forks[parent].list.clone();
             let mut fork = group.roll_from(forks[parent].id);
             for _ in 0..rng.gen_range(0..6) {
-                let op = if rng.gen_bool(0.75) {
-                    let validator_index = rng.gen_range(0..VALIDATORS);
-                    if consolidation_share > 0.0 && rng.gen_bool(consolidation_share) {
-                        Op::Register(consolidation(validator_index, VALIDATORS))
-                    } else {
-                        Op::Register(registration(validator_index, rng.gen_range(0..PUBKEYS)))
-                    }
+                let validator_index = rng.gen_range(0..VALIDATORS);
+                let new = if consolidation_share > 0.0 && rng.gen_bool(consolidation_share) {
+                    consolidation(validator_index, VALIDATORS)
                 } else {
-                    Op::Remove(rng.gen_range(0..VALIDATORS))
+                    registration(validator_index, rng.gen_range(0..PUBKEYS))
                 };
-                match op {
-                    Op::Register(new) => fork.register(new),
-                    Op::Remove(validator_index) => fork.remove(&validator_index),
-                }
-                apply_to_model(&mut list, op);
+                fork.register(new);
+                register_in_model(&mut list, new);
             }
             if rng.gen_bool(0.15) {
                 drop(fork);

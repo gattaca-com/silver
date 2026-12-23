@@ -16,12 +16,12 @@ use crate::{
 pub type XmssPubkey = [u8; XMSS_PUBKEY_SIZE];
 
 /// One element of an EIP-8483 registration list. `Key` names the registrant,
-/// who holds at most one live registration.
+/// who holds at most one registration.
 pub trait PqRegistration: SszRecord + Copy + PartialEq + Send + Sync + 'static {
     type Key: Copy + Eq + Hash;
 
     fn key(&self) -> Self::Key;
-    /// Unique across the list's live registrations. `None` claims no key.
+    /// Unique across the list's registrations. `None` claims no key.
     fn xmss_pubkey(&self) -> Option<&XmssPubkey>;
     fn leaf(&self) -> B256;
 }

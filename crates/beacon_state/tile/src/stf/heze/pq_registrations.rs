@@ -46,6 +46,7 @@ fn process_validator_pq_registration_request(
         if target == validator_index ||
             sweep_threshold != 0 ||
             !is_active(&view.validators.reader(), target, view.slot.reader().current_epoch()) ||
+            view.validators.exit_epoch(target as usize) != FAR_FUTURE_EPOCH ||
             registrations.get(&target_index).map(|r| r.target_index) != Some(target_index)
         {
             return;
@@ -195,7 +196,7 @@ mod tests {
         );
 
         initiate_validator_exit(&SpecConfig::mainnet(), &mut view, 0, 0);
-        assert_eq!(registered(&view), [(4, 13, 0), (3, 10, 0)], "the last takes the exited slot");
+        assert_eq!(registered(&view), [(0, 12, 7), (3, 10, 0), (4, 13, 0)], "an exit keeps it");
     }
 
     #[test]
@@ -231,6 +232,6 @@ mod tests {
 
         let exit = [&ADDRESS[..], &[1; 48]].concat();
         process_builder_exit_request(&mut view, &SpecConfig::mainnet(), 1, &exit);
-        assert_eq!(registered(&view), [(3, 11)]);
+        assert_eq!(registered(&view), [(1, 12), (3, 11)], "an exit keeps it");
     }
 }
