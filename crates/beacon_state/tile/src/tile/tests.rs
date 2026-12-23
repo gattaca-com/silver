@@ -82,6 +82,12 @@ fn state_root_of(block_root: B256) -> B256 {
     r
 }
 
+fn payload_hash_of(block_root: B256) -> B256 {
+    let mut hash = block_root;
+    hash[31] = 0xEE;
+    hash
+}
+
 /// Byte position of the body inside a `SignedBeaconBlock`.
 const BODY: usize = SIGNED_BEACON_BLOCK_MIN;
 
@@ -6447,7 +6453,7 @@ impl ThreeForks {
             unrealized_justified: cp,
             unrealized_finalized: cp,
             state_id: id,
-            bid_block_hash: [0u8; 32],
+            bid_block_hash: payload_hash_of(block_root),
             parent_payload_status: PayloadStatus::Full,
             payload_verified: true,
             is_gloas: false,
@@ -6657,6 +6663,45 @@ fn el_invalid_drops_staged_block() {
         }
     });
     assert_eq!(rejected, [S_ROOT], "the peer that served it is told");
+}
+
+/// The latest valid hash also judges the imported payloads the staged block
+/// builds on. A hash that names none of them judges only the staged block.
+#[test]
+fn el_invalid_staged_block_judges_its_imported_ancestors() {
+    use ExecutionStatus::{Invalid, Optimistic, Valid};
+
+    const S_ROOT: B256 = [0x05; 32];
+    for (latest_valid_hash, f_status, d_status, head) in [
+        (Some(payload_hash_of(F_ROOT)), Valid, Invalid, F_ROOT),
+        (Some(payload_hash_of(D_ROOT)), Valid, Valid, D_ROOT),
+        (Some(payload_hash_of(F2_ROOT)), Optimistic, Optimistic, D_ROOT),
+        (None, Optimistic, Optimistic, D_ROOT),
+    ] {
+        let mut forks = ThreeForks::new();
+        forks.tile.fork_choice.justified_checkpoint = Checkpoint { epoch: 0, root: F_ROOT };
+        let (_spine, mut adapter) = spine_adapter(&forks.tile);
+        let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
+        forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
+        assert_eq!(forks.tile.fork_choice.find_head(), D_ROOT);
+
+        let verdict = EngineResp::NewPayload(EngineNewPayloadResp {
+            block_root: S_ROOT,
+            status: PayloadValidationStatus::Invalid,
+            latest_valid_hash,
+        });
+        forks.tile.handle_engine_response(verdict, &mut adapter.producers);
+
+        let fork_choice = &forks.tile.fork_choice;
+        let status = |root| {
+            fork_choice.node(fork_choice.find_node_idx(&root).expect("imported")).execution_status
+        };
+        assert_eq!(status(F_ROOT), f_status, "F, {latest_valid_hash:?}");
+        assert_eq!(status(D_ROOT), d_status, "D, {latest_valid_hash:?}");
+        assert_eq!(status(F2_ROOT), Optimistic, "F2, {latest_valid_hash:?}");
+        assert_eq!(fork_choice.find_head(), head, "{latest_valid_hash:?}");
+        assert_eq!(forks.tile.head_block_root(), head, "{latest_valid_hash:?}");
+    }
 }
 
 #[test]

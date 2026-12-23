@@ -1010,7 +1010,7 @@ impl BeaconStateTile {
         match eng_resp {
             EngineResp::NewPayload(r) => {
                 match self.pending_blocks.on_payload_verdict(&r.block_root, r.status) {
-                    StagedVerdict::Rejected(source) => {
+                    StagedVerdict::Rejected { source, parent_root } => {
                         silver_log::warn!(
                             block = hex32(&r.block_root),
                             "EL rejected a staged block; dropped"
@@ -1019,6 +1019,11 @@ impl BeaconStateTile {
                             block_root: r.block_root,
                             source,
                         });
+                        if let Some(latest_valid_hash) = r.latest_valid_hash {
+                            self.fork_choice
+                                .on_unimported_payload_invalid(&parent_root, latest_valid_hash);
+                            self.recompute_head(|event| producers.produce(event));
+                        }
                     }
                     StagedVerdict::Kept => {}
                     StagedVerdict::NotStaged => self.on_new_payload_verdict(r, producers),

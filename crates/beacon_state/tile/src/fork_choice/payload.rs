@@ -55,12 +55,30 @@ impl ForkChoice {
         let Some(invalid_idx) = self.find_node_idx(block_root) else {
             return;
         };
-        self.head_moved = true;
-
         // Two branches can carry the same payload, so only an ancestor counts.
         let lvh_idx = latest_valid_hash.and_then(|hash| self.payload_ancestor(invalid_idx, &hash));
 
         info!(?block_root, ?latest_valid_hash, "payload invalid, marking branch");
+        self.invalidate_payload_chain(invalid_idx, lvh_idx);
+    }
+
+    /// The invalid payload's block is not imported, so only the latest valid
+    /// hash can condemn payloads here: those from the parent up to its owner.
+    #[timed]
+    pub fn on_unimported_payload_invalid(&mut self, parent_root: &B256, latest_valid_hash: B256) {
+        let Some(parent_idx) = self.find_node_idx(parent_root) else {
+            return;
+        };
+        let Some(lvh_idx) = self.payload_ancestor(parent_idx, &latest_valid_hash) else {
+            return;
+        };
+
+        info!(?parent_root, ?latest_valid_hash, "unimported payload invalid, marking ancestors");
+        self.invalidate_payload_chain(parent_idx, Some(lvh_idx));
+    }
+
+    fn invalidate_payload_chain(&mut self, invalid_idx: usize, lvh_idx: Option<usize>) {
+        self.head_moved = true;
 
         let mut next = Some(invalid_idx);
         while let Some(idx) = next {
@@ -72,7 +90,7 @@ impl ForkChoice {
                 break;
             }
             self.invalidate_payload(idx);
-            // Unknown ancestor: only `block_root` is provably bad.
+            // Unknown ancestor: only `invalid_idx` is provably bad.
             if lvh_idx.is_none() {
                 break;
             }

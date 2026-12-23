@@ -94,7 +94,7 @@ struct Rejected {
 pub(super) enum StagedVerdict {
     NotStaged,
     Kept,
-    Rejected(BlockSource),
+    Rejected { source: BlockSource, parent_root: B256 },
 }
 
 /// Blocks parked on a parent, keyed by its root.
@@ -406,9 +406,12 @@ impl PendingBlocks {
             PayloadValidationStatus::Valid => staged.get_mut().el_valid = true,
             PayloadValidationStatus::Invalid => {
                 let staged = staged.remove();
-                let slot = staged.parsed.header.slot;
-                self.reject(*block_root, slot, RejectReason::InvalidPayload);
-                return StagedVerdict::Rejected(staged.source);
+                let header = &staged.parsed.header;
+                self.reject(*block_root, header.slot, RejectReason::InvalidPayload);
+                return StagedVerdict::Rejected {
+                    source: staged.source,
+                    parent_root: header.parent_root,
+                };
             }
             PayloadValidationStatus::Syncing |
             PayloadValidationStatus::Accepted |
