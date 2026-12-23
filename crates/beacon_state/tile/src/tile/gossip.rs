@@ -2256,7 +2256,7 @@ impl BeaconStateTile {
     }
 
     /// The epoch the per-epoch seen-caches rotate to: the newest one a vote can
-    /// legitimately carry right now, so an early next-epoch vote has a lane.
+    /// legitimately carry right now, so an early next-epoch vote has a bitset.
     fn seen_window_epoch(&self) -> Epoch {
         self.ticker.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY) / SLOTS_PER_EPOCH
     }

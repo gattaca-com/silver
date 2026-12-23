@@ -1,41 +1,46 @@
 use silver_beacon_state_data::Epoch;
 
-/// Lanes are indexed by epoch parity, so the {wall, wall-1} window maps each
-/// epoch to a stable lane and rotation is a re-arm of whichever lane expired.
+/// Around an epoch boundary, clock disparity keeps the previous epoch open
+/// while the next one is already open.
+const WINDOW_EPOCHS: usize = 3;
+
+/// Bitsets are indexed by epoch modulo `WINDOW_EPOCHS`, so each epoch in the
+/// window keeps the same bitset, and rotation clears only the expired one.
 pub(super) struct SeenValidators {
-    epochs: [Epoch; 2],
-    bits: [Vec<u64>; 2],
+    epochs: [Epoch; WINDOW_EPOCHS],
+    bits: [Vec<u64>; WINDOW_EPOCHS],
 }
 
 impl SeenValidators {
     pub(super) fn new(validator_capacity: usize) -> Self {
         let words = validator_capacity.div_ceil(64);
-        // Sentinels above any wall epoch, parities matching their lanes.
-        Self { epochs: [u64::MAX - 1, u64::MAX], bits: [vec![0; words], vec![0; words]] }
+        Self { epochs: [Epoch::MAX; WINDOW_EPOCHS], bits: std::array::from_fn(|_| vec![0; words]) }
     }
 
     pub(super) fn rotate_to(&mut self, wall_epoch: Epoch) {
-        for epoch in [wall_epoch.saturating_sub(1), wall_epoch] {
-            let lane = (epoch % 2) as usize;
-            if self.epochs[lane] != epoch {
-                self.epochs[lane] = epoch;
-                self.bits[lane].fill(0);
+        for epoch in wall_epoch.saturating_sub(WINDOW_EPOCHS as u64 - 1)..=wall_epoch {
+            let index = (epoch % WINDOW_EPOCHS as u64) as usize;
+            if self.epochs[index] != epoch {
+                self.epochs[index] = epoch;
+                self.bits[index].fill(0);
             }
         }
     }
 
     pub(super) fn contains(&self, target_epoch: Epoch, validator: usize) -> bool {
-        let lane = (target_epoch % 2) as usize;
-        self.epochs[lane] == target_epoch &&
-            self.bits[lane].get(validator / 64).is_some_and(|w| w & (1 << (validator % 64)) != 0)
+        let index = (target_epoch % WINDOW_EPOCHS as u64) as usize;
+        self.epochs[index] == target_epoch &&
+            self.bits[index]
+                .get(validator / 64)
+                .is_some_and(|w| w & (1 << (validator % 64)) != 0)
     }
 
     pub(super) fn mark(&mut self, target_epoch: Epoch, validator: usize) {
-        let lane = (target_epoch % 2) as usize;
-        if self.epochs[lane] != target_epoch {
+        let index = (target_epoch % WINDOW_EPOCHS as u64) as usize;
+        if self.epochs[index] != target_epoch {
             return;
         }
-        let bits = &mut self.bits[lane];
+        let bits = &mut self.bits[index];
         if validator / 64 >= bits.len() {
             bits.resize(validator / 64 + 1, 0);
         }
@@ -79,7 +84,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_lanes_contain_nothing() {
+    fn fresh_cache_contains_nothing() {
         let seen = SeenValidators::new(128);
         assert!(!seen.contains(0, 0));
         assert!(!seen.contains(1, 127));
@@ -100,22 +105,21 @@ mod tests {
     }
 
     #[test]
-    fn rotation_clears_only_the_expired_lane() {
+    fn rotation_clears_only_the_expired_epoch() {
         let mut seen = SeenValidators::new(128);
-        seen.rotate_to(0);
-        seen.mark(0, 3);
-
-        // Window {0, 1}: epoch 0 survives the first advance.
-        seen.rotate_to(1);
-        assert!(seen.contains(0, 3));
-
-        // Window {1, 2}: epoch 0's lane is re-armed for epoch 2, so the
-        // validator becomes markable again.
         seen.rotate_to(2);
+        for epoch in 0..=2 {
+            seen.mark(epoch, 3);
+        }
+
+        // Epochs 1 and 2 stay in the window; 3 takes over 0's bitset.
+        seen.rotate_to(3);
         assert!(!seen.contains(0, 3));
-        assert!(!seen.contains(2, 3));
-        seen.mark(2, 3);
+        assert!(seen.contains(1, 3));
         assert!(seen.contains(2, 3));
+        assert!(!seen.contains(3, 3));
+        seen.mark(3, 3);
+        assert!(seen.contains(3, 3));
     }
 
     #[test]
@@ -124,10 +128,10 @@ mod tests {
         seen.rotate_to(5);
         seen.mark(5, 9);
         seen.mark(4, 9);
-        // Claimed epochs sharing a live lane's parity must not read its bits.
+        // Claimed epochs sharing a live bitset must not read its bits.
+        assert!(!seen.contains(8, 9));
         assert!(!seen.contains(7, 9));
-        assert!(!seen.contains(3, 9));
-        assert!(!seen.contains(6, 9));
+        assert!(!seen.contains(2, 9));
     }
 
     #[test]
