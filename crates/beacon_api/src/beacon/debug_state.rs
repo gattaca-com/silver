@@ -119,7 +119,7 @@ impl StateStream {
 #[cfg(test)]
 mod tests {
     use silver_beacon_state_data::{
-        BeaconState, BeaconStateOwner, EpochStateFinalized, SpecConfig, ValSeed,
+        BeaconState, BeaconStateOwner, EpochStateFinalized, SpecConfig, Validator,
     };
     use silver_httpcore::ParsedRequest;
 
@@ -134,8 +134,9 @@ mod tests {
     const FULU_SLOT: u64 = 411_392 * 32;
 
     fn owner() -> BeaconStateOwner {
-        let seeds: Vec<_> =
-            (0..301u64).map(|i| ValSeed { balance: i * 1_000 + 7, ..ValSeed::default() }).collect();
+        let seeds: Vec<_> = (0..301u64)
+            .map(|i| Validator { effective_balance: i * 1_000 + 7, ..Validator::default() })
+            .collect();
         let mut owner = BeaconStateOwner::new(BeaconState::for_test(
             EpochStateFinalized::default(),
             &seeds,
@@ -205,7 +206,7 @@ mod tests {
     fn genesis_names_a_finalized_state_at_slot_zero() {
         let mut owner = BeaconStateOwner::new(BeaconState::for_test(
             EpochStateFinalized::default(),
-            &[ValSeed::default()],
+            &[Validator::default()],
             0,
         ));
         let anchor = owner.roll_fresh();

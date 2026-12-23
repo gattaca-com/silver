@@ -152,7 +152,7 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use silver_beacon_state_data::{
-        BeaconState, BeaconStateOwner, Checkpoint, EpochStateFinalized, StateId, ValSeed,
+        BeaconState, BeaconStateOwner, Checkpoint, EpochStateFinalized, StateId, Validator,
     };
 
     use super::*;
@@ -161,7 +161,7 @@ mod tests {
     /// epoch `i % 4`, so each checkpoint epoch weighs a different set.
     fn state(scale: u64) -> (BeaconStateOwner, StateId) {
         let seeds = (0..64u64)
-            .map(|i| ValSeed {
+            .map(|i| Validator {
                 effective_balance: (i + 1) * scale * EFFECTIVE_BALANCE_INCREMENT,
                 activation_epoch: i % 4,
                 exit_epoch: u64::MAX,

@@ -4,7 +4,7 @@
 
 use silver_beacon_state_data::{
     BeaconState, EpochGroup, EpochStateFinalized, LongtailGroup, SLOTS_PER_EPOCH, StateId,
-    StateWriterView, ValSeed,
+    StateWriterView, Validator,
 };
 
 /// `BeaconState` + its working bundle; mutations persist only through
@@ -16,9 +16,9 @@ pub(crate) struct TestState {
 
 impl TestState {
     /// State with the registry seeded from `seeds`, the balances column from
-    /// each seed's `balance`, the other per-validator columns zeroed, and the
-    /// slot tier anchored at `epoch_base`'s finalized epoch boundary.
-    pub(crate) fn new(epoch_base: EpochStateFinalized, seeds: &[ValSeed]) -> Self {
+    /// their effective balances, the other per-validator columns zeroed, and
+    /// the slot tier anchored at `epoch_base`'s finalized epoch boundary.
+    pub(crate) fn new(epoch_base: EpochStateFinalized, seeds: &[Validator]) -> Self {
         // Anchor slot = the finalized epoch boundary.
         let anchor_slot = epoch_base.state().finalized_checkpoint.epoch * SLOTS_PER_EPOCH;
         let mut bs = BeaconState::for_test(epoch_base, seeds, anchor_slot);

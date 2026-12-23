@@ -76,7 +76,7 @@ impl ParticipationEpoch {
 mod tests {
     use silver_beacon_state_data::{
         BeaconState, BeaconStateOwner, CurrentParticipationGroup, EpochStateFinalized, HashFormat,
-        PreviousParticipationGroup, SLOTS_PER_EPOCH, SpecConfig, ValSeed,
+        PreviousParticipationGroup, SLOTS_PER_EPOCH, SpecConfig, Validator,
     };
     use silver_common::SyncUpdate;
 
@@ -97,7 +97,7 @@ mod tests {
     }
 
     fn ctx() -> ApiCtx {
-        let seeds: Vec<_> = (0..VALIDATORS).map(|_| ValSeed::default()).collect();
+        let seeds: Vec<_> = (0..VALIDATORS).map(|_| Validator::default()).collect();
         let mut state = BeaconState::for_test(
             EpochStateFinalized::default(),
             &seeds,

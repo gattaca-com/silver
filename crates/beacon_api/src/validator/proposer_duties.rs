@@ -100,7 +100,7 @@ mod tests {
     use silver_beacon_state_data::{
         BeaconBlockHeader, BeaconState, BeaconStateOwner, EpochState, EpochStateFinalized,
         PROPOSER_LOOKAHEAD_SIZE, SlotState, SlotStateFinalized, SlotStateGroup, SpecConfig,
-        ValSeed,
+        Validator,
     };
     use silver_common::SyncUpdate;
 
@@ -122,8 +122,9 @@ mod tests {
     /// Three validators; the lookahead rotates through them so each slot's
     /// proposer is `slot % 3`.
     fn ctx_at(state_slot: Slot, head_slot: Slot) -> ApiCtx {
-        let seeds: Vec<_> =
-            (0..3u8).map(|i| ValSeed { pubkey: [0xa0 + i; 48], ..ValSeed::default() }).collect();
+        let seeds: Vec<_> = (0..3u8)
+            .map(|i| Validator { pubkey: [0xa0 + i; 48], ..Validator::default() })
+            .collect();
         let epoch = EpochState {
             proposer_lookahead: std::array::from_fn(|i| {
                 (STATE_EPOCH * SLOTS_PER_EPOCH + i as u64) % 3

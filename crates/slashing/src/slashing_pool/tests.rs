@@ -1,6 +1,6 @@
 use silver_beacon_state_data::{
     BeaconState, EpochStateFinalized, Fork, SLOTS_PER_EPOCH, StateId, StateReadView,
-    StateWriterView, ValSeed, Withdrawals,
+    StateWriterView, Validator, Withdrawals,
 };
 use silver_common::{TCache, TCacheId};
 
@@ -18,7 +18,7 @@ impl Chain {
     fn new(eth: &[u64]) -> Self {
         let seeds: Vec<_> = eth
             .iter()
-            .map(|&e| ValSeed {
+            .map(|&e| Validator {
                 effective_balance: e * GWEI_PER_ETH,
                 activation_epoch: 0,
                 ..Default::default()

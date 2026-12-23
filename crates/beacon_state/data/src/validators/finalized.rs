@@ -11,6 +11,7 @@ use rustc_hash::FxHashMap;
 use silver_crypto_simd::bls::{G1Point, uncompress_in_g1};
 use silver_state_memory::RetainedVec;
 
+use super::validator::Validator;
 use crate::{
     Withdrawals,
     merkle::{merkleize_each, uint64_chunk},
@@ -19,47 +20,6 @@ use crate::{
 };
 
 pub type PubkeyIndex = FxHashMap<BLSPubkey, u32>;
-
-/// Initial values for one validator passed to
-/// [`FinalizedValidators::with_validators`]. Test-fixture input (reaches other
-/// crates' tests through `for_test`), hidden from the public API.
-#[doc(hidden)]
-pub struct ValSeed {
-    pub pubkey: BLSPubkey,
-    pub withdrawal_credentials: Withdrawals,
-    pub effective_balance: u64,
-    pub balance: u64,
-    pub activation_epoch: Epoch,
-    pub exit_epoch: Epoch,
-}
-
-impl Default for ValSeed {
-    fn default() -> Self {
-        Self {
-            pubkey: [0u8; 48],
-            withdrawal_credentials: Withdrawals::default(),
-            effective_balance: 0,
-            balance: 0,
-            activation_epoch: FAR_FUTURE_EPOCH,
-            exit_epoch: FAR_FUTURE_EPOCH,
-        }
-    }
-}
-
-/// Full per-validator field set, used only to construct or grow the finalized
-/// base (SSZ decode, genesis seeds). The fork delta's [`AppendedValidator`] is
-/// leaner — its mutable fields are always spec-defaults at append time.
-pub(super) struct ValidatorInit {
-    pub pubkey: BLSPubkey,
-    pub pubkey_decompressed: PublicKey,
-    pub credentials: Withdrawals,
-    pub effective_balance: u64,
-    pub slashed: bool,
-    pub activation_eligibility_epoch: Epoch,
-    pub activation_epoch: Epoch,
-    pub exit_epoch: Epoch,
-    pub withdrawable_epoch: Epoch,
-}
 
 /// SSZ-serialised size of a single `Validator` container (Fulu).
 const VALIDATOR_SSZ_SIZE: usize = 121;
@@ -180,7 +140,7 @@ impl FinalizedValidators {
     fn build<E>(
         capacity: usize,
         n: usize,
-        mut field_at: impl FnMut(usize) -> Result<ValidatorInit, E>,
+        mut field_at: impl FnMut(usize) -> Result<(Validator, PublicKey), E>,
     ) -> Result<Self, E> {
         debug_assert!(n <= capacity);
         let mut this = Self {
@@ -199,10 +159,10 @@ impl FinalizedValidators {
 
         let index = this.index.get_mut();
         for i in 0..n {
-            let f = field_at(i)?;
+            let (f, pubkey_decompressed) = field_at(i)?;
             this.val_pubkey[i] = f.pubkey;
-            this.val_pubkey_decompressed[i] = f.pubkey_decompressed;
-            this.val_withdrawal_credentials[i] = f.credentials;
+            this.val_pubkey_decompressed[i] = pubkey_decompressed;
+            this.val_withdrawal_credentials[i] = f.withdrawal_credentials;
             this.effective_balance[i] = f.effective_balance;
             if f.slashed {
                 this.slashed[i / 8] |= 1u8 << (i % 8);
@@ -293,10 +253,9 @@ impl FinalizedValidators {
                 Some(d) => d[i],
                 None => record_keys.key(i)?,
             };
-            Ok(ValidatorInit {
+            let validator = Validator {
                 pubkey,
-                pubkey_decompressed,
-                credentials: Withdrawals(
+                withdrawal_credentials: Withdrawals(
                     v[offset::CREDENTIALS..offset::EFFECTIVE_BALANCE].try_into().unwrap(),
                 ),
                 effective_balance: u64_at(v, offset::EFFECTIVE_BALANCE),
@@ -305,7 +264,8 @@ impl FinalizedValidators {
                 activation_epoch: u64_at(v, offset::ACTIVATION_EPOCH),
                 exit_epoch: u64_at(v, offset::EXIT_EPOCH),
                 withdrawable_epoch: u64_at(v, offset::WITHDRAWABLE_EPOCH),
-            })
+            };
+            Ok((validator, pubkey_decompressed))
         })
     }
 
@@ -431,25 +391,13 @@ impl FinalizedValidators {
         merkleize_each(fields.collect(), 8)
     }
 
-    /// Harness-seeding constructor: builds a registry from `ValSeed`s whose
-    /// pubkeys need not be valid BLS points (decompression falls back to
-    /// default), which `try_new` would reject. Crate-internal test use only —
-    /// the one bridge from test seeds to the private `build`; reached from
-    /// other crates' tests only through `for_test`.
-    pub(crate) fn with_validators(seeds: &[ValSeed]) -> Self {
-        Self::build(validator_capacity(seeds.len()), seeds.len(), |i| {
-            let s = &seeds[i];
-            Ok::<_, Infallible>(ValidatorInit {
-                pubkey: s.pubkey,
-                pubkey_decompressed: PublicKey::from_bytes(&s.pubkey).unwrap_or_default(),
-                credentials: s.withdrawal_credentials,
-                effective_balance: s.effective_balance,
-                slashed: false,
-                activation_eligibility_epoch: FAR_FUTURE_EPOCH,
-                activation_epoch: s.activation_epoch,
-                exit_epoch: s.exit_epoch,
-                withdrawable_epoch: FAR_FUTURE_EPOCH,
-            })
+    /// For tests: accepts pubkeys that are not valid BLS points, which
+    /// [`Self::try_new`] rejects.
+    pub(crate) fn with_validators(validators: &[Validator]) -> Self {
+        Self::build(validator_capacity(validators.len()), validators.len(), |i| {
+            let validator = validators[i];
+            let pubkey_decompressed = PublicKey::from_bytes(&validator.pubkey).unwrap_or_default();
+            Ok::<_, Infallible>((validator, pubkey_decompressed))
         })
         .unwrap()
     }

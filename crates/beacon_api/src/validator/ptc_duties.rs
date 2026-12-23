@@ -107,7 +107,7 @@ impl PtcDuty {
 mod tests {
     use silver_beacon_state_data::{
         BeaconBlockHeader, BeaconState, BeaconStateOwner, EpochState, EpochStateFinalized, Fork,
-        PTC_SIZE, SlotState, SlotStateFinalized, SlotStateGroup, SpecConfig, ValSeed,
+        PTC_SIZE, SlotState, SlotStateFinalized, SlotStateGroup, SpecConfig, Validator,
         gloas::{GLOAS_FORK_VERSION, zeroed_ptc_window},
     };
     use silver_common::SyncUpdate;
@@ -127,8 +127,9 @@ mod tests {
     /// epoch, 42 in slot 0 of the next, and 9 only in the previous epoch's
     /// window.
     fn ctx(gloas_fork_epoch: Epoch, head_is_gloas: bool) -> ApiCtx {
-        let seeds: Vec<_> =
-            (0..VALIDATORS).map(|i| ValSeed { pubkey: pubkey(i), ..ValSeed::default() }).collect();
+        let seeds: Vec<_> = (0..VALIDATORS)
+            .map(|i| Validator { pubkey: pubkey(i), ..Validator::default() })
+            .collect();
         let fork_version = if head_is_gloas { GLOAS_FORK_VERSION } else { [0; 4] };
         let epoch_state = EpochState {
             fork: Fork { current_version: fork_version, ..Fork::default() },

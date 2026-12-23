@@ -935,7 +935,9 @@ mod tests {
         blst_p1_affine_in_g1, blst_p1_affine_on_curve, blst_p1_from_affine, blst_p1_to_affine,
         min_pk::{PublicKey, SecretKey},
     };
-    use silver_beacon_state_data::{B256, HEZE_FORK_VERSION, PendingDeposit, ValSeed, Withdrawals};
+    use silver_beacon_state_data::{
+        B256, HEZE_FORK_VERSION, PendingDeposit, Validator, Withdrawals,
+    };
 
     use super::*;
 
@@ -1203,10 +1205,9 @@ mod tests {
     #[test]
     fn heze_tops_up_an_existing_bls_validator() {
         let (_, pubkey) = test_keypair();
-        let seed = ValSeed {
+        let seed = Validator {
             pubkey,
             withdrawal_credentials: Withdrawals::ZERO,
-            balance: 32_000_000_000,
             effective_balance: 32_000_000_000,
             ..Default::default()
         };
@@ -1359,13 +1360,12 @@ mod tests {
     fn pending_deposit_existing_validator_no_sig_check() {
         let (_sk, pk) = test_keypair();
         // Pre-existing active validator at max effective balance.
-        let seeds = [ValSeed {
+        let seeds = [Validator {
             pubkey: pk,
             withdrawal_credentials: Withdrawals::ZERO,
             effective_balance: MAX_EFFECTIVE_BALANCE,
-            balance: MAX_EFFECTIVE_BALANCE,
             activation_epoch: 0,
-            exit_epoch: u64::MAX,
+            ..Default::default()
         }];
         // Existing validator's base balance must live in the balances base.
         let mut st = TestState::new(fresh(10), &seeds);

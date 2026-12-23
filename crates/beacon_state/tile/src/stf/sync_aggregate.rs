@@ -131,7 +131,7 @@ pub fn process_sync_aggregate(
 
 #[cfg(test)]
 mod tests {
-    use silver_beacon_state_data::{EpochStateFinalized, SyncCommittee, ValSeed};
+    use silver_beacon_state_data::{EpochStateFinalized, SyncCommittee, Validator};
 
     use super::*;
     use crate::test_state::TestState;
@@ -149,10 +149,9 @@ mod tests {
             .map(|i| {
                 let mut pubkey = [0; 48];
                 pubkey[..4].copy_from_slice(&i.to_le_bytes());
-                ValSeed {
+                Validator {
                     pubkey,
                     effective_balance: MAX_EFFECTIVE_BALANCE,
-                    balance: if i == PROPOSER { 0 } else { MAX_EFFECTIVE_BALANCE },
                     activation_epoch: 0,
                     ..Default::default()
                 }
@@ -173,6 +172,7 @@ mod tests {
         sync_agg[0] &= !(1 << 1);
 
         let (mut view, _, longtail) = st.view();
+        view.balances.set(PROPOSER, 0);
         let proposer_rewards =
             process_sync_aggregate(&mut view, longtail.view(longtail_idx), &sync_agg, PROPOSER)
                 .unwrap();

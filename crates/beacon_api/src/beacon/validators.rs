@@ -485,7 +485,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use silver_beacon_state_data::{
-        BeaconState, BeaconStateOwner, EpochStateFinalized, SLOTS_PER_EPOCH, SpecConfig, ValSeed,
+        BeaconState, BeaconStateOwner, EpochStateFinalized, SLOTS_PER_EPOCH, SpecConfig, Validator,
     };
     use silver_httpcore::ParsedRequest;
 
@@ -513,34 +513,34 @@ mod tests {
     /// withdrawable epoch.
     fn ctx() -> ApiCtx {
         let seeds = [
-            ValSeed {
+            Validator {
                 pubkey: pubkey(0xa1),
                 withdrawal_credentials: Withdrawals([0x01; 32]),
                 effective_balance: 32_000_000_000,
-                balance: 32_000_000_123,
                 activation_epoch: 5,
-                exit_epoch: FAR_FUTURE_EPOCH,
+                ..Validator::default()
             },
-            ValSeed {
+            Validator {
                 pubkey: pubkey(0xa2),
                 effective_balance: 32_000_000_000,
-                balance: 32_000_000_000,
                 activation_epoch: EPOCH + 1,
                 exit_epoch: FAR_FUTURE_EPOCH,
-                ..ValSeed::default()
+                ..Validator::default()
             },
-            ValSeed {
+            Validator {
                 pubkey: pubkey(0xa3),
                 effective_balance: 0,
-                balance: 7,
                 activation_epoch: 5,
                 exit_epoch: EPOCH - 1,
-                ..ValSeed::default()
+                ..Validator::default()
             },
         ];
-        let state = BeaconState::for_test(EpochStateFinalized::default(), &seeds, HEAD_SLOT);
+        let mut state = BeaconState::for_test(EpochStateFinalized::default(), &seeds, HEAD_SLOT);
+        let mut fork = state.fresh_fork_writer();
+        fork.view.balances.set(0, 32_000_000_123);
+        fork.view.balances.set(2, 7);
+        let anchor = fork.commit();
         let mut owner = BeaconStateOwner::new(state);
-        let anchor = owner.roll_fresh();
         owner.publish_state_id(anchor);
         test_ctx(&SpecConfig::mainnet(), owner.reader())
     }
@@ -892,13 +892,12 @@ mod tests {
             .map(|i| {
                 let mut pubkey = [0xa5; 48];
                 pubkey[..8].copy_from_slice(&i.to_le_bytes());
-                ValSeed {
+                Validator {
                     pubkey,
                     withdrawal_credentials: Withdrawals([i as u8; 32]),
                     effective_balance: 32_000_000_000,
-                    balance: 32_000_000_000 + i,
                     activation_epoch: 5 + i % EPOCH,
-                    exit_epoch: FAR_FUTURE_EPOCH,
+                    ..Validator::default()
                 }
             })
             .collect();

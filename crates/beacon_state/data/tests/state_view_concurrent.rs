@@ -17,7 +17,7 @@ use std::{
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use silver_beacon_state_data::{
     B256, BeaconState, BeaconStateOwner, EpochStateFinalized, SLOTS_PER_HISTORICAL_ROOT,
-    SLOTS_RING_N, StateId, ValSeed,
+    SLOTS_RING_N, StateId, Validator,
 };
 
 // Finalize stays ineligible until the slot ring has been rolled past its
@@ -48,7 +48,7 @@ fn fuzz_concurrent_reads_observe_consistent_state() {
     // finalized state.
     let mut control = BeaconStateOwner::new(BeaconState::for_test(
         EpochStateFinalized::default(),
-        &[ValSeed::default()],
+        &[Validator::default()],
         0,
     ));
 

@@ -44,7 +44,7 @@ pub use state_read_view::StateReadView;
 pub use tree::*;
 pub use types::*;
 pub use validators::{
-    FinalizedValidators, ValSeed, ValidatorsDecodeError, ValidatorsGroup, ValidatorsId,
+    FinalizedValidators, Validator, ValidatorsDecodeError, ValidatorsGroup, ValidatorsId,
     ValidatorsView, ValidatorsWriteView, validator_hash,
 };
 pub use view::{
@@ -240,12 +240,13 @@ impl BeaconState {
 /// them out of the public API and the production binary.
 impl BeaconState {
     #[doc(hidden)]
-    pub fn for_test(epoch_base: EpochStateFinalized, seeds: &[ValSeed], slot: u64) -> Self {
+    pub fn for_test(epoch_base: EpochStateFinalized, seeds: &[Validator], slot: u64) -> Self {
         let validators =
             ValidatorsGroup::new(FinalizedValidators::with_validators(seeds), HashFormat::Fixed);
         let cap = validators.finalized().capacity();
         let n = validators.finalized().validator_count();
-        let balances: Vec<u8> = seeds.iter().flat_map(|s| s.balance.to_le_bytes()).collect();
+        let balances: Vec<u8> =
+            seeds.iter().flat_map(|s| s.effective_balance.to_le_bytes()).collect();
         // Sibling columns are zeroed lockstep with the registry: `n` entries of
         // the column's element width (participation flags 1 B, scores 8 B).
         let zeros = |width: usize| vec![0u8; n * width];

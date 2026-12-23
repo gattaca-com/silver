@@ -293,7 +293,7 @@ pub fn decode_checkpoint_pubkeys(bytes: &[u8]) -> Result<Vec<PublicKey>, Pubkeys
 mod tests {
     use crate::{
         BeaconState, EpochGroup, EpochStateFinalized, ForkName, PqRegistrationsGroup, SpecConfig,
-        ValSeed, decode_checkpoint_pubkeys, encode::PERSIST_CHUNK_BYTES,
+        Validator, decode_checkpoint_pubkeys, encode::PERSIST_CHUNK_BYTES,
     };
 
     /// `encode → decompose → encode` must be a byte-exact fixed point, and the
@@ -331,8 +331,9 @@ mod tests {
     /// to one record per chunk and across hashed leaf chunk boundaries.
     #[test]
     fn per_validator_lists_stream_in_any_chunk_budget() {
-        let seeds: Vec<_> =
-            (0..301u64).map(|i| ValSeed { balance: i * 1_000 + 7, ..ValSeed::default() }).collect();
+        let seeds: Vec<_> = (0..301u64)
+            .map(|i| Validator { effective_balance: i * 1_000 + 7, ..Validator::default() })
+            .collect();
         let bs = BeaconState::for_test(EpochStateFinalized::default(), &seeds, 0);
         let mut once = Vec::with_capacity(bs.ssz_len());
         bs.encode_ssz(&mut once).expect("encode");

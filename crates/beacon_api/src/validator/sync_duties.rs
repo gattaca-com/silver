@@ -162,7 +162,7 @@ impl SyncDuty<'_> {
 pub(crate) mod tests {
     use silver_beacon_state_data::{
         BeaconState, BeaconStateOwner, EpochStateFinalized, SLOTS_PER_EPOCH, SpecConfig,
-        SyncCommittee, SyncCommittees, ValSeed,
+        SyncCommittee, SyncCommittees, Validator,
     };
     use silver_common::SyncUpdate;
 
@@ -201,8 +201,9 @@ pub(crate) mod tests {
     /// The period's own committee rotates from validator 0, the next one from
     /// validator 1.
     pub(crate) fn ctx() -> ApiCtx {
-        let seeds: Vec<_> =
-            (0..VALIDATORS).map(|i| ValSeed { pubkey: pubkey(i), ..ValSeed::default() }).collect();
+        let seeds: Vec<_> = (0..VALIDATORS)
+            .map(|i| Validator { pubkey: pubkey(i), ..Validator::default() })
+            .collect();
         let mut state = BeaconState::for_test(EpochStateFinalized::default(), &seeds, STATE_SLOT);
         let mut anchor = state.roll_fresh();
         let mut longtail = state.longtail.roll_fresh();

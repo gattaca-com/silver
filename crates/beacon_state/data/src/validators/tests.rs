@@ -1,8 +1,8 @@
 use blst::min_pk::{PublicKey, SecretKey};
 
 use super::{
-    FinalizedValidators, ValSeed, ValidatorsDecodeError, ValidatorsGroup, finalized::DECODE_CHUNK,
-    validator_hash,
+    FinalizedValidators, Validator, ValidatorsDecodeError, ValidatorsGroup,
+    finalized::DECODE_CHUNK, validator_hash,
 };
 use crate::{
     B256, Withdrawals,
@@ -238,10 +238,10 @@ fn set_effective_balance_reproduces_independent_root() {
 
     // Same validator decoded straight into a base; a fresh fork over it reads the
     // base's registry root with no edits.
-    let base = FinalizedValidators::with_validators(&[ValSeed {
+    let base = FinalizedValidators::with_validators(&[Validator {
         pubkey: pk(0),
         effective_balance: 32_000_000_000,
-        ..ValSeed::default()
+        ..Validator::default()
     }]);
     let mut g2 = ValidatorsGroup::new(base, HashFormat::Fixed);
     assert_eq!(wv.hash_root(), g2.roll_fresh().hash_root());
@@ -250,8 +250,18 @@ fn set_effective_balance_reproduces_independent_root() {
 #[test]
 fn active_count_and_balance_follow_activation_and_exit_on_each_fork() {
     let base = FinalizedValidators::with_validators(&[
-        ValSeed { pubkey: pk(1), activation_epoch: 1, effective_balance: 32, ..ValSeed::default() },
-        ValSeed { pubkey: pk(2), activation_epoch: 2, effective_balance: 64, ..ValSeed::default() },
+        Validator {
+            pubkey: pk(1),
+            activation_epoch: 1,
+            effective_balance: 32,
+            ..Validator::default()
+        },
+        Validator {
+            pubkey: pk(2),
+            activation_epoch: 2,
+            effective_balance: 64,
+            ..Validator::default()
+        },
     ]);
     let mut group = ValidatorsGroup::new(base, HashFormat::Fixed);
     let mut writer = group.roll_fresh();
@@ -486,7 +496,7 @@ fn valid_pubkey(secret: u64) -> PublicKey {
 
 fn registry_ssz(pubkeys: &[BLSPubkey]) -> Vec<u8> {
     let seeds: Vec<_> =
-        pubkeys.iter().map(|&pubkey| ValSeed { pubkey, ..ValSeed::default() }).collect();
+        pubkeys.iter().map(|&pubkey| Validator { pubkey, ..Validator::default() }).collect();
     let mut ssz = Vec::new();
     FinalizedValidators::with_validators(&seeds).write_ssz_range(0, seeds.len(), &mut ssz).unwrap();
     ssz
@@ -553,12 +563,12 @@ fn try_new_rejects_invalid_pubkeys_in_batches() {
 #[test]
 fn leaf_hashes_match_validator_hash() {
     let seeds: Vec<_> = (0..37u8)
-        .map(|i| ValSeed {
+        .map(|i| Validator {
             pubkey: pk(i + 1),
             withdrawal_credentials: creds(i),
             effective_balance: 32_000_000_000 + u64::from(i),
             exit_epoch: u64::from(i),
-            ..ValSeed::default()
+            ..Validator::default()
         })
         .collect();
     let f = FinalizedValidators::with_validators(&seeds);

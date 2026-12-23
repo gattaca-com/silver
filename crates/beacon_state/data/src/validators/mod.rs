@@ -1,13 +1,15 @@
 mod delta;
 mod finalized;
+mod validator;
 
 #[cfg(test)]
 mod tests;
 
 use delta::ValidatorsDelta;
 pub use delta::{ValidatorsView, ValidatorsWriteView};
-pub use finalized::{FinalizedValidators, ValSeed, ValidatorsDecodeError};
+pub use finalized::{FinalizedValidators, ValidatorsDecodeError};
 use flux_profiler::timed;
+pub use validator::Validator;
 
 use crate::{
     Withdrawals,
