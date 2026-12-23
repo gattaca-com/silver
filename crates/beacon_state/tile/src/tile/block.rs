@@ -834,6 +834,13 @@ impl BeaconStateTile {
             return Err(PrecheckError::Rejected { block_root, reason });
         }
 
+        // EIP-8560 binds importing a block; its transition still allows them.
+        if self.spec.attester_slashings_disabled_at(block_epoch) &&
+            offsets.attester_slashings().is_some_and(|section| !section.is_empty())
+        {
+            return Err(PrecheckError::AttesterSlashingsDisabled { block_root });
+        }
+
         let finalized_slot = self.fork_choice.finalized_checkpoint().epoch * SLOTS_PER_EPOCH;
         if block_slot <= finalized_slot {
             return Err(PrecheckError::PreFinalized { block_slot, finalized_slot });

@@ -2371,7 +2371,14 @@ impl BeaconStateTile {
         Feedback::Accept
     }
 
+    pub(super) fn attester_slashings_disabled(&self) -> bool {
+        self.spec.attester_slashings_disabled_at(self.seen_window_epoch())
+    }
+
     pub(super) fn handle_attester_slashing(&mut self, data: &[u8]) -> Feedback {
+        if self.attester_slashings_disabled() {
+            return Feedback::Ignore;
+        }
         if !AttesterSlashingView::check_size(data) {
             return Feedback::reject("attester slashing size");
         }

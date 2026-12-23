@@ -189,6 +189,7 @@ These `[chain_config]` keys replace the network's own values:
 | `bootstrap_enrs` | the bootnodes |
 | `checkpoint_sync_urls` | the checkpoint providers, or a devnet's `genesis.ssz` |
 | `checkpoint_file` | the boot state, read on every start |
+| `allow_attester_slashings` | the epoch that disables attester slashings ([EIP-8560](https://eips.ethereum.org/EIPS/eip-8560)); `true` keeps them enabled |
 
 ## Prometheus metrics
 

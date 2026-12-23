@@ -21,6 +21,8 @@ pub struct ChainOverrides {
     checkpoint_pubkeys_file: Option<String>,
     checkpoint_sync_urls: Option<Vec<String>>,
     bootstrap_enrs: Option<Vec<Enr>>,
+    #[serde(default)]
+    allow_attester_slashings: bool,
 }
 
 /// Where the node takes the state it boots on.
@@ -66,7 +68,10 @@ impl ChainConfig {
             (None, Some(urls)) => BootSource::Providers(urls.clone()),
             (None, None) => network.boot_source()?,
         };
-        let spec = network.spec()?;
+        let mut spec = network.spec()?;
+        if overrides.allow_attester_slashings {
+            spec.attester_slashings_disabled_epoch = u64::MAX;
+        }
         let genesis_validators_root = network.genesis_validators_root()?;
         let genesis_unix_secs = network.devnet_genesis()?.map(|genesis| genesis.unix_secs);
         let data_dir = match data_dir {

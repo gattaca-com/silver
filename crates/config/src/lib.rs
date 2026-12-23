@@ -373,6 +373,7 @@ impl Config {
             bootnodes = chain.bootstrap_enrs.len(),
             boot = ?chain.boot,
             data_dir = %chain.data_dir,
+            attester_slashings_disabled_epoch = spec.attester_slashings_disabled_epoch,
             "resolved chain"
         );
         if let Some(network) = spec.misnamed_network() {
@@ -1025,6 +1026,15 @@ mod tests {
         assert_eq!(chain.spec.network_name(), "hoodi");
         assert!(chain.bootstrap_enrs.is_empty());
         assert!(matches!(&chain.boot, BootSource::Providers(urls) if !urls.is_empty()));
+    }
+
+    #[test]
+    fn attester_slashings_are_disabled_unless_allowed() {
+        for (allowed, epoch) in [("", 148_672), ("allow_attester_slashings = true", u64::MAX)] {
+            let toml = format!("network = \"hoodi\"\n[chain_config]\n{allowed}\n");
+            let chain = Config::from_toml(&toml, Overrides::default()).unwrap().chain().unwrap();
+            assert_eq!(chain.spec.attester_slashings_disabled_epoch, epoch, "{allowed}");
+        }
     }
 
     /// A devnet gets nothing of mainnet's, not even as a default.

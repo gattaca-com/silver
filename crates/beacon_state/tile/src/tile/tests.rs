@@ -1874,6 +1874,55 @@ fn short_gossip_block_rejected_before_any_field_read() {
     assert!(matches!(feedback, Feedback::RequestParent { .. }), "{feedback:?}");
 }
 
+fn insert_attester_slashing(block: &mut Vec<u8>, slashing: &[u8]) {
+    let list = [&4u32.to_le_bytes()[..], slashing].concat();
+    for field in [208, 212, 216, 380, 384, 388, 392] {
+        let at = BODY + field;
+        let offset = u32::from_le_bytes(block[at..at + 4].try_into().unwrap());
+        put_u32(block, at, offset as usize + list.len());
+    }
+    let at = BODY + BEACON_BLOCK_BODY_FIXED;
+    block.splice(at..at, list);
+}
+
+/// EIP-8560's test cases. The clock is past the epoch throughout: the block's
+/// own epoch decides, whenever it arrives.
+#[test]
+fn block_with_attester_slashings_is_rejected_from_the_disabled_epoch() {
+    let mut tile = make_tile_at_wall_slot(200);
+    seed_tile_with_keys(&mut tile, 4, 10);
+    Arc::make_mut(&mut tile.spec).attester_slashings_disabled_epoch = 3;
+    let slashing = wrap_attester_slashing(
+        &build_ia_with_indices(0, 0xAA, &[1]),
+        &build_ia_with_indices(0, 0xBB, &[1]),
+    );
+
+    for (epoch, slashed, rejected) in
+        [(2, false, false), (2, true, false), (3, false, false), (3, true, true), (4, true, true)]
+    {
+        let mut block = empty_block();
+        block[100..108].copy_from_slice(&(epoch * SLOTS_PER_EPOCH).to_le_bytes());
+        block[116] = 0xFF; // unknown parent_root
+        if slashed {
+            insert_attester_slashing(&mut block, &slashing);
+        }
+        sign_block(&mut block);
+
+        let feedback = tile.try_apply_block(&block, |_| {});
+
+        let case = format!("epoch {epoch}, slashed {slashed}: {feedback:?}");
+        if rejected {
+            let reason = "block carries attester slashings";
+            assert!(
+                matches!(feedback, Feedback::Reject { reason: r, .. } if r == reason),
+                "{case}"
+            );
+        } else {
+            assert!(matches!(feedback, Feedback::RequestParent { .. }), "{case}");
+        }
+    }
+}
+
 /// The tile reads gossip blocks out of its own tcache, so a test buffer has
 /// to be published there to be readable back as `apply_block` sees it.
 fn publish_block_bytes(producer: &mut TProducer, bytes: &[u8]) -> (Vec<u8>, TCacheRead) {
@@ -3551,7 +3600,7 @@ fn as_zero_intersection_with_valid_sigs_ignored() {
 fn pooled(tile: &BeaconStateTile) -> (Vec<[u8; PROPOSER_SLASHING_SIZE]>, Option<Vec<u8>>) {
     let view = tile.state.read_view(tile.canonical_state_id());
     let mut selection = Selection::default();
-    tile.slashing_pool.select(&view, &mut selection);
+    tile.slashing_pool.select(&tile.spec, &view, &mut selection);
     let proposer_slashings = selection.proposer_slashings().as_chunks().0.to_vec();
     let attester_slashing = selection.attester_slashings().get(size_of::<u32>()..);
     (proposer_slashings, attester_slashing.map(<[u8]>::to_vec))
@@ -3679,6 +3728,23 @@ fn as_accept_pools_the_proof() {
 }
 
 #[test]
+fn as_ignored_before_any_check_from_the_disabled_epoch() {
+    let mut tile = make_tile_at_wall_slot(2 * SLOTS_PER_EPOCH);
+    seed_tile_with_keys(&mut tile, 4, 0);
+    let imm = seed_immutable(&tile);
+    let valid = test_signing::sign_attester_slashing_double_vote(0, 0, 0, 0, &imm);
+    Arc::make_mut(&mut tile.spec).attester_slashings_disabled_epoch = 2;
+
+    for slashing in [&valid[..], &[]] {
+        assert_eq!(tile.handle_attester_slashing(slashing), Feedback::Ignore);
+    }
+    assert!(!tile.seen_attester_slashed.contains(0));
+
+    Arc::make_mut(&mut tile.spec).attester_slashings_disabled_epoch = 3;
+    assert_eq!(tile.handle_attester_slashing(&valid), Feedback::Accept);
+}
+
+#[test]
 fn as_ignored_is_not_pooled() {
     let mut tile = make_tile();
     seed_tile_with_keys(&mut tile, 4, 0);
@@ -3756,7 +3822,7 @@ fn finalization_prunes_proofs_against_the_finalized_state() {
     };
     let view = tile.state.read_view(both_slashable);
     let mut selection = Selection::default();
-    tile.slashing_pool.select(&view, &mut selection);
+    tile.slashing_pool.select(&tile.spec, &view, &mut selection);
     let offenders: Vec<_> = selection
         .proposer_slashings()
         .as_chunks()

@@ -81,6 +81,7 @@ impl BeaconStateTile {
         if !self.detection.has_proofs(wall_slot) {
             return;
         }
+        let attester_slashings_disabled = self.attester_slashings_disabled();
         let head = self.state.read_view(self.canonical_state_id());
         let (proposers, attesters) = (&self.seen_proposer_slashings, &self.seen_attester_slashed);
         let (events, stalled) = (&mut self.events_producer, &mut self.proof_handoff_stalled);
@@ -96,6 +97,10 @@ impl BeaconStateTile {
             }
         }
 
+        if attester_slashings_disabled {
+            self.detection.discard_attester_proofs();
+            return;
+        }
         let slashable_attester = |index| slashable(&head, attesters, index);
         let verifiable =
             |epoch| self.spec.fork_version_at(epoch) == head.epoch.fork_version_at(epoch);

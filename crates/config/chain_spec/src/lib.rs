@@ -217,6 +217,11 @@ pub struct SpecConfig {
     pub heze_fork_version: [u8; 4],
     #[serde(default = "unscheduled")]
     pub heze_fork_epoch: u64,
+    /// EIP-8560: from this epoch a block carrying attester slashings is
+    /// invalid, and those received outside a block are ignored. The rule ends
+    /// at Izar, which silver does not know yet.
+    #[serde(default = "default_u64::<501_248>")]
+    pub attester_slashings_disabled_epoch: u64,
     /// Per-epoch override on `max_blobs_per_block` (EIP-7892). Sorted by
     /// `epoch`; the active entry is the highest-epoch entry whose epoch
     /// <= the queried epoch. Empty ⇒ always fall back to the Electra
@@ -565,6 +570,11 @@ impl SpecConfig {
         epoch == self.heze_fork_epoch
     }
 
+    #[inline]
+    pub fn attester_slashings_disabled_at(&self, epoch: u64) -> bool {
+        epoch >= self.attester_slashings_disabled_epoch
+    }
+
     /// First Gloas slot, or `u64::MAX` if Gloas isn't scheduled.
     #[inline]
     pub fn gloas_fork_slot(&self) -> u64 {
@@ -691,6 +701,7 @@ impl SpecConfig {
             gloas_fork_epoch: 143616,
             heze_fork_version: default_fork_version::<0x90000910>(),
             heze_fork_epoch: unscheduled(),
+            attester_slashings_disabled_epoch: 148_672,
             blob_schedule: vec![
                 BlobParameters { epoch: 52480, max_blobs_per_block: 15 },
                 BlobParameters { epoch: 54016, max_blobs_per_block: 21 },
@@ -765,6 +776,7 @@ impl SpecConfig {
             gloas_fork_epoch: 353024,
             heze_fork_version: default_fork_version::<0x90000077>(),
             heze_fork_epoch: unscheduled(),
+            attester_slashings_disabled_epoch: 373_880,
             blob_schedule: vec![
                 BlobParameters { epoch: 274176, max_blobs_per_block: 15 },
                 BlobParameters { epoch: 275712, max_blobs_per_block: 21 },
@@ -837,6 +849,7 @@ impl SpecConfig {
             gloas_fork_epoch: unscheduled(),
             heze_fork_version: default_fork_version::<0x08000000>(),
             heze_fork_epoch: unscheduled(),
+            attester_slashings_disabled_epoch: 501_248,
             blob_schedule: default_blob_schedule(),
             gas_limit_schedule: Vec::new(),
             max_blobs_per_block_electra: 9,
@@ -912,6 +925,7 @@ impl SpecConfig {
             gloas_fork_epoch: unscheduled(),
             heze_fork_version: fork_version(0x08),
             heze_fork_epoch: unscheduled(),
+            attester_slashings_disabled_epoch: unscheduled(),
             blob_schedule: Vec::new(),
             deposit_chain_id: 5,
             deposit_network_id: 5,
@@ -963,6 +977,7 @@ mod tests {
         assert_eq!(spec.electra_fork_epoch, 364032);
         assert_eq!(spec.fulu_fork_epoch, 411392);
         assert_eq!(spec.gloas_fork_epoch, u64::MAX);
+        assert_eq!(spec.attester_slashings_disabled_epoch, 501_248);
         assert_eq!(spec.deposit_chain_id, 1);
         assert_eq!(spec.deposit_network_id, 1);
         assert_eq!(spec.network_name(), "mainnet");
