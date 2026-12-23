@@ -92,7 +92,8 @@ impl AppliedBlock {
 }
 
 /// A block whose post-state is committed but which waits for its data columns
-/// before entering fork choice. The pin keeps its bytes until import.
+/// or its slot before entering fork choice. The pin keeps its bytes until
+/// import.
 pub(super) struct StagedBlock {
     pub(super) parsed: ParsedBlock,
     applied: AppliedBlock,
@@ -166,7 +167,7 @@ impl BeaconStateTile {
                     self.emit_block_received(
                         data,
                         block_root,
-                        BlockStage::AwaitData,
+                        self.staged_stage(&block_root),
                         source,
                         producers,
                     );
@@ -194,11 +195,11 @@ impl BeaconStateTile {
             }
         };
 
-        let waits_for_columns = self.waits_for_columns(&parsed);
-        if waits_for_columns && self.pending_blocks.staged_len() >= self.pending_bounds.max_dc {
+        let waits = self.waits_for_columns(&parsed) || self.waits_for_slot(&parsed);
+        if waits && self.pending_blocks.staged_len() >= self.pending_bounds.max_dc {
             silver_log::warn!(
                 block = hex32(&parsed.block_root),
-                "too many blocks awaiting data availability; dropped"
+                "too many blocks awaiting their data columns or slot; dropped"
             );
             return Feedback::Ignore;
         }
@@ -221,14 +222,15 @@ impl BeaconStateTile {
         }
 
         let block_root = parsed.block_root;
-        let hold = waits_for_columns.then(|| (ssz.clone(), source));
+        let hold = waits.then(|| (ssz.clone(), source));
         let f = self.apply_and_import(parsed, data, hold, |event| producers.produce(event));
         match f {
             Feedback::BlockImported(_) => {
                 self.announce_imported(block_root, slot, data, ssz.to_read(), source, producers)
             }
             Feedback::AwaitData(_) => {
-                self.emit_block_received(data, block_root, BlockStage::AwaitData, source, producers)
+                let stage = self.staged_stage(&block_root);
+                self.emit_block_received(data, block_root, stage, source, producers)
             }
             Feedback::Reject { .. } => {
                 producers.produce(BeaconStateEvent::BlockRejected { block_root, source })
@@ -355,6 +357,21 @@ impl BeaconStateTile {
         !parsed.fork.since_gloas() &&
             parsed.has_data_columns &&
             self.columns_pending(&parsed.block_root, parsed.header.slot)
+    }
+
+    /// Gossip admits a block up to `MAXIMUM_GOSSIP_CLOCK_DISPARITY` early, but
+    /// the spec imports it only once its slot starts, where it is timely.
+    fn waits_for_slot(&self, parsed: &ParsedBlock) -> bool {
+        parsed.header.slot > self.ticker.current_slot()
+    }
+
+    fn staged_stage(&self, block_root: &B256) -> BlockStage {
+        let staged = self.pending_blocks.staged(block_root);
+        if staged.is_some_and(|staged| self.waits_for_columns(&staged.parsed)) {
+            BlockStage::AwaitData
+        } else {
+            BlockStage::AwaitSlot
+        }
     }
 
     pub(super) fn columns_pending(&self, block_root: &B256, slot: Slot) -> bool {
@@ -486,8 +503,8 @@ impl BeaconStateTile {
     }
 
     /// The STF, then the fork-choice import, unless the block still waits for
-    /// its data columns: then its applied state is staged under `hold` until
-    /// they arrive.
+    /// its data columns or its slot: then its applied state is staged under
+    /// `hold` until both are there.
     #[timed]
     pub(super) fn apply_and_import(
         &mut self,
@@ -545,20 +562,46 @@ impl BeaconStateTile {
         slot: Slot,
         producers: &mut Producers,
     ) {
-        let Some(staged) = self.pending_blocks.mark_available(block_root, slot) else {
+        self.pending_blocks.mark_available(block_root, slot);
+        let Some(staged) = self.take_importable(&block_root) else {
             silver_log::debug!(block = hex32(&block_root), slot, "DataColumnsAvailable received");
             self.release_available_envelope(block_root, producers);
             self.publish_status(producers);
             return;
         };
+        self.import_staged(staged, producers);
+    }
+
+    pub(super) fn import_blocks_in_started_slots(
+        &mut self,
+        wall_slot: Slot,
+        producers: &mut Producers,
+    ) {
+        while let Some(block_root) = self.pending_blocks.next_in_started_slot(wall_slot) {
+            if let Some(staged) = self.take_importable(&block_root) {
+                self.import_staged(staged, producers);
+            }
+        }
+    }
+
+    fn take_importable(&mut self, block_root: &B256) -> Option<StagedBlock> {
+        let parsed = &self.pending_blocks.staged(block_root)?.parsed;
+        if self.waits_for_columns(parsed) || self.waits_for_slot(parsed) {
+            return None;
+        }
+        self.pending_blocks.take_staged(block_root)
+    }
+
+    fn import_staged(&mut self, staged: StagedBlock, producers: &mut Producers) {
         let StagedBlock { parsed, applied, ssz, source, el_valid } = staged;
+        let (block_root, slot) = (parsed.block_root, parsed.header.slot);
 
         // Only lag eviction of the pin can lose the bytes; counted as a fault.
         let Ok((data, _)) = ssz.buffer() else {
             silver_log::error!(
                 block = hex32(&block_root),
                 slot,
-                "staged block evicted from the tcache before its data columns arrived; re-requesting"
+                "staged block evicted from the tcache before its import; re-requesting"
             );
             producers.produce(SyncNeed::missing_block(block_root, slot));
             self.stf_scratch.votes.recycle(applied.votes);

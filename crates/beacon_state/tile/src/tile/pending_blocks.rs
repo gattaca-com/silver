@@ -1,4 +1,4 @@
-use std::collections::hash_map::Entry;
+use std::collections::{VecDeque, hash_map::Entry};
 
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot, StateId};
@@ -243,12 +243,15 @@ impl Orphans {
 }
 
 /// Every block held for a dependency, and what travels with it. Orphans wait on
-/// a parent's import or its payload; staged blocks wait on their data columns.
-/// A staged root is in at most one of `staged` / `available` at rest.
+/// a parent's import or its payload; staged blocks wait on their data columns
+/// or the start of their slot.
 pub(super) struct PendingBlocks {
     orphans: Orphans,
     payload_orphans: Orphans,
     staged: FxHashMap<B256, StagedBlock>,
+    /// Staged roots until their slot starts, in arrival order: the first
+    /// timely import takes the proposer boost.
+    awaiting_slot: VecDeque<(Slot, B256)>,
     available: FxHashMap<B256, Slot>,
     /// Roots whose block failed the state transition or the EL, so a re-fetch
     /// or a child's parent chase does not run the same block again.
@@ -261,6 +264,7 @@ impl PendingBlocks {
             orphans: Orphans::new(bounds.max_parents),
             payload_orphans: Orphans::new(bounds.max_dc),
             staged: FxHashMap::default(),
+            awaiting_slot: VecDeque::default(),
             available: FxHashMap::default(),
             rejected: FxHashMap::default(),
         }
@@ -358,9 +362,27 @@ impl PendingBlocks {
     pub(super) fn stage(&mut self, staged: StagedBlock) -> B256 {
         let block_root = staged.parsed.block_root;
         debug_assert!(!self.staged.contains_key(&block_root));
-        debug_assert!(!self.available.contains_key(&block_root));
+        self.awaiting_slot.push_back((staged.parsed.header.slot, block_root));
         self.staged.insert(block_root, staged);
         block_root
+    }
+
+    pub(super) fn staged(&self, block_root: &B256) -> Option<&StagedBlock> {
+        self.staged.get(block_root)
+    }
+
+    pub(super) fn take_staged(&mut self, block_root: &B256) -> Option<StagedBlock> {
+        self.staged.remove(block_root)
+    }
+
+    /// The root may have left `staged` since.
+    pub(super) fn next_in_started_slot(&mut self, wall_slot: Slot) -> Option<B256> {
+        let &(slot, root) = self.awaiting_slot.front()?;
+        if slot > wall_slot {
+            return None;
+        }
+        self.awaiting_slot.pop_front();
+        Some(root)
     }
 
     /// Whether a held block other than `block_root` is `proposer`'s at `slot`.
@@ -379,9 +401,8 @@ impl PendingBlocks {
 
     /// Availability is announced once, so the record outlives the release
     /// until finalization prunes it.
-    pub(super) fn mark_available(&mut self, block_root: B256, slot: Slot) -> Option<StagedBlock> {
+    pub(super) fn mark_available(&mut self, block_root: B256, slot: Slot) {
         self.available.insert(block_root, slot);
-        self.staged.remove(&block_root)
     }
 
     /// A staged block is not in fork choice yet, so its verdict lands here.

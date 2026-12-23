@@ -29,7 +29,8 @@ pub enum Stage {
     /// gate, a duty of the node rather than a wait of the block.
     CustodyDone,
     /// Post-state committed: publish of the root's first `BlockReceived`
-    /// past `AwaitParent`. Precedes `Attestable` when data gated the import.
+    /// past `AwaitParent`. Precedes `Attestable` when data or the slot gated
+    /// the import.
     StfDone,
     /// In fork choice with the new head published: publish of the
     /// root's first `BlockReceived { stage: Applied }`, ahead of the FCU.

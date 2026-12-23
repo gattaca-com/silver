@@ -6674,7 +6674,7 @@ fn el_valid_is_kept_on_a_staged_block() {
     });
     forks.tile.handle_engine_response(verdict, &mut adapter.producers);
     assert!(forks.tile.pending_blocks.is_staged(&S_ROOT), "Valid does not drop the hold");
-    let staged = forks.tile.pending_blocks.mark_available(S_ROOT, 3).expect("released");
+    let staged = forks.tile.pending_blocks.take_staged(&S_ROOT).expect("released");
     assert!(staged.el_valid);
 }
 
@@ -6812,7 +6812,8 @@ fn availability_outlives_a_failed_release() {
     forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
 
     let held = &mut forks.tile.pending_blocks;
-    assert!(held.mark_available(S_ROOT, 3).is_some(), "the held block is released");
+    held.mark_available(S_ROOT, 3);
+    assert!(held.take_staged(&S_ROOT).is_some(), "the held block is released");
     assert!(held.is_available(&S_ROOT), "availability is kept until finalization");
 }
 
