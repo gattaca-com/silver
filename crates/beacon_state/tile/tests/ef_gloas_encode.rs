@@ -3,27 +3,19 @@
 mod ef_common;
 
 use ef_common::{preset_tests_dir, snappy_decode};
-use silver_beacon_state_data::{BeaconState, DecomposeError, ForkName, SpecConfig};
+use silver_beacon_state_data::{BeaconState, ForkName, SpecConfig};
 
 #[test]
 fn gloas_encode_round_trip() {
-    encode_round_trip("gloas", ForkName::Gloas, |ssz, cfg| {
-        BeaconState::decompose_gloas(ssz, cfg, None)
-    });
+    encode_round_trip("gloas", ForkName::Gloas);
 }
 
 #[test]
 fn heze_encode_round_trip() {
-    encode_round_trip("heze", ForkName::Heze, |ssz, cfg| {
-        BeaconState::decompose_heze(ssz, cfg, None)
-    });
+    encode_round_trip("heze", ForkName::Heze);
 }
 
-fn encode_round_trip(
-    fork: &str,
-    fork_name: ForkName,
-    decompose: impl Fn(&[u8], &SpecConfig) -> Result<BeaconState, DecomposeError>,
-) {
+fn encode_round_trip(fork: &str, fork_name: ForkName) {
     let root = preset_tests_dir().join(fork);
     if !root.exists() {
         eprintln!("{fork}_encode_round_trip: no fixtures at {}, skipping", root.display());
@@ -58,7 +50,7 @@ fn encode_round_trip(
         let ssz = snappy_decode(path);
         // A post-state is always a full BeaconState; decode failures here are a
         // real regression, not a mixed-fork input.
-        let bs = decompose(&ssz, &cfg)
+        let bs = BeaconState::decompose_as(fork_name, &ssz, &cfg, None)
             .unwrap_or_else(|e| panic!("{}: decompose as {fork}: {e}", path.display()));
         // Encode routes on the finalized fork; the rare fork-mutated signature
         // vector decodes as this fork but would route to another on encode — skip it.

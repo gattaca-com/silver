@@ -1,4 +1,7 @@
-use std::mem;
+use std::{
+    io::{self, Write},
+    mem,
+};
 
 use flux_profiler::timed;
 pub use silver_preset::{
@@ -7,22 +10,27 @@ pub use silver_preset::{
     PENDING_PARTIAL_WITHDRAWALS_LIMIT, PTC_SIZE, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT,
     SYNC_COMMITTEE_SIZE, TARGET_COMMITTEE_SIZE,
 };
+use silver_ssz::ssz_view::BEACON_BLOCK_HEADER_SIZE;
 pub use silver_ssz::ssz_view::{SYNC_COMMITTEE_SUBNETS, SYNC_SUBCOMMITTEE_SIZE};
 pub use silver_state_hashing::HashFormat;
 
 use crate::{
     BalancesId, BlockRootsId, BuilderPqRegistrationsId, BuildersId, CurrentParticipationId,
     DecomposeError, EpochId, Eth1Id, ForkName, InactivityId, LongtailId, PayloadWithdrawals,
-    PendingId, PreviousParticipationId, RandaoMixesId, SlashingsId, SlotStateId, StateRootsId,
-    ValidatorPqRegistrationsId, ValidatorsId,
-    decompose::common::{b256, u32_le, u64_le},
+    PendingId, PreviousParticipationId, RandaoMixesId, SlashingsId, SlotStateId, SpecConfig,
+    StateRootsId, ValidatorPqRegistrationsId, ValidatorsId,
+    decompose::{
+        Section, Sections,
+        common::{b256, split_records, u32_le, u64_le},
+        position,
+    },
     gloas::{
         BUILDER_PENDING_PAYMENTS_LEN, BuilderPendingPayment, EXECUTION_PAYLOAD_AVAILABILITY_BYTES,
         ExecutionPayloadBid, GLOAS_FORK_VERSION,
     },
     merkle::{
         MerkleStack, ZERO_HASHES, const_hash_concat, hash_concat, hash_fixed_bytes, hash_vector,
-        merkleize, uint64_chunk,
+        merkleize, merkleize_padded, mix_in_length, uint64_chunk,
     },
 };
 
@@ -251,6 +259,29 @@ impl Default for Immutable {
 }
 
 impl Immutable {
+    #[timed]
+    pub(crate) fn from_ssz(
+        sections: &Sections<'_>,
+        cfg: &SpecConfig,
+    ) -> Result<Self, DecomposeError> {
+        let roots = sections.body(Section::HistoricalRoots);
+        let historical_roots: Box<_> =
+            split_records("historical_roots", roots, size_of::<B256>(), HISTORICAL_ROOTS_LIMIT)?
+                .map(|root| b256(root, 0))
+                .collect();
+        let root = merkleize_padded(&historical_roots, HISTORICAL_ROOTS_LIMIT);
+        Ok(Self {
+            genesis_time: sections.u64_at(position::GENESIS_TIME),
+            genesis_validators_root: b256(sections.at(position::GENESIS_VALIDATORS_ROOT), 0),
+            historical_roots_hash: mix_in_length(&root, historical_roots.len()),
+            historical_roots,
+            genesis_fork_version: cfg.genesis_fork_version,
+            capella_fork_version: cfg.capella_fork_version,
+            gloas_fork_version: cfg.gloas_fork_version,
+            heze_fork_version: cfg.heze_fork_version,
+        })
+    }
+
     pub fn fork_name(&self, version: Version) -> ForkName {
         if version == self.heze_fork_version {
             ForkName::Heze
@@ -319,6 +350,16 @@ impl BeaconBlockHeader {
             state_root: b256(s, 48),
             body_root: b256(s, 80),
         }
+    }
+
+    pub(crate) fn to_ssz(self) -> [u8; BEACON_BLOCK_HEADER_SIZE] {
+        let mut out = [0; _];
+        out[..8].copy_from_slice(&self.slot.to_le_bytes());
+        out[8..16].copy_from_slice(&self.proposer_index.to_le_bytes());
+        out[16..48].copy_from_slice(&self.parent_root);
+        out[48..80].copy_from_slice(&self.state_root);
+        out[80..].copy_from_slice(&self.body_root);
+        out
     }
 }
 
@@ -423,6 +464,31 @@ impl ExecutionPayloadHeader {
         out.extra_data[..extra_len].copy_from_slice(&eph[extra_off..]);
 
         Ok(out)
+    }
+
+    pub(crate) fn ssz_len(&self) -> usize {
+        EPH_FIXED_PART + self.extra_data_len as usize
+    }
+
+    pub(crate) fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        w.write_all(&self.parent_hash)?; // [0..32]
+        w.write_all(&self.fee_recipient)?; // [32..52]
+        w.write_all(&self.state_root)?; // [52..84]
+        w.write_all(&self.receipts_root)?; // [84..116]
+        w.write_all(&self.logs_bloom)?; // [116..372]
+        w.write_all(&self.prev_randao)?; // [372..404]
+        w.write_all(&self.block_number.to_le_bytes())?; // [404..412]
+        w.write_all(&self.gas_limit.to_le_bytes())?; // [412..420]
+        w.write_all(&self.gas_used.to_le_bytes())?; // [420..428]
+        w.write_all(&self.timestamp.to_le_bytes())?; // [428..436]
+        w.write_all(&(EPH_FIXED_PART as u32).to_le_bytes())?; // [436..440] extra_data offset
+        w.write_all(&self.base_fee_per_gas)?; // [440..472]
+        w.write_all(&self.block_hash)?; // [472..504]
+        w.write_all(&self.transactions_root)?; // [504..536]
+        w.write_all(&self.withdrawals_root)?; // [536..568]
+        w.write_all(&self.blob_gas_used.to_le_bytes())?; // [568..576]
+        w.write_all(&self.excess_blob_gas.to_le_bytes())?; // [576..584]
+        w.write_all(&self.extra_data[..self.extra_data_len as usize]) // [584..]
     }
 }
 

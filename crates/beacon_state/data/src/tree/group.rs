@@ -158,9 +158,4 @@ impl<C: TreeSpec> TreeGroup<C> {
     ) -> io::Result<()> {
         self.finalized.table().write_ssz_range::<C, W>(&self.pool, start, end, w)
     }
-
-    #[inline]
-    pub(crate) fn finalized_len(&self) -> usize {
-        self.finalized.table().len()
-    }
 }

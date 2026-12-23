@@ -83,10 +83,7 @@ mod tests {
 
     use crate::{
         BeaconState, SpecConfig,
-        decompose::{
-            DecomposeError,
-            gloas::{G_NEXT_WITHDRAWAL_VALIDATOR_INDEX, G_PROPOSER_LOOKAHEAD, G_PTC_WINDOW},
-        },
+        decompose::{DecomposeError, position},
     };
 
     const GLOAS_PRE_STATE: &str = concat!(
@@ -114,9 +111,9 @@ mod tests {
         assert!(state.is_finalized_post_gloas());
 
         for (at, field) in [
-            (G_NEXT_WITHDRAWAL_VALIDATOR_INDEX, "next_withdrawal_validator_index"),
-            (G_PROPOSER_LOOKAHEAD + 3 * 8, "proposer_lookahead"),
-            (G_PTC_WINDOW + 100 * 8, "ptc_window"),
+            (position::NEXT_WITHDRAWAL_VALIDATOR_INDEX, "next_withdrawal_validator_index"),
+            (position::PROPOSER_LOOKAHEAD + 3 * 8, "proposer_lookahead"),
+            (position::PTC_WINDOW + 100 * 8, "ptc_window"),
         ] {
             match patched(&ssz, at, u64::MAX) {
                 Err(DecomposeError::IndexOutOfRange { field: f, index: u64::MAX, .. }) => {

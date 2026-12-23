@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use rustc_hash::FxHashMap;
 
 use super::record::{PqRegistration, XmssPubkey};
-use crate::{DecomposeError, types::B256};
+use crate::{DecomposeError, decompose::common::split_records, types::B256};
 
 /// The finalized registration list, kept as slots. The live slots are always
 /// the first `live`, in SSZ list order, so a slot index is a list position.
@@ -31,15 +31,9 @@ impl<R: PqRegistration> Default for Registry<R> {
 
 impl<R: PqRegistration> Registry<R> {
     pub(crate) fn from_ssz(bytes: &[u8]) -> Result<Self, DecomposeError> {
-        if !bytes.len().is_multiple_of(R::SSZ_SIZE) {
-            return Err(DecomposeError::GloasFieldLen {
-                field: R::FIELD,
-                len: bytes.len(),
-                size: R::SSZ_SIZE,
-            });
-        }
+        let records = split_records(R::FIELD, bytes, R::SSZ_SIZE, usize::MAX)?;
         let mut registry = Self::default();
-        for registration in bytes.chunks_exact(R::SSZ_SIZE).map(R::read_ssz) {
+        for registration in records.map(R::read_ssz) {
             registry.push(registration);
         }
         registry.live = registry.slots.len();
@@ -47,26 +41,20 @@ impl<R: PqRegistration> Registry<R> {
         Ok(registry)
     }
 
-    pub(crate) fn ssz_len(&self) -> usize {
-        self.live * R::SSZ_SIZE
+    /// How many registrations the list holds, and their size.
+    pub(crate) fn records(&self) -> (usize, usize) {
+        (self.live, R::SSZ_SIZE)
     }
 
-    pub(crate) fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
-        self.slots[..self.live].iter().try_for_each(|registration| registration.write_ssz(w))
-    }
-
-    /// Returns `true` on the last chunk.
-    pub(crate) fn write_ssz_chunk<W: Write>(
+    pub(crate) fn write_ssz<W: Write>(
         &self,
-        chunk: usize,
-        chunk_bytes: usize,
+        start: usize,
+        end: usize,
         w: &mut W,
-    ) -> io::Result<bool> {
-        let slots_per_chunk = (chunk_bytes / R::SSZ_SIZE).max(1);
-        let start = (chunk * slots_per_chunk).min(self.live);
-        let end = (start + slots_per_chunk).min(self.live);
-        self.slots[start..end].iter().try_for_each(|r| r.write_ssz(w))?;
-        Ok(end == self.live)
+    ) -> io::Result<()> {
+        // A finalize since `records` may have left fewer.
+        let [start, end] = [start, end].map(|slot| slot.min(self.live));
+        self.slots[start..end].iter().try_for_each(|registration| registration.write_ssz(w))
     }
 
     #[inline]

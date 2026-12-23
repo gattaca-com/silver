@@ -11,7 +11,7 @@ use silver_state_memory::RetainedVec;
 
 use crate::{
     DecomposeError,
-    decompose::common::{b256, u32_le, u64_le},
+    decompose::common::{b256, split_records, u32_le, u64_le},
     types::{
         B256, BLSPubkey, Epoch, ExecutionAddress, FAR_FUTURE_EPOCH, MAX_WITHDRAWALS_PER_PAYLOAD,
         MIN_SEED_LOOKAHEAD, PTC_SIZE, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, Slot, Version,
@@ -43,7 +43,7 @@ pub type PtcCommittee = [u64; PTC_SIZE];
 /// All-zero `ptc_window`, allocated flat on the heap and reinterpreted. Both
 /// `Box::new([[..]; ..])` (393 KB stack temp) and `vec![[0u64; PTC_SIZE]; ..]`
 /// (a `PTC_SIZE`-wide 4 KB stack element temp) put a wide array on the stack —
-/// enough, layered under `decompose_gloas`, to overflow a test thread.
+/// enough, layered under `decompose_as`, to overflow a test thread.
 pub fn zeroed_ptc_window() -> Box<[PtcCommittee; PTC_WINDOW_LEN]> {
     let flat: Box<[u64]> = vec![0u64; PTC_SIZE * PTC_WINDOW_LEN].into_boxed_slice();
     // SAFETY: `[[u64; PTC_SIZE]; PTC_WINDOW_LEN]` is layout-identical to the
@@ -178,6 +178,8 @@ impl IntoIterator for PayloadWithdrawals {
 }
 
 impl Withdrawal {
+    pub(crate) const SSZ_SIZE: usize = 44;
+
     pub(crate) fn from_ssz(s: &[u8]) -> Self {
         Self {
             index: u64_le(s, 0),
@@ -227,7 +229,7 @@ impl Clone for ExecutionPayloadBid {
 impl ExecutionPayloadBid {
     pub fn from_ssz(body: &[u8]) -> Result<Self, DecomposeError> {
         if body.len() < EXECUTION_PAYLOAD_BID_FIXED {
-            return Err(DecomposeError::GloasFieldLen {
+            return Err(DecomposeError::FieldLen {
                 field: "latest_execution_payload_bid",
                 len: body.len(),
                 size: EXECUTION_PAYLOAD_BID_FIXED,
@@ -235,28 +237,19 @@ impl ExecutionPayloadBid {
         }
         let off = u32_le(body, 188) as usize;
         if off != EXECUTION_PAYLOAD_BID_FIXED {
-            return Err(DecomposeError::GloasOffset {
+            return Err(DecomposeError::FieldOffset {
                 field: "latest_execution_payload_bid",
                 off,
                 fixed: EXECUTION_PAYLOAD_BID_FIXED,
             });
         }
         let kzg = &body[off..];
-        if !kzg.len().is_multiple_of(KZG_COMMITMENT_SSZ) {
-            return Err(DecomposeError::GloasFieldLen {
-                field: "blob_kzg_commitments",
-                len: kzg.len(),
-                size: KZG_COMMITMENT_SSZ,
-            });
-        }
-        let count = kzg.len() / KZG_COMMITMENT_SSZ;
-        if count > MAX_BLOB_COMMITMENTS_PER_BLOCK {
-            return Err(DecomposeError::GloasTooMany {
-                field: "blob_kzg_commitments",
-                n: count,
-                max: MAX_BLOB_COMMITMENTS_PER_BLOCK,
-            });
-        }
+        let commitments = split_records(
+            "blob_kzg_commitments",
+            kzg,
+            KZG_COMMITMENT_SSZ,
+            MAX_BLOB_COMMITMENTS_PER_BLOCK,
+        )?;
         Ok(Self {
             parent_block_hash: b256(body, 0),
             parent_block_root: b256(body, 32),
@@ -268,12 +261,7 @@ impl ExecutionPayloadBid {
             slot: u64_le(body, 164),
             value: u64_le(body, 172),
             execution_payment: u64_le(body, 180),
-            blob_kzg_commitments: (0..count)
-                .map(|i| {
-                    let o = i * KZG_COMMITMENT_SSZ;
-                    kzg[o..o + 48].try_into().unwrap()
-                })
-                .collect(),
+            blob_kzg_commitments: commitments.map(|c| c.try_into().unwrap()).collect(),
             execution_requests_root: b256(body, 192),
         })
     }

@@ -1,25 +1,56 @@
-use super::{
-    common::{F7_OFF, F8, F11_OFF},
-    gloas::{G_DEPOSIT_BALANCE_TO_CONSUME, G_DEPOSIT_REQUESTS_START_INDEX},
-};
+use super::{common::OFFSET, gloas, position, sections::Section};
 
 /// EIP-8015 drops `eth1_data`, `eth1_data_votes` and `eth1_deposit_index`,
 /// which sit between `historical_roots` and `validators`, and
 /// `deposit_requests_start_index`. Every later field moves down.
-const ETH1_FIELDS: usize = F11_OFF - F8;
+const ETH1_FIELDS: usize = position::VALIDATORS - position::ETH1_DATA;
 const DEPOSIT_REQUESTS_START_INDEX: usize =
-    G_DEPOSIT_BALANCE_TO_CONSUME - G_DEPOSIT_REQUESTS_START_INDEX;
+    position::DEPOSIT_BALANCE_TO_CONSUME - position::DEPOSIT_REQUESTS_START_INDEX;
 
-/// Heze fixed-part position of the Gloas field at `gloas_pos`.
-pub(super) const fn position(gloas_pos: usize) -> usize {
-    assert!(gloas_pos <= F8 || gloas_pos >= F11_OFF, "eth1 fields have no Heze position");
-    let mut pos = gloas_pos;
-    if gloas_pos > F7_OFF {
+pub(super) const fn at(position: usize) -> usize {
+    assert!(
+        position < position::ETH1_DATA || position >= position::VALIDATORS,
+        "eth1 fields have no Heze position"
+    );
+    let mut pos = position;
+    if position > position::HISTORICAL_ROOTS {
         pos -= ETH1_FIELDS;
     }
-    if gloas_pos > G_DEPOSIT_REQUESTS_START_INDEX {
-        assert!(gloas_pos >= G_DEPOSIT_BALANCE_TO_CONSUME, "removed in Heze");
+    if position > position::DEPOSIT_REQUESTS_START_INDEX {
+        assert!(position >= position::DEPOSIT_BALANCE_TO_CONSUME, "removed in Heze");
         pos -= DEPOSIT_REQUESTS_START_INDEX;
     }
     pos
+}
+
+/// EIP-8483 appends the offsets of two registration lists.
+const REGISTRATIONS: usize = at(gloas::FIXED_PART);
+pub(super) const FIXED_PART: usize = REGISTRATIONS + 2 * OFFSET;
+
+pub(super) const SECTIONS: [Section; 17] = [
+    Section::FixedPart,
+    Section::HistoricalRoots,
+    Section::Validators,
+    Section::Balances,
+    Section::PreviousParticipation,
+    Section::CurrentParticipation,
+    Section::InactivityScores,
+    Section::HistoricalSummaries,
+    Section::PendingDeposits,
+    Section::PendingPartialWithdrawals,
+    Section::PendingConsolidations,
+    Section::Builders,
+    Section::BuilderPendingWithdrawals,
+    Section::LatestExecutionPayloadBid,
+    Section::PayloadExpectedWithdrawals,
+    Section::ValidatorPqRegistrations,
+    Section::BuilderPqRegistrations,
+];
+
+pub(super) const fn offset_of(field: Section) -> usize {
+    match field {
+        Section::ValidatorPqRegistrations => REGISTRATIONS,
+        Section::BuilderPqRegistrations => REGISTRATIONS + OFFSET,
+        _ => at(gloas::offset_of(field)),
+    }
 }

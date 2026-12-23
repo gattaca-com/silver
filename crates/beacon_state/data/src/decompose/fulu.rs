@@ -1,81 +1,38 @@
-use flux_profiler::timed;
+use super::{common::OFFSET, gloas, position, sections::Section};
 
-use super::common::{
-    DecomposeError, F7_OFF, F9_OFF, F11_OFF, F12_OFF, F15_OFF, F16_OFF, F21_OFF, F24_OFF, F27_OFF,
-    F34_OFF, F35_OFF, F36_OFF, FULU_FIXED_PART, Offsets, StateLayout, u32_le, validate_offsets,
-};
-use crate::{
-    BeaconState, EpochStateFinalized, FinalizedBuilders, PqRegistrationsGroup, SlotStateFinalized,
-    SpecConfig,
-};
+pub(super) const SECTIONS: [Section; 13] = [
+    Section::FixedPart,
+    Section::HistoricalRoots,
+    Section::Eth1Votes,
+    Section::Validators,
+    Section::Balances,
+    Section::PreviousParticipation,
+    Section::CurrentParticipation,
+    Section::InactivityScores,
+    Section::ExecutionPayloadHeader,
+    Section::HistoricalSummaries,
+    Section::PendingDeposits,
+    Section::PendingPartialWithdrawals,
+    Section::PendingConsolidations,
+];
 
-impl Offsets {
-    fn read_and_validate(ssz: &[u8]) -> Result<Self, DecomposeError> {
-        let raw = [
-            u32_le(ssz, F7_OFF) as usize,
-            u32_le(ssz, F9_OFF) as usize,
-            u32_le(ssz, F11_OFF) as usize,
-            u32_le(ssz, F12_OFF) as usize,
-            u32_le(ssz, F15_OFF) as usize,
-            u32_le(ssz, F16_OFF) as usize,
-            u32_le(ssz, F21_OFF) as usize,
-            u32_le(ssz, F24_OFF) as usize,
-            u32_le(ssz, F27_OFF) as usize,
-            u32_le(ssz, F34_OFF) as usize,
-            u32_le(ssz, F35_OFF) as usize,
-            u32_le(ssz, F36_OFF) as usize,
-        ];
+/// Fulu has the offset of `latest_execution_payload_header` where Gloas has
+/// `latest_block_hash`. The fields after it are the same up to `builders`.
+const SHIFT: usize = position::NEXT_WITHDRAWAL_INDEX - (position::LATEST_BLOCK_HASH + OFFSET);
 
-        validate_offsets(raw, FULU_FIXED_PART, ssz.len())?;
+pub(super) const FIXED_PART: usize = position::BUILDERS - SHIFT;
 
-        Ok(Self {
-            layout: StateLayout::Fulu,
-            historical_roots: raw[0],
-            eth1_votes: Some(raw[1]),
-            validators: raw[2],
-            balances: raw[3],
-            prev_participation: raw[4],
-            cur_participation: raw[5],
-            inactivity: raw[6],
-            eph: raw[7],
-            hist_summaries: raw[8],
-            pending_deposits: raw[9],
-            pending_withdrawals: raw[10],
-            pending_consolidations: raw[11],
-        })
-    }
+pub(super) const fn at(position: usize) -> usize {
+    assert!(
+        position < position::BUILDERS && position != position::LATEST_BLOCK_HASH,
+        "new in Gloas"
+    );
+    if position > position::LATEST_BLOCK_HASH { position - SHIFT } else { position }
 }
 
-impl BeaconState {
-    #[timed]
-    pub(super) fn decompose_fulu(
-        ssz: &[u8],
-        cfg: &SpecConfig,
-        pubkeys: Option<&[blst::min_pk::PublicKey]>,
-    ) -> Result<Self, DecomposeError> {
-        if ssz.len() < FULU_FIXED_PART {
-            return Err(DecomposeError::TruncatedFixedPart {
-                len: ssz.len(),
-                need: FULU_FIXED_PART,
-            });
-        }
-        let offsets = Offsets::read_and_validate(ssz)?;
-        let epoch = EpochStateFinalized::from_ssz_fulu(ssz);
-        // The slot tier derives its per-block accumulators from the epoch rings.
-        let slot = SlotStateFinalized::from_ssz_fulu(ssz, &offsets)?;
-        // Fulu has no `builders`; `pending_consolidations` is the last section,
-        // so its body runs to the end of the buffer (`ssz.len()`).
-        Self::assemble(
-            ssz,
-            &offsets,
-            pubkeys,
-            ssz.len(),
-            &[],
-            epoch,
-            slot,
-            FinalizedBuilders::default(),
-            PqRegistrationsGroup::default(),
-            cfg,
-        )
+pub(super) const fn offset_of(field: Section) -> usize {
+    match field {
+        Section::ExecutionPayloadHeader => position::LATEST_BLOCK_HASH,
+        _ => at(gloas::offset_of(field)),
     }
 }

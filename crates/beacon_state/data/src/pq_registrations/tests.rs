@@ -273,8 +273,9 @@ fn forks_match_the_list_model_across_finalizations() {
 
         let base = group.with_finalized_locked(|base| {
             let mut out = Vec::new();
-            base.write_ssz(&mut out).unwrap();
-            assert_eq!(out.len(), base.ssz_len());
+            let (count, size) = base.records();
+            base.write_ssz(0, count, &mut out).unwrap();
+            assert_eq!(out.len(), count * size);
             out
         });
         let root = forks.iter().find(|fork| fork.parent.is_none()).unwrap();
