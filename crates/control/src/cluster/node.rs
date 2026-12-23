@@ -34,6 +34,7 @@ use super::{
     replicated_state::ReplicatedState,
     snapshot_transfers::SnapshotTransfers,
     voters::Voters,
+    wire::MAX_ENTRIES_PER_MESSAGE,
 };
 
 const DEFAULT_TICK_INTERVAL: Duration = Duration::from_millis(100);
@@ -538,7 +539,8 @@ impl SlashingProtectionCluster {
     ) -> Result<(), ClusterError> {
         let check = MemberMessageCheck {
             raft: &self.node.raft,
-            membership: &self.state.membership,
+            state: &self.state,
+            pending: self.persistence.pending_ready(),
             wall_slot,
         };
         let Err(error) = check.check(message) else {
@@ -934,29 +936,32 @@ impl SlashingProtectionCluster {
         ticks > 0
     }
 
-    /// One proposal message per spin, so a burst of local requests costs a
-    /// follower one forwarded message and the leader one append per peer.
+    /// As few proposal messages as the entry cap allows, so a burst of local
+    /// requests costs a follower one forwarded message and the leader one
+    /// append per peer.
     fn submit_entries(
         &mut self,
         now: Instant,
         emit: &mut impl FnMut(ClusterEvent),
     ) -> Result<(), ClusterError> {
-        if self.unsubmitted_entries.is_empty() {
-            return Ok(());
-        }
-        let count = self.unsubmitted_entries.len();
-        let mut message = Message::default();
-        message.set_msg_type(MessageType::MsgPropose);
-        message.from = self.config.node_id;
-        message.set_entries(mem::take(&mut self.unsubmitted_entries).into());
-        match self.node.step(message) {
-            Ok(()) => Ok(()),
-            Err(raft::Error::ProposalDropped) => {
-                self.time_out_newest_proposals(count, now, emit);
-                Ok(())
+        let mut entries = mem::take(&mut self.unsubmitted_entries);
+        while !entries.is_empty() {
+            let later = entries.split_off(entries.len().min(MAX_ENTRIES_PER_MESSAGE));
+            let unsubmitted = entries.len() + later.len();
+            let mut message = Message::default();
+            message.set_msg_type(MessageType::MsgPropose);
+            message.from = self.config.node_id;
+            message.set_entries(entries.into());
+            match self.node.step(message) {
+                Ok(()) => entries = later,
+                Err(raft::Error::ProposalDropped) => {
+                    self.time_out_newest_proposals(unsubmitted, now, emit);
+                    return Ok(());
+                }
+                Err(error) => return Err(ClusterError::Raft(error)),
             }
-            Err(error) => Err(ClusterError::Raft(error)),
         }
+        Ok(())
     }
 
     fn time_out_newest_proposals(

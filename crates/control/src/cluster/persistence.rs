@@ -7,7 +7,10 @@ use raft::{
 
 #[cfg(target_os = "linux")]
 use super::storage::{ClusterStorage, ClusterStorageEvent, StorageIdentity};
-use super::{node::SlashingProtectionConfig, replicated_state::ReplicatedState, voters::Voters};
+use super::{
+    command::DecodedEntry, node::SlashingProtectionConfig, replicated_state::ReplicatedState,
+    voters::Voters,
+};
 
 #[derive(Debug, Clone)]
 pub enum ClusterStorageConfig {
@@ -43,6 +46,19 @@ pub(super) struct PersistedReady {
     pub snapshot: Option<ReplicatedState>,
     pub last_applied_index: Option<u64>,
     wait_for_disk: bool,
+}
+
+impl PersistedReady {
+    /// The highest retention floor this Ready sets once applied.
+    pub fn minimum_slot(&self) -> Option<u64> {
+        let restored = self.snapshot.as_ref().map(|state| state.locks.minimum_slot());
+        let advanced =
+            self.committed_entries.iter().filter_map(|entry| match DecodedEntry::decode(entry) {
+                Ok(DecodedEntry::AdvanceMinimumSlot(minimum_slot)) => Some(minimum_slot),
+                _ => None,
+            });
+        restored.into_iter().chain(advanced).max()
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -108,6 +124,13 @@ impl Persistence {
 
     pub fn is_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub fn pending_ready(&self) -> Option<&PersistedReady> {
+        match &self.pending {
+            Some(PersistenceEvent::Persisted(ready)) => Some(ready),
+            _ => None,
+        }
     }
 
     pub fn compaction_due(&self) -> bool {

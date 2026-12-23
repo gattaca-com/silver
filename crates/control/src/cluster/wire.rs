@@ -1,4 +1,7 @@
-use buffa::Message as _;
+use buffa::{
+    Message as _,
+    encoding::{Tag, skip_field},
+};
 use raft::eraftpb::{
     ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, Entry,
     EntryType, Message, MessageType, Snapshot, SnapshotMetadata,
@@ -6,6 +9,13 @@ use raft::eraftpb::{
 use silver_common::{Error, MAX_CLUSTER_MESSAGE_BYTES, TCacheProducer, TCacheRead, TProducer};
 
 use super::generated as wire;
+
+/// About 8M empty entries fit in one message, and each decodes to an owned
+/// `Entry`. raft-rs batches appends with no size limit, so the message limit
+/// sets the cap. Only one small leader entry of each kind is pending at once.
+/// Every other entry carries a 32-byte context and a command, over 64 bytes.
+pub(super) const MAX_ENTRIES_PER_MESSAGE: usize = MAX_CLUSTER_MESSAGE_BYTES / 64;
+const ENTRIES_FIELD: u32 = 7;
 
 /// Encode directly into the outbound TCache. Buffa computes the exact wire
 /// size first, so no intermediate serialized `Vec<u8>` is needed.
@@ -28,7 +38,24 @@ pub(crate) fn encode_message(
 }
 
 pub(crate) fn decode_message(bytes: &[u8]) -> Result<Message, DecodeError> {
+    check_entry_count(bytes)?;
     from_wire_message(wire::Message::decode_from_slice(bytes)?)
+}
+
+/// Walks only the top-level fields, so it allocates nothing.
+fn check_entry_count(mut bytes: &[u8]) -> Result<(), DecodeError> {
+    let mut count = 0;
+    while !bytes.is_empty() {
+        let tag = Tag::decode(&mut bytes)?;
+        if tag.field_number() == ENTRIES_FIELD {
+            count += 1;
+            if count > MAX_ENTRIES_PER_MESSAGE {
+                return Err(DecodeError::TooManyEntries);
+            }
+        }
+        skip_field(tag, &mut bytes)?;
+    }
+    Ok(())
 }
 
 /// An empty `data` decodes to the empty change that leaves a joint config.
@@ -52,6 +79,7 @@ pub(crate) enum DecodeError {
     UnknownMessageType(i32),
     UnknownEntryType(i32),
     UnknownMembershipChange(i32),
+    TooManyEntries,
 }
 
 impl std::fmt::Display for DecodeError {
@@ -67,6 +95,9 @@ impl std::fmt::Display for DecodeError {
             Self::UnknownMembershipChange(value) => {
                 write!(formatter, "unknown Raft membership change enum value {value}")
             }
+            Self::TooManyEntries => {
+                write!(formatter, "Raft message has over {MAX_ENTRIES_PER_MESSAGE} entries")
+            }
         }
     }
 }
@@ -77,7 +108,8 @@ impl std::error::Error for DecodeError {
             Self::Buffa(error) => Some(error),
             Self::UnknownMessageType(_) |
             Self::UnknownEntryType(_) |
-            Self::UnknownMembershipChange(_) => None,
+            Self::UnknownMembershipChange(_) |
+            Self::TooManyEntries => None,
         }
     }
 }
@@ -351,5 +383,26 @@ mod tests {
         let (bytes, _) = acquired.buffer().unwrap();
 
         assert_eq!(decode_message(bytes).unwrap(), expected);
+    }
+
+    #[test]
+    fn entries_past_the_cap_are_refused_before_decode() {
+        let message_with = |count| {
+            let mut message = Message::default();
+            message.set_msg_type(MessageType::MsgAppend);
+            message.set_entries(vec![Entry::default(); count].into());
+            let message = to_wire_message(message);
+            let mut bytes = Vec::with_capacity(message.compute_size() as usize);
+            message.write_to(&mut bytes);
+            bytes
+        };
+        assert_eq!(
+            decode_message(&message_with(MAX_ENTRIES_PER_MESSAGE)).unwrap().entries.len(),
+            MAX_ENTRIES_PER_MESSAGE
+        );
+        assert!(matches!(
+            decode_message(&message_with(MAX_ENTRIES_PER_MESSAGE + 1)),
+            Err(DecodeError::TooManyEntries)
+        ));
     }
 }

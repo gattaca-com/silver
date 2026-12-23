@@ -7,8 +7,9 @@ use silver_common::MAX_CLUSTER_VOTERS;
 
 use super::{
     command::{DecodedEntry, EntryError},
-    membership::ClusterMembership,
+    log_entries::{LogEntries, LogError, TermBounds, check_snapshot_metadata},
     metrics::ClusterCounters,
+    persistence::PersistedReady,
     raft_storage::RaftStorage,
     replicated_state::ReplicatedState,
 };
@@ -16,12 +17,19 @@ use super::{
 /// A member can reach the next slot before this node's own Status does.
 const CLOCK_SLACK_SLOTS: u64 = 1;
 
+/// raft-rs adopts any higher term a member sends, and fails on overflow when
+/// it next campaigns. A fixed ceiling would let one member pin the cluster at
+/// it, so the bound moves with the local term. With pre-vote and check-quorum,
+/// terms rise only on real elections, and no honest member lags 2^20 of them.
+const MAX_TERM_STEP: u64 = 1 << 20;
+
 /// Why a member's Raft message was refused before reaching raft-rs. raft-rs
 /// panics on several malformed shapes, and a bad committed entry fails every
 /// node on each replay, so both are stopped here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberMessageError {
     UnexpectedType(MessageType),
+    TermTooFar { term: u64, local_term: u64 },
     NotAMember { from: u64 },
     NotAVoter { from: u64 },
     NotTheLeader { from: u64, leader_id: u64 },
@@ -32,10 +40,11 @@ pub enum MemberMessageError {
     ForwardedMinimumSlot,
     ProposalAheadOfClock { slot: u64, wall_slot: u64 },
     LeaderAheadOfClock { slot: u64, wall_slot: u64 },
-    EntryIndexGap { expected: u64, actual: u64 },
+    Log(LogError),
     CommitPastLog { commit: u64, last_index: u64 },
     Snapshot,
     SnapshotAheadOfClock { minimum_slot: u64, wall_slot: u64 },
+    SnapshotFloorRegressed { minimum_slot: u64, local_minimum_slot: u64 },
 }
 
 /// A member that appended an entry ahead of this node's clock. Until this
@@ -123,12 +132,14 @@ fn is_ahead_of_clock(slot: u64, wall_slot: u64) -> bool {
 
 pub(super) struct MemberMessageCheck<'a> {
     pub raft: &'a Raft<RaftStorage>,
-    pub membership: &'a ClusterMembership,
+    pub state: &'a ReplicatedState,
+    pub pending: Option<&'a PersistedReady>,
     pub wall_slot: u64,
 }
 
 impl MemberMessageCheck<'_> {
     pub(super) fn check(&self, message: &Message) -> Result<(), MemberMessageError> {
+        self.check_term(message)?;
         self.check_sender(message)?;
         match message.get_msg_type() {
             MessageType::MsgPropose => self.check_proposal(message),
@@ -148,17 +159,26 @@ impl MemberMessageCheck<'_> {
         }
     }
 
+    fn check_term(&self, message: &Message) -> Result<(), MemberMessageError> {
+        let local_term = self.raft.term;
+        if message.term > local_term.saturating_add(MAX_TERM_STEP) {
+            return Err(MemberMessageError::TermTooFar { term: message.term, local_term });
+        }
+        Ok(())
+    }
+
     fn check_sender(&self, message: &Message) -> Result<(), MemberMessageError> {
         let from = message.from;
-        if self.membership.is_empty() {
+        let membership = &self.state.membership;
+        if membership.is_empty() {
             return Ok(());
         }
-        if !self.membership.is_member(from) {
+        if !membership.is_member(from) {
             return Err(MemberMessageError::NotAMember { from });
         }
         match message.get_msg_type() {
             MessageType::MsgRequestVote | MessageType::MsgRequestPreVote
-                if !self.membership.is_voter(from) =>
+                if !membership.is_voter(from) =>
             {
                 Err(MemberMessageError::NotAVoter { from })
             }
@@ -173,6 +193,8 @@ impl MemberMessageCheck<'_> {
     /// is decoded.
     fn check_snapshot(&self, message: &Message) -> Result<(), MemberMessageError> {
         let snapshot = message.get_snapshot();
+        check_snapshot_metadata(snapshot.get_metadata(), message.term)
+            .map_err(MemberMessageError::Log)?;
         if snapshot.get_metadata().index < self.raft.raft_log.committed {
             return Ok(());
         }
@@ -185,7 +207,22 @@ impl MemberMessageCheck<'_> {
                 wall_slot: self.wall_slot,
             });
         }
+        let local_minimum_slot = self.local_minimum_slot();
+        if minimum_slot < local_minimum_slot {
+            return Err(MemberMessageError::SnapshotFloorRegressed {
+                minimum_slot,
+                local_minimum_slot,
+            });
+        }
         Ok(())
+    }
+
+    /// The floor this node holds once its committed entries are applied.
+    fn local_minimum_slot(&self) -> u64 {
+        let applied = self.state.locks.minimum_slot();
+        self.pending
+            .and_then(PersistedReady::minimum_slot)
+            .map_or(applied, |slot| slot.max(applied))
     }
 
     /// Only followers forward proposals, each carrying its own context. The
@@ -223,16 +260,20 @@ impl MemberMessageCheck<'_> {
         Ok(())
     }
 
+    /// raft-rs finds conflicts by each entry's own index, and a conflict at or
+    /// below the commit index is fatal. It ignores appends whose `index` is
+    /// below the commit index, so contiguous entries start above it. It
+    /// persists the entries under the message's term, after the entry at
+    /// `index`, so their terms lie between `log_term` and `term`.
     fn check_append(&self, message: &Message) -> Result<(), MemberMessageError> {
-        for (offset, entry) in (1..).zip(&message.entries) {
-            // raft-rs finds conflicts by each entry's own index, and a conflict
-            // at or below the commit index is fatal. It ignores appends whose
-            // `index` is below the commit index, so contiguous entries start
-            // above it.
-            let expected = message.index.saturating_add(offset);
-            if entry.index != expected {
-                return Err(MemberMessageError::EntryIndexGap { expected, actual: entry.index });
-            }
+        if message.entries.is_empty() {
+            return Ok(());
+        }
+        let first_index =
+            message.index.checked_add(1).ok_or(MemberMessageError::Log(LogError::IndexOverflow))?;
+        let bounds = TermBounds { floor: message.log_term, ceiling: message.term };
+        LogEntries(&message.entries).check(first_index, bounds).map_err(MemberMessageError::Log)?;
+        for entry in &message.entries {
             let slot = DecodedEntry::decode(entry)
                 .map_err(MemberMessageError::Entry)?
                 .earliest_wall_slot();

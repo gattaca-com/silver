@@ -6,6 +6,7 @@ mod command;
 #[rustfmt::skip]
 mod generated;
 mod lock_store;
+mod log_entries;
 mod member_message_check;
 mod membership;
 mod membership_operation;
