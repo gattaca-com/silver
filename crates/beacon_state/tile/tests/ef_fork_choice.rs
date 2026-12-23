@@ -13,7 +13,10 @@ mod ef_common;
 
 use std::path::{Path, PathBuf};
 
-use ef_common::{case_file, ef_tile, iter_test_cases, parse_root, preset_tests_dir, snappy_decode};
+use ef_common::{
+    case_file, case_reference_spec, ef_tile, iter_test_cases, parse_root, preset_tests_dir,
+    snappy_decode,
+};
 use serde_yml::{Mapping, Value};
 use silver_beacon_state::BeaconStateTile;
 use silver_beacon_state_data::{B256, BeaconState, SLOTS_PER_EPOCH, SpecConfig};
@@ -50,12 +53,12 @@ fn columns_available(dir: &Path, cols: &[Value], spec: &SpecConfig, block_root: 
 }
 
 fn run_case(name: &str, dir: &Path) {
-    let spec = SpecConfig::reference();
+    let spec = case_reference_spec(dir);
     let anchor = snappy_decode(&dir.join("anchor_state.ssz_snappy"));
     let state = BeaconState::decompose(&anchor, &spec, None)
         .unwrap_or_else(|e| panic!("{name}: decompose anchor_state: {e}"));
     let genesis_time = state.immutable.genesis_time;
-    let mut tile = ef_tile(state);
+    let mut tile = ef_tile(state, spec.clone());
 
     let yaml = std::fs::read_to_string(dir.join("steps.yaml")).unwrap();
     let steps: Vec<Value> = serde_yml::from_str(&yaml).unwrap();

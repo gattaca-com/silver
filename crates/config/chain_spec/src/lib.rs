@@ -220,7 +220,7 @@ pub struct SpecConfig {
     /// EIP-8560: from this epoch a block carrying attester slashings is
     /// invalid, and those received outside a block are ignored. The rule ends
     /// at Izar, which silver does not know yet.
-    #[serde(default = "default_u64::<501_248>")]
+    #[serde(default = "unscheduled")]
     pub attester_slashings_disabled_epoch: u64,
     /// Per-epoch override on `max_blobs_per_block` (EIP-7892). Sorted by
     /// `epoch`; the active entry is the highest-epoch entry whose epoch
@@ -964,11 +964,15 @@ mod tests {
     /// `ethereum/consensus-specs` `configs/mainnet.yaml` (fork versions and
     /// epochs, `BLOB_SCHEDULE`, `DEPOSIT_CHAIN_ID` / `DEPOSIT_NETWORK_ID` /
     /// `DEPOSIT_CONTRACT_ADDRESS`), so a config file naming only its
-    /// network's diffs still describes mainnet everywhere else.
+    /// network's diffs still describes mainnet everywhere else. EIP-8560 is
+    /// the exception: a network that sets no epoch never activates it.
     #[test]
     fn toml_defaults_are_mainnet() {
         let spec: SpecConfig = toml::from_str("").unwrap();
-        assert_eq!(spec, SpecConfig::mainnet());
+        assert_eq!(spec, SpecConfig {
+            attester_slashings_disabled_epoch: u64::MAX,
+            ..SpecConfig::mainnet()
+        });
 
         assert_eq!(spec.altair_fork_epoch, 74240);
         assert_eq!(spec.bellatrix_fork_epoch, 144896);
@@ -977,7 +981,6 @@ mod tests {
         assert_eq!(spec.electra_fork_epoch, 364032);
         assert_eq!(spec.fulu_fork_epoch, 411392);
         assert_eq!(spec.gloas_fork_epoch, u64::MAX);
-        assert_eq!(spec.attester_slashings_disabled_epoch, 501_248);
         assert_eq!(spec.deposit_chain_id, 1);
         assert_eq!(spec.deposit_network_id, 1);
         assert_eq!(spec.network_name(), "mainnet");

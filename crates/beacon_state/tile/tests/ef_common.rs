@@ -453,15 +453,36 @@ pub fn case_file(dir: &Path, stem: &str) -> Vec<u8> {
     snappy_decode(&dir.join(format!("{}.ssz_snappy", stem.trim())))
 }
 
+/// One integer key of the case's `config.yaml`. The whole file does not load:
+/// it writes values wider than any YAML number type.
+pub fn config_u64(dir: &Path, key: &str) -> Option<u64> {
+    let yaml = fs::read_to_string(dir.join("config.yaml")).ok()?;
+    yaml.lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+/// The reference config with the case's own EIP-8560 epoch, if it sets one.
+pub fn case_reference_spec(dir: &Path) -> SpecConfig {
+    let mut spec = SpecConfig::reference();
+    if let Some(epoch) = config_u64(dir, "ATTESTER_SLASHINGS_DISABLED_EPOCH") {
+        spec.attester_slashings_disabled_epoch = epoch;
+    }
+    spec
+}
+
 /// Anchor a tile on a decomposed EF state with in-memory stub channels, for the
 /// fork_choice / sync vector harnesses. Genesis-relative time is driven by the
 /// harness via `ef_tick`; weak-subjectivity is skipped (the anchor is the test
 /// genesis).
-pub fn ef_tile(state: silver_beacon_state_data::BeaconState) -> BeaconStateTile {
+pub fn ef_tile(
+    state: silver_beacon_state_data::BeaconState,
+    mut spec: SpecConfig,
+) -> BeaconStateTile {
     // Fixtures are generated with the fork under test active from genesis,
     // and they sit in the first epochs: a block signature is verified against
     // the fork version the config says is active at the block's epoch.
-    let mut spec = SpecConfig { fulu_fork_epoch: 0, ..SpecConfig::reference() };
+    spec.fulu_fork_epoch = 0;
     if state.is_finalized_post_gloas() {
         spec.gloas_fork_epoch = 0;
     }
