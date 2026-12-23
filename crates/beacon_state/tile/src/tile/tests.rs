@@ -5751,7 +5751,7 @@ fn vote_for_transition_failed_block_is_rejected() {
     let (slot, ci, _, _) = find_committee_for_vi0(&tile);
     let subnet = expected_subnet(&tile, slot, ci);
     let failed = [0xAA; 32];
-    tile.pending_blocks.reject(failed, slot, RejectReason::FailedTransition);
+    tile.pending_blocks.reject(failed, slot, RejectReason::FailedTransition, None);
     let single = test_signing::sign_single_attestation(
         0,
         0,
@@ -6448,7 +6448,7 @@ impl ThreeForks {
             block_root,
             state_root: state_root_of(block_root),
             parent_root,
-            execution_block_hash: [0u8; 32],
+            execution_block_hash: payload_hash_of(block_root),
             justified: cp,
             unrealized_justified: cp,
             unrealized_finalized: cp,
@@ -6704,6 +6704,90 @@ fn el_invalid_staged_block_judges_its_imported_ancestors() {
     }
 }
 
+/// `newPayload` leaves before the transition runs, so an INVALID can follow a
+/// failed transition. Its latest valid hash judges the imported ancestors only
+/// when the payload builds on the parent's: a proposer could otherwise fork the
+/// payload chain below a good payload to condemn it.
+#[test]
+fn el_invalid_after_a_failed_transition_judges_the_payload_chain_it_extends() {
+    use ExecutionStatus::{Invalid, Optimistic, Valid};
+
+    const TIMESTAMP: usize = 32 + 20 + 32 + 32 + 256 + 32 + 8 + 8 + 8;
+    for (payload_parent, f_status, d_status, head) in
+        [(D_ROOT, Valid, Invalid, F_ROOT), (F_ROOT, Optimistic, Optimistic, D_ROOT)]
+    {
+        let mut forks = ThreeForks::new();
+        forks.tile.fork_choice.justified_checkpoint = Checkpoint { epoch: 0, root: F_ROOT };
+        forks.tile.ticker.set_since_genesis_ms(3 * 12_000);
+        let (_spine, mut adapter) = spine_adapter(&forks.tile);
+
+        let mut block = empty_block_at(3, 0, D_ROOT);
+        let payload = BODY + BEACON_BLOCK_BODY_FIXED;
+        block[payload..payload + 32].copy_from_slice(&payload_hash_of(payload_parent));
+        block[payload + TIMESTAMP..payload + TIMESTAMP + 8]
+            .copy_from_slice(&(3 * 12u64).to_le_bytes());
+        let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
+        let (data, read) = publish_block_bytes(&mut producer, &block);
+        let pinned = forks.tile.reader.acquire_in::<routes::PersistCaches>(read);
+        let feedback = forks.tile.apply_block(
+            &data,
+            &pinned,
+            BlockSource::Gossip,
+            true,
+            &mut adapter.producers,
+            |_, _| {},
+        );
+        let Feedback::Reject { block_root: Some(block_root), .. } = feedback else {
+            panic!("the transition fails: {feedback:?}");
+        };
+        assert!(forks.tile.pending_blocks.failed_transition(&block_root));
+
+        let verdict = EngineResp::NewPayload(EngineNewPayloadResp {
+            block_root,
+            status: PayloadValidationStatus::Invalid,
+            latest_valid_hash: Some(payload_hash_of(F_ROOT)),
+        });
+        forks.tile.handle_engine_response(verdict, &mut adapter.producers);
+
+        let fork_choice = &forks.tile.fork_choice;
+        let status = |root| {
+            fork_choice.node(fork_choice.find_node_idx(&root).expect("imported")).execution_status
+        };
+        assert_eq!(status(F_ROOT), f_status);
+        assert_eq!(status(D_ROOT), d_status);
+        assert_eq!(fork_choice.find_head(), head);
+    }
+}
+
+/// Spec optimistic sync: a block whose parent's payload is INVALIDATED must not
+/// be imported. The parent can turn invalid while the block waits.
+#[test]
+fn staged_block_is_rejected_on_release_when_its_parent_turned_invalid() {
+    const S_ROOT: B256 = [0x05; 32];
+    let mut forks = ThreeForks::new();
+    let (mut spine, mut adapter) = spine_adapter(&forks.tile);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    sink.consume(|_: BeaconStateEvent, _| {});
+    let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
+    forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
+
+    forks.tile.fork_choice.on_payload_invalid(&D_ROOT, None);
+    forks.tile.handle_data_columns_available(S_ROOT, 3, &mut adapter.producers);
+
+    assert!(forks.tile.fork_choice.find_node_idx(&S_ROOT).is_none(), "not imported");
+    assert_eq!(
+        forks.tile.pending_blocks.rejected_reason(&S_ROOT),
+        Some(RejectReason::InvalidPayload)
+    );
+    let (mut rejected, mut persisted) = (Vec::new(), 0);
+    sink.consume(|event: BeaconStateEvent, _| match event {
+        BeaconStateEvent::BlockRejected { block_root, .. } => rejected.push(block_root),
+        BeaconStateEvent::PersistBlock { .. } => persisted += 1,
+        _ => {}
+    });
+    assert_eq!((rejected, persisted), (vec![S_ROOT], 0));
+}
+
 #[test]
 fn el_valid_is_kept_on_a_staged_block() {
     const S_ROOT: B256 = [0x05; 32];
@@ -6762,7 +6846,7 @@ fn el_invalid_staged_block_is_remembered_as_rejected() {
 fn child_of_transition_failed_block_is_rejected() {
     const X_ROOT: B256 = [0x06; 32];
     let mut forks = ThreeForks::new();
-    forks.tile.pending_blocks.reject(X_ROOT, 3, RejectReason::FailedTransition);
+    forks.tile.pending_blocks.reject(X_ROOT, 3, RejectReason::FailedTransition, None);
 
     forks.tile.ticker.set_since_genesis_ms(4 * 12_000);
     let child = empty_block_at(4, 0, X_ROOT);
@@ -9416,6 +9500,11 @@ fn a_rejected_block_drops_its_orphans() {
     let (parent, child) = (root_with(1, 0x00), root_with(1, 0xFF));
     assert!(tile.pending_blocks.holds(&child));
 
-    tile.pending_blocks.reject(parent, tile.head_state_slot(), RejectReason::FailedTransition);
+    tile.pending_blocks.reject(
+        parent,
+        tile.head_state_slot(),
+        RejectReason::FailedTransition,
+        None,
+    );
     assert!(!tile.pending_blocks.holds(&child));
 }

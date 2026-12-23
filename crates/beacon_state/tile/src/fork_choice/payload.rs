@@ -63,7 +63,8 @@ impl ForkChoice {
     }
 
     /// The invalid payload's block is not imported, so only the latest valid
-    /// hash can condemn payloads here: those from the parent up to its owner.
+    /// hash can condemn payloads here: the parent's and those above it, up to
+    /// but not including the hash's owner.
     #[timed]
     pub fn on_unimported_payload_invalid(&mut self, parent_root: &B256, latest_valid_hash: B256) {
         let Some(parent_idx) = self.find_node_idx(parent_root) else {
@@ -100,12 +101,16 @@ impl ForkChoice {
         // A payload built on an invalid one is invalid. Parents always precede
         // children in `nodes`, so one forward pass suffices.
         for i in 0..self.nodes.len() {
-            if self
-                .payload_parent(i)
-                .is_some_and(|p| self.nodes[p].execution_status == ExecutionStatus::Invalid)
-            {
-                self.invalidate_payload(i);
-            }
+            self.inherit_invalid_payload(i);
+        }
+    }
+
+    pub(super) fn inherit_invalid_payload(&mut self, idx: usize) {
+        if self
+            .payload_parent(idx)
+            .is_some_and(|p| self.nodes[p].execution_status == ExecutionStatus::Invalid)
+        {
+            self.invalidate_payload(idx);
         }
     }
 
