@@ -18,10 +18,9 @@ fn long_secs(nanos: u64) -> f64 {
     (nanos / NANOS_PER_SEC) as f64 + (nanos % NANOS_PER_SEC) as f64 / NANOS_PER_SEC as f64
 }
 
-/// `Duration::mul_f64`, to the bit.
 #[inline]
 pub(super) fn scaled(span: u64, by: f64) -> u64 {
-    nanos(Duration::from_secs_f64(secs(span) * by))
+    nanos(Duration::from_nanos(span).mul_f64(by))
 }
 
 /// Negative for an `instant` before `epoch`.
@@ -47,13 +46,9 @@ mod tests {
     }
 
     #[test]
-    fn floats_are_those_of_a_duration() {
+    fn seconds_are_those_of_a_duration() {
         for span in [0, 1, 16_000_001, 999_999_999, 1_000_000_000, 1_000_000_001, 180_123_456_789] {
-            let duration = Duration::from_nanos(span);
-            assert_eq!(secs(span), duration.as_secs_f64());
-            for by in [1.0 / 32.0, 0.125, 0.3125, 0.375, 1.25 / 1.5, 1.5] {
-                assert_eq!(scaled(span, by), nanos(duration.mul_f64(by)));
-            }
+            assert_eq!(secs(span), Duration::from_nanos(span).as_secs_f64());
         }
     }
 }

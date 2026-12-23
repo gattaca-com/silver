@@ -482,9 +482,7 @@ impl ProvenRate {
             self.judge(now, now_nanos, closed, elapsed);
         }
         self.open_interval(now_nanos, newest_sent, in_flight, rtt);
-        if self.window_may_move(in_flight) {
-            self.move_window(in_flight, rtt);
-        }
+        self.update_window(in_flight, rtt);
     }
 
     #[inline]
@@ -502,9 +500,11 @@ impl ProvenRate {
     }
 
     #[inline]
-    fn window_may_move(&self, in_flight: u64) -> bool {
+    fn update_window(&mut self, in_flight: u64, rtt: u64) {
         let ends_burst = self.slow_start_window != 0 || self.queued_batches != 0;
-        !self.is_steady || ends_burst || self.startup && in_flight != 0
+        if !self.is_steady || ends_burst || self.startup && in_flight != 0 {
+            self.move_window(in_flight, rtt);
+        }
     }
 
     #[inline(never)]
@@ -786,9 +786,7 @@ impl Controller for ProvenRate {
         } else {
             self.open_interval(now_nanos, newest_sent, in_flight, rtt);
         }
-        if self.window_may_move(in_flight) {
-            self.move_window(in_flight, rtt);
-        }
+        self.update_window(in_flight, rtt);
     }
 
     fn on_congestion_event(
