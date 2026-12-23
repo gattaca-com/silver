@@ -1,34 +1,5 @@
-use super::{
-    common::{DecomposeError, u32_le, u64_le},
-    layout::StateLayout,
-};
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Section {
-    FixedPart,
-    HistoricalRoots,
-    Eth1Votes,
-    Validators,
-    Balances,
-    PreviousParticipation,
-    CurrentParticipation,
-    InactivityScores,
-    ExecutionPayloadHeader,
-    HistoricalSummaries,
-    PendingDeposits,
-    PendingPartialWithdrawals,
-    PendingConsolidations,
-    Builders,
-    BuilderPendingWithdrawals,
-    LatestExecutionPayloadBid,
-    PayloadExpectedWithdrawals,
-    ValidatorPqRegistrations,
-    BuilderPqRegistrations,
-}
-
-impl Section {
-    pub(crate) const COUNT: usize = Section::BuilderPqRegistrations as usize + 1;
-}
+use super::DecomposeError;
+use crate::ssz::{Section, StateLayout, u32_le, u64_le};
 
 /// A state's SSZ, cut at its offsets into the bodies of its variable-length
 /// fields. A field the fork lacks has an empty body.

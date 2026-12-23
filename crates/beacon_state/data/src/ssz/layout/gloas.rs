@@ -1,4 +1,4 @@
-use super::{position, sections::Section};
+use super::{Section, position};
 use crate::{PTC_SIZE, gloas::PTC_WINDOW_LEN};
 
 pub(super) const FIXED_PART: usize =

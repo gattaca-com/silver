@@ -5,11 +5,8 @@ use flux::utils::ArrayVec;
 use super::delta::Eth1VotesDelta;
 use crate::{
     DecomposeError,
-    decompose::{
-        Section, Sections,
-        common::{ETH1_DATA_SSZ_SIZE, split_records},
-    },
     merkle::MerkleStack,
+    ssz::{Section, Sections, SszRecord},
     types::{Eth1Data, MAX_ETH1_VOTES},
 };
 
@@ -61,10 +58,7 @@ impl Eth1Votes {
 
     /// SSZ-encode the vote list — checkpoint section body.
     pub(crate) fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
-        for e in self.votes.iter() {
-            w.write_all(&e.to_ssz())?;
-        }
-        Ok(())
+        self.votes.iter().try_for_each(|vote| vote.write_ssz(w))
     }
 
     /// Fold a fork's delta in: apply its voting-period clear, append its
@@ -78,10 +72,8 @@ impl Eth1Votes {
 
 impl Eth1Votes {
     pub(crate) fn from_ssz(sections: &Sections<'_>) -> Result<Self, DecomposeError> {
-        let body = sections.body(Section::Eth1Votes);
         let mut votes = Self::default();
-        split_records("eth1_data_votes", body, ETH1_DATA_SSZ_SIZE, MAX_ETH1_VOTES)?
-            .for_each(|vote| votes.push(Eth1Data::from_ssz(vote)));
+        Eth1Data::read_list(sections.body(Section::Eth1Votes))?.for_each(|vote| votes.push(vote));
         Ok(votes)
     }
 }

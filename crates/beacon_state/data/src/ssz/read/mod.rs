@@ -1,33 +1,21 @@
-use common::{RANDAO_RING_SSZ, ROOT_RING_SSZ, SLASHINGS_SSZ, split_records};
+mod error;
+mod indices;
+mod sections;
+
+pub use error::DecomposeError;
 use flux_profiler::timed;
+pub(crate) use sections::Sections;
 
 use crate::{
     BalancesGroup, BeaconState, BlockRootsGroup, BuildersGroup, CurrentParticipationGroup,
     EpochGroup, EpochStateFinalized, Eth1Group, Eth1Votes, FinalizedBuilders, FinalizedValidators,
     ForkName, InactivityScoresGroup, LongtailGroup, LongtailState, PendingGroup,
-    PqRegistrationsGroup, PreviousParticipationGroup, PubkeysFile, QueueItem, RandaoMixesGroup,
+    PqRegistrationsGroup, PreviousParticipationGroup, PubkeysFile, RandaoMixesGroup,
     SlashingsGroup, SlotStateFinalized, SlotStateGroup, SpecConfig, StateRootsGroup,
     ValidatorsGroup,
-    gloas::BuilderPendingWithdrawal,
-    types::{
-        HashFormat, Immutable, PendingConsolidation, PendingDeposit, PendingPartialWithdrawal,
-        SLOTS_PER_EPOCH,
-    },
+    ssz::{Section, StateLayout, position},
+    types::{HashFormat, Immutable, SLOTS_PER_EPOCH},
 };
-
-pub(crate) mod common;
-mod fulu;
-mod gloas;
-mod heze;
-mod indices;
-mod layout;
-pub(crate) mod position;
-pub(crate) mod sections;
-
-pub use common::DecomposeError;
-pub(crate) use common::u64_le;
-pub(crate) use layout::StateLayout;
-pub(crate) use sections::{Section, Sections};
 
 impl BeaconState {
     pub fn from_checkpoint(
@@ -117,7 +105,12 @@ impl BeaconState {
         let longtail =
             LongtailGroup::new(LongtailState::from_ssz(&sections, validators.finalized())?);
 
-        let mut pending = decode_pending(&sections)?;
+        let mut pending = PendingGroup::from_ssz(
+            sections.body(Section::PendingDeposits),
+            sections.body(Section::PendingPartialWithdrawals),
+            sections.body(Section::PendingConsolidations),
+            sections.body(Section::BuilderPendingWithdrawals),
+        )?;
         if is_gloas {
             pending.mark_gloas_base();
         }
@@ -140,15 +133,17 @@ impl BeaconState {
             previous_participation,
             current_participation,
             inactivity,
-            slashings: SlashingsGroup::vector(&sections.at(position::SLASHINGS)[..SLASHINGS_SSZ])?,
+            slashings: SlashingsGroup::vector(
+                &sections.at(position::SLASHINGS)[..position::SLASHINGS_SSZ],
+            )?,
             block_roots: BlockRootsGroup::vector(
-                &sections.at(position::BLOCK_ROOTS)[..ROOT_RING_SSZ],
+                &sections.at(position::BLOCK_ROOTS)[..position::ROOT_RING_SSZ],
             )?,
             state_roots: StateRootsGroup::vector(
-                &sections.at(position::STATE_ROOTS)[..ROOT_RING_SSZ],
+                &sections.at(position::STATE_ROOTS)[..position::ROOT_RING_SSZ],
             )?,
             randao_mixes: RandaoMixesGroup::vector(
-                &sections.at(position::RANDAO_MIXES)[..RANDAO_RING_SSZ],
+                &sections.at(position::RANDAO_MIXES)[..position::RANDAO_RING_SSZ],
             )?,
             slot_states: SlotStateGroup::new(slot),
             epoch: EpochGroup::new(epoch),
@@ -161,38 +156,15 @@ impl BeaconState {
     }
 }
 
-/// The queues' own readers take whole records within the list's limit.
-fn decode_pending(sections: &Sections<'_>) -> Result<PendingGroup, DecomposeError> {
-    fn checked<'a, Q: QueueItem>(
-        field: &'static str,
-        body: &'a [u8],
-    ) -> Result<&'a [u8], DecomposeError> {
-        split_records(field, body, Q::SSZ_SIZE, Q::SSZ_LIMIT).map(|_| body)
-    }
-
-    Ok(PendingGroup::from_ssz(
-        checked::<PendingDeposit>("pending_deposits", sections.body(Section::PendingDeposits))?,
-        checked::<PendingPartialWithdrawal>(
-            "pending_partial_withdrawals",
-            sections.body(Section::PendingPartialWithdrawals),
-        )?,
-        checked::<PendingConsolidation>(
-            "pending_consolidations",
-            sections.body(Section::PendingConsolidations),
-        )?,
-        checked::<BuilderPendingWithdrawal>(
-            "builder_pending_withdrawals",
-            sections.body(Section::BuilderPendingWithdrawals),
-        )?,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{common::u64_le, fulu, position};
-    use crate::{BeaconState, SpecConfig, types::SLOTS_PER_EPOCH};
+    use crate::{
+        BeaconState, SpecConfig,
+        ssz::{StateLayout, position, u64_le},
+        types::SLOTS_PER_EPOCH,
+    };
 
     // EF fixture: a known-valid Fulu pre-state from sanity/blocks tests.
     // Path is relative to `crates/beacon_state/data/`; gracefully skipped when the
@@ -210,7 +182,7 @@ mod tests {
             return;
         };
         let ssz = snap::raw::Decoder::new().decompress_vec(&compressed).expect("snappy decode");
-        assert!(ssz.len() >= fulu::FIXED_PART);
+        assert!(ssz.len() >= StateLayout::Fulu.fixed_part());
 
         let cfg = SpecConfig::mainnet();
         let bs = BeaconState::decompose(&ssz, &cfg, None).expect("decompose");

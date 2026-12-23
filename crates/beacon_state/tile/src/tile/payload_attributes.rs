@@ -1,7 +1,7 @@
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::{
     B256, ExecutionAddress, ForkName, ForkWriter, PayloadWithdrawals, SLOTS_PER_EPOCH, Slot,
-    SpecConfig, Withdrawal,
+    SpecConfig, SszRecord, Withdrawal,
 };
 use silver_common::{
     BeaconStateEvent, PreparedPayloadAttributes, ProduceBlockFailure, TCacheProducer, TCacheRead,

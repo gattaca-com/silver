@@ -83,7 +83,7 @@ mod tests {
 
     use crate::{
         BeaconState, SpecConfig,
-        decompose::{DecomposeError, position},
+        ssz::{DecomposeError, position},
     };
 
     const GLOAS_PRE_STATE: &str = concat!(

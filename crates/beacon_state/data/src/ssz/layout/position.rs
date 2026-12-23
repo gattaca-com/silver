@@ -4,16 +4,21 @@
 
 use silver_ssz::ssz_view::BEACON_BLOCK_HEADER_SIZE;
 
-use super::common::{ETH1_DATA_SSZ_SIZE, OFFSET, RANDAO_RING_SSZ, ROOT_RING_SSZ, SLASHINGS_SSZ};
 use crate::{
-    PROPOSER_LOOKAHEAD_SIZE,
+    EPOCHS_PER_HISTORICAL_VECTOR, EPOCHS_PER_SLASHINGS_VECTOR, PROPOSER_LOOKAHEAD_SIZE,
+    SLOTS_PER_HISTORICAL_ROOT,
     gloas::{
         BUILDER_PENDING_PAYMENT_SSZ, BUILDER_PENDING_PAYMENTS_LEN,
         EXECUTION_PAYLOAD_AVAILABILITY_BYTES,
     },
-    types::{BLSPubkey, SYNC_COMMITTEE_SIZE},
+    ssz::SszRecord,
+    types::{B256, BLSPubkey, Eth1Data, SYNC_COMMITTEE_SIZE},
 };
 
+pub(super) const OFFSET: usize = 4;
+pub(crate) const ROOT_RING_SSZ: usize = SLOTS_PER_HISTORICAL_ROOT * size_of::<B256>();
+pub(crate) const RANDAO_RING_SSZ: usize = EPOCHS_PER_HISTORICAL_VECTOR * size_of::<B256>();
+pub(crate) const SLASHINGS_SSZ: usize = EPOCHS_PER_SLASHINGS_VECTOR * size_of::<u64>();
 const CHECKPOINT_SSZ: usize = 40;
 const SYNC_COMMITTEE_SSZ: usize = (SYNC_COMMITTEE_SIZE + 1) * size_of::<BLSPubkey>();
 
@@ -26,7 +31,7 @@ pub(crate) const BLOCK_ROOTS: usize = LATEST_BLOCK_HEADER + BEACON_BLOCK_HEADER_
 pub(crate) const STATE_ROOTS: usize = BLOCK_ROOTS + ROOT_RING_SSZ;
 pub(crate) const HISTORICAL_ROOTS: usize = STATE_ROOTS + ROOT_RING_SSZ;
 pub(crate) const ETH1_DATA: usize = HISTORICAL_ROOTS + OFFSET;
-pub(crate) const ETH1_DATA_VOTES: usize = ETH1_DATA + ETH1_DATA_SSZ_SIZE;
+pub(crate) const ETH1_DATA_VOTES: usize = ETH1_DATA + Eth1Data::SSZ_SIZE;
 pub(crate) const ETH1_DEPOSIT_INDEX: usize = ETH1_DATA_VOTES + OFFSET;
 pub(crate) const VALIDATORS: usize = ETH1_DEPOSIT_INDEX + 8;
 pub(crate) const BALANCES: usize = VALIDATORS + OFFSET;

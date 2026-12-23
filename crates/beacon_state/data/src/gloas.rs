@@ -11,7 +11,7 @@ use silver_state_memory::RetainedVec;
 
 use crate::{
     DecomposeError,
-    decompose::common::{b256, split_records, u32_le, u64_le},
+    ssz::{SszRecord, b256, u32_le, u64_le},
     types::{
         B256, BLSPubkey, Epoch, ExecutionAddress, FAR_FUTURE_EPOCH, MAX_WITHDRAWALS_PER_PAYLOAD,
         MIN_SEED_LOOKAHEAD, PTC_SIZE, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, Slot, Version,
@@ -75,10 +75,12 @@ impl Default for Builder {
     }
 }
 
-impl Builder {
-    pub(crate) const SSZ_SIZE: usize = 48 + 1 + 20 + 3 * 8;
+impl SszRecord for Builder {
+    const FIELD: &'static str = "builders";
+    const SSZ_LIMIT: usize = BUILDER_REGISTRY_LIMIT;
+    const SSZ_SIZE: usize = 48 + 1 + 20 + 3 * 8;
 
-    pub(crate) fn from_ssz(s: &[u8]) -> Self {
+    fn read_ssz(s: &[u8]) -> Self {
         Self {
             pubkey: s[..48].try_into().unwrap(),
             version: s[48],
@@ -89,7 +91,7 @@ impl Builder {
         }
     }
 
-    pub(crate) fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
+    fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
         w.write_all(&self.pubkey)?;
         w.write_all(&[self.version])?;
         w.write_all(&self.execution_address)?;
@@ -97,7 +99,9 @@ impl Builder {
         w.write_all(&self.deposit_epoch.to_le_bytes())?;
         w.write_all(&self.withdrawable_epoch.to_le_bytes())
     }
+}
 
+impl Builder {
     pub fn is_active(&self, finalized_epoch: Epoch) -> bool {
         self.deposit_epoch < finalized_epoch && self.withdrawable_epoch == FAR_FUTURE_EPOCH
     }
@@ -110,13 +114,23 @@ pub struct BuilderPendingWithdrawal {
     pub builder_index: u64,
 }
 
-impl BuilderPendingWithdrawal {
-    pub(crate) fn from_ssz(s: &[u8]) -> Self {
+impl SszRecord for BuilderPendingWithdrawal {
+    const FIELD: &'static str = "builder_pending_withdrawals";
+    const SSZ_LIMIT: usize = BUILDER_PENDING_WITHDRAWALS_LIMIT;
+    const SSZ_SIZE: usize = 36;
+
+    fn read_ssz(s: &[u8]) -> Self {
         Self {
             fee_recipient: s[0..20].try_into().unwrap(),
             amount: u64_le(s, 20),
             builder_index: u64_le(s, 28),
         }
+    }
+
+    fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        w.write_all(&self.fee_recipient)?;
+        w.write_all(&self.amount.to_le_bytes())?;
+        w.write_all(&self.builder_index.to_le_bytes())
     }
 }
 
@@ -131,17 +145,14 @@ impl BuilderPendingPayment {
     pub(crate) fn from_ssz(s: &[u8]) -> Self {
         Self {
             weight: u64_le(s, 0),
-            withdrawal: BuilderPendingWithdrawal::from_ssz(&s[8..]),
+            withdrawal: BuilderPendingWithdrawal::read_ssz(&s[8..]),
             proposer_index: u64_le(s, 44),
         }
     }
 
     pub(crate) fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
         w.write_all(&self.weight.to_le_bytes())?;
-        // BuilderPendingWithdrawal: fee_recipient(20) + amount(8) + builder_index(8)
-        w.write_all(&self.withdrawal.fee_recipient)?;
-        w.write_all(&self.withdrawal.amount.to_le_bytes())?;
-        w.write_all(&self.withdrawal.builder_index.to_le_bytes())?;
+        self.withdrawal.write_ssz(w)?;
         w.write_all(&self.proposer_index.to_le_bytes())
     }
 }
@@ -199,10 +210,12 @@ impl IntoIterator for PayloadWithdrawals {
     }
 }
 
-impl Withdrawal {
-    pub(crate) const SSZ_SIZE: usize = 44;
+impl SszRecord for Withdrawal {
+    const FIELD: &'static str = "payload_expected_withdrawals";
+    const SSZ_LIMIT: usize = MAX_WITHDRAWALS_PER_PAYLOAD;
+    const SSZ_SIZE: usize = 44;
 
-    pub(crate) fn from_ssz(s: &[u8]) -> Self {
+    fn read_ssz(s: &[u8]) -> Self {
         Self {
             index: u64_le(s, 0),
             validator_index: u64_le(s, 8),
@@ -211,11 +224,27 @@ impl Withdrawal {
         }
     }
 
-    pub fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
+    fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
         w.write_all(&self.index.to_le_bytes())?;
         w.write_all(&self.validator_index.to_le_bytes())?;
         w.write_all(&self.address)?;
         w.write_all(&self.amount.to_le_bytes())
+    }
+}
+
+struct KzgCommitment([u8; KZG_COMMITMENT_SSZ]);
+
+impl SszRecord for KzgCommitment {
+    const FIELD: &'static str = "blob_kzg_commitments";
+    const SSZ_LIMIT: usize = MAX_BLOB_COMMITMENTS_PER_BLOCK;
+    const SSZ_SIZE: usize = KZG_COMMITMENT_SSZ;
+
+    fn read_ssz(s: &[u8]) -> Self {
+        Self(s[..KZG_COMMITMENT_SSZ].try_into().unwrap())
+    }
+
+    fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        w.write_all(&self.0)
     }
 }
 
@@ -265,13 +294,6 @@ impl ExecutionPayloadBid {
                 fixed: EXECUTION_PAYLOAD_BID_FIXED,
             });
         }
-        let kzg = &body[off..];
-        let commitments = split_records(
-            "blob_kzg_commitments",
-            kzg,
-            KZG_COMMITMENT_SSZ,
-            MAX_BLOB_COMMITMENTS_PER_BLOCK,
-        )?;
         Ok(Self {
             parent_block_hash: b256(body, 0),
             parent_block_root: b256(body, 32),
@@ -283,7 +305,7 @@ impl ExecutionPayloadBid {
             slot: u64_le(body, 164),
             value: u64_le(body, 172),
             execution_payment: u64_le(body, 180),
-            blob_kzg_commitments: commitments.map(|c| c.try_into().unwrap()).collect(),
+            blob_kzg_commitments: KzgCommitment::read_list(&body[off..])?.map(|c| c.0).collect(),
             execution_requests_root: b256(body, 192),
         })
     }

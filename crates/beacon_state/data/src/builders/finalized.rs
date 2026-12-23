@@ -4,8 +4,8 @@ use silver_state_memory::RetainedVec;
 
 use crate::{
     DecomposeError,
-    decompose::common::split_records,
-    gloas::{BUILDER_REGISTRY_LIMIT, Builder, builder_capacity},
+    gloas::{Builder, builder_capacity},
+    ssz::SszRecord,
 };
 
 pub struct FinalizedBuilders {
@@ -22,12 +22,12 @@ impl Default for FinalizedBuilders {
 
 impl FinalizedBuilders {
     pub(crate) fn from_ssz(bytes: &[u8]) -> Result<Self, DecomposeError> {
-        let records = split_records("builders", bytes, Builder::SSZ_SIZE, BUILDER_REGISTRY_LIMIT)?;
+        let list = Builder::read_list(bytes)?;
 
         // One allocation: the capacity-sized registry, filled in place from the
         // SSZ bytes (no intermediate parsed buffer).
-        let mut builders = RetainedVec::with_capacity(builder_capacity(records.len()));
-        builders.extend(records.map(Builder::from_ssz));
+        let mut builders = RetainedVec::with_capacity(builder_capacity(list.len()));
+        builders.extend(list);
 
         Ok(Self { builders })
     }

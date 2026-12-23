@@ -4,13 +4,8 @@ use super::{
     delta::EpochStateDelta, effective_increments::EffectiveIncrements, ptc_window::PtcWindow,
 };
 use crate::{
-    decompose::{
-        Sections, StateLayout,
-        common::{read_checkpoint, u64_le},
-        position,
-    },
-    encode::FixedPart,
     gloas::zeroed_ptc_window,
+    ssz::{FixedPart, Sections, StateLayout, position, read_checkpoint, u64_le},
     types::{EpochState, Fork},
 };
 

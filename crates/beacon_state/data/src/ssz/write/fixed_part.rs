@@ -1,5 +1,5 @@
 use super::SectionOffsets;
-use crate::{decompose::StateLayout, types::Checkpoint};
+use crate::{ssz::StateLayout, types::Checkpoint};
 
 /// A state's fixed part at the end of a buffer, filled field by field.
 pub(crate) struct FixedPart<'a> {

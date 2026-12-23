@@ -1,9 +1,10 @@
 use std::io::{self, Write};
 
 use crate::{
-    decompose::u64_le,
-    gloas::{BUILDER_PENDING_WITHDRAWALS_LIMIT, BuilderPendingWithdrawal},
+    DecomposeError,
+    gloas::BuilderPendingWithdrawal,
     merkle::{hash_concat, hash_fixed_bytes, merkleize, uint64_chunk},
+    ssz::{SszRecord, u64_le},
     types::{
         B256, PENDING_CONSOLIDATIONS_LIMIT, PENDING_DEPOSITS_LIMIT,
         PENDING_PARTIAL_WITHDRAWALS_LIMIT, PendingConsolidation, PendingDeposit,
@@ -11,33 +12,16 @@ use crate::{
     },
 };
 
-/// One pending-queue element: its SSZ container `leaf` (fixed once enqueued —
-/// the queues never mutate in place), the `List[T, N]` capacity for the root
-/// pad, and the SSZ wire codec. The whole "ssz constructor" for a queue lives
-/// on its element type, beside the data it serialises.
-pub trait QueueItem: Copy {
-    const SSZ_LIMIT: usize;
-    /// Serialised byte size of one element (all three are fixed-size).
-    const SSZ_SIZE: usize;
+/// One pending-queue element. Its `leaf` is fixed once enqueued: the queues
+/// never mutate in place.
+pub trait QueueItem: SszRecord + Copy {
     fn leaf(&self) -> B256;
-    fn read_ssz(src: &[u8]) -> Self;
-    fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()>;
 }
 
-impl QueueItem for PendingDeposit {
+impl SszRecord for PendingDeposit {
+    const FIELD: &'static str = "pending_deposits";
     const SSZ_LIMIT: usize = PENDING_DEPOSITS_LIMIT;
     const SSZ_SIZE: usize = 192;
-
-    #[inline]
-    fn leaf(&self) -> B256 {
-        merkleize(&[
-            hash_fixed_bytes(&self.pubkey),
-            self.withdrawal_credentials.0,
-            uint64_chunk(self.amount),
-            hash_fixed_bytes(&self.signature),
-            uint64_chunk(self.slot),
-        ])
-    }
 
     fn read_ssz(src: &[u8]) -> Self {
         let mut pubkey = [0u8; 48];
@@ -64,18 +48,23 @@ impl QueueItem for PendingDeposit {
     }
 }
 
-impl QueueItem for PendingPartialWithdrawal {
-    const SSZ_LIMIT: usize = PENDING_PARTIAL_WITHDRAWALS_LIMIT;
-    const SSZ_SIZE: usize = 24;
-
+impl QueueItem for PendingDeposit {
     #[inline]
     fn leaf(&self) -> B256 {
         merkleize(&[
-            uint64_chunk(self.index),
+            hash_fixed_bytes(&self.pubkey),
+            self.withdrawal_credentials.0,
             uint64_chunk(self.amount),
-            uint64_chunk(self.withdrawable_epoch),
+            hash_fixed_bytes(&self.signature),
+            uint64_chunk(self.slot),
         ])
     }
+}
+
+impl SszRecord for PendingPartialWithdrawal {
+    const FIELD: &'static str = "pending_partial_withdrawals";
+    const SSZ_LIMIT: usize = PENDING_PARTIAL_WITHDRAWALS_LIMIT;
+    const SSZ_SIZE: usize = 24;
 
     fn read_ssz(src: &[u8]) -> Self {
         Self { index: u64_le(src, 0), amount: u64_le(src, 8), withdrawable_epoch: u64_le(src, 16) }
@@ -88,14 +77,21 @@ impl QueueItem for PendingPartialWithdrawal {
     }
 }
 
-impl QueueItem for PendingConsolidation {
-    const SSZ_LIMIT: usize = PENDING_CONSOLIDATIONS_LIMIT;
-    const SSZ_SIZE: usize = 16;
-
+impl QueueItem for PendingPartialWithdrawal {
     #[inline]
     fn leaf(&self) -> B256 {
-        hash_concat(&uint64_chunk(self.source_index), &uint64_chunk(self.target_index))
+        merkleize(&[
+            uint64_chunk(self.index),
+            uint64_chunk(self.amount),
+            uint64_chunk(self.withdrawable_epoch),
+        ])
     }
+}
+
+impl SszRecord for PendingConsolidation {
+    const FIELD: &'static str = "pending_consolidations";
+    const SSZ_LIMIT: usize = PENDING_CONSOLIDATIONS_LIMIT;
+    const SSZ_SIZE: usize = 16;
 
     fn read_ssz(src: &[u8]) -> Self {
         Self { source_index: u64_le(src, 0), target_index: u64_le(src, 8) }
@@ -107,10 +103,14 @@ impl QueueItem for PendingConsolidation {
     }
 }
 
-impl QueueItem for BuilderPendingWithdrawal {
-    const SSZ_LIMIT: usize = BUILDER_PENDING_WITHDRAWALS_LIMIT;
-    const SSZ_SIZE: usize = 36;
+impl QueueItem for PendingConsolidation {
+    #[inline]
+    fn leaf(&self) -> B256 {
+        hash_concat(&uint64_chunk(self.source_index), &uint64_chunk(self.target_index))
+    }
+}
 
+impl QueueItem for BuilderPendingWithdrawal {
     #[inline]
     fn leaf(&self) -> B256 {
         merkleize(&[
@@ -118,18 +118,6 @@ impl QueueItem for BuilderPendingWithdrawal {
             uint64_chunk(self.amount),
             uint64_chunk(self.builder_index),
         ])
-    }
-
-    fn read_ssz(src: &[u8]) -> Self {
-        BuilderPendingWithdrawal::from_ssz(src)
-    }
-
-    fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
-        let mut buf = [0u8; Self::SSZ_SIZE];
-        buf[0..20].copy_from_slice(&self.fee_recipient);
-        buf[20..28].copy_from_slice(&self.amount.to_le_bytes());
-        buf[28..36].copy_from_slice(&self.builder_index.to_le_bytes());
-        w.write_all(&buf)
     }
 }
 
@@ -151,18 +139,13 @@ impl<Q> Default for Queue<Q> {
 }
 
 impl<Q: QueueItem> Queue<Q> {
-    /// Decode a queue from its SSZ byte range (a flat array of fixed-size
-    /// records); `bytes.len()` must be a multiple of [`QueueItem::SSZ_SIZE`].
-    pub(super) fn from_ssz(bytes: &[u8]) -> Self {
-        debug_assert!(bytes.len().is_multiple_of(Q::SSZ_SIZE));
-        let n = bytes.len() / Q::SSZ_SIZE;
+    pub(super) fn from_ssz(bytes: &[u8]) -> Result<Self, DecomposeError> {
+        let items = Q::read_list(bytes)?;
         let mut q = Self::default();
-        q.entries.reserve_exact(n);
-        q.leaves.reserve_exact(n);
-        for i in 0..n {
-            q.push(Q::read_ssz(&bytes[i * Q::SSZ_SIZE..]));
-        }
-        q
+        q.entries.reserve_exact(items.len());
+        q.leaves.reserve_exact(items.len());
+        items.for_each(|item| _ = q.push(item));
+        Ok(q)
     }
 
     #[inline]
