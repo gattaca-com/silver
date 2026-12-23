@@ -1,3 +1,5 @@
+use std::mem;
+
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
@@ -78,6 +80,7 @@ pub(super) struct PendingEnvelopes {
     awaiting_verdict: Waiting<B256, EnvelopeMeta, EnvelopePin>,
     awaiting_columns: Waiting<B256, EnvelopeMeta, EnvelopePin>,
     resent_slot: Slot,
+    spare_roots: Vec<B256>,
 }
 
 impl PendingEnvelopes {
@@ -88,6 +91,7 @@ impl PendingEnvelopes {
             awaiting_verdict: Waiting::new(cap),
             awaiting_columns: Waiting::new(cap),
             resent_slot: 0,
+            spare_roots: Vec::with_capacity(cap),
         }
     }
 
@@ -184,8 +188,20 @@ impl PendingEnvelopes {
         parked.map(|envelope| envelope.meta.slot)
     }
 
-    pub(super) fn next_awaiting_columns(&self) -> Option<B256> {
-        self.awaiting_columns.iter().next().map(|(root, _)| *root)
+    /// Hand the buffer back with `recycle_roots`.
+    pub(super) fn awaiting_columns_through(&mut self, slot: Slot) -> Vec<B256> {
+        let mut roots = mem::take(&mut self.spare_roots);
+        let due = self
+            .awaiting_columns
+            .iter()
+            .filter(|(_, parked)| parked.iter().any(|envelope| envelope.meta.slot <= slot));
+        roots.extend(due.map(|(root, _)| *root));
+        roots
+    }
+
+    pub(super) fn recycle_roots(&mut self, mut roots: Vec<B256>) {
+        roots.clear();
+        self.spare_roots = roots;
     }
 
     /// A signer publishes one envelope per slot, so a second root under the

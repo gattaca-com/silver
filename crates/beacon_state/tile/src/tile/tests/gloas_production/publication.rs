@@ -1046,19 +1046,39 @@ fn columns_available_before_the_verdict_skip_the_column_wait() {
     assert!(rig.tile.fork_choice.is_payload_verified(&root));
 }
 
-/// `da_required` turning off is no event, so the sync update that turns it
-/// off releases every envelope waiting on columns.
+/// A rising data availability floor is no event, so the sync update that
+/// raises it releases every envelope waiting on columns at or below it.
 #[test]
-fn envelope_waiting_on_columns_is_released_once_da_is_not_required() {
+fn envelope_waiting_on_columns_is_released_once_the_floor_passes_it() {
     let (mut rig, signed, root) = ProductionRig::gossiped_envelope();
     rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
     rig.tile.on_attach(&mut rig.adapter);
     rig.tile.consume_shared(&mut rig.adapter);
-    rig.sink.produce(SyncUpdate::SyncingFinalized { target_epoch: 4, target_root: [7; 32] });
+    let target_epoch = rig.proposal.slot.div_ceil(SLOTS_PER_EPOCH);
+    rig.sink.produce(SyncUpdate::SyncingFinalized { target_epoch, target_root: [7; 32] });
     rig.tile.consume_shared(&mut rig.adapter);
 
     assert!(rig.tile.fork_choice.is_payload_verified(&root));
     assert_eq!(rig.available_envelopes(), [signed]);
+}
+
+/// Above a finalized target the columns are still fetched, so the envelope
+/// keeps waiting for them.
+#[test]
+fn envelope_above_a_finalized_target_keeps_waiting_on_columns() {
+    let (mut rig, _, root) = ProductionRig::gossiped_envelope();
+    rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
+    rig.tile.on_attach(&mut rig.adapter);
+    rig.tile.consume_shared(&mut rig.adapter);
+    let target_epoch = (rig.proposal.slot - 1) / SLOTS_PER_EPOCH;
+    rig.sink.produce(SyncUpdate::SyncingFinalized { target_epoch, target_root: [7; 32] });
+    rig.tile.consume_shared(&mut rig.adapter);
+
+    assert!(!rig.tile.fork_choice.is_payload_verified(&root));
+    assert!(rig.available_envelopes().is_empty());
+
+    rig.columns_available(root);
+    assert!(rig.tile.fork_choice.is_payload_verified(&root));
 }
 
 /// The ring laps the envelope while the EL checks it; the verdict asks for

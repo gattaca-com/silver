@@ -6,7 +6,7 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
-    SyncNeed, SyncUpdate, TCacheRead, hex32,
+    SyncNeed, TCacheRead, hex32,
     routes::{BlockPin, BlockRead, EnvelopePin, PayloadCaches, StorageDelivery},
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{self, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView},
@@ -340,19 +340,25 @@ impl BeaconStateTile {
         }
     }
 
-    pub(super) fn da_required(&self) -> bool {
-        !matches!(self.sync_target, SyncUpdate::SyncingFinalized { .. })
+    /// Every block at or below it counts as available.
+    pub(super) fn data_availability_floor(&self) -> Slot {
+        let finalized_slot = self.fork_choice.finalized_checkpoint().epoch * SLOTS_PER_EPOCH;
+        self.sync_target.data_availability_floor(finalized_slot)
+    }
+
+    pub(super) fn da_required(&self, slot: Slot) -> bool {
+        slot > self.data_availability_floor()
     }
 
     /// Gloas checks data availability on the payload envelope, not the block.
     pub(super) fn waits_for_columns(&self, parsed: &ParsedBlock) -> bool {
         !parsed.fork.since_gloas() &&
             parsed.has_data_columns &&
-            self.columns_pending(&parsed.block_root)
+            self.columns_pending(&parsed.block_root, parsed.header.slot)
     }
 
-    pub(super) fn columns_pending(&self, block_root: &B256) -> bool {
-        self.da_required() && !self.pending_blocks.is_available(block_root)
+    pub(super) fn columns_pending(&self, block_root: &B256, slot: Slot) -> bool {
+        self.da_required(slot) && !self.pending_blocks.is_available(block_root)
     }
 
     pub(super) fn replay_block(&mut self, read: TCacheRead, emit: impl FnMut(BeaconStateEvent)) {

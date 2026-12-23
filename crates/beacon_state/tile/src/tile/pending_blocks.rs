@@ -441,16 +441,20 @@ impl PendingBlocks {
         });
     }
 
-    /// Below a finalized target no block waits for its columns, and range sync
-    /// re-delivers the staged ones; a copy left staged would shadow that
-    /// delivery.
-    pub(super) fn drop_all_staged(&mut self) -> usize {
-        for root in self.staged.keys() {
-            self.orphans.waiting.discard(root);
-        }
-        let dropped = self.staged.len();
-        self.staged.clear();
-        dropped
+    /// At or below the data availability floor no block waits for its
+    /// columns, and range sync re-delivers the staged ones; a copy left staged
+    /// would shadow that delivery.
+    pub(super) fn drop_staged_through(&mut self, slot: Slot) -> usize {
+        let Self { staged, orphans, .. } = self;
+        let before = staged.len();
+        staged.retain(|root, block| {
+            let waits = block.parsed.header.slot > slot;
+            if !waits {
+                orphans.waiting.discard(root);
+            }
+            waits
+        });
+        before - staged.len()
     }
 
     pub(super) fn clear_outdated(&mut self, finalized_slot: Slot) {

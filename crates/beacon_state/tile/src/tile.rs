@@ -738,7 +738,7 @@ impl BeaconStateTile {
             payload_present: self
                 .envelope_arrivals
                 .timely(&curr.root, self.ticker.slot_duration().as_millis() as u64),
-            blob_data_available: blob_count == 0 || !self.columns_pending(&curr.root),
+            blob_data_available: blob_count == 0 || !self.columns_pending(&curr.root, node.slot),
         };
         let epoch = node.slot / SLOTS_PER_EPOCH;
         let epoch_transition = self
@@ -976,6 +976,8 @@ impl BeaconStateTile {
     /// a state advance occurred.
     fn slot_tick(&mut self, slot: Slot, producers: &mut Producers) -> bool {
         let advanced = self.on_slot_start(slot, |event| producers.produce(event));
+        // Finality rises on imports and slot starts alike, with no event of its own.
+        self.release_envelopes_awaiting_columns(self.data_availability_floor(), producers);
         if advanced {
             // Head-derived epoch, never the wall clock (wall-clock epochs
             // diverge from the head during sync and poison the cache).
@@ -1244,13 +1246,16 @@ impl BeaconStateTile {
                 self.publish_selected_head(head, producers);
             }
         }
-        if !self.da_required() {
-            let dropped = self.pending_blocks.drop_all_staged();
-            if dropped > 0 {
-                silver_log::warn!(dropped, "staged blocks dropped: chasing a finalized target");
-            }
-            self.release_envelopes_awaiting_columns(producers);
+        let floor = self.data_availability_floor();
+        let dropped = self.pending_blocks.drop_staged_through(floor);
+        if dropped > 0 {
+            silver_log::warn!(
+                dropped,
+                floor,
+                "staged blocks dropped: at or below the data availability floor"
+            );
         }
+        self.release_envelopes_awaiting_columns(floor, producers);
     }
 
     fn on_rpc_inbound(&mut self, m: RpcInbound, producers: &mut Producers) {

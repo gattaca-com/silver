@@ -1859,12 +1859,21 @@ impl BeaconStateTile {
         }
     }
 
-    /// `da_required` is a mode, not an event: once it turns off, every
-    /// envelope waiting on columns is available.
-    pub(super) fn release_envelopes_awaiting_columns(&mut self, producers: &mut Producers) {
-        while let Some(root) = self.pending_envelopes.next_awaiting_columns() {
-            self.release_available_envelope(root, producers);
+    /// A rising floor is no event: every envelope waiting on columns at or
+    /// below it is available.
+    pub(super) fn release_envelopes_awaiting_columns(
+        &mut self,
+        data_availability_floor: Slot,
+        producers: &mut Producers,
+    ) {
+        let roots = self.pending_envelopes.awaiting_columns_through(data_availability_floor);
+        for &root in &roots {
+            let columns = EnvelopeBlocker::ColumnsAvailable(root);
+            if let Some(envelope) = self.pending_envelopes.unblock(columns, producers) {
+                self.release_el_verified_envelope(root, envelope, producers);
+            }
         }
+        self.pending_envelopes.recycle_roots(roots);
     }
 
     pub(super) fn release_available_envelope(
@@ -1883,7 +1892,12 @@ impl BeaconStateTile {
         match blocker {
             EnvelopeBlocker::BlockImported(root) => self.fork_choice.find_node_idx(&root).is_some(),
             EnvelopeBlocker::Verdict(root) => self.fork_choice.is_payload_verified(&root),
-            EnvelopeBlocker::ColumnsAvailable(root) => !self.columns_pending(&root),
+            EnvelopeBlocker::ColumnsAvailable(root) => {
+                self.pending_blocks.is_available(&root) ||
+                    self.fork_choice
+                        .find_node_idx(&root)
+                        .is_some_and(|idx| !self.da_required(self.fork_choice.node(idx).slot))
+            }
         }
     }
 
