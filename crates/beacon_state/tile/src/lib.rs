@@ -5,7 +5,7 @@ pub mod error;
 mod feedback;
 mod fork_choice;
 mod payload_attestation_pool;
-mod ptc_votes;
+mod payload_votes;
 mod seen_aggregates;
 mod seen_validators;
 pub mod shuffling;

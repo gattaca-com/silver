@@ -4,7 +4,8 @@ use silver_beacon_state_data::B256;
 use silver_beacon_state_data::PTC_SIZE;
 use silver_log::{info, warn};
 
-use super::{ExecutionStatus, ForkChoice, NULL, PTC_MASK_WORDS, PayloadStatus};
+use super::{ExecutionStatus, ForkChoice, NULL, PayloadStatus};
+use crate::payload_votes::PayloadVotes;
 
 impl ForkChoice {
     #[timed]
@@ -180,17 +181,11 @@ impl ForkChoice {
         self.head_moved = true;
     }
 
-    pub fn record_ptc_votes(
-        &mut self,
-        block_root: &B256,
-        positions: &[u64; PTC_MASK_WORDS],
-        present: bool,
-        da: bool,
-    ) {
-        let Some(idx) = self.find_node_idx(block_root) else {
+    pub fn record_ptc_votes(&mut self, votes: &PayloadVotes) {
+        let Some(idx) = self.find_node_idx(&votes.block_root) else {
             return;
         };
-        self.nodes[idx].ptc.record_mask(positions, present, da);
+        self.nodes[idx].ptc.record_mask(&votes.positions, votes.present, votes.da);
         self.head_moved = true;
     }
 

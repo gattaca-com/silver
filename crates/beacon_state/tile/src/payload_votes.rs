@@ -8,14 +8,14 @@ pub const PTC_MASK_WORDS: usize = PTC_SIZE.div_ceil(64);
 
 /// Payload timeliness votes for one block. The committee samples with
 /// replacement, and a signer votes in all their seats.
-pub struct PtcVotes {
+pub struct PayloadVotes {
     pub block_root: B256,
     pub positions: [u64; PTC_MASK_WORDS],
     pub present: bool,
     pub da: bool,
 }
 
-impl PtcVotes {
+impl PayloadVotes {
     /// The votes of a block's aggregate, whose signature may cover only one of
     /// a signer's seats.
     pub fn from_aggregate(pa: &[u8; PAYLOAD_ATTESTATION_SIZE], committee: &PtcCommittee) -> Self {

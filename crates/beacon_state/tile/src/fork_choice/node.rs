@@ -1,7 +1,7 @@
 use silver_beacon_state_data::{B256, Checkpoint, PTC_SIZE, Slot, StateId};
 
 use super::{NULL, WeightDelta};
-pub(crate) use crate::ptc_votes::PTC_MASK_WORDS;
+use crate::payload_votes::PTC_MASK_WORDS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionStatus {

@@ -1,7 +1,7 @@
 use blst::min_pk::{AggregateSignature, Signature};
 use silver_beacon_state_data::{
-    B256, Slot,
-    bls::{CheckedSignature, verifiable_signature_bytes},
+    B256, PtcCommittee, Slot, StateView,
+    bls::{self, CheckedSignature, verifiable_signature_bytes},
 };
 use silver_common::{
     ssz_view::{
@@ -13,14 +13,13 @@ use silver_common::{
 };
 use silver_ssz::ssz_view::PAYLOAD_ATTESTATION_MESSAGE_SIZE;
 
-pub use self::message::PtcVote;
 use crate::{
     feedback::Feedback,
-    ptc_votes::{PTC_MASK_WORDS, PtcVotes},
+    payload_votes::{PTC_MASK_WORDS, PayloadVotes, seats},
     seen_validators::SeenValidators,
+    stf,
+    unverified::Unverified,
 };
-
-mod message;
 
 /// Verified payload attestation messages, aggregated per
 /// `PayloadAttestationData`. A slot's PTC splits over at most four data
@@ -34,6 +33,55 @@ struct Aggregate {
     data: [u8; PAYLOAD_ATTESTATION_DATA_SIZE],
     positions: [u64; PTC_MASK_WORDS],
     signature: AggregateSignature,
+}
+
+pub struct PtcVote {
+    pub votes: PayloadVotes,
+    slot: Slot,
+    validator: u64,
+}
+
+impl PtcVote {
+    pub fn prepare(
+        message: &[u8; PAYLOAD_ATTESTATION_MESSAGE_SIZE],
+        view: &StateView<'_>,
+        committee: &PtcCommittee,
+        fork_data_root: &B256,
+    ) -> Result<Unverified<Self>, Feedback> {
+        let validator = PayloadAttestationMessage::validator_index(message);
+        let positions = seats(committee, |member| member == validator);
+        if positions.iter().all(|&word| word == 0) {
+            return Err(Feedback::reject("ptc validator not in committee"));
+        }
+        if validator as usize >= view.validators.count() {
+            return Err(Feedback::reject("ptc validator out of range"));
+        }
+        let data = PayloadAttestationMessage::data(message);
+        let domain = bls::domain_from_fork_data(bls::DOMAIN_PTC_ATTESTER, fork_data_root);
+        Ok(Unverified {
+            vote: Self {
+                votes: PayloadVotes {
+                    block_root: *PayloadAttestationData::beacon_block_root(data),
+                    positions,
+                    present: PayloadAttestationData::payload_present(data),
+                    da: PayloadAttestationData::blob_data_available(data),
+                },
+                slot: PayloadAttestationData::slot(data),
+                validator,
+            },
+            pubkey: *view.validators.pubkey_decompressed(validator as usize),
+            signing_root: bls::compute_signing_root(
+                &stf::hash_payload_attestation_data(data),
+                &domain,
+            ),
+            signature: *PayloadAttestationMessage::signature(message),
+        })
+    }
+
+    /// `(validator, slot)`.
+    pub fn dedup_key(&self) -> (u64, Slot) {
+        (self.validator, self.slot)
+    }
 }
 
 impl PayloadAttestationPool {
@@ -59,7 +107,7 @@ impl PayloadAttestationPool {
     }
 
     pub fn record(&mut self, vote: &PtcVote, signature: &CheckedSignature) {
-        let PtcVotes { block_root, positions, present, da } = &vote.votes;
+        let PayloadVotes { block_root, positions, present, da } = &vote.votes;
         self.seen.mark(vote.slot, vote.validator as usize);
         self.insert(block_root, vote.slot, *present, *da, positions, &signature.into_sig());
     }

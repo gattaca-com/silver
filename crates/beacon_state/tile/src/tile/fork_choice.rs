@@ -16,7 +16,9 @@ use silver_common::{
 };
 
 use super::{BeaconStateTile, Feedback, Producers, SelectedHead};
-use crate::{payload_attestation_pool::PtcVote, ptc_votes::PtcVotes, stf, unverified::Unverified};
+use crate::{
+    payload_attestation_pool::PtcVote, payload_votes::PayloadVotes, stf, unverified::Unverified,
+};
 
 impl BeaconStateTile {
     #[timed]
@@ -277,13 +279,8 @@ impl BeaconStateTile {
     }
 
     pub(super) fn commit_ptc(&mut self, vote: &PtcVote, signature: &CheckedSignature) {
-        self.record_ptc_votes(vote.votes());
+        self.fork_choice.record_ptc_votes(&vote.votes);
         self.payload_attestation_pool.record(vote, signature);
-    }
-
-    fn record_ptc_votes(&mut self, votes: &PtcVotes) {
-        let PtcVotes { block_root, positions, present, da } = votes;
-        self.fork_choice.record_ptc_votes(block_root, positions, *present, *da);
     }
 
     pub(super) fn notify_ptc_from_block(&mut self, block_data: &[u8], body_fork: BodyFork) {
@@ -301,8 +298,8 @@ impl BeaconStateTile {
             let Some((_, committee, _)) = self.payload_committee(root, slot) else {
                 continue;
             };
-            let votes = PtcVotes::from_aggregate(pa, committee);
-            self.record_ptc_votes(&votes);
+            let votes = PayloadVotes::from_aggregate(pa, committee);
+            self.fork_choice.record_ptc_votes(&votes);
         }
     }
 }

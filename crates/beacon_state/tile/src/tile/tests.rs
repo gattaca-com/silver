@@ -54,10 +54,11 @@ use crate::{
     counters::BeaconStateCounters,
     error::{PrecheckError, RejectReason},
     fork_choice::{
-        AnchorPayload, BlockImport, PROPOSER_SCORE_BOOST_PERCENT, PTC_MASK_WORDS, PayloadAxis,
-        PayloadStatus,
+        AnchorPayload, BlockImport, PROPOSER_SCORE_BOOST_PERCENT, PayloadAxis, PayloadStatus,
     },
-    merkle, ssz_hash,
+    merkle,
+    payload_votes::{PTC_MASK_WORDS, PayloadVotes},
+    ssz_hash,
     stf::{self, BlockVote, BlockVotes, VoteTarget},
     test_signing,
 };
@@ -1231,12 +1232,9 @@ impl HeadRig {
     /// Bypasses gossip validation and supplies the recomputation normally
     /// performed after committing PTC votes.
     fn ptc_majority(&mut self, block_root: B256) {
-        self.tile.fork_choice.record_ptc_votes(
-            &block_root,
-            &[u64::MAX; PTC_MASK_WORDS],
-            true,
-            true,
-        );
+        let positions = [u64::MAX; PTC_MASK_WORDS];
+        let votes = PayloadVotes { block_root, positions, present: true, da: true };
+        self.tile.fork_choice.record_ptc_votes(&votes);
         self.tile.recompute_head(|_| {});
     }
 
@@ -5278,7 +5276,7 @@ fn ptc_vote_records_every_matching_committee_position() {
 
     let prepared = tile.prepare_ptc(&msg).expect("valid PTC message");
     assert_eq!(
-        prepared.vote.votes().positions.iter().map(|word| word.count_ones()).sum::<u32>(),
+        prepared.vote.votes.positions.iter().map(|word| word.count_ones()).sum::<u32>(),
         512,
         "the test PTC repeats validator 0 in every position",
     );
