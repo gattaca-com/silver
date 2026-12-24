@@ -1,14 +1,23 @@
 use core::ops::Range;
 
 use flux_profiler::timed;
-use silver_beacon_state_data::{B256, Epoch, RandaoMixesView};
+use silver_beacon_state_data::{B256, Epoch, RandaoMixesView, ShufflingId, StateView};
 use silver_common::merkle::sha256;
 use silver_preset::SHUFFLE_ROUND_COUNT;
+
+use crate::stf::EpochShuffling;
 
 pub const DOMAIN_BEACON_PROPOSER: u32 = 0;
 pub const DOMAIN_BEACON_ATTESTER: u32 = 1;
 pub const DOMAIN_RANDAO: u32 = 2;
 pub const DOMAIN_SYNC_COMMITTEE: u32 = 7;
+
+/// One epoch's committees, and the state they were read from.
+pub struct Committees<'a> {
+    pub view: StateView<'a>,
+    pub shuffling: EpochShuffling<'a>,
+    pub shuffling_id: ShufflingId,
+}
 
 #[derive(Clone, Copy)]
 pub struct Seed(B256);

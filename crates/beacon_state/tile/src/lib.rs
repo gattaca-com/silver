@@ -1,5 +1,7 @@
 #![allow(clippy::result_large_err)]
 
+mod attestation_pool;
+pub mod attestation_root_memo;
 mod block;
 pub mod counters;
 pub mod error;
