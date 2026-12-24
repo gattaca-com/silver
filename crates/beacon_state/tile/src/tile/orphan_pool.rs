@@ -1,8 +1,8 @@
 use flux::spine::SpineProducers;
-use silver_beacon_state_data::{B256, SLOTS_PER_EPOCH};
+use silver_beacon_state_data::{B256, SLOTS_PER_EPOCH, Slot};
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, P2pStreamId, PeerEvent, Pending, RpcOffence,
-    RpcSeverity, Unblocked, hex32,
+    RpcSeverity, SyncNeed, Unblocked, hex32,
     routes::BlockPin,
     ssz_view::{ExecutionPayloadBidView, SignedBeaconBlockView},
 };
@@ -28,15 +28,45 @@ impl BeaconStateTile {
         proposer_slot: ProposerSlot,
         producers: &mut Producers,
     ) -> bool {
+        let block_slot = proposer_slot.slot;
         let finalized_slot = self.head_finalized_checkpoint().epoch * SLOTS_PER_EPOCH;
         let head_slot = self.head_state_slot();
-        if !self.intake.admits_orphan(&proposer_slot, finalized_slot, head_slot, &self.ticker) {
-            return false;
-        }
+
         let blocker = BlockBlocker::ParentImported(parent_root);
         debug_assert!(!self.met(blocker));
-        let wall_slot = self.ticker.current_slot();
-        self.intake.park_block(blocker, block_root, block, proposer_slot, wall_slot, producers)
+        let pending = self.pending_block(block_root, proposer_slot, block);
+        if !self.pending_blocks.park(blocker, pending, finalized_slot, head_slot) {
+            return false;
+        }
+        if !self.pending_blocks.holds(&parent_root) {
+            producers.produce(SyncNeed::missing_block(parent_root, block_slot));
+        }
+        true
+    }
+
+    /// Following only: while syncing, parents arrive by range, not by root,
+    /// and an orphan may legitimately wait for the range to reach it.
+    pub(super) fn expire_orphans(&mut self, wall_slot: Slot, producers: &mut Producers) {
+        let envelopes = &self.pending_envelopes;
+        self.pending_blocks.expire(wall_slot, |blocker, slot| match blocker {
+            BlockBlocker::ParentImported(parent) => {
+                producers.produce(SyncNeed::missing_block(parent, slot))
+            }
+            BlockBlocker::ParentPayloadVerified(parent) => {
+                envelopes.request(parent, slot, producers)
+            }
+        });
+    }
+
+    fn pending_block(
+        &self,
+        root: B256,
+        proposer_slot: ProposerSlot,
+        block: Pending<BlockArrival, BlockPin>,
+    ) -> Pending<BlockMeta, BlockPin> {
+        let Pending { read, meta: arrival } = block;
+        let parked_at = self.ticker.current_slot();
+        Pending { read, meta: BlockMeta::new(root, proposer_slot, arrival, parked_at) }
     }
 
     pub(super) fn buffer_awaiting_payload(
@@ -49,16 +79,22 @@ impl BeaconStateTile {
     ) -> bool {
         let blocker = BlockBlocker::ParentPayloadVerified(parent_root);
         debug_assert!(!self.met(blocker));
-        let wall_slot = self.ticker.current_slot();
-        self.intake.park_block(blocker, block_root, block, proposer_slot, wall_slot, producers)
+        let finalized_slot = self.head_finalized_checkpoint().epoch * SLOTS_PER_EPOCH;
+        let head_slot = self.head_state_slot();
+        let pending = self.pending_block(block_root, proposer_slot, block);
+        if !self.pending_blocks.park(blocker, pending, finalized_slot, head_slot) {
+            return false;
+        }
+        self.pending_envelopes.request(parent_root, proposer_slot.slot, producers);
+        true
     }
 
     pub(super) fn replay_blocked(&mut self, blocker: BlockBlocker, producers: &mut Producers) {
-        let mut children = self.intake.unblock(blocker);
+        let mut children = self.pending_blocks.unblock(blocker);
         for child in &mut children {
             self.replay_pending_block(blocker, child, producers);
         }
-        self.intake.recycle(blocker, children);
+        self.pending_blocks.recycle(blocker, children);
     }
 
     /// An orphan held on a missing parent passes validation for the first time
@@ -75,7 +111,7 @@ impl BeaconStateTile {
         let pre_verified = matches!(blocker, BlockBlocker::ParentPayloadVerified(_));
         let meta = match child {
             Unblocked::Ready(Pending { read, meta }) => {
-                let replayed = match *meta.arrival() {
+                let replayed = match meta.arrival {
                     BlockArrival::Gossip(g) => {
                         let relay = self.retry_relay(&g);
                         self.handle_pinned_gossip(read, g, relay.as_ref(), pre_verified, producers)
@@ -91,7 +127,12 @@ impl BeaconStateTile {
             }
             Unblocked::Lost(meta) => meta,
         };
-        meta.refetch_lapped(producers);
+        silver_log::warn!(
+            block = hex32(&meta.root),
+            slot = meta.slot,
+            "parked block lapped in the tcache before its dependency arrived; re-requesting"
+        );
+        producers.produce(SyncNeed::missing_block(meta.root, meta.slot));
     }
 
     pub(super) fn park_block(
@@ -110,7 +151,7 @@ impl BeaconStateTile {
         let slot = SignedBeaconBlockView::slot(data);
         let proposer_index = SignedBeaconBlockView::proposer_index(data);
         if matches!(block.meta, BlockArrival::Gossip(_)) &&
-            self.intake.holds_other_proposal(slot, proposer_index, &block_root)
+            self.pending_blocks.holds_other_proposal(slot, proposer_index, &block_root)
         {
             silver_log::debug!(
                 block = hex32(&block_root),
@@ -122,7 +163,7 @@ impl BeaconStateTile {
         }
 
         let block_source = block.meta.source();
-        let proposer_slot = ProposerSlot::new(slot, proposer_index, scheduled);
+        let proposer_slot = ProposerSlot { slot, proposer_index, scheduled };
         let parked = if matches!(feedback, Feedback::RequestParent { .. }) {
             self.buffer_orphan(parent_root, block_root, block, proposer_slot, producers)
         } else {

@@ -75,10 +75,6 @@ pub struct StagedBlock {
 }
 
 impl StagedBlock {
-    pub fn state_id_mut(&mut self) -> &mut StateId {
-        &mut self.applied.id
-    }
-
     #[cfg(test)]
     pub fn with_state_id(
         parsed: ParsedBlock,

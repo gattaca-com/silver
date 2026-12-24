@@ -1,17 +1,18 @@
 use std::collections::hash_map::Entry;
 
-use flux::spine::{FluxSpine, SpineProducers};
+use flux_profiler::timed;
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, BeaconBlockHeader, Slot, StateId};
 use silver_common::{
     BlockSource, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, P2pStreamId, PayloadValidationStatus,
-    Pending, Released, SilverSpine, SyncNeed, Waiting, hex32, routes::BlockPin,
+    Pending, Released, Waiting, hex32, routes::BlockPin,
 };
 use silver_config::PendingBounds;
 
-use crate::{block::StagedBlock, error::RejectReason};
-
-type Producers = <SilverSpine as FluxSpine>::Producers;
+use crate::{
+    block::StagedBlock,
+    error::{PrecheckError, RejectReason},
+};
 
 const MAX_ORPHANS_PER_PARENT: usize = 4;
 /// A parent still missing this many wall slots after the park is not coming
@@ -34,19 +35,9 @@ impl BlockBlocker {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ProposerSlot {
-    slot: Slot,
-    proposer_index: u64,
-    scheduled: bool,
-}
-
-impl ProposerSlot {
-    pub(super) fn new(slot: Slot, proposer_index: u64, scheduled: bool) -> Self {
-        Self { slot, proposer_index, scheduled }
-    }
-
-    pub(super) fn slot(&self) -> Slot {
-        self.slot
-    }
+    pub(super) slot: Slot,
+    pub(super) proposer_index: u64,
+    pub(super) scheduled: bool,
 }
 
 /// Eviction order: unscheduled before scheduled, then oldest first.
@@ -57,11 +48,11 @@ struct Rank {
 }
 
 pub(super) struct BlockMeta {
-    root: B256,
-    slot: Slot,
+    pub(super) root: B256,
+    pub(super) slot: Slot,
     proposer_index: u64,
     rank: Rank,
-    arrival: BlockArrival,
+    pub(super) arrival: BlockArrival,
     parked_at: Slot,
 }
 
@@ -75,19 +66,6 @@ impl BlockMeta {
         let ProposerSlot { slot, proposer_index, scheduled } = proposer_slot;
         let rank = Rank { scheduled, slot };
         Self { root, slot, proposer_index, rank, arrival, parked_at }
-    }
-
-    pub(super) fn arrival(&self) -> &BlockArrival {
-        &self.arrival
-    }
-
-    pub(super) fn refetch_lapped(&self, producers: &mut Producers) {
-        silver_log::warn!(
-            block = hex32(&self.root),
-            slot = self.slot,
-            "parked block lapped in the tcache before its dependency arrived; re-requesting"
-        );
-        producers.produce(SyncNeed::missing_block(self.root, self.slot));
     }
 
     fn expired(&self, wall_slot: Slot) -> bool {
@@ -283,16 +261,18 @@ pub(super) struct PendingBlocks {
     /// Roots whose block failed the state transition or the EL, so a re-fetch
     /// or a child's parent chase does not run the same block again.
     rejected: FxHashMap<B256, Rejected>,
+    bounds: PendingBounds,
 }
 
 impl PendingBlocks {
-    pub(super) fn new(bounds: &PendingBounds) -> Self {
+    pub(super) fn new(bounds: PendingBounds) -> Self {
         Self {
             orphans: Orphans::new(bounds.max_parents),
             payload_orphans: Orphans::new(bounds.max_dc),
             staged: FxHashMap::default(),
             available: FxHashMap::default(),
             rejected: FxHashMap::default(),
+            bounds,
         }
     }
 
@@ -303,11 +283,37 @@ impl PendingBlocks {
         }
     }
 
+    /// False when the block may not wait. An orphan waits only above the
+    /// finalized slot, at most `future_tolerance` slots ahead of the wall
+    /// clock and `max_chain_len` slots ahead of the head.
     pub(super) fn park(
         &mut self,
         blocker: BlockBlocker,
         pending: Pending<BlockMeta, BlockPin>,
+        finalized_slot: Slot,
+        head_slot: Slot,
     ) -> bool {
+        let BlockMeta { slot: block_slot, parked_at: wall_slot, .. } = pending.meta;
+        if matches!(blocker, BlockBlocker::ParentImported(_)) {
+            if block_slot <= finalized_slot || block_slot > wall_slot + self.bounds.future_tolerance
+            {
+                silver_log::debug!(
+                    block_slot,
+                    wall_slot,
+                    "orphan outside the pending window; dropped"
+                );
+                return false;
+            }
+            if block_slot.saturating_sub(head_slot) > self.bounds.max_chain_len as u64 {
+                silver_log::warn!(
+                    block_slot,
+                    head_slot,
+                    limit = self.bounds.max_chain_len,
+                    "orphan too far ahead"
+                );
+                return false;
+            }
+        }
         self.orphans_of(blocker).park(blocker.parent(), pending)
     }
 
@@ -351,6 +357,10 @@ impl PendingBlocks {
         self.staged.len()
     }
 
+    pub(super) fn can_stage(&self) -> bool {
+        self.staged.len() < self.bounds.max_dc
+    }
+
     pub(super) fn is_staged(&self, block_root: &B256) -> bool {
         self.staged.contains_key(block_root)
     }
@@ -374,8 +384,25 @@ impl PendingBlocks {
         self.rejected_reason(block_root) == Some(RejectReason::FailedTransition)
     }
 
-    pub(super) fn payload_processed(&self, block_root: &B256) -> bool {
-        self.rejected.get(block_root).is_some_and(|r| r.payload_processed)
+    /// A new copy of a block that is staged or rejected here.
+    pub(super) fn check_block(&self, block_root: B256) -> Result<(), PrecheckError> {
+        if self.is_staged(&block_root) {
+            return Err(PrecheckError::AwaitingData { block_root });
+        }
+        match self.rejected_reason(&block_root) {
+            Some(reason) => Err(PrecheckError::Rejected { block_root, reason }),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn check_parent(
+        &self,
+        parent_root: B256,
+        block_root: B256,
+    ) -> Result<(), PrecheckError> {
+        let Some(rejected) = self.rejected.get(&parent_root) else { return Ok(()) };
+        let Rejected { reason, payload_processed, .. } = *rejected;
+        Err(PrecheckError::ParentRejected { parent_root, block_root, reason, payload_processed })
     }
 
     /// The block can never import, so neither can its orphans. `payload_parent`
@@ -469,6 +496,7 @@ impl PendingBlocks {
     /// Finalization pruned fork choice. A held block no longer descends from
     /// the finalized block when its parent went with it, or when it sits at or
     /// below the finalized slot, beside that block. Its orphans go with it.
+    #[timed]
     pub(super) fn drop_outdated(
         &mut self,
         finalized_slot: Slot,
@@ -487,6 +515,16 @@ impl PendingBlocks {
             orphans.waiting.discard(root);
             false
         });
+
+        silver_log::debug!(
+            orphan_parents = self.orphan_parents(),
+            finalized_slot,
+            "clear held blocks at finalization"
+        );
+        self.available.retain(|_, slot| *slot > finalized_slot);
+        self.rejected.retain(|_, r| r.slot > finalized_slot);
+        self.orphans.clear_outdated(finalized_slot);
+        self.payload_orphans.clear_outdated(finalized_slot);
     }
 
     /// At or below the data availability floor no block waits for its
@@ -505,14 +543,7 @@ impl PendingBlocks {
         before - staged.len()
     }
 
-    pub(super) fn clear_outdated(&mut self, finalized_slot: Slot) {
-        self.available.retain(|_, slot| *slot > finalized_slot);
-        self.rejected.retain(|_, r| r.slot > finalized_slot);
-        self.orphans.clear_outdated(finalized_slot);
-        self.payload_orphans.clear_outdated(finalized_slot);
-    }
-
     pub(super) fn state_ids_mut(&mut self) -> impl Iterator<Item = &mut StateId> {
-        self.staged.values_mut().map(StagedBlock::state_id_mut)
+        self.staged.values_mut().map(|staged| &mut staged.applied.id)
     }
 }

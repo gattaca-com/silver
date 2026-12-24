@@ -270,7 +270,7 @@ impl BeaconStateTile {
         let root = PayloadAttestationData::beacon_block_root(data);
         let slot = PayloadAttestationData::slot(data);
         let Some((view, committee, fork_data_root)) = self.payload_committee(root, slot) else {
-            if self.intake.failed_transition(root) {
+            if self.pending_blocks.failed_transition(root) {
                 return Err(Feedback::reject("ptc block failed validation"));
             }
             return Err(Feedback::Ignore);

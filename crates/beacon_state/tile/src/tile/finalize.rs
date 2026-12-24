@@ -41,12 +41,15 @@ impl BeaconStateTile {
         let fork_choice = &self.fork_choice;
         let finalized_epoch = fork_choice.finalized_checkpoint().epoch;
         let finalized_slot = finalized_epoch * SLOTS_PER_EPOCH;
-        self.intake.drop_outdated(finalized_slot, |root| fork_choice.find_node_idx(root).is_some());
+        self.pending_blocks
+            .drop_outdated(finalized_slot, |parent| fork_choice.find_node_idx(parent).is_some());
         self.states
             .drop_outdated(finalized_epoch, |root| fork_choice.find_node_idx(root).is_some());
         self.block_production.drop_outdated(|parent| fork_choice.find_node_idx(parent).is_some());
         self.payload_execution_requests
             .drop_outdated(|root| fork_choice.find_node_idx(root).is_some());
+        self.pending_envelopes
+            .drop_outdated(finalized_slot, |root| fork_choice.find_node_idx(root).is_some());
 
         // `on_slot_start` may have rolled the head past the last node, and
         // staged blocks hold committed ids of their own: neither is a
@@ -56,7 +59,7 @@ impl BeaconStateTile {
             &mut self.last_applied,
             self.fork_choice
                 .live_state_ids_mut()
-                .chain(self.intake.state_ids_mut())
+                .chain(self.pending_blocks.state_ids_mut())
                 .chain(self.block_production.state_ids_mut()),
         );
 

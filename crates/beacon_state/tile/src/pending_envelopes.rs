@@ -1,16 +1,20 @@
 use std::mem;
 
 use flux::spine::{FluxSpine, SpineProducers};
+use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
-    BlockSource, EngineNewPayloadEnvelopeReq, EngineReq, Pending, SilverSpine, SyncNeed, Unblocked,
-    Waiting, hex32,
+    BlockSource, EngineNewPayloadEnvelopeReq, EngineReq, PayloadValidationStatus, Pending,
+    SilverSpine, SyncNeed, Unblocked, Waiting, hex32,
     routes::EnvelopePin,
     ssz_view::{
-        ExecutionPayloadEnvelopeView as Envelope,
+        ExecutionPayloadEnvelopeView as Envelope, ExecutionPayloadView,
         SignedExecutionPayloadEnvelopeView as SignedPayload,
     },
+    ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
 };
+
+use crate::{feedback::Feedback, validate::envelope_block_hash_matches};
 
 type Producers = <SilverSpine as FluxSpine>::Producers;
 
@@ -29,7 +33,7 @@ pub(super) enum EnvelopeBlocker {
 }
 
 impl EnvelopeBlocker {
-    pub(super) fn root(self) -> B256 {
+    fn root(self) -> B256 {
         match self {
             Self::BlockImported(root) | Self::Verdict(root) | Self::ColumnsAvailable(root) => root,
         }
@@ -37,22 +41,14 @@ impl EnvelopeBlocker {
 }
 
 pub(super) struct EnvelopeMeta {
-    slot: Slot,
-    arrival: EnvelopeArrival,
+    pub(super) slot: Slot,
+    pub(super) arrival: EnvelopeArrival,
     unanswered: bool,
 }
 
 impl EnvelopeMeta {
     pub(super) fn new(slot: Slot, arrival: EnvelopeArrival) -> Self {
         Self { slot, arrival, unanswered: false }
-    }
-
-    pub(super) fn slot(&self) -> Slot {
-        self.slot
-    }
-
-    pub(super) fn arrival(&self) -> EnvelopeArrival {
-        self.arrival
     }
 }
 
@@ -89,6 +85,14 @@ pub(super) struct PendingEnvelopes {
     awaiting_columns: Waiting<B256, EnvelopeMeta, EnvelopePin>,
     resent_slot: Slot,
     spare_roots: Vec<B256>,
+    /// Signature → block root.
+    el_rejected: FxHashMap<[u8; 96], B256>,
+}
+
+pub(super) enum EnvelopeVerdict {
+    NotJudged,
+    /// With the envelope that waited for the verdict.
+    Judged(Option<Pending<EnvelopeMeta, EnvelopePin>>),
 }
 
 impl PendingEnvelopes {
@@ -100,6 +104,7 @@ impl PendingEnvelopes {
             awaiting_columns: Waiting::new(cap),
             resent_slot: 0,
             spare_roots: Vec::with_capacity(cap),
+            el_rejected: FxHashMap::default(),
         }
     }
 
@@ -191,7 +196,7 @@ impl PendingEnvelopes {
     }
 
     /// The slot of the envelope parked until `block_root` imports.
-    pub(super) fn awaiting_block(&self, block_root: &B256) -> Option<Slot> {
+    fn awaiting_block(&self, block_root: &B256) -> Option<Slot> {
         let parked = self.live(EnvelopeBlocker::BlockImported(*block_root));
         parked.map(|envelope| envelope.meta.slot)
     }
@@ -214,7 +219,10 @@ impl PendingEnvelopes {
 
     /// A signer publishes one envelope per slot, so a second root under the
     /// same signer and slot is the signer spamming, not a payload to keep.
-    pub(super) fn admits_signed(&self, block_root: &B256, slot: Slot, builder_index: u64) -> bool {
+    pub(super) fn admits_signed(&self, block_root: &B256, ssz: &[u8], clock: &SlotTicker) -> bool {
+        let envelope = SignedPayload::message(ssz);
+        let slot = ExecutionPayloadView::slot_number(Envelope::payload(envelope));
+        let builder_index = Envelope::builder_index(envelope);
         let signer = |ssz: &[u8]| Envelope::builder_index(SignedPayload::message(ssz));
         let same_signer = |pending: &Pending<EnvelopeMeta, EnvelopePin>| {
             pending.meta.arrival.signed() &&
@@ -222,26 +230,123 @@ impl PendingEnvelopes {
                 pending.read.is_live() &&
                 pending.read.buffer().is_ok_and(|(ssz, _)| signer(ssz) == builder_index)
         };
-        !self.holds(block_root) &&
+        clock.is_within_slot_range(slot, BLOCK_WAIT_SLOTS - 1, MAXIMUM_GOSSIP_CLOCK_DISPARITY) &&
+            !self.holds(block_root) &&
             !self.awaiting_block.iter().any(|(_, parked)| parked.iter().any(same_signer))
     }
 
-    pub(super) fn drop_signed_before(&mut self, oldest_slot: Slot) {
+    /// Every check runs when its block imports, and a copy that fails it is
+    /// refetched by root. The first copy parked stays.
+    pub(super) fn park_synced(
+        &mut self,
+        block_root: B256,
+        acquired: EnvelopePin,
+        ssz: &[u8],
+        producers: &mut Producers,
+    ) -> Feedback {
+        if !SignedPayload::check_canonical(ssz) {
+            return Feedback::reject("envelope malformed");
+        }
+        // Sync forgets what it was told on a reorg or retarget and fetches
+        // again, so a copy of a parked envelope reports it again.
+        let arrival = EnvelopeArrival::Network(BlockSource::Rpc);
+        let waiting = self
+            .awaiting_block(&block_root)
+            .or_else(|| self.park_unchecked(block_root, acquired, ssz, arrival));
+        if let Some(slot) = waiting {
+            producers.produce(SyncNeed::envelope_waiting(block_root, slot));
+        }
+        Feedback::Ignore
+    }
+
+    /// The first copy parked stays. The slot of a newly parked one.
+    pub(super) fn park_unchecked(
+        &mut self,
+        block_root: B256,
+        acquired: EnvelopePin,
+        ssz: &[u8],
+        arrival: EnvelopeArrival,
+    ) -> Option<Slot> {
+        if self.holds(&block_root) {
+            return None;
+        }
+        let envelope = SignedPayload::message(ssz);
+        let slot = ExecutionPayloadView::slot_number(Envelope::payload(envelope));
+        let pending = Pending { read: acquired, meta: EnvelopeMeta::new(slot, arrival) };
+        self.park(EnvelopeBlocker::BlockImported(block_root), pending).then_some(slot)
+    }
+
+    /// BLS signatures are deterministic: a rejected one either repeats the
+    /// rejected envelope or fails verification.
+    pub(super) fn is_el_rejected(&self, ssz: &[u8]) -> bool {
+        SignedPayload::check_size(ssz) &&
+            self.el_rejected.contains_key(SignedPayload::signature(ssz))
+    }
+
+    fn remember_el_rejected(
+        &mut self,
+        block_root: B256,
+        envelope: &Pending<EnvelopeMeta, EnvelopePin>,
+    ) {
+        if let Ok((ssz, _)) = envelope.read.buffer() {
+            self.el_rejected.insert(*SignedPayload::signature(ssz), block_root);
+        }
+    }
+
+    /// The EL's answer to the envelope of an imported block.
+    pub(super) fn on_verdict(
+        &mut self,
+        block_root: B256,
+        status: PayloadValidationStatus,
+        producers: &mut Producers,
+    ) -> EnvelopeVerdict {
+        let awaited = self.awaits_verdict(&block_root);
+        let envelope = self.unblock(EnvelopeBlocker::Verdict(block_root), producers);
+        // Gossip hashed its copy on arrival.
+        let committed = |envelope: &Pending<EnvelopeMeta, EnvelopePin>| {
+            envelope.meta.arrival == EnvelopeArrival::Network(BlockSource::Gossip) ||
+                envelope.read.buffer().is_ok_and(|(ssz, _)| envelope_block_hash_matches(ssz))
+        };
+        match status {
+            // A body that does not hash to the bid's block hash is not the
+            // committed payload, so its rejection says nothing about it:
+            // another envelope may carry it. A lapped copy cannot be hashed,
+            // and `unblock` has already asked for it again.
+            PayloadValidationStatus::Invalid
+                if awaited && !envelope.as_ref().is_some_and(committed) =>
+            {
+                if let Some(envelope) = &envelope {
+                    self.remember_el_rejected(block_root, envelope);
+                    self.request(block_root, envelope.meta.slot, producers);
+                }
+            }
+            PayloadValidationStatus::Refused => {
+                if let Some(envelope) = &envelope {
+                    self.remember_el_rejected(block_root, envelope);
+                }
+            }
+            PayloadValidationStatus::Unanswered => {
+                if let Some(envelope) = envelope {
+                    self.park_unanswered(block_root, envelope, producers);
+                }
+            }
+            _ => return EnvelopeVerdict::Judged(envelope),
+        }
+        EnvelopeVerdict::NotJudged
+    }
+
+    pub(super) fn expire(&mut self, wall_slot: Slot) {
+        let oldest_slot = (wall_slot + 1).saturating_sub(BLOCK_WAIT_SLOTS);
         self.awaiting_block.trim(|_, parked| {
             parked.retain(|p| !p.meta.arrival.signed() || p.meta.slot >= oldest_slot)
         });
     }
 
-    /// A block at or below the finalized slot is never imported, so an
-    /// envelope synced or replayed ahead of it is never released.
-    pub(super) fn drop_synced_through(&mut self, finalized_slot: Slot) {
-        self.awaiting_block.trim(|_, parked| {
-            parked.retain(|p| p.meta.arrival.signed() || p.meta.slot > finalized_slot)
-        });
-    }
-
-    /// Drops checked envelopes whose block left fork choice.
-    pub(super) fn drop_checked_unless(&mut self, keep: impl Fn(&B256) -> bool) {
+    /// Drops checked envelopes, and the record of rejected ones, whose block
+    /// left fork choice. A block at or below the finalized slot is never
+    /// imported, so an envelope synced or replayed ahead of it is never
+    /// released.
+    pub(super) fn drop_outdated(&mut self, finalized_slot: Slot, keep: impl Fn(&B256) -> bool) {
         for waiting in [&mut self.awaiting_verdict, &mut self.awaiting_columns] {
             waiting.trim(|root, checked| {
                 if !keep(root) {
@@ -249,12 +354,16 @@ impl PendingEnvelopes {
                 }
             });
         }
+        self.el_rejected.retain(|_, root| keep(root));
+        self.awaiting_block.trim(|_, parked| {
+            parked.retain(|p| p.meta.arrival.signed() || p.meta.slot > finalized_slot)
+        });
     }
 
     /// Spec: an envelope the EL did not judge is not imported, and may be
     /// queued. It waits for the next `resend_unanswered`, so a dead EL is not
     /// called in a loop.
-    pub(super) fn park_unanswered(
+    fn park_unanswered(
         &mut self,
         block_root: B256,
         mut envelope: Pending<EnvelopeMeta, EnvelopePin>,

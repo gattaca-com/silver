@@ -101,7 +101,7 @@ impl BeaconStateTile {
         };
 
         let waits_for_columns = self.waits_for_columns(&parsed);
-        if waits_for_columns && !self.intake.can_stage() {
+        if waits_for_columns && !self.pending_blocks.can_stage() {
             silver_log::warn!(
                 block = hex32(&parsed.block_root),
                 "too many blocks awaiting data availability; dropped"
@@ -264,7 +264,7 @@ impl BeaconStateTile {
     }
 
     pub(super) fn columns_pending(&self, block_root: &B256, slot: Slot) -> bool {
-        self.da_required(slot) && !self.intake.is_available(block_root)
+        self.da_required(slot) && !self.pending_blocks.is_available(block_root)
     }
 
     pub(super) fn replay_block(&mut self, read: TCacheRead, emit: impl FnMut(BeaconStateEvent)) {
@@ -330,7 +330,7 @@ impl BeaconStateTile {
                     return;
                 }
                 let arrival = EnvelopeArrival::Disk;
-                self.intake.park_unchecked_envelope(block_root, acquired.clone(), data, arrival);
+                self.pending_envelopes.park_unchecked(block_root, acquired.clone(), data, arrival);
             }
             EnvelopeCheck::Ignore | EnvelopeCheck::Reject => {
                 silver_log::warn!("replayed on-disk envelope rejected")
@@ -410,7 +410,7 @@ impl BeaconStateTile {
         match hold {
             Some((ssz, source)) => {
                 let staged = StagedBlock { parsed, applied, ssz, source, el_valid: false };
-                self.intake.stage(staged);
+                self.pending_blocks.stage(staged);
                 Feedback::AwaitData(block_root)
             }
             None => {
@@ -439,7 +439,7 @@ impl BeaconStateTile {
                     "block rejected"
                 );
                 let payload_parent = self.payload_parent(parsed, data);
-                self.intake.reject(
+                self.pending_blocks.reject(
                     parsed.block_root,
                     parsed.header.slot,
                     RejectReason::FailedTransition,
@@ -469,7 +469,7 @@ impl BeaconStateTile {
         slot: Slot,
         producers: &mut Producers,
     ) {
-        let Some(staged) = self.intake.mark_available(block_root, slot) else {
+        let Some(staged) = self.pending_blocks.mark_available(block_root, slot) else {
             silver_log::debug!(block = hex32(&block_root), slot, "DataColumnsAvailable received");
             self.release_available_envelope(block_root, producers);
             self.publish_status(producers);
@@ -484,7 +484,7 @@ impl BeaconStateTile {
                 slot,
                 "staged block dropped: its parent's payload is invalid"
             );
-            self.intake.reject(
+            self.pending_blocks.reject(
                 block_root,
                 block_slot,
                 RejectReason::InvalidPayload,
@@ -669,7 +669,7 @@ impl BeaconStateTile {
         if self.fork_choice.find_node_idx(&block_root).is_some() {
             return Err(PrecheckError::BlockKnown { block_root });
         }
-        self.intake.check_block(block_root)?;
+        self.pending_blocks.check_block(block_root)?;
 
         // EIP-8560 binds importing a block; its transition still allows them.
         if self.spec.attester_slashings_disabled_at(block_epoch) &&
@@ -690,7 +690,7 @@ impl BeaconStateTile {
             });
         }
 
-        self.intake.check_parent(parent_root, block_root)?;
+        self.pending_blocks.check_parent(parent_root, block_root)?;
         let Some(parent_idx) = self.fork_choice.find_node_idx(&parent_root) else {
             let last_applied_slot = self.head_state_slot();
             return Err(PrecheckError::ParentMissing {
