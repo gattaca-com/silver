@@ -544,14 +544,15 @@ impl BeaconStateTile {
             .parent(head.idx)
             .is_some_and(|parent| epoch > parent.slot / SLOTS_PER_EPOCH);
         let build_on_full = self.fork_choice.should_build_on_full(head.idx, node.slot + 1);
-        let wall_epoch = self.ticker.current_slot() / SLOTS_PER_EPOCH;
+        let wall_slot = self.ticker.current_slot();
+        let wall_epoch = wall_slot / SLOTS_PER_EPOCH;
         let digest = self.fork_digest(wall_epoch);
 
         BeaconStateEvent::Status {
             ssz: self.status_payload(digest, curr.root, head.idx),
             latest_block_slot: self.last_applied_block_slot(),
             sync_ancestor: self.sync_ancestor(head),
-            wall_slot: self.ticker.current_slot(),
+            wall_slot,
             head_optimistic: curr.optimistic,
             enr_fork_id: self.spec.enr_fork_id(wall_epoch, digest),
             head_roots: roots,
