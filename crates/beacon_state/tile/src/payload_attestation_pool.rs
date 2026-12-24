@@ -176,8 +176,8 @@ impl PayloadAttestationPool {
         }
     }
 
-    pub fn prune_before(&mut self, slot: Slot) {
-        self.aggregates.retain(|aggregate| slot_of(&aggregate.data) >= slot);
+    pub fn on_slot(&mut self, slot: Slot) {
+        self.aggregates.retain(|aggregate| slot_of(&aggregate.data) + 1 >= slot);
     }
 }
 
@@ -304,9 +304,9 @@ mod tests {
         assert_eq!(selected(&pool, &ROOT, 11).len(), MAX_PAYLOAD_ATTESTATIONS);
         assert_eq!(selected(&pool, &ROOT, 12).len(), 0, "not the slot before");
 
-        pool.prune_before(10);
+        pool.on_slot(11);
         assert_eq!(selected(&pool, &ROOT, 10).len(), 0, "slot 9 pruned");
-        pool.prune_before(11);
+        pool.on_slot(12);
         assert!(selected(&pool, &ROOT, 11).is_empty());
     }
 }

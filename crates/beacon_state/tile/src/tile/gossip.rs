@@ -77,15 +77,7 @@ impl Vote {
         }
     }
 
-    fn is_seen(&self, tile: &BeaconStateTile) -> bool {
-        match self {
-            Self::Attestation(p) => tile.attestation_pool.has_seen(p),
-            Self::SyncMessage(vote) => tile.sync_contribution_pool.has_seen(vote),
-            Self::Ptc(vote) => tile.payload_attestation_pool.has_seen(vote),
-        }
-    }
-
-    fn dedup_key(&self) -> (u8, u64, u64, u64) {
+    pub(super) fn dedup_key(&self) -> (u8, u64, u64, u64) {
         match self {
             Self::Attestation(p) => {
                 let (attester, target_epoch) = p.dedup_key();
@@ -228,6 +220,14 @@ impl BeaconStateTile {
         Feedback::Accept
     }
 
+    fn has_seen(&self, vote: &Vote) -> bool {
+        match vote {
+            Vote::Attestation(p) => self.attestation_pool.has_seen(p),
+            Vote::SyncMessage(vote) => self.sync_contribution_pool.has_seen(vote),
+            Vote::Ptc(vote) => self.payload_attestation_pool.has_seen(vote),
+        }
+    }
+
     fn commit_vote(&mut self, vote: &Vote, signature: &CheckedSignature) -> Feedback {
         match vote {
             Vote::Attestation(p) => self.commit_attestation(p, signature),
@@ -323,7 +323,6 @@ impl BeaconStateTile {
     /// per-message verification so only the culprits are rejected.
     #[timed]
     fn verify_and_commit_votes(&mut self, producers: &mut Producers) {
-        debug_assert!(!self.vote_batch.deferred.is_empty());
         BeaconStateCounters::VoteBatchSize.set(self.vote_batch.deferred.len() as u64);
 
         self.prepare_votes(producers);
@@ -350,7 +349,7 @@ impl BeaconStateTile {
             // Deduplicate only against votes whose signatures have already
             // verified and been committed. An invalid earlier arrival with
             // the same key must not suppress a later valid vote.
-            if p.vote.is_seen(self) {
+            if self.has_seen(&p.vote) {
                 Self::local_verdict(&m, Feedback::AlreadySeen, producers);
                 continue;
             }
@@ -358,8 +357,7 @@ impl BeaconStateTile {
                 batch_ok ||
                 self.sig_batch.verify_one(&p.pubkey, &sig, &p.signing_root);
             if !valid {
-                let data = batched.pin.buffer().ok().map_or(&[][..], |(d, _)| d);
-                self.reject_gossip(&m, data, "vote bad signature", producers);
+                self.gossip_verdict(&batched, Feedback::reject("vote bad signature"), producers);
                 continue;
             }
             committed_ptc |= matches!(p.vote, Vote::Ptc(_));
@@ -369,18 +367,8 @@ impl BeaconStateTile {
             {
                 self.detection.record_vote(&p.buf);
             }
-            match feedback {
-                Feedback::Accept => {
-                    Self::relay_gossip(&m, batched.relay(), None, producers);
-                    accepted = true;
-                }
-                feedback => {
-                    if let Feedback::Request(need) = feedback {
-                        producers.produce(need);
-                    }
-                    Self::local_verdict(&m, feedback, producers);
-                }
-            }
+            accepted |= feedback == Feedback::Accept;
+            self.gossip_verdict(&batched, feedback, producers);
         }
 
         // PTC votes all dirty the same fork-choice structure; fold the whole
@@ -429,9 +417,6 @@ impl BeaconStateTile {
             };
             match prepared {
                 Ok(p) => self.vote_batch.prepared.push((batched, p)),
-                Err(Feedback::Reject { reason, .. }) => {
-                    self.reject_gossip(&vote, data, reason, producers)
-                }
                 Err(Feedback::AlreadySeen) => {
                     let conflict = match (vote.topic, data.try_into()) {
                         (GossipTopic::BeaconAttestation(_), Ok(single)) => {
@@ -442,7 +427,7 @@ impl BeaconStateTile {
                     let feedback = conflict.map_or(Feedback::AlreadySeen, Feedback::Slashable);
                     Self::local_verdict(&vote, feedback, producers)
                 }
-                Err(feedback) => Self::local_verdict(&vote, feedback, producers),
+                Err(feedback) => self.gossip_verdict(&batched, feedback, producers),
             }
         }
         self.vote_batch.deferred = batch;
@@ -453,34 +438,15 @@ impl BeaconStateTile {
             .checker
             .check_all(prepared.iter().map(|(_, p)| &p.signature), |s| checked.push(s));
         for ((batched, p), sig) in prepared.drain(..).zip(checked.drain(..)) {
-            let BatchedVote { vote, ref pin, .. } = batched;
-            if self.gossip_bans.blocked_in_batch(&vote) {
+            if self.gossip_bans.blocked_in_batch(&batched.vote) {
                 continue;
             }
             let Some(sig) = sig else {
-                let data = pin.buffer().ok().map_or(&[][..], |(d, _)| d);
-                self.reject_gossip(&vote, data, p.vote.signature_malformed(), producers);
+                let malformed = Feedback::reject(p.vote.signature_malformed());
+                self.gossip_verdict(&batched, malformed, producers);
                 continue;
             };
-            // Pair only the first candidate for each dedup key, but retain
-            // later candidates. If that representative makes the batch fail,
-            // fallback verification can still find a later valid candidate
-            // for the same key. An API-verified representative is never
-            // paired, and may be refused, so it vouches for no later
-            // candidate. A sync message on several subnets carries one
-            // signature, paired once.
-            let key = p.vote.dedup_key();
-            let paired = self
-                .vote_batch
-                .pending
-                .iter()
-                .any(|(m, q, _)| !m.vote.is_api_verified() && q.vote.dedup_key() == key) ||
-                matches!(p.vote, Vote::SyncMessage(_)) &&
-                    self.sig_batch.contains(&p.pubkey, sig, &p.signing_root);
-            if !paired && !vote.is_api_verified() {
-                self.sig_batch.push_parsed(&p.pubkey, sig, p.signing_root);
-            }
-            self.vote_batch.pending.push((batched, p, sig));
+            self.vote_batch.pair(batched, p, sig, &mut self.sig_batch);
         }
         self.vote_batch.prepared = prepared;
         self.vote_batch.checked = checked;
@@ -845,7 +811,7 @@ impl BeaconStateTile {
                 self.handle_aggregate_and_proof(data, local)
             };
             accepted |= feedback == Feedback::Accept;
-            self.gossip_verdict(&batch[index], data, feedback, producers);
+            self.gossip_verdict(&batch[index], feedback, producers);
         }
         if accepted {
             self.publish_status(producers);
@@ -880,13 +846,13 @@ impl BeaconStateTile {
             let checked = match self.check_aggregate(&parsed, Some(vote)) {
                 Ok(checked) => checked,
                 Err(feedback) => {
-                    self.gossip_verdict(&batch[index], data, feedback, producers);
+                    self.gossip_verdict(&batch[index], feedback, producers);
                     continue;
                 }
             };
             match self.push_aggregate_sigs(&parsed, &checked) {
                 Ok(signature) => pending.push((index, signature)),
-                Err(feedback) => self.gossip_verdict(&batch[index], data, feedback, producers),
+                Err(feedback) => self.gossip_verdict(&batch[index], feedback, producers),
             }
         }
     }
@@ -907,13 +873,15 @@ impl BeaconStateTile {
     fn gossip_verdict(
         &mut self,
         batched: &BatchedVote,
-        data: &[u8],
         feedback: Feedback,
         producers: &mut Producers,
     ) {
         let m = &batched.vote;
         match feedback {
-            Feedback::Reject { reason, .. } => self.reject_gossip(m, data, reason, producers),
+            Feedback::Reject { reason, .. } => {
+                let data = batched.pin.buffer().ok().map_or(&[][..], |(d, _)| d);
+                self.reject_gossip(m, data, reason, producers)
+            }
             Feedback::Accept => Self::relay_gossip(m, batched.relay(), None, producers),
             Feedback::Request(need) => {
                 producers.produce(need);

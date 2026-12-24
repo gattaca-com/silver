@@ -86,6 +86,32 @@ impl SingleVoteBatch {
             pending: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
         }
     }
+
+    /// Pairs only the first candidate for each dedup key, but retains later
+    /// candidates. If that representative makes the batch fail, fallback
+    /// verification can still find a later valid candidate for the same key. An
+    /// API-verified representative is never paired, and may be refused, so it
+    /// vouches for no later candidate. A sync message on several subnets
+    /// carries one signature, paired once.
+    fn pair(
+        &mut self,
+        batched: BatchedVote,
+        p: Unverified<Vote>,
+        sig: CheckedSignature,
+        sig_batch: &mut bls::SigBatch,
+    ) {
+        let key = p.vote.dedup_key();
+        let paired = self
+            .pending
+            .iter()
+            .any(|(m, q, _)| !m.vote.is_api_verified() && q.vote.dedup_key() == key) ||
+            matches!(p.vote, Vote::SyncMessage(_)) &&
+                sig_batch.contains(&p.pubkey, sig, &p.signing_root);
+        if !paired && !batched.vote.is_api_verified() {
+            sig_batch.push_parsed(&p.pubkey, sig, p.signing_root);
+        }
+        self.pending.push((batched, p, sig));
+    }
 }
 
 struct AggregateBatch {
@@ -698,11 +724,10 @@ impl BeaconStateTile {
             self.precompute_next_epoch_shuffling(state_epoch);
         }
         self.fork_choice_tick(|event| producers.produce(event));
-        let floor = slot.saturating_sub(1);
         self.attestation_pool.on_slot(slot);
         self.pending_aggregates.on_slot(slot);
-        self.sync_contribution_pool.prune_before(floor);
-        self.payload_attestation_pool.prune_before(floor);
+        self.sync_contribution_pool.on_slot(slot);
+        self.payload_attestation_pool.on_slot(slot);
         self.builder_bids.on_slot(slot);
         let head = self.states.read_view(self.states.last_applied());
         if let Some(custody_raised) = self.proposer_settings.on_slot(slot, &head) {
