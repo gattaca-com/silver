@@ -1,6 +1,6 @@
 use silver_common::{
     BroadcastValidation, LocalGossipFailure, ProposedPayload, routes,
-    ssz_view::SignedExecutionPayloadEnvelopeView, typed,
+    ssz_view::SignedExecutionPayloadEnvelopeView, ticker::MAXIMUM_GOSSIP_CLOCK_DISPARITY, typed,
 };
 
 use super::*;

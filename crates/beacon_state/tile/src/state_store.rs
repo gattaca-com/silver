@@ -165,6 +165,15 @@ impl StateStore {
         self.owner.state().epoch.view_opt(id.epoch_idx).state()
     }
 
+    /// Fulu proposer selection via `proposer_lookahead`, fixed at the state's
+    /// prior epoch boundary. `None` outside its current and next epoch.
+    pub fn expected_proposer(&self, id: StateId, slot: Slot) -> Option<u64> {
+        let state = self.owner.state();
+        let state_epoch = state.slot_states.view(id.slot_idx).slot_number() / SLOTS_PER_EPOCH;
+        let lookahead_idx = slot.checked_sub(state_epoch * SLOTS_PER_EPOCH)?;
+        state.epoch.view_opt(id.epoch_idx).proposer_at(lookahead_idx as usize)
+    }
+
     pub fn validator_count(&self, id: StateId) -> usize {
         self.owner.state().validators.view(id.validators_idx).count()
     }

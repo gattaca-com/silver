@@ -21,7 +21,7 @@ use silver_common::{
     RpcResponse, SidecarBidResponse, SilverSpine, SyncUpdate, TCacheError, TCacheProducer,
     TCacheRead, TCacheTable, TProducer, hex32, routes,
     ssz_view::{STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
-    ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
+    ticker::{SlotTicker, TickEvent},
     typed,
 };
 use silver_config::SyncingConfig;

@@ -42,7 +42,7 @@ use silver_ssz::ssz_view::{
 
 #[cfg(feature = "ef_tests")]
 use super::block_production::BodyOperations;
-use super::{block::lookahead_proposer, block_production::Proposal, *};
+use super::{block_production::Proposal, *};
 use crate::{
     attestation_pool::is_aggregator,
     block::{ParsedBlock, StagedBlock},
@@ -2539,8 +2539,7 @@ fn block_relay_requires_the_expected_proposer() {
                 adapter.consume(|_: PeerEvent, _| {});
 
                 let epoch_start = tile.epoch_start_state(tile.states.last_applied(), slot);
-                let expected =
-                    lookahead_proposer(&tile.states.read_view(epoch_start), slot).unwrap();
+                let expected = tile.states.expected_proposer(epoch_start, slot).unwrap();
                 let proposer = if want_relay { expected } else { (expected + 1) % VALIDATORS };
 
                 let stamp = slot * SpecConfig::mainnet().seconds_per_slot();
@@ -2914,9 +2913,10 @@ fn old_orphans_make_room_for_fresh_ones() {
     assert_eq!(missing_blocks(&mut sink).len() as u64, cap);
 
     let child_slot = 81;
-    let expected =
-        lookahead_proposer(&tile.states.read_view(tile.states.last_applied()), child_slot)
-            .expect("the head's lookahead covers the next slot");
+    let expected = tile
+        .states
+        .expected_proposer(tile.states.last_applied(), child_slot)
+        .expect("the head's lookahead covers the next slot");
     for (proposer_index, parent) in [(expected, [0x5A; 32]), ((expected + 1) % 3, [0x5B; 32])] {
         let child = empty_block_at(child_slot, proposer_index, parent);
         gossip(&mut tile, &child);

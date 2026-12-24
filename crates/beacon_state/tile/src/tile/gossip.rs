@@ -29,7 +29,7 @@ use silver_common::{
 };
 use silver_ssz::ssz_view::SignedExecutionPayloadBidView;
 
-use super::{BeaconStateTile, Feedback, Producers, block::lookahead_proposer};
+use super::{BeaconStateTile, Feedback, Producers};
 use crate::{
     attestation_pool::{
         AdmittedAggregate, AttestationPool, AttestedBlock, PreparedAttestation, Recorded,
@@ -1314,7 +1314,7 @@ impl BeaconStateTile {
                     &rv,
                     ssz,
                     fork_version,
-                    lookahead_proposer(&rv, slot),
+                    self.states.expected_proposer(parent.state_id, slot),
                 )
             });
         match checked {
