@@ -270,8 +270,8 @@ impl Operations {
     }
 
     /// Replaces `slashings`, `exits` and `bls_changes` with what a block may
-    /// carry on `pre_state`, the proposal's parent advanced into its epoch: in
-    /// validator order, up to the limit of each list.
+    /// carry on `pre_state`, the proposal's parent advanced into its epoch.
+    /// Exits and changes come in validator order.
     pub fn select(
         &self,
         spec: &SpecConfig,
