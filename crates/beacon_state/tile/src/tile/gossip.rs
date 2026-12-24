@@ -382,7 +382,13 @@ impl BeaconStateTile {
                     let feedback = conflict.map_or(Feedback::AlreadySeen, Feedback::Slashable);
                     Self::local_verdict(&vote, feedback, producers)
                 }
-                Err(feedback) => self.gossip_verdict(&batched, feedback, producers),
+                Err(feedback) => {
+                    debug_assert!(
+                        !matches!(feedback, Feedback::Accept | Feedback::Request(_)),
+                        "a vote is accepted only after its signature"
+                    );
+                    self.gossip_verdict(&batched, feedback, producers)
+                }
             }
         }
         self.vote_batch.deferred = batch;
