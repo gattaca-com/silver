@@ -1,5 +1,6 @@
 #![allow(clippy::result_large_err)]
 
+mod block;
 pub mod counters;
 pub mod error;
 mod feedback;
@@ -10,8 +11,10 @@ mod payload_votes;
 mod seen_aggregates;
 mod seen_validators;
 pub mod shuffling;
+mod shuffling_cache;
 pub mod ssz_hash;
 pub mod ssz_hash_gloas;
+mod state_store;
 pub mod stf;
 mod sync_contribution_pool;
 pub mod tile;

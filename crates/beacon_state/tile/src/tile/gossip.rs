@@ -40,7 +40,6 @@ use super::{
     pending_blocks::{BlockArrival, BlockBlocker},
     pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     seen_proposer_preferences::ProposerPreferences,
-    state_store::Committees,
 };
 use crate::{
     counters::BeaconStateCounters,
@@ -52,6 +51,7 @@ use crate::{
     merkle,
     payload_attestation_pool::PtcVote,
     seen_aggregates::Coverage,
+    shuffling_cache::ShufflingRequest,
     ssz_hash,
     stf::{
         self, decode_bid, is_gas_limit_target_compatible, max_gas_limit_after,
@@ -303,12 +303,12 @@ impl BeaconStateTile {
         let att_epoch = att_slot / SLOTS_PER_EPOCH;
         // Validate committee membership against the canonical head.
         let view = self.states.read_view(canon_id);
-        let Some(shuffling_id) = ShufflingId::from_state(&view, att_epoch) else {
+        let Some(request) = ShufflingRequest::new(&view, att_epoch) else {
             return Err(Feedback::Ignore);
         };
+        let shuffling_id = request.id();
         let attested = self.check_attested_block(SingleAttestationView::data(buf), shuffling_id)?;
-        let fork_data_root = self.states.fork_data_root(self.spec.fork_version_at(target_epoch));
-        let Committees { view, shuffling } = self.states.committees(canon_id, shuffling_id);
+        let shuffling = self.shuffling_cache.get(request);
         if committee_index >= shuffling.committees_per_slot {
             return Err(attested.committee_reject("attestation committee index out of range"));
         }
@@ -330,6 +330,7 @@ impl BeaconStateTile {
         if attester_index >= view.validators.count() {
             return Err(Feedback::reject("attester index out of range"));
         }
+        let fork_data_root = self.states.fork_data_root(self.spec.fork_version_at(target_epoch));
         let domain = bls::domain_from_fork_data(bls::DOMAIN_BEACON_ATTESTER, &fork_data_root);
         let (data_root, signing_root) =
             self.attestation_root_memo.roots(SingleAttestationView::data(buf).as_bytes(), &domain);
@@ -495,7 +496,7 @@ impl BeaconStateTile {
             Err(_) => return Promotion::Dropped,
         };
 
-        let Some(shuffling) = self.states.cached_shuffling(shuffling_id) else {
+        let Some(shuffling) = self.shuffling_cache.find(shuffling_id) else {
             return Promotion::Dropped;
         };
         let validator_count = self.head_validator_count();
@@ -1086,15 +1087,15 @@ impl BeaconStateTile {
         let canon_id = self.epoch_start_state(self.canonical_state_id(), data.slot());
         let att_epoch = data.slot() / SLOTS_PER_EPOCH;
         let view = self.states.read_view(canon_id);
-        let Some(shuffling_id) = ShufflingId::from_state(&view, att_epoch) else {
+        let Some(request) = ShufflingRequest::new(&view, att_epoch) else {
             return Feedback::Ignore;
         };
-        if self.fork_choice.check_vote(&data.into(), shuffling_id, VoteSource::Block) !=
+        if self.fork_choice.check_vote(&data.into(), request.id(), VoteSource::Block) !=
             VoteStatus::Eligible
         {
             return Feedback::Ignore;
         }
-        let Committees { view, shuffling } = self.states.committees(canon_id, shuffling_id);
+        let shuffling = self.shuffling_cache.get(request);
         let n = view.validators.count();
         if stf::AttestedCommittees::new(att, &shuffling)
             .and_then(|c| c.attesters_into(n, &mut self.attesters))
@@ -1153,10 +1154,8 @@ impl BeaconStateTile {
         let fork_version = self.spec.fork_version_at(parsed.agg_data.target_epoch());
         let fork_data_root = self.states.fork_data_root(fork_version);
         let view = self.states.read_view(checked.state_id);
-        let shuffling = self
-            .states
-            .cached_shuffling(checked.shuffling_id)
-            .expect("resolved by check_aggregate");
+        let shuffling =
+            self.shuffling_cache.find(checked.shuffling_id).expect("resolved by check_aggregate");
         let committees = stf::AttestedCommittees::new(parsed.aggregate_bytes, &shuffling)
             .expect("checked by check_aggregate");
         let data_root = checked.data_root;
@@ -1382,9 +1381,10 @@ impl BeaconStateTile {
             return Err(Feedback::reject("aggregator index out of range"));
         }
 
-        let Some(shuffling_id) = ShufflingId::from_state(&view, parsed.att_epoch) else {
+        let Some(request) = ShufflingRequest::new(&view, parsed.att_epoch) else {
             return Err(Feedback::Ignore);
         };
+        let shuffling_id = request.id();
         let attested = self.check_attested_block(parsed.agg_data, shuffling_id)?;
         if attested == AttestedBlock::Unknown {
             let root = *parsed.agg_data.beacon_block_root();
@@ -1397,7 +1397,7 @@ impl BeaconStateTile {
             }
             return Err(Feedback::Ignore);
         }
-        let Committees { shuffling, .. } = self.states.committees(state_id, shuffling_id);
+        let shuffling = self.shuffling_cache.get(request);
         if committee_index >= shuffling.committees_per_slot {
             return Err(attested.committee_reject("aggregate committee index out of range"));
         }
@@ -1445,8 +1445,8 @@ impl BeaconStateTile {
         let CheckedAggregate { committee_index, data_root, coverage, committee_len, .. } = *checked;
         if !local {
             let shuffling = self
-                .states
-                .cached_shuffling(checked.shuffling_id)
+                .shuffling_cache
+                .find(checked.shuffling_id)
                 .expect("resolved by check_aggregate");
             let committee = shuffling.committee(parsed.agg_slot, committee_index);
             self.detection.record_aggregate(parsed.aggregate_bytes, committee);

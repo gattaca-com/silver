@@ -3,8 +3,8 @@ use std::mem;
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BodyFork, BodyOffsets, Checkpoint, PtcCommittee, SLOTS_PER_EPOCH, ShufflingId, Slot,
-    StateId, StateView, bls::CheckedSignature,
+    B256, BodyFork, BodyOffsets, Checkpoint, PtcCommittee, SLOTS_PER_EPOCH, Slot, StateId,
+    StateView, bls::CheckedSignature,
 };
 use silver_common::{
     BeaconStateEvent, PayloadValidationStatus, SYNC_FETCH_CEILING, hex32,
@@ -17,7 +17,8 @@ use silver_common::{
 
 use super::{BeaconStateTile, Feedback, Producers, SelectedHead};
 use crate::{
-    payload_attestation_pool::PtcVote, payload_votes::PayloadVotes, stf, unverified::Unverified,
+    payload_attestation_pool::PtcVote, payload_votes::PayloadVotes,
+    shuffling_cache::ShufflingRequest, stf, unverified::Unverified,
 };
 
 impl BeaconStateTile {
@@ -91,7 +92,7 @@ impl BeaconStateTile {
         self.weigh_boost_parent_equivocators();
         self.fork_choice.recompute_head();
         self.follow_head(emit);
-        self.states.protect_shufflings(self.last_applied);
+        self.shuffling_cache.protect_head(&self.states.read_view(self.last_applied));
     }
 
     /// Runs on every recompute: a slashing can add equivocators mid-slot.
@@ -100,11 +101,10 @@ impl BeaconStateTile {
         let justified = self.justified_state();
         let node = self.fork_choice.node(parent);
         let slot = node.slot;
-        let shuffling_id =
-            ShufflingId::from_state(&self.states.read_view(node.state_id), slot / SLOTS_PER_EPOCH)
-                .expect("shuffling decision is in the block's state history");
-        self.states.committees(node.state_id, shuffling_id);
-        let shuffling = self.states.cached_shuffling(shuffling_id).expect("just shuffled");
+        let view = self.states.read_view(node.state_id);
+        let request = ShufflingRequest::new(&view, slot / SLOTS_PER_EPOCH)
+            .expect("shuffling decision is in the block's state history");
+        let shuffling = self.shuffling_cache.get(request);
         let committees = (0..shuffling.committees_per_slot)
             .flat_map(|index| shuffling.committee(slot, index).iter().copied());
         let validators = self.states.read_view(justified).validators;
@@ -246,21 +246,16 @@ impl BeaconStateTile {
         }
     }
 
-    fn payload_committee(
-        &mut self,
-        root: &B256,
-        slot: Slot,
-    ) -> Option<(StateView<'_>, &PtcCommittee, B256)> {
+    fn payload_committee(&self, root: &B256, slot: Slot) -> Option<(StateView<'_>, &PtcCommittee)> {
         let idx = self.fork_choice.find_node_idx(root)?;
         let node = self.fork_choice.node(idx);
         if node.slot != slot {
             return None;
         }
-        let (view, fork_data_root) =
-            self.states.view_with_fork_data_root(node.state_id, slot / SLOTS_PER_EPOCH);
+        let view = self.states.read_view(node.state_id);
         let committee =
             stf::get_ptc(&view.epoch, self.spec.gloas_fork_epoch, view.slot.current_epoch(), slot)?;
-        Some((view, committee, fork_data_root))
+        Some((view, committee))
     }
 
     pub(super) fn prepare_ptc(&mut self, ssz: &[u8]) -> Result<Unverified<PtcVote>, Feedback> {
@@ -269,12 +264,14 @@ impl BeaconStateTile {
         let data = PayloadAttestationMessage::data(message);
         let root = PayloadAttestationData::beacon_block_root(data);
         let slot = PayloadAttestationData::slot(data);
-        let Some((view, committee, fork_data_root)) = self.payload_committee(root, slot) else {
+        let Some((view, committee)) = self.payload_committee(root, slot) else {
             if self.pending_blocks.failed_transition(root) {
                 return Err(Feedback::reject("ptc block failed validation"));
             }
             return Err(Feedback::Ignore);
         };
+        let fork_version = view.epoch.fork_version_at(slot / SLOTS_PER_EPOCH);
+        let fork_data_root = self.states.fork_data_root(fork_version);
         PtcVote::prepare(message, &view, committee, &fork_data_root)
     }
 
@@ -295,7 +292,7 @@ impl BeaconStateTile {
             let data = PayloadAttestation::data(pa);
             let root = PayloadAttestationData::beacon_block_root(data);
             let slot = PayloadAttestationData::slot(data);
-            let Some((_, committee, _)) = self.payload_committee(root, slot) else {
+            let Some((_, committee)) = self.payload_committee(root, slot) else {
                 continue;
             };
             let votes = PayloadVotes::from_aggregate(pa, committee);
