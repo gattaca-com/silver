@@ -32,7 +32,7 @@ pub use crate::attestation_root_memo;
 use crate::{
     attestation_pool::AttestationPool,
     bid_pool::BidPool,
-    block_production::{BlockProduction, Proposal},
+    block_production::{BlockProduction, PayloadAttributes, Proposal},
     envelope_arrivals::EnvelopeArrivals,
     error::RejectReason,
     fork_choice::{AnchorPayload, ForkChoice, SelectedHead},
@@ -121,6 +121,7 @@ pub struct BeaconStateTile {
     sync_contribution_pool: SyncContributionPool,
     proposer_settings: ProposerSettings,
     block_production: BlockProduction,
+    payload_attributes: PayloadAttributes,
     /// Reused by every block we build.
     packed_operations: PackedOperations,
     operations: Operations,
@@ -226,6 +227,7 @@ impl BeaconStateTile {
             sync_contribution_pool: SyncContributionPool::new(val_cap),
             proposer_settings: ProposerSettings::new(default_fee_recipient, validator_custody),
             block_production: BlockProduction::new(payload_timeout),
+            payload_attributes: PayloadAttributes::default(),
             packed_operations: PackedOperations::default(),
             operations: Operations::new(val_cap),
             detection,

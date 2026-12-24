@@ -27,7 +27,9 @@ pub struct ProposalParent {
     pub timestamp: u64,
 }
 
+/// A bid checked on `parent`, which its block is then built on.
 pub struct BidCommitment<'a> {
+    pub(super) parent: &'a ProposalParent,
     /// SSZ `SignedExecutionPayloadBid`.
     pub(super) signed_bid: Cow<'a, [u8]>,
     /// Little-endian wei, including unweighted execution payments.
@@ -44,7 +46,7 @@ impl<'a> BidCommitment<'a> {
         bid: &ExecutionPayloadBid,
         signature: &[u8; 96],
         policy: &BidPolicy,
-        parent: &ProposalParent,
+        parent: &'a ProposalParent,
     ) -> Option<Self> {
         let BidPolicy { min_bid, builder_boost_factor: boost } = *policy;
         if bid.value < min_bid {
@@ -69,7 +71,7 @@ impl<'a> BidCommitment<'a> {
     /// terms.
     pub fn offered(
         offer: &BuilderBid<'a>,
-        parent: &ProposalParent,
+        parent: &'a ProposalParent,
         check: impl FnOnce(&ExecutionPayloadBid, &[u8; 96]) -> Result<bool, Feedback>,
     ) -> Option<Self> {
         let BuilderBid { entry, terms, signed_bid, .. } = *offer;
@@ -120,9 +122,10 @@ impl<'a> BidCommitment<'a> {
         gwei: u128,
         weight: BidWeight,
         builder_entry: Option<u32>,
-        parent: &ProposalParent,
+        parent: &'a ProposalParent,
     ) -> Self {
         Self {
+            parent,
             signed_bid,
             value: wei_from_gwei(gwei),
             weight,
@@ -135,7 +138,7 @@ impl<'a> BidCommitment<'a> {
     /// A self-built bid on the EL's `payload`.
     pub fn local(
         payload: &BoundaryPin,
-        parent: &ProposalParent,
+        parent: &'a ProposalParent,
     ) -> Result<Self, ProduceBlockFailure> {
         let (bytes, _) = payload.buffer().map_err(|_| ProduceBlockFailure::Internal)?;
         let frame = PayloadFrame::parse(bytes).ok_or(ProduceBlockFailure::Invalid)?;
@@ -174,7 +177,7 @@ impl<'a> BidCommitment<'a> {
 
     /// A self-built bid whose payload is never revealed, so the slot's
     /// payload is empty. Its `block_hash` is zero, which no parent has.
-    pub fn empty(parent: &ProposalParent) -> Self {
+    pub fn empty(parent: &'a ProposalParent) -> Self {
         let bid = ExecutionPayloadBid {
             prev_randao: parent.prev_randao,
             execution_requests_root: parent.requests_layout.empty_root(),
@@ -183,7 +186,7 @@ impl<'a> BidCommitment<'a> {
         Self::self_built(bid, parent)
     }
 
-    fn self_built(payload: ExecutionPayloadBid, parent: &ProposalParent) -> Self {
+    fn self_built(payload: ExecutionPayloadBid, parent: &'a ProposalParent) -> Self {
         let bid = ExecutionPayloadBid {
             parent_block_hash: parent.branch.parent_hash,
             parent_block_root: parent.branch.parent_root,
@@ -194,6 +197,7 @@ impl<'a> BidCommitment<'a> {
         let mut signed_bid = Vec::new();
         bid.write_signed_ssz(&G2_POINT_AT_INFINITY, &mut signed_bid);
         Self {
+            parent,
             signed_bid: signed_bid.into(),
             value: [0; 32],
             weight: BidWeight::local(&[0; 32]),

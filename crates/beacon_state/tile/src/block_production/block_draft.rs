@@ -13,7 +13,7 @@ use silver_common::{
 };
 use silver_ssz::block_body::{BeaconBlockBodyFulu, BeaconBlockBodyGloas, EMPTY_SYNC_AGGREGATE};
 
-use super::{BidCommitment, BoundaryPin, Proposal, ProposalParent};
+use super::{BidCommitment, BoundaryPin, Proposal};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BodyOperations<'a> {
@@ -46,7 +46,7 @@ pub enum PayloadSource<'a> {
     /// Before Gloas: a sidecar's `SignedBuilderBid`, its header in the body.
     Sidecar(&'a [u8]),
     /// Since Gloas.
-    Bid(&'a BidCommitment<'a>, &'a ProposalParent),
+    Bid(&'a BidCommitment<'a>),
 }
 
 impl<'a> PayloadSource<'a> {
@@ -76,7 +76,7 @@ impl<'a> PayloadSource<'a> {
     }
 
     pub fn builds_on_full_parent(&self) -> bool {
-        matches!(self, Self::Bid(commitment, _) if commitment.builds_on_full_parent)
+        matches!(self, Self::Bid(commitment) if commitment.builds_on_full_parent)
     }
 
     pub(super) fn log_assembled(&self, slot: Slot) {
@@ -87,7 +87,7 @@ impl<'a> PayloadSource<'a> {
             Self::Sidecar(_) => {
                 silver_log::info!(slot, "blinded block assembled on a sidecar bid")
             }
-            Self::Bid(commitment, _) => silver_log::info!(
+            Self::Bid(commitment) => silver_log::info!(
                 slot,
                 execution_value = wei_saturating(&commitment.value),
                 builder_entry = commitment.builder_entry,
@@ -147,7 +147,7 @@ impl<'a> BlockDraft<'a> {
                     BuilderBidFuluView::execution_requests(bid),
                 )
             }
-            PayloadSource::Bid(commitment, parent) => {
+            PayloadSource::Bid(commitment) => {
                 let body = BeaconBlockBodyGloas {
                     randao_reveal: &proposal.randao_reveal,
                     eth1_data: (fork == BodyFork::Gloas).then_some(eth1_data),
@@ -161,7 +161,7 @@ impl<'a> BlockDraft<'a> {
                     bls_to_execution_changes: operations.bls_to_execution_changes,
                     signed_execution_payload_bid: &commitment.signed_bid,
                     payload_attestations: operations.payload_attestations,
-                    parent_execution_requests: &parent.requests,
+                    parent_execution_requests: &commitment.parent.requests,
                 };
                 DraftBody::Gloas(body, fork)
             }

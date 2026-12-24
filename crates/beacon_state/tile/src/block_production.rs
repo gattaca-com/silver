@@ -3,10 +3,10 @@ use std::time::{Duration, Instant};
 use flux_profiler::timed;
 use silver_beacon_state_data::{B256, BeaconBlockHeader, Slot, StateId, StateView};
 use silver_common::{
-    BeaconStateEvent, BidPolicy, BuilderBidsResponse, EngineGetPayloadReq, EngineGetPayloadResp,
-    EnginePreparePayloadReq, EnginePreparePayloadResp, PayloadFrame, PreparedPayloadAttributes,
-    ProduceBlockFailure, ProducedBlock, ProducedEnvelope, SidecarBidRequest, SidecarBidResponse,
-    TCacheProducer, TCacheRead, TProducer, routes,
+    BidPolicy, BuilderBidsResponse, EngineGetPayloadReq, EngineGetPayloadResp,
+    EnginePreparePayloadReq, EnginePreparePayloadResp, PayloadFrame, ProduceBlockFailure,
+    ProducedBlock, ProducedEnvelope, SidecarBidRequest, SidecarBidResponse, TCacheProducer,
+    TCacheRead, TProducer, routes,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{BuilderBidFuluView, SignedBuilderBidFuluView},
     typed, wei_saturating,
@@ -18,13 +18,13 @@ mod bid_commitment;
 mod bid_weight;
 mod block_draft;
 mod local_payloads;
-mod payload_basis;
+mod payload_attributes;
 mod submitted_body;
 
 pub use bid_commitment::{BidCommitment, ProposalParent};
 pub use block_draft::{BlockDraft, BodyOperations, PayloadSource};
 use local_payloads::LocalPayloads;
-pub use payload_basis::{PayloadBasis, PayloadContext, PayloadInputs};
+pub use payload_attributes::{PayloadAttributes, PayloadBasis, PayloadContext, PayloadInputs};
 use submitted_body::SubmittedBody;
 
 type Reader = typed::Reader<routes::BeaconState>;
@@ -192,8 +192,7 @@ struct BuiltBlock {
 }
 
 /// Our own block: the open requests, what the EL was asked to prepare, and
-/// the block built last. A payload basis is announced once while the API has
-/// `payload_attributes` subscribers.
+/// the block built last.
 pub struct BlockProduction {
     building: Option<BlockBuild>,
     requests: Vec<Request>,
@@ -202,11 +201,6 @@ pub struct BlockProduction {
     local_payloads: LocalPayloads,
     next_engine_id: u64,
     payload_timeout: Duration,
-    attributes_wanted: bool,
-    announced: Option<PayloadBasis>,
-    /// Kept for the basis they were computed on, so a slot both prepared and
-    /// announced is swept once.
-    inputs: Option<(PayloadBasis, PayloadInputs)>,
 }
 
 impl BlockProduction {
@@ -219,9 +213,6 @@ impl BlockProduction {
             local_payloads: LocalPayloads::default(),
             next_engine_id: 0,
             payload_timeout,
-            attributes_wanted: false,
-            announced: None,
-            inputs: None,
         }
     }
 
@@ -263,11 +254,6 @@ impl BlockProduction {
         build.asked = None;
         build.local = None;
         false
-    }
-
-    pub fn known_inputs(&self, basis: &PayloadBasis) -> Option<PayloadInputs> {
-        let (computed_for, inputs) = self.inputs.as_ref()?;
-        computed_for.shares_inputs_with(basis).then_some(*inputs)
     }
 
     pub fn prepare(
@@ -332,7 +318,7 @@ impl BlockProduction {
         local: Result<(), ProduceBlockFailure>,
         bid_request: impl FnOnce() -> SidecarBidRequest,
     ) -> Result<Option<SidecarBidRequest>, ProduceBlockFailure> {
-        let deadline = Instant::now() + self.payload_timeout;
+        let timeout = self.payload_timeout;
         let build = self.build(proposal.slot, proposal.parent_root);
         let bid_counts = proposal.bid_policy.builder_boost_factor != 0;
         let to_ask = bid_counts && matches!(build.bid, BidReply::NotAsked);
@@ -340,6 +326,7 @@ impl BlockProduction {
             build.parent_hash = request.parent_hash;
             build.bid = BidReply::Awaiting;
         });
+        let deadline = Instant::now() + timeout;
         match local {
             Ok(()) => {
                 build.local = None;
@@ -529,8 +516,8 @@ impl BlockProduction {
                 let bid = SignedBuilderBidFuluView::message(signed_bid);
                 (None, *BuilderBidFuluView::value(bid), None, None)
             }
-            PayloadSource::Bid(bid, parent) => {
-                let branch = Some((parent.branch, parent.full));
+            PayloadSource::Bid(bid) => {
+                let branch = Some((bid.parent.branch, bid.parent.full));
                 (bid.local.as_ref(), bid.value, bid.builder_entry, branch)
             }
         };
@@ -620,59 +607,6 @@ impl BlockProduction {
         }
         self.local_payloads.prune_before(slot);
         self.submitted.prune_before(slot);
-    }
-
-    pub fn want_attributes(&mut self, wanted: bool) {
-        self.attributes_wanted = wanted;
-        self.announced = None;
-    }
-
-    pub fn wants_attributes(&self) -> bool {
-        self.attributes_wanted
-    }
-
-    /// Follows the next slot still to be produced. The slot stays announced
-    /// through its own start, where fork choice re-decides its parent payload.
-    pub fn slot_to_announce(&self, current: Slot, unproduced: Slot) -> Slot {
-        match self.announced {
-            Some(announced) if announced.slot >= current => announced.slot.max(unproduced),
-            _ => unproduced,
-        }
-    }
-
-    pub fn is_announced(&self, basis: &PayloadBasis) -> bool {
-        self.announced.as_ref() == Some(basis)
-    }
-
-    /// Publishes each basis once, and only to subscribers.
-    pub fn announce(
-        &mut self,
-        basis: &PayloadBasis,
-        inputs: &PayloadInputs,
-        producer: &mut TProducer,
-    ) -> Option<BeaconStateEvent> {
-        self.inputs = Some((*basis, *inputs));
-        if !self.attributes_wanted || self.is_announced(basis) {
-            return None;
-        }
-        let withdrawals = if inputs.withdrawals.is_empty() {
-            None
-        } else {
-            Some(inputs.post_withdrawals(basis.slot, producer)?)
-        };
-        self.announced = Some(*basis);
-        Some(BeaconStateEvent::PayloadAttributes(PreparedPayloadAttributes {
-            proposal_slot: basis.slot,
-            proposer_index: basis.proposer,
-            parent_block_root: basis.head_root,
-            parent_block_hash: basis.context.head_block_hash,
-            parent_block_number: basis.parent_block_number,
-            timestamp: basis.timestamp,
-            prev_randao: inputs.prev_randao,
-            fee_recipient: basis.context.fee_recipient,
-            target_gas_limit: basis.context.target_gas_limit,
-            withdrawals,
-        }))
     }
 }
 

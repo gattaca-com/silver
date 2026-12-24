@@ -91,7 +91,7 @@ impl BeaconStateTile {
         &mut self,
         basis: &PayloadBasis,
     ) -> Result<PayloadInputs, ProduceBlockFailure> {
-        if let Some(inputs) = self.block_production.known_inputs(basis) {
+        if let Some(inputs) = self.payload_attributes.known_inputs(basis) {
             return Ok(inputs);
         }
         let PayloadBasis { slot, head_root, context, .. } = *basis;
@@ -131,23 +131,23 @@ impl BeaconStateTile {
         wanted: bool,
         producers: &mut Producers,
     ) {
-        self.block_production.want_attributes(wanted);
+        self.payload_attributes.want(wanted);
         self.refresh_payload_attributes(producers);
     }
 
     pub(super) fn refresh_payload_attributes(&mut self, producers: &mut Producers) {
         let current = self.ticker.current_slot();
         let unproduced = current.max(self.last_applied_block_slot() + 1);
-        let slot = self.block_production.slot_to_announce(current, unproduced);
+        let slot = self.payload_attributes.slot_to_announce(current, unproduced);
         self.announce_payload_attributes(slot, producers);
     }
 
     pub(super) fn announce_payload_attributes(&mut self, slot: Slot, producers: &mut Producers) {
-        if !self.block_production.wants_attributes() {
+        if !self.payload_attributes.wanted() {
             return;
         }
         if let Ok(basis) = self.payload_basis(slot, PayloadPurpose::Announcement) &&
-            !self.block_production.is_announced(&basis) &&
+            !self.payload_attributes.is_announced(&basis) &&
             let Ok(inputs) = self.payload_inputs(&basis)
         {
             self.publish_payload_attributes(&basis, &inputs, producers);
@@ -161,7 +161,7 @@ impl BeaconStateTile {
         producers: &mut Producers,
     ) {
         if let Some(event) =
-            self.block_production.announce(basis, inputs, &mut self.events_producer)
+            self.payload_attributes.announce(basis, inputs, &mut self.events_producer)
         {
             producers.produce(event);
         }

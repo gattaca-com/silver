@@ -7772,12 +7772,12 @@ fn api_request_sent_during_the_first_sync_is_handled_once_following() {
 
     sink.produce(BeaconApiRequest::PayloadAttributesWanted(true));
     tile.loop_body(&mut adapter);
-    assert!(!tile.block_production.wants_attributes(), "the syncing loop leaves requests queued");
+    assert!(!tile.payload_attributes.wanted(), "the syncing loop leaves requests queued");
 
     sink.produce(SyncUpdate::Following);
     tile.loop_body(&mut adapter);
     tile.loop_body(&mut adapter);
-    assert!(tile.block_production.wants_attributes());
+    assert!(tile.payload_attributes.wanted());
 }
 
 /// Seeded states name validator 0 in every lookahead seat.
@@ -7789,7 +7789,7 @@ fn registered_proposer_gets_a_payload_prepared_on_the_head() {
     engine_requests(&mut sink);
     sink.consume(|_: BeaconStateEvent, _| {});
     register_proposer(&mut tile, 0, [7; 20]);
-    tile.block_production.want_attributes(true);
+    tile.payload_attributes.want(true);
 
     assert!(tile.prepare_payload(11, PayloadPurpose::OwnProposer, &mut adapter.producers).is_ok());
     let mut parent_block_numbers = Vec::new();

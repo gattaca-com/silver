@@ -333,6 +333,9 @@ impl BeaconStateTile {
             self.block_production.drop_sidecar_bid();
         }
         let payload = local.map_err(|failure| refused.unwrap_or(failure))?;
+        if let Some(block) = self.cached_block(&proposal) {
+            return Ok(block);
+        }
         let epoch = proposal.slot / SLOTS_PER_EPOCH;
         let max_blobs = self.spec.blob_params_at(epoch).max_blobs_per_block;
         let payload = PayloadSource::local(&payload, proposal.slot, max_blobs)?;
@@ -376,7 +379,7 @@ impl BeaconStateTile {
                 .ok()
         });
         for commitment in BidCommitment::ranked(local, external) {
-            match self.build_packed(proposal, &PayloadSource::Bid(&commitment, &parent)) {
+            match self.build_packed(proposal, &PayloadSource::Bid(&commitment)) {
                 Ok(block) => return Ok(block),
                 Err(error) => {
                     silver_log::warn!(slot, ?error, "candidate failed block construction");
@@ -385,7 +388,7 @@ impl BeaconStateTile {
         }
         silver_log::info!(slot, "no bid or local payload built; returning empty");
         let empty = BidCommitment::empty(&parent);
-        self.build_packed(proposal, &PayloadSource::Bid(&empty, &parent))
+        self.build_packed(proposal, &PayloadSource::Bid(&empty))
     }
 
     #[timed]
