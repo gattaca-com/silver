@@ -41,7 +41,7 @@ use silver_ssz::ssz_view::{
 };
 
 #[cfg(feature = "ef_tests")]
-use super::block_production::Operations;
+use super::block_production::BodyOperations;
 use super::{
     block::{ParsedBlock, StagedBlock, lookahead_proposer},
     block_production::Proposal,
@@ -9211,7 +9211,7 @@ fn operations_the_block_rejects_are_dropped_not_the_block() {
         tile_for_production(slot, state, SpecConfig::mainnet());
     let (_, payload) = publish_block_bytes(&mut boundary, &fixture_payload_frame(&block_ssz));
     let exit = [0; SIGNED_VOLUNTARY_EXIT_SIZE];
-    let operations = Operations { voluntary_exits: &exit, ..Operations::NONE };
+    let operations = BodyOperations { voluntary_exits: &exit, ..BodyOperations::NONE };
 
     let proposal = fixture_proposal(&tile, &block_ssz);
     let block = tile.block_for(proposal, payload, operations).expect("built without the exit");
@@ -9364,8 +9364,11 @@ fn fulu_block_rejecting_an_exit_drops_every_operation() {
         signed[112..].copy_from_slice(&signature.to_bytes());
     }
     let exit = [0; SIGNED_VOLUNTARY_EXIT_SIZE];
-    let operations =
-        Operations { proposer_slashings: &slashing, voluntary_exits: &exit, ..Operations::NONE };
+    let operations = BodyOperations {
+        proposer_slashings: &slashing,
+        voluntary_exits: &exit,
+        ..BodyOperations::NONE
+    };
 
     let proposal = fixture_proposal(&tile, &block_ssz);
     let block = tile.block_for(proposal, payload, operations).expect("built without the exit");
