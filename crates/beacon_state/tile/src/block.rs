@@ -1,6 +1,6 @@
 use silver_beacon_state_data::{
-    B256, BeaconBlockHeader, BodyOffsets, Checkpoint, SLOTS_PER_EPOCH, Slot, SpecConfig, StateId,
-    StateView, bls, hash_tree_root_block_header,
+    B256, BeaconBlockHeader, BodyOffsets, Checkpoint, ExecutionPayloadBid, SLOTS_PER_EPOCH, Slot,
+    SpecConfig, StateId, StateView, bls, hash_tree_root_block_header,
 };
 use silver_common::{
     BlockSource, PayloadResolution,
@@ -323,6 +323,25 @@ impl StagedBlock {
             votes,
         };
         Self { parsed, applied, ssz, source, el_valid: false }
+    }
+}
+
+/// The branch a bid extends: a parent beacon block and, through its full or
+/// empty payload, a parent execution payload. Bids compete within a branch.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub struct BidBranch {
+    pub slot: Slot,
+    pub parent_root: B256,
+    pub parent_hash: B256,
+}
+
+impl From<&ExecutionPayloadBid> for BidBranch {
+    fn from(bid: &ExecutionPayloadBid) -> Self {
+        Self {
+            slot: bid.slot,
+            parent_root: bid.parent_block_root,
+            parent_hash: bid.parent_block_hash,
+        }
     }
 }
 

@@ -40,9 +40,9 @@ use silver_ssz::ssz_view::{
     bitvector_word,
 };
 
+use super::*;
 #[cfg(feature = "ef_tests")]
-use super::block_production::BodyOperations;
-use super::{block_production::Proposal, *};
+use crate::block_production::{BodyOperations, PayloadSource};
 use crate::{
     attestation_pool::is_aggregator,
     block::{ParsedBlock, StagedBlock},
@@ -7796,12 +7796,12 @@ fn api_request_sent_during_the_first_sync_is_handled_once_following() {
 
     sink.produce(BeaconApiRequest::PayloadAttributesWanted(true));
     tile.loop_body(&mut adapter);
-    assert!(!tile.payload_attributes.wanted, "the syncing loop leaves requests queued");
+    assert!(!tile.payload_attributes.wanted(), "the syncing loop leaves requests queued");
 
     sink.produce(SyncUpdate::Following);
     tile.loop_body(&mut adapter);
     tile.loop_body(&mut adapter);
-    assert!(tile.payload_attributes.wanted);
+    assert!(tile.payload_attributes.wanted());
 }
 
 /// Seeded states name validator 0 in every lookahead seat.
@@ -7813,7 +7813,7 @@ fn registered_proposer_gets_a_payload_prepared_on_the_head() {
     engine_requests(&mut sink);
     sink.consume(|_: BeaconStateEvent, _| {});
     register_proposer(&mut tile, 0, [7; 20]);
-    tile.payload_attributes.wanted = true;
+    tile.payload_attributes.want(true);
 
     assert!(tile.prepare_payload(11, PayloadPurpose::OwnProposer, &mut adapter.producers).is_ok());
     let mut parent_block_numbers = Vec::new();
@@ -7842,7 +7842,7 @@ fn registered_proposer_gets_a_payload_prepared_on_the_head() {
         &mut adapter.producers,
     );
     assert_eq!(tile.block_production.payload_id(11, ANCHOR_ROOT), Some([9; 8]));
-    tile.block_production.prune_before(12, &mut adapter.producers);
+    tile.block_production.prune_before(12);
     assert_eq!(tile.block_production.payload_id(11, ANCHOR_ROOT), None);
 }
 
@@ -8054,7 +8054,8 @@ fn request_the_el_never_answers_expires_with_its_slot() {
     register_proposer(&mut tile, 0, [7; 20]);
     tile.produce_block(5, proposal(&tile, 11), &mut adapter.producers);
 
-    tile.block_production.prune_before(12, &mut adapter.producers);
+    tile.block_production.prune_before(12);
+    tile.answer_complete(&mut adapter.producers);
 
     assert_eq!(produced_blocks(&mut sink), [(5, Some(ProduceBlockFailure::PayloadUnavailable))]);
 }
@@ -8222,11 +8223,14 @@ fn import_produced_fixture_block(reuse_produced_state: bool) {
         tile.block_production.drop_outdated(|_| false);
     }
     let body = SignedBeaconBlockView::body(&signed);
-    let matched = tile.built_body_hash(slot, body).is_some();
+    let matched = tile.block_production.body_hash(slot, body, &tile.events_producer).is_some();
     assert_eq!(matched, reuse_produced_state, "the built body is matched, not hashed");
     let mut altered = body.to_vec();
     *altered.last_mut().unwrap() ^= 1;
-    assert!(tile.built_body_hash(slot, &altered).is_none(), "another body is hashed");
+    assert!(
+        tile.block_production.body_hash(slot, &altered, &tile.events_producer).is_none(),
+        "another body is hashed"
+    );
     let produced_states = tile.block_production.state_ids_mut().count();
     assert_eq!(produced_states, usize::from(reuse_produced_state));
     let pinned = tile.reader.acquire_in::<routes::PersistCaches>(read);
@@ -8273,6 +8277,19 @@ fn stage_produced_block(
         panic!("expected a staged block, got {feedback:?}")
     };
     root
+}
+
+#[cfg(feature = "ef_tests")]
+fn build_on_local(
+    tile: &mut BeaconStateTile,
+    proposal: &Proposal,
+    payload: TCacheRead,
+    operations: BodyOperations<'_>,
+) -> Result<ProducedBlock, ProduceBlockFailure> {
+    let pin = tile.reader.acquire_in::<routes::BoundaryProcessing>(payload);
+    let payload = PayloadSource::local(&pin, proposal.slot, u64::MAX).unwrap();
+    let parent = tile.proposal_parent(proposal).unwrap();
+    tile.build_with_fallbacks(proposal, &payload, parent, operations)
 }
 
 /// Serves a block request on the `one_blob` fixture's payload through the
@@ -8725,7 +8742,9 @@ fn blinded_block_on_a_bid_matches_the_full_block() {
     let signed_bid =
         signed_builder_bid(&header, frame.commitments, frame.execution_requests, [5; 32]);
     let proposal = fixture_proposal(&tile, &block_ssz);
-    let blinded = tile.produce_on_sidecar_bid(proposal, &signed_bid).expect("built on the bid");
+    let blinded = tile
+        .build_packed(&proposal, &PayloadSource::Sidecar(&signed_bid))
+        .expect("built on the bid");
     assert!(blinded.payload.is_none());
     assert_eq!(blinded.execution_payload_value, [5; 32]);
 
@@ -9287,7 +9306,8 @@ fn operations_the_block_rejects_are_dropped_not_the_block() {
     let operations = BodyOperations { voluntary_exits: &exit, ..BodyOperations::NONE };
 
     let proposal = fixture_proposal(&tile, &block_ssz);
-    let block = tile.block_for(proposal, payload, operations).expect("built without the exit");
+    let block =
+        build_on_local(&mut tile, &proposal, payload, operations).expect("built without the exit");
 
     let header = tile.events_producer.read_buffer(block.header).unwrap();
     let body_fixed = &header[12 + 84..];
@@ -9448,7 +9468,8 @@ fn fulu_block_rejecting_an_exit_drops_every_operation() {
     };
 
     let proposal = fixture_proposal(&tile, &block_ssz);
-    let block = tile.block_for(proposal, payload, operations).expect("built without the exit");
+    let block =
+        build_on_local(&mut tile, &proposal, payload, operations).expect("built without the exit");
 
     let header = tile.events_producer.read_buffer(block.header).unwrap();
     let body = &header[12 + 84..];

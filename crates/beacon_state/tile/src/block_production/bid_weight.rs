@@ -5,6 +5,8 @@ use super::wei_from_gwei;
 pub(super) struct BidWeight([u64; 5]);
 
 impl BidWeight {
+    pub(super) const MAX: Self = Self([u64::MAX; 5]);
+
     pub(super) fn external(gwei: u128, boost: u64) -> Self {
         Self::from_wei(&wei_from_gwei(gwei), boost)
     }

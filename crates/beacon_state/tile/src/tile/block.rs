@@ -491,8 +491,11 @@ impl BeaconStateTile {
         pre_verified: bool,
     ) -> Result<ParsedBlock, PrecheckError> {
         let body = UncheckedBlock::decode_body(data, &self.spec)?;
-        let built = self
-            .built_body_hash(SignedBeaconBlockView::slot(data), SignedBeaconBlockView::body(data));
+        let built = self.block_production.body_hash(
+            SignedBeaconBlockView::slot(data),
+            SignedBeaconBlockView::body(data),
+            &self.events_producer,
+        );
         let block = UncheckedBlock::new(data, body, built);
         let BeaconBlockHeader { slot: block_slot, parent_root, .. } = block.header;
         let block_root = block.block_root;
