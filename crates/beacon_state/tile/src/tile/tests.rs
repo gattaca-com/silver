@@ -9526,7 +9526,7 @@ fn status_carries_the_head_block_ptc_observation() {
     let blobless = PtcObservation { slot: 71, payload_present: false, blob_data_available: true };
     assert_eq!(observed(&mut rig.tile), blobless);
 
-    rig.tile.envelope_arrivals.record(A_ROOT, 71, 71 * 12_000);
+    rig.tile.pending_envelopes.record_seen(A_ROOT, 71, 71 * 12_000);
     assert_eq!(observed(&mut rig.tile), PtcObservation { payload_present: true, ..blobless });
 }
 

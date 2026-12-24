@@ -32,7 +32,6 @@ pub use crate::attestation_root_memo;
 use crate::{
     attestation_pool::AttestationPool,
     bid_pool::BidPool,
-    envelope_arrivals::EnvelopeArrivals,
     error::RejectReason,
     fork_choice::{AnchorPayload, ForkChoice, SelectedHead},
     gossip_bans::GossipBans,
@@ -143,9 +142,8 @@ pub struct BeaconStateTile {
     /// reuse each other's cache of hashed signing roots.
     sig_batch: bls::SigBatch,
     pending_blocks: PendingBlocks,
-    /// Gloas: payload envelopes seen before their block entered fork choice.
+    /// Gloas: payload envelopes that wait, and when each was first seen.
     pending_envelopes: PendingEnvelopes,
-    envelope_arrivals: EnvelopeArrivals,
     /// Gload: payload bids for the current slot
     builder_bids: BidPool,
     payload_execution_requests: PayloadExecutionRequests,
@@ -236,7 +234,6 @@ impl BeaconStateTile {
             sig_batch: bls::SigBatch::new(),
             pending_blocks: PendingBlocks::new(syncing.pending),
             pending_envelopes: PendingEnvelopes::new(syncing.pending.max_dc),
-            envelope_arrivals: EnvelopeArrivals::default(),
             builder_bids: BidPool::default(),
             payload_execution_requests: PayloadExecutionRequests::default(),
             payload_attestation_pool: PayloadAttestationPool::new(val_cap),
@@ -492,8 +489,8 @@ impl BeaconStateTile {
         let head_ptc = PtcObservation {
             slot: head.slot,
             payload_present: self
-                .envelope_arrivals
-                .timely(&curr.root, self.ticker.slot_duration().as_millis() as u64),
+                .pending_envelopes
+                .seen_in_time(&curr.root, self.ticker.slot_duration().as_millis() as u64),
             blob_data_available: blob_count == 0 || !self.columns_pending(&curr.root, head.slot),
         };
         let wall_slot = self.ticker.current_slot();
@@ -708,7 +705,7 @@ impl BeaconStateTile {
         if let Some(custody_raised) = self.proposer_settings.on_slot(slot, &head) {
             producers.produce(custody_raised);
         }
-        self.envelope_arrivals.on_slot(slot);
+        self.pending_envelopes.expire_seen(slot);
         advanced
     }
 

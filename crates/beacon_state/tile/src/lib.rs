@@ -5,7 +5,6 @@ pub mod attestation_root_memo;
 mod bid_pool;
 mod block;
 pub mod counters;
-mod envelope_arrivals;
 pub mod error;
 mod feedback;
 mod fork_choice;

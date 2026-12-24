@@ -1218,7 +1218,7 @@ impl BeaconStateTile {
     ) -> Feedback {
         let rv = self.states.read_view(state_id);
         let slot = rv.slot.state().latest_block_header.slot;
-        self.envelope_arrivals.record(block_root, slot, self.ticker.millis_since_genesis());
+        self.pending_envelopes.record_seen(block_root, slot, self.ticker.millis_since_genesis());
 
         if self.envelope_seen(&block_root) {
             let verified = self.fork_choice.is_payload_verified(&block_root);
