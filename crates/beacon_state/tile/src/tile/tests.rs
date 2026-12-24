@@ -570,14 +570,14 @@ fn syncing_precomputes_the_boundary_at_once() {
 fn justified_balances_wait_for_their_own_step_when_following() {
     let mut tile = keyed_tile_at(10);
     tile.precompute_for_next_block();
-    assert!(tile.fork_choice.justified_balances_deferred());
+    assert!(tile.justified_balances_pending);
     assert!(tile.justified_balances_step());
-    assert!(!tile.fork_choice.justified_balances_deferred());
+    assert!(!tile.justified_balances_pending);
     assert!(!tile.justified_balances_step());
 
     tile.sync_target = SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] };
     tile.precompute_for_next_block();
-    assert!(!tile.fork_choice.justified_balances_deferred());
+    assert!(!tile.justified_balances_pending);
 }
 
 /// Justified at epoch 1 with slot 32 skipped, the checkpoint root is the

@@ -77,7 +77,6 @@ pub struct ForkChoice {
     pending_block_votes: VoteBatch<PendingBlockVote>,
 
     justified: JustifiedBalances,
-    justified_balances_pending: bool,
 
     current_slot: Slot,
 
@@ -188,7 +187,6 @@ impl ForkChoice {
             pending_votes: VoteBatch::with_capacity(capacity / SLOTS_PER_EPOCH as usize),
             pending_block_votes: VoteBatch::default(),
             justified: JustifiedBalances::with_capacity(capacity),
-            justified_balances_pending: false,
             current_slot: finalized_slot,
             weight_deltas: Vec::with_capacity(FORK_CHOICE_NODES_HINT),
             head_moved: false,
@@ -520,15 +518,6 @@ impl ForkChoice {
 
     pub fn precompute_justified_balances(&mut self, cp: Checkpoint, v: ValidatorsView<'_>) {
         self.justified.precompute(cp, v);
-    }
-
-    pub fn defer_justified_balances(&mut self) {
-        self.justified_balances_pending = true;
-    }
-
-    /// `false` when none is pending.
-    pub fn take_deferred_justified_balances(&mut self) -> bool {
-        mem::take(&mut self.justified_balances_pending)
     }
 
     fn lift_justified(&mut self, cp: Checkpoint) {

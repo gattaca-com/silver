@@ -1,3 +1,5 @@
+use std::mem;
+
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
@@ -39,7 +41,7 @@ impl BeaconStateTile {
 
     /// `false` when none is pending.
     pub(super) fn justified_balances_step(&mut self) -> bool {
-        if !self.fork_choice.take_deferred_justified_balances() {
+        if !mem::take(&mut self.justified_balances_pending) {
             return false;
         }
         self.precompute_justified_balances();

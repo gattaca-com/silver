@@ -134,6 +134,8 @@ pub struct BeaconStateTile {
     /// Index bundle of the canonical head's post-state.
     last_applied: StateId,
 
+    justified_balances_pending: bool,
+
     bootstrap_root: B256,
     last_seen_head_root: B256,
     replay_sync_gaps: bool,
@@ -246,6 +248,7 @@ impl BeaconStateTile {
             detection,
             proof_handoff_stalled: false,
             last_applied: anchor,
+            justified_balances_pending: false,
             bootstrap_root: [0; 32],
             last_seen_head_root: [0u8; 32],
             replay_sync_gaps: false,

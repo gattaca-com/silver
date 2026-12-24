@@ -18,10 +18,6 @@ impl ForkChoice {
         &mut self.justified
     }
 
-    pub fn justified_balances_deferred(&self) -> bool {
-        self.justified_balances_pending
-    }
-
     pub fn weight(&self, root: &B256) -> u64 {
         self.block(root).unwrap().weight
     }

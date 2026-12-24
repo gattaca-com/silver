@@ -214,7 +214,7 @@ impl BeaconStateTile {
         if self.sync_target.is_syncing() {
             self.precompute_justified_balances();
         } else {
-            self.fork_choice.defer_justified_balances();
+            self.justified_balances_pending = true;
         }
     }
 
