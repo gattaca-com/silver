@@ -11,7 +11,7 @@ use silver_common::{
         ExecutionPayloadEnvelopeView as Envelope, ExecutionPayloadView,
         SignedExecutionPayloadEnvelopeView as SignedPayload,
     },
-    ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
+    ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, slot_component_ms},
 };
 
 use crate::{feedback::Feedback, validate::envelope_block_hash_matches};
@@ -21,6 +21,8 @@ type Producers = <SilverSpine as FluxSpine>::Producers;
 /// Slots a signed envelope waits for its block, its own included. A block
 /// later than that has its envelope fetched by root, like any other.
 pub(super) const BLOCK_WAIT_SLOTS: Slot = 2;
+
+const PAYLOAD_DUE_BPS: u64 = 5000;
 
 /// Each wait is keyed by the envelope's block root. An envelope passes its
 /// block's checks between `BlockImported` and `Verdict`; only the last release
@@ -76,6 +78,11 @@ impl EnvelopeArrival {
     }
 }
 
+struct FirstSeen {
+    slot: Slot,
+    ms_since_genesis: u64,
+}
+
 /// Announced only once the EL has not rejected it: consensus checks cannot tie
 /// the body to its block hash, so a forged body would otherwise be persisted
 /// and served. Each stage holds one envelope per block root.
@@ -87,6 +94,9 @@ pub(super) struct PendingEnvelopes {
     spare_roots: Vec<B256>,
     /// Signature → block root.
     el_rejected: FxHashMap<[u8; 96], B256>,
+    /// First time an envelope for each recent block passed gossip checks.
+    /// Outlives the envelope's waits.
+    first_seen: FxHashMap<B256, FirstSeen>,
 }
 
 pub(super) enum EnvelopeVerdict {
@@ -105,6 +115,7 @@ impl PendingEnvelopes {
             resent_slot: 0,
             spare_roots: Vec::with_capacity(cap),
             el_rejected: FxHashMap::default(),
+            first_seen: FxHashMap::default(),
         }
     }
 
@@ -335,6 +346,24 @@ impl PendingEnvelopes {
         EnvelopeVerdict::NotJudged
     }
 
+    pub(super) fn record_seen(&mut self, block_root: B256, slot: Slot, ms_since_genesis: u64) {
+        self.first_seen.entry(block_root).or_insert(FirstSeen { slot, ms_since_genesis });
+    }
+
+    /// Spec `payload_present` for a PTC member: seen before
+    /// `PAYLOAD_DUE_BPS` into the block's slot.
+    pub(super) fn seen_in_time(&self, block_root: &B256, slot_ms: u64) -> bool {
+        self.first_seen.get(block_root).is_some_and(|first| {
+            first.ms_since_genesis <=
+                first.slot * slot_ms + slot_component_ms(slot_ms, PAYLOAD_DUE_BPS)
+        })
+    }
+
+    /// PTC members attest only to the current slot's block.
+    pub(super) fn expire_seen(&mut self, slot: Slot) {
+        self.first_seen.retain(|_, first| first.slot >= slot.saturating_sub(1));
+    }
+
     pub(super) fn expire(&mut self, wall_slot: Slot) {
         let oldest_slot = (wall_slot + 1).saturating_sub(BLOCK_WAIT_SLOTS);
         self.awaiting_block.trim(|_, parked| {
@@ -419,5 +448,31 @@ impl PendingEnvelopes {
         if !self.holds(&block_root) {
             producers.produce(SyncNeed::missing_envelope(block_root, slot));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SLOT_MS: u64 = 12_000;
+    const ROOT: B256 = [7; 32];
+
+    #[test]
+    fn the_first_sighting_decides_and_ages_out() {
+        let mut envelopes = PendingEnvelopes::new(1);
+        envelopes.record_seen(ROOT, 10, 10 * SLOT_MS + SLOT_MS / 2);
+        envelopes.record_seen(ROOT, 10, 11 * SLOT_MS);
+        assert!(envelopes.seen_in_time(&ROOT, SLOT_MS));
+
+        let late = [8; 32];
+        envelopes.record_seen(late, 10, 10 * SLOT_MS + SLOT_MS / 2 + 1);
+        assert!(!envelopes.seen_in_time(&late, SLOT_MS));
+        assert!(!envelopes.seen_in_time(&[9; 32], SLOT_MS));
+
+        envelopes.expire_seen(11);
+        assert!(envelopes.seen_in_time(&ROOT, SLOT_MS));
+        envelopes.expire_seen(12);
+        assert!(!envelopes.seen_in_time(&ROOT, SLOT_MS));
     }
 }

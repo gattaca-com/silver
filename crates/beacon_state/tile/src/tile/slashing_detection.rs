@@ -10,7 +10,11 @@ use silver_common::{
 use silver_slashing::{Offence, SignedHeader};
 
 use super::{BeaconStateTile, Producers};
-use crate::{block::ParsedBlock, error::PrecheckError, operations::Operations};
+use crate::{
+    block::{ParsedBlock, UncheckedBlock},
+    error::PrecheckError,
+    operations::Operations,
+};
 
 impl BeaconStateTile {
     /// Closed gossip keys cannot add evidence, so they skip hashing and BLS.
@@ -30,7 +34,7 @@ impl BeaconStateTile {
                 let head = self.states.read_view(self.canonical_state_id());
                 self.operations.slashable(SlashingKind::Proposer, &head, index)
             }) {
-                self.decode_body(data)?;
+                UncheckedBlock::decode_body(data, &self.spec)?;
                 return Err(PrecheckError::SecondProposal { slot, proposer_index });
             }
         }

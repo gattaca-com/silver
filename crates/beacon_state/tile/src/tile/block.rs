@@ -1,36 +1,23 @@
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BeaconBlockHeader, BodyFork, BodyOffsets, Epoch, SLOTS_PER_EPOCH, Slot, StateId,
-    StateReadView, StateView, bls, hash_tree_root_block_header,
+    B256, BeaconBlockHeader, BodyOffsets, Epoch, SLOTS_PER_EPOCH, Slot,
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineNewPayloadReq, EngineReq, SyncNeed,
     TCacheRead, hex32,
     routes::{BlockPin, BlockRead, EnvelopePin, PayloadCaches, StorageDelivery},
-    ssz_hash::HashedBody,
     ssz_view::{self, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView},
     typed::Read,
 };
 
-use super::{
-    BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, gossip::EnvelopeCheck,
-};
+use super::{BeaconStateTile, Feedback, Producers, gossip::EnvelopeCheck};
 use crate::{
-    block::{AppliedBlock, ParsedBlock, StagedBlock},
+    block::{AppliedBlock, ParsedBlock, StagedBlock, UncheckedBlock},
     error::{PrecheckError, RejectReason},
-    fork_choice::{ExecutionStatus, ForkChoiceNode, PayloadStatus},
     pending_blocks::BlockBlocker,
     pending_envelopes::EnvelopeArrival,
 };
-
-/// Fulu proposer selection via `proposer_lookahead`, fixed at the state's
-/// prior epoch boundary. `None` outside its current and next epoch.
-pub(super) fn lookahead_proposer(rv: &StateView<'_>, block_slot: Slot) -> Option<u64> {
-    let state_epoch = rv.slot.slot_number() / SLOTS_PER_EPOCH;
-    let lookahead_idx = block_slot.checked_sub(state_epoch * SLOTS_PER_EPOCH)?;
-    rv.epoch.proposer_at(lookahead_idx as usize)
-}
 
 impl BeaconStateTile {
     pub fn try_apply_block(&mut self, data: &[u8], emit: impl FnMut(BeaconStateEvent)) -> Feedback {
@@ -56,7 +43,7 @@ impl BeaconStateTile {
         producers: &mut Producers,
         mut send_gossip: impl FnMut(B256, &mut Producers),
     ) -> Feedback {
-        if let Err(e) = Self::check_block_size(data) {
+        if let Err(e) = UncheckedBlock::check_size(data) {
             silver_log::warn!(?source, "{e}");
             return e.feedback();
         }
@@ -322,51 +309,26 @@ impl BeaconStateTile {
         data: &[u8],
         pre_verified: bool,
     ) -> Result<ParsedBlock, PrecheckError> {
-        let parsed = match self.precheck_block(data) {
-            Ok(p) => p,
-            Err(err) => {
-                let err = self.check_parking_proposer(data, err);
-                silver_log::warn!(head_slot = self.head_state_slot(), "{err}");
-                return Err(err);
-            }
-        };
-
-        if !pre_verified &&
-            !self.verify_block_signature(data, parsed.parent_state_id, &parsed.block_root)
-        {
-            silver_log::warn!(
+        let checked = self.precheck_block(data, pre_verified);
+        match &checked {
+            Err(PrecheckError::InvalidSignature { block_root }) => silver_log::warn!(
                 head_slot = self.head_state_slot(),
-                block_root = ?hex32(&parsed.block_root),
+                block_root = ?hex32(block_root),
                 "block BLS proposer signature invalid"
-            );
-            return Err(PrecheckError::InvalidSignature { block_root: parsed.block_root });
+            ),
+            Err(err) => silver_log::warn!(head_slot = self.head_state_slot(), "{err}"),
+            Ok(_) => {}
         }
-
-        Ok(parsed)
+        checked
     }
 
-    /// The parent's lookahead ends with the epoch after it, so a block further
-    /// out has its proposer read from its own epoch-start state.
     pub(super) fn check_distant_proposer(
         &mut self,
         parsed: &ParsedBlock,
     ) -> Result<(), PrecheckError> {
-        let slot = parsed.header.slot;
-        if lookahead_proposer(&self.states.read_view(parsed.parent_state_id), slot).is_some() {
-            return Ok(());
-        }
-        let epoch_start = self.epoch_start_state(parsed.parent_state_id, slot);
-        let expected = lookahead_proposer(&self.states.read_view(epoch_start), slot)
-            .expect("an epoch-start state's lookahead covers its own epoch");
-        let got = parsed.header.proposer_index;
-        if got != expected {
-            return Err(PrecheckError::ProposerLookaheadMismatch {
-                expected,
-                got,
-                block_root: parsed.block_root,
-            });
-        }
-        Ok(())
+        let expected =
+            self.states.distant_proposer(&self.spec, parsed.parent_state_id, parsed.header.slot);
+        expected.map_or(Ok(()), |expected| parsed.check_proposer(expected))
     }
 
     /// The STF, then the fork-choice import, unless the block still waits for
@@ -523,279 +485,43 @@ impl BeaconStateTile {
         self.fork_choice.lift_finalized(self.head_finalized_checkpoint());
     }
 
-    fn check_block_size(data: &[u8]) -> Result<(), PrecheckError> {
-        if SignedBeaconBlockView::check_size(data) {
-            return Ok(());
-        }
-        Err(PrecheckError::SizeMismatch {
-            expected_min: ssz_view::SIGNED_BEACON_BLOCK_MIN,
-            expected_max: ssz_view::SIGNED_BEACON_BLOCK_MAX,
-            got: data.len(),
-        })
-    }
+    fn precheck_block(
+        &mut self,
+        data: &[u8],
+        pre_verified: bool,
+    ) -> Result<ParsedBlock, PrecheckError> {
+        let body = UncheckedBlock::decode_body(data, &self.spec)?;
+        let built = self
+            .built_body_hash(SignedBeaconBlockView::slot(data), SignedBeaconBlockView::body(data));
+        let block = UncheckedBlock::new(data, body, built);
+        let BeaconBlockHeader { slot: block_slot, parent_root, .. } = block.header;
+        let block_root = block.block_root;
 
-    pub(super) fn decode_body<'a>(&self, data: &'a [u8]) -> Result<BodyOffsets<'a>, PrecheckError> {
-        debug_assert!(SignedBeaconBlockView::check_size(data));
-        let block_slot = SignedBeaconBlockView::slot(data);
-        let body = SignedBeaconBlockView::body(data);
-        let body_fork = self.spec.body_fork_at_slot(block_slot);
-        if !body_fork.check_canonical(body) {
-            return Err(PrecheckError::NonCanonicalBody { block_slot, body_len: body.len() });
-        }
-
-        BodyOffsets::validated(body, body_fork)
-            .map_err(|kind| PrecheckError::BodyOverLimits { block_slot, kind })
-    }
-
-    fn precheck_block(&mut self, data: &[u8]) -> Result<ParsedBlock, PrecheckError> {
-        Self::check_block_size(data)?;
-
-        let block_slot = SignedBeaconBlockView::slot(data);
-        let block_epoch = block_slot / SLOTS_PER_EPOCH;
-        let proposer_index = SignedBeaconBlockView::proposer_index(data);
-        let parent_root = *SignedBeaconBlockView::parent_root(data);
-        let state_root = *SignedBeaconBlockView::state_root(data);
-
-        let body = SignedBeaconBlockView::body(data);
-        let offsets = self.decode_body(data)?;
-        let is_gloas = self.spec.gloas_active_at(block_epoch);
-        let HashedBody { root: body_root, fork } =
-            self.built_body_hash(block_slot, body).unwrap_or_else(|| HashedBody::of(&offsets));
-
-        let block_header = BeaconBlockHeader {
-            slot: block_slot,
-            proposer_index,
-            parent_root,
-            state_root,
-            body_root,
-        };
-
-        let block_root = hash_tree_root_block_header(&block_header);
         if self.fork_choice.contains(&block_root) {
             return Err(PrecheckError::BlockKnown { block_root });
         }
         self.pending_blocks.check_block(block_root)?;
 
-        // EIP-8560 binds importing a block; its transition still allows them.
-        if self.spec.attester_slashings_disabled_at(block_epoch) &&
-            offsets.attester_slashings().is_some_and(|section| !section.is_empty())
-        {
-            return Err(PrecheckError::AttesterSlashingsDisabled { block_root });
-        }
-
         let finalized_slot = self.fork_choice.finalized_checkpoint().epoch * SLOTS_PER_EPOCH;
-        if block_slot <= finalized_slot {
-            return Err(PrecheckError::PreFinalized { block_slot, finalized_slot });
-        }
-
-        if block_slot > self.ticker.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
-            return Err(PrecheckError::FutureSlot {
-                block_slot,
-                wall_slot: self.ticker.current_slot(),
-            });
-        }
+        block.check_slot(finalized_slot, &self.ticker, &self.spec)?;
 
         self.pending_blocks.check_parent(parent_root, block_root)?;
-        let Some(parent_node) = self.fork_choice.block(&parent_root) else {
-            let last_applied_slot = self.head_state_slot();
+        let Some(parent) = self.fork_choice.block(&parent_root) else {
+            let head = self.states.last_applied();
+            let expected_proposer = self.states.expected_proposer(head, block_slot);
+            let head = self.states.read_view(head);
+            let scheduled = block.check_parking_proposer(&head, expected_proposer, &self.spec)?;
             return Err(PrecheckError::ParentMissing {
                 parent_root,
                 block_root,
-                last_applied_slot,
+                last_applied_slot: self.head_state_slot(),
                 block_slot,
-                scheduled: false,
+                scheduled,
             });
         };
 
-        let parent_state_id = parent_node.state_id;
-
-        let rv = self.states.read_view(parent_state_id);
-        let parent_slot = rv.slot.slot_number();
-
-        let parent_payload_status = if is_gloas {
-            self.precheck_gloas_bid(
-                &offsets,
-                parent_node,
-                &rv,
-                block_epoch,
-                parent_root,
-                block_root,
-            )?
-        } else {
-            PayloadStatus::Full
-        };
-
-        if parent_payload_status == PayloadStatus::Full &&
-            parent_node.execution_status == ExecutionStatus::Invalid
-        {
-            let reason = RejectReason::InvalidPayload;
-            return Err(PrecheckError::ParentRejected {
-                parent_root,
-                block_root,
-                reason,
-                payload_processed: true,
-            });
-        }
-
-        // A block must strictly extend its parent's slot.
-        if block_slot <= parent_slot {
-            return Err(PrecheckError::PastSlot { block_slot, parent_slot });
-        }
-
-        if let Some(expected) = lookahead_proposer(&rv, block_slot) &&
-            proposer_index != expected
-        {
-            return Err(PrecheckError::ProposerLookaheadMismatch {
-                expected,
-                got: proposer_index,
-                block_root,
-            });
-        }
-
-        let validator_count = rv.validators.count();
-        if proposer_index as usize >= validator_count {
-            return Err(PrecheckError::ProposerIndexTooBig {
-                got: proposer_index,
-                validator_count,
-                block_root,
-            });
-        }
-
-        if !is_gloas {
-            self.precheck_fulu_payload(body, block_slot, block_epoch, &rv, block_root)?;
-        }
-
-        let has_data_columns = offsets.has_blob_commitments();
-
-        Ok(ParsedBlock {
-            header: block_header,
-            block_root,
-            has_data_columns,
-            parent_state_id,
-            fork,
-            parent_payload_status,
-        })
-    }
-
-    /// The Fulu gossip rules require the execution timestamp and the active
-    /// blob limit before propagation. The STF re-checks both, but that runs
-    /// after the relay has already gone out.
-    fn precheck_fulu_payload(
-        &self,
-        body: &[u8],
-        block_slot: Slot,
-        block_epoch: Epoch,
-        rv: &StateReadView<'_>,
-        block_root: B256,
-    ) -> Result<(), PrecheckError> {
-        let Ok(offsets) = BodyOffsets::new(body, BodyFork::Fulu) else {
-            return Err(PrecheckError::NonCanonicalBody { block_slot, body_len: body.len() });
-        };
-        let expected = rv.imm.genesis_time + block_slot * self.spec.seconds_per_slot();
-        let got = ssz_view::ExecutionPayloadView::timestamp(offsets.payload().bytes());
-        if got != expected {
-            return Err(PrecheckError::PayloadTimestamp { expected, got, block_root });
-        }
-
-        let max = self.spec.blob_params_at(block_epoch).max_blobs_per_block as usize;
-        let got = offsets.blob_commitments_fulu().len() / ssz_view::BYTES_PER_KZG_COMMITMENT;
-        if got > max {
-            return Err(PrecheckError::TooManyCommitments { got, max, block_root });
-        }
-
-        Ok(())
-    }
-
-    /// The proposer's key is read from `state_id`, where its index must exist.
-    fn verify_block_signature(&self, data: &[u8], state_id: StateId, block_root: &B256) -> bool {
-        let block_epoch = SignedBeaconBlockView::slot(data) / SLOTS_PER_EPOCH;
-        let rv = self.states.read_view(state_id);
-        let fork_version = self.spec.fork_version_at(block_epoch);
-        let proposer_index = SignedBeaconBlockView::proposer_index(data);
-        let proposer_pubkey = rv.validators.pubkey_decompressed(proposer_index as usize);
-        let domain = bls::compute_domain(
-            bls::DOMAIN_BEACON_PROPOSER,
-            fork_version,
-            &rv.imm.genesis_validators_root,
-        );
-        let signing_root = bls::compute_signing_root(block_root, &domain);
-        bls::verify_one(proposer_pubkey, SignedBeaconBlockView::signature(data), &signing_root)
-    }
-
-    /// A block that parks on `err` pins its bytes, and precheck returned before
-    /// the proposer checks. Without the parent the head state stands in for
-    /// the registry, which is the same up to recent deposits. Its lookahead is
-    /// not: a block on another branch has the seed of that branch, so a
-    /// mismatch there would drop the very block that leads to the other head.
-    fn check_parking_proposer(&self, data: &[u8], mut err: PrecheckError) -> PrecheckError {
-        let (PrecheckError::ParentMissing { block_root, ref mut scheduled, .. } |
-        PrecheckError::UnverifiedParentPayload { block_root, ref mut scheduled, .. }) = err
-        else {
-            return err;
-        };
-        let parent_root = SignedBeaconBlockView::parent_root(data);
-        let parent_state_id = self.fork_choice.block(parent_root).map(|parent| parent.state_id);
-        let state_id = parent_state_id.unwrap_or(self.states.last_applied());
-        let rv = self.states.read_view(state_id);
-
-        let block_slot = SignedBeaconBlockView::slot(data);
-        let proposer_index = SignedBeaconBlockView::proposer_index(data);
-        let unconfirmed = PrecheckError::UnconfirmedProposer { proposer_index, block_root };
-        if proposer_index as usize >= rv.validators.count() {
-            return unconfirmed;
-        }
-        let expected = lookahead_proposer(&rv, block_slot);
-        if parent_state_id.is_some() && expected.is_some_and(|expected| expected != proposer_index)
-        {
-            return unconfirmed;
-        }
-
-        if !self.verify_block_signature(data, state_id, &block_root) {
-            return PrecheckError::InvalidSignature { block_root };
-        }
-        *scheduled = expected == Some(proposer_index);
-        err
-    }
-
-    /// The Gloas gossip rules on the bid: blob count, parent root, and, for a
-    /// block declaring its parent EMPTY, that it builds on the parent's
-    /// execution head. Returns the parent payload status the bid declares.
-    #[allow(clippy::too_many_arguments)]
-    fn precheck_gloas_bid(
-        &self,
-        body: &BodyOffsets<'_>,
-        parent_node: &ForkChoiceNode,
-        rv: &StateReadView<'_>,
-        block_epoch: Epoch,
-        parent_root: B256,
-        block_root: B256,
-    ) -> Result<PayloadStatus, PrecheckError> {
-        let bid = body
-            .bid()
-            .ok_or(PrecheckError::NonCanonicalBody { block_slot: 0, body_len: body.ssz_len() })?;
-
-        let max = self.spec.blob_params_at(block_epoch).max_blobs_per_block as usize;
-        let got = ssz_view::ExecutionPayloadBidView::blob_kzg_commitments(bid).len() /
-            ssz_view::BYTES_PER_KZG_COMMITMENT;
-        if got > max {
-            return Err(PrecheckError::TooManyCommitments { got, max, block_root });
-        }
-        if *ssz_view::ExecutionPayloadBidView::parent_block_root(bid) != parent_root {
-            return Err(PrecheckError::BidParentRootMismatch { block_root });
-        }
-
-        let parent_block_hash = *ssz_view::ExecutionPayloadBidView::parent_block_hash(bid);
-        let full = parent_block_hash == parent_node.payload.bid_block_hash;
-        if full && !parent_node.payload.verified {
-            return Err(PrecheckError::UnverifiedParentPayload {
-                parent_root,
-                block_root,
-                scheduled: false,
-            });
-        }
-        if !full && parent_block_hash != rv.slot.state().latest_block_hash {
-            return Err(PrecheckError::BidNotOnExecutionHead { block_root });
-        }
-        if full { Ok(PayloadStatus::Full) } else { Ok(PayloadStatus::Empty) }
+        let expected_proposer = self.states.expected_proposer(parent.state_id, block_slot);
+        let state = self.states.read_view(parent.state_id);
+        block.check_on_parent(parent, &state, expected_proposer, pre_verified, &self.spec)
     }
 }
