@@ -8,6 +8,32 @@ use silver_common::PayloadResolution;
 use super::{vote::branch_voted_for, *};
 use crate::stf::{BlockVote, VoteInsert, VoteTarget};
 
+/// Shortcuts for the tile's tests.
+impl ForkChoice {
+    pub fn set_justified_checkpoint(&mut self, cp: Checkpoint) {
+        self.justified_checkpoint = cp;
+    }
+
+    pub fn justified_balances(&mut self) -> &mut JustifiedBalances {
+        &mut self.justified
+    }
+
+    pub fn justified_balances_deferred(&self) -> bool {
+        self.justified_balances_pending
+    }
+
+    pub fn weight(&self, root: &B256) -> u64 {
+        self.block(root).unwrap().weight
+    }
+
+    /// The block again under `sibling_root`, for scans over all blocks.
+    pub fn push_sibling(&mut self, root: &B256, sibling_root: B256) {
+        let sibling =
+            ForkChoiceNode { block_root: sibling_root, ..self.block(root).unwrap().clone() };
+        self.nodes.push(sibling);
+    }
+}
+
 /// Opaque per-tier bundle for topology/weight tests that never resolve
 /// state. Built field-by-field — `StateId` deliberately has no `Default`.
 fn test_state_id() -> StateId {
@@ -136,7 +162,7 @@ fn vote(fc: &mut ForkChoice, validator: u32, block_root: B256, target_epoch: Epo
 }
 
 fn weight(fc: &ForkChoice, block_root: B256) -> u64 {
-    fc.nodes[fc.find_node_idx(&block_root).unwrap()].weight
+    fc.weight(&block_root)
 }
 
 /// Anchor `root(1)` at epoch 0 with room for `validators` votes.
@@ -1241,14 +1267,14 @@ fn gloas_vote_branch_classification() {
         0,
     );
     fc.on_block(gloas_block(5, root(2), root(1), g, g, PayloadStatus::Full, true));
-    let gl = fc.node(fc.find_node_idx(&root(2)).unwrap());
+    let gl = fc.block(&root(2)).unwrap();
     assert_eq!(branch_voted_for(gl, 6, true), PayloadStatus::Full);
     assert_eq!(branch_voted_for(gl, 6, false), PayloadStatus::Empty);
     assert_eq!(branch_voted_for(gl, 5, true), PayloadStatus::Pending); // same slot
     assert_eq!(branch_voted_for(gl, 5, false), PayloadStatus::Pending);
 
     fc.on_block(block(7, root(3), root(2), g, g)); // pre-Gloas node
-    let pre = fc.node(fc.find_node_idx(&root(3)).unwrap());
+    let pre = fc.block(&root(3)).unwrap();
     assert_eq!(branch_voted_for(pre, 8, true), PayloadStatus::Pending); // never picks a branch
 }
 
@@ -1376,19 +1402,19 @@ fn should_build_on_full_follows_ptc_for_the_next_slot() {
     fc.on_block(gloas_block(1, root(2), root(1), g, g, PayloadStatus::Full, true));
     fc.on_block(gloas_block(1, root(3), root(1), g, g, PayloadStatus::Full, false));
     fc.on_tick(1);
-    let (head, unverified) =
-        (fc.find_node_idx(&root(2)).unwrap(), fc.find_node_idx(&root(3)).unwrap());
+    let builds_on_full =
+        |fc: &ForkChoice, b, slot| fc.should_build_on_full(fc.block(&root(b)).unwrap(), slot);
 
-    assert!(fc.should_build_on_full(head, 2));
-    assert!(!fc.should_build_on_full(unverified, 2), "unverified payload resolves EMPTY");
+    assert!(builds_on_full(&fc, 2, 2));
+    assert!(!builds_on_full(&fc, 3, 2), "unverified payload resolves EMPTY");
 
     for i in 0..PTC_SIZE / 2 {
         fc.record_ptc_vote(&root(2), i, false, true);
     }
-    assert!(fc.should_build_on_full(head, 2), "half untimely is not a majority");
+    assert!(builds_on_full(&fc, 2, 2), "half untimely is not a majority");
     fc.record_ptc_vote(&root(2), PTC_SIZE / 2, false, true);
-    assert!(!fc.should_build_on_full(head, 2));
-    assert!(fc.should_build_on_full(head, 3), "a later slot ignores the PTC");
+    assert!(!builds_on_full(&fc, 2, 2));
+    assert!(builds_on_full(&fc, 2, 3), "a later slot ignores the PTC");
 }
 
 /// Spec `get_shuffling_dependent_root`: the ancestor at the last slot of the
@@ -1726,7 +1752,7 @@ fn gloas_genesis_anchor_heads_the_el_at_latest_block_hash() {
         8,
         0,
     );
-    let hashes = fc.fcu_execution_hashes();
+    let hashes = fc.fcu_request();
     assert_eq!(hashes.head_block_hash, genesis_hash);
     assert_eq!(hashes.safe_block_hash, genesis_hash);
     assert_eq!(hashes.finalized_block_hash, genesis_hash);
@@ -1820,7 +1846,7 @@ fn a_valid_payload_validates_its_ancestors_and_no_sibling() {
 }
 
 fn status(fc: &ForkChoice, block_root: B256) -> ExecutionStatus {
-    fc.node(fc.find_node_idx(&block_root).unwrap()).execution_status
+    fc.block(&block_root).unwrap().execution_status
 }
 
 fn chain_status(fc: &ForkChoice, block_root: B256) -> ExecutionStatus {
@@ -2060,5 +2086,5 @@ fn parent_slot_equivocators_count_toward_the_parent() {
     assert!(boost_applied(&mut fc));
 
     fc.on_tick(3);
-    assert_eq!(fc.equivocated_boost_parent(), None, "the boost expired");
+    assert!(fc.equivocated_boost_parent().is_none(), "the boost expired");
 }

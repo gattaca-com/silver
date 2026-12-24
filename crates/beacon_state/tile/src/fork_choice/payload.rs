@@ -4,7 +4,7 @@ use silver_beacon_state_data::B256;
 use silver_beacon_state_data::PTC_SIZE;
 use silver_log::{info, warn};
 
-use super::{ExecutionStatus, ForkChoice, NULL, PayloadStatus};
+use super::{ExecutionStatus, ForkChoice, ForkChoiceNode, NULL, PayloadStatus};
 use crate::payload_votes::PayloadVotes;
 
 impl ForkChoice {
@@ -40,7 +40,7 @@ impl ForkChoice {
 
     /// The nearest ancestor whose payload this node builds on. An EMPTY edge
     /// skips its parent's payload, so the search continues from the parent.
-    pub fn payload_parent(&self, idx: usize) -> Option<usize> {
+    pub(super) fn payload_parent(&self, idx: usize) -> Option<usize> {
         let mut child = &self.nodes[idx];
         while child.parent_ix != NULL {
             if child.payload.parent_status == PayloadStatus::Full {
@@ -146,27 +146,30 @@ impl ForkChoice {
         }
     }
 
-    /// The node at or above `idx` whose block committed to `block_hash`.
-    pub fn payload_owner(&self, mut idx: usize, block_hash: &B256) -> Option<usize> {
-        loop {
-            let n = &self.nodes[idx];
-            if n.payload.bid_block_hash == *block_hash {
-                return Some(idx);
-            }
-            if n.parent_ix == NULL {
-                return None;
-            }
-            idx = n.parent_ix;
+    /// The block at or above `block` that committed to `block_hash`.
+    pub fn payload_owner<'a>(
+        &'a self,
+        mut block: &'a ForkChoiceNode,
+        block_hash: &B256,
+    ) -> Option<&'a ForkChoiceNode> {
+        while block.payload.bid_block_hash != *block_hash {
+            block = self.parent(block)?;
         }
+        Some(block)
+    }
+
+    /// The block whose payload `block` builds on, once that payload is held.
+    pub fn verified_payload_parent(&self, block: &ForkChoiceNode) -> Option<&ForkChoiceNode> {
+        self.payload_parent(block.ix).map(|ix| &self.nodes[ix]).filter(|p| p.payload.verified)
     }
 
     pub fn is_payload_invalid(&self, block_root: &B256) -> bool {
-        self.find_node_idx(block_root)
-            .is_some_and(|idx| self.nodes[idx].execution_status == ExecutionStatus::Invalid)
+        self.block(block_root)
+            .is_some_and(|block| block.execution_status == ExecutionStatus::Invalid)
     }
 
     pub fn is_payload_verified(&self, block_root: &B256) -> bool {
-        self.find_node_idx(block_root).is_some_and(|idx| self.nodes[idx].payload.verified)
+        self.block(block_root).is_some_and(|block| block.payload.verified)
     }
 
     #[cfg(test)]

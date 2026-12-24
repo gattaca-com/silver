@@ -92,7 +92,7 @@ impl ProductionRig {
     fn sign_envelope(&self, signed: &mut [u8]) {
         let envelope = SignedExecutionPayloadEnvelopeView::message(signed);
         let root = ExecutionPayloadEnvelopeView::beacon_block_root(envelope);
-        let node = self.tile.fork_choice.node(self.tile.fork_choice.find_node_idx(root).unwrap());
+        let node = self.tile.fork_choice.block(root).unwrap();
         let view = self.tile.states.read_view(node.state_id);
         let domain = bls::compute_domain(
             bls::DOMAIN_BEACON_BUILDER,
@@ -270,10 +270,7 @@ fn equivocation_check_refuses_a_second_block_from_the_same_proposer() {
     let root = ExecutionPayloadEnvelopeView::beacon_block_root(
         SignedExecutionPayloadEnvelopeView::message(&signed),
     );
-    let idx = rig.tile.fork_choice.find_node_idx(root).unwrap();
-    let mut other = rig.tile.fork_choice.node(idx).clone();
-    other.block_root = [0x9a; 32];
-    rig.tile.fork_choice.nodes.push(other);
+    rig.tile.fork_choice.push_sibling(root, [0x9a; 32]);
     assert!(
         rig.submit_envelope(
             &contents(&signed, &frame),
@@ -398,8 +395,8 @@ fn envelope_the_el_rejects_does_not_shut_out_the_real_one() {
         assert!(matches!(engine_requests(&mut rig.sink)[..], [EngineReq::NewPayloadEnvelope(_)]));
 
         rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
-        let idx = rig.tile.fork_choice.find_node_idx(&root).unwrap();
-        assert_eq!(rig.tile.fork_choice.node(idx).execution_status, ExecutionStatus::Valid);
+        let block = rig.tile.fork_choice.block(&root).unwrap();
+        assert_eq!(block.execution_status, ExecutionStatus::Valid);
     }
 }
 
@@ -458,8 +455,7 @@ fn finalized_block_below_its_epoch_start_accepts_its_envelope() {
     let root = *ExecutionPayloadEnvelopeView::beacon_block_root(
         SignedExecutionPayloadEnvelopeView::message(&signed),
     );
-    let idx = rig.tile.fork_choice.find_node_idx(&root).unwrap();
-    let node = rig.tile.fork_choice.node(idx);
+    let node = rig.tile.fork_choice.block(&root).unwrap();
     let (slot, state_id) = (node.slot, node.state_id);
     let epoch = slot / SLOTS_PER_EPOCH + 1;
     let boundary = epoch * SLOTS_PER_EPOCH;
@@ -667,11 +663,11 @@ fn payload_counts_as_verified_only_once_the_el_accepts_it() {
         let root = *ExecutionPayloadEnvelopeView::beacon_block_root(
             SignedExecutionPayloadEnvelopeView::message(&signed),
         );
-        let idx = rig.tile.fork_choice.find_node_idx(&root).unwrap();
 
         assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept);
         assert!(!rig.tile.fork_choice.is_payload_verified(&root), "{verdict:?}: EL pending");
-        assert_eq!(rig.tile.fork_choice.payload_resolution(idx), PayloadResolution::Empty);
+        let head = rig.tile.fork_choice.selected_head().observation;
+        assert_eq!((head.root, head.payload), (root, PayloadResolution::Empty));
         assert_eq!(rig.gossip_envelope(&signed), Feedback::AlreadySeen);
         let refetch = SyncNeed::missing_envelope(root, rig.proposal.slot);
         assert!(!rig.sync_needs().contains(&refetch), "{verdict:?}: in hand, not fetched");
@@ -942,8 +938,8 @@ fn transaction_bound_is_checked_before_the_signature() {
     let mut forged = with_transactions(&u.signed, 1);
     u.rig.sign_envelope_as(&mut forged, u.proposer + 1);
 
-    let idx = u.rig.tile.fork_choice.find_node_idx(&u.root).unwrap();
-    let rv = u.rig.tile.states.read_view(u.rig.tile.fork_choice.node(idx).state_id);
+    let block = u.rig.tile.fork_choice.block(&u.root).unwrap();
+    let rv = u.rig.tile.states.read_view(block.state_id);
     let verified = stf::verify_execution_payload_envelope(&rv, &u.rig.tile.spec, &forged, 0);
     assert!(matches!(verified, Err(EnvelopeError::TooManyTransactions { count: 1, max: 0 })));
 }
@@ -954,8 +950,8 @@ fn envelope_for_an_unseen_block_over_the_transaction_bound_is_rejected_unparked(
     let parent = *ExecutionPayloadEnvelopeView::parent_beacon_block_root(
         SignedExecutionPayloadEnvelopeView::message(&u.signed),
     );
-    let parent_idx = u.rig.tile.fork_choice.find_node_idx(&parent).unwrap();
-    let rv = u.rig.tile.states.read_view(u.rig.tile.fork_choice.node(parent_idx).state_id);
+    let parent = u.rig.tile.fork_choice.block(&parent).unwrap();
+    let rv = u.rig.tile.states.read_view(parent.state_id);
     let parent_gas_limit = rv.slot.state().latest_execution_payload_bid.gas_limit;
     let max = (stf::max_gas_limit_after(parent_gas_limit) / MIN_TRANSACTION_GAS) as usize;
 

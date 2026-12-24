@@ -35,17 +35,13 @@ fn parse_status(s: &str) -> Option<PayloadValidationStatus> {
 /// Execution payload hash silver recorded for a resident block.
 fn node_exec_hash(tile: &BeaconStateTile, root: &B256) -> Option<B256> {
     let fc = tile.ef_fork_choice();
-    fc.find_node_idx(root).map(|i| fc.node(i).execution_block_hash)
+    fc.block(root).map(|block| block.execution_block_hash)
 }
 
 /// Beacon root of the resident node carrying `exec` (EF programs payload status
 /// by execution hash).
 fn node_root_by_exec(tile: &BeaconStateTile, exec: &B256) -> Option<B256> {
-    tile.ef_fork_choice()
-        .nodes
-        .iter()
-        .find(|n| n.execution_block_hash == *exec)
-        .map(|n| n.block_root)
+    tile.ef_fork_choice().blocks().find(|n| n.execution_block_hash == *exec).map(|n| n.block_root)
 }
 
 fn run_case(name: &str, dir: &Path) {
@@ -114,7 +110,7 @@ fn run_checks(name: &str, si: usize, tile: &BeaconStateTile, checks: &Mapping) {
     let fc = tile.ef_fork_choice();
     let head = fc.find_head();
     if let Some(h) = checks.get("head").and_then(Value::as_mapping) {
-        let slot = fc.find_node_idx(&head).map(|i| fc.node(i).slot).unwrap_or(0);
+        let slot = fc.block(&head).map(|block| block.slot).unwrap_or(0);
         assert_eq!(
             slot,
             h.get("slot").and_then(Value::as_u64).unwrap(),
@@ -127,7 +123,7 @@ fn run_checks(name: &str, si: usize, tile: &BeaconStateTile, checks: &Mapping) {
         );
     }
     if let Some(c) = checks.get("justified_checkpoint").and_then(Value::as_mapping) {
-        let cp = fc.justified_checkpoint;
+        let cp = fc.justified_checkpoint();
         assert_eq!((cp.epoch, cp.root), epoch_root(c), "{name} step {si}: justified_checkpoint");
     }
     if let Some(c) = checks.get("finalized_checkpoint").and_then(Value::as_mapping) {
@@ -136,16 +132,14 @@ fn run_checks(name: &str, si: usize, tile: &BeaconStateTile, checks: &Mapping) {
     }
     if let Some(pbr) = checks.get("proposer_boost_root").and_then(Value::as_str) {
         assert_eq!(
-            fc.proposer_boost_root,
+            fc.proposer_boost_root(),
             parse_root(pbr),
             "{name} step {si}: proposer_boost_root"
         );
     }
     if let Some(opt) = checks.get("optimistic").and_then(Value::as_bool) {
-        let is_opt = fc
-            .find_node_idx(&head)
-            .map(|i| fc.node(i).execution_status != ExecutionStatus::Valid)
-            .unwrap_or(false);
+        let is_opt =
+            fc.block(&head).is_some_and(|block| block.execution_status != ExecutionStatus::Valid);
         assert_eq!(is_opt, opt, "{name} step {si}: head optimistic");
     }
 }

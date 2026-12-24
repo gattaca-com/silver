@@ -49,7 +49,8 @@ use crate::{
     counters::BeaconStateCounters,
     error::{PrecheckError, RejectReason},
     fork_choice::{
-        AnchorPayload, BlockImport, PROPOSER_SCORE_BOOST_PERCENT, PayloadAxis, PayloadStatus,
+        AnchorPayload, BlockImport, ExecutionStatus, PROPOSER_SCORE_BOOST_PERCENT, PayloadAxis,
+        PayloadStatus,
     },
     merkle,
     payload_votes::{PTC_MASK_WORDS, PayloadVotes},
@@ -569,14 +570,14 @@ fn syncing_precomputes_the_boundary_at_once() {
 fn justified_balances_wait_for_their_own_step_when_following() {
     let mut tile = keyed_tile_at(10);
     tile.precompute_for_next_block();
-    assert!(tile.justified_balances_pending);
+    assert!(tile.fork_choice.justified_balances_deferred());
     assert!(tile.justified_balances_step());
-    assert!(!tile.justified_balances_pending);
+    assert!(!tile.fork_choice.justified_balances_deferred());
     assert!(!tile.justified_balances_step());
 
     tile.sync_target = SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] };
     tile.precompute_for_next_block();
-    assert!(!tile.justified_balances_pending);
+    assert!(!tile.fork_choice.justified_balances_deferred());
 }
 
 /// Justified at epoch 1 with slot 32 skipped, the checkpoint root is the
@@ -593,10 +594,10 @@ fn justified_balances_cross_a_skipped_boundary_slot() {
     bs.balances.finalize(halved, &[halved], |&id| id);
     arm_tile_state(&mut tile, bs, &seeds, 31);
 
-    tile.fork_choice.justified_checkpoint = Checkpoint { epoch: 1, root: ANCHOR_ROOT };
+    tile.fork_choice.set_justified_checkpoint(Checkpoint { epoch: 1, root: ANCHOR_ROOT });
     tile.refresh_justified_balances();
 
-    let (_, balances, _) = tile.fork_choice.justified.pending_weight_update();
+    let (_, balances, _) = tile.fork_choice.justified_balances().pending_weight_update();
     assert_eq!(balances, [
         MAX_EFFECTIVE_BALANCE / 2,
         MAX_EFFECTIVE_BALANCE,
@@ -854,14 +855,14 @@ fn slot_advance_crosses_two_epoch_boundaries() {
 fn status_event_carries_the_head_s_execution_status() {
     const CHILD_ROOT: B256 = [0x0C; 32];
 
-    let head_optimistic = |tile: &mut BeaconStateTile| match tile.status_event(tile.selected_head())
-    {
-        BeaconStateEvent::Status { ssz, head_optimistic, .. } => {
-            assert_eq!(*StatusView::head_root(&ssz), tile.fork_choice.find_head());
-            head_optimistic
-        }
-        ev => panic!("status_event produced {ev:?}"),
-    };
+    let head_optimistic =
+        |tile: &mut BeaconStateTile| match tile.status_event(tile.fork_choice.selected_head()) {
+            BeaconStateEvent::Status { ssz, head_optimistic, .. } => {
+                assert_eq!(*StatusView::head_root(&ssz), tile.fork_choice.find_head());
+                head_optimistic
+            }
+            ev => panic!("status_event produced {ev:?}"),
+        };
 
     let mut tile = make_tile();
     seed_tile(&mut tile, 4, 10);
@@ -1212,7 +1213,7 @@ impl HeadRig {
 
     /// Sends the FCU an import would send and answers it as the EL would.
     fn fcu_verdict(&mut self, status: PayloadValidationStatus) {
-        let request = self.tile.fork_choice_update();
+        let request = self.tile.fork_choice.fcu_request();
         self.sink.produce(EngineResp::Fcu(EngineFcuResp {
             block_root: request.block_root,
             status,
@@ -1221,8 +1222,7 @@ impl HeadRig {
     }
 
     fn execution_status(&self, block_root: B256) -> ExecutionStatus {
-        let idx = self.tile.fork_choice.find_node_idx(&block_root).expect("imported");
-        self.tile.fork_choice.node(idx).execution_status
+        self.tile.fork_choice.block(&block_root).expect("imported").execution_status
     }
 
     fn advance_to_slot(&mut self, slot: Slot) {
@@ -1656,7 +1656,11 @@ fn an_fcu_verdict_for_an_ancestor_payload_does_not_revive_a_rejected_gloas_paylo
     rig.fcu_verdict(PayloadValidationStatus::Valid);
     let _ = rig.crank();
     assert_eq!(rig.execution_status(A_ROOT), ExecutionStatus::Invalid);
-    assert_eq!(rig.tile.fork_choice_update().head_block_hash, [0u8; 32], "FCU stays on the anchor");
+    assert_eq!(
+        rig.tile.fork_choice.fcu_request().head_block_hash,
+        [0u8; 32],
+        "FCU stays on the anchor"
+    );
 }
 
 /// An envelope body the EL rejects before execution says nothing about the
@@ -1810,12 +1814,12 @@ fn block_unknown_parent_rejected() {
     buf[116] = 0xFF; // parent_root[0]
 
     let head_before = tile.last_applied;
-    let nodes_before = tile.fork_choice.nodes.len();
+    let nodes_before = tile.fork_choice.blocks().count();
 
     let _ = tile.try_apply_block(&buf, |_| {});
 
     assert_eq!(tile.last_applied, head_before, "head must be unchanged");
-    assert_eq!(tile.fork_choice.nodes.len(), nodes_before, "no node added");
+    assert_eq!(tile.fork_choice.blocks().count(), nodes_before, "no node added");
 }
 
 /// A gossip block shorter than the fixed prefix must not reach any
@@ -2049,8 +2053,7 @@ fn heze_block_reports_empty_or_full_parent_from_its_bid() {
     let (mut tile, _gp, _rp, mut spine, mut adapter) = tile_with_producers(200);
     seed_tile(&mut tile, 4, 10);
     Arc::make_mut(&mut tile.spec).heze_fork_epoch = 0;
-    let parent = tile.fork_choice.find_node_idx(&ANCHOR_ROOT).unwrap();
-    let parent_hash = tile.fork_choice.node(parent).payload.bid_block_hash;
+    let parent_hash = tile.fork_choice.block(&ANCHOR_ROOT).unwrap().payload.bid_block_hash;
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     sink.consume(|_: BeaconStateEvent, _| {});
     for (hash, expected) in [(parent_hash, false), ([0xff; 32], true)] {
@@ -2225,7 +2228,7 @@ fn block_before_slot_tick_takes_proposer_boost() {
         |_, _| {},
     );
 
-    assert_eq!(feedback, Feedback::BlockImported(tile.fork_choice.proposer_boost_root));
+    assert_eq!(feedback, Feedback::BlockImported(tile.fork_choice.proposer_boost_root()));
 }
 
 #[cfg(feature = "ef_tests")]
@@ -2309,7 +2312,8 @@ fn the_anchor_reports_its_block_slot_not_the_checkpoint_state_slot() {
 
     let (mut tile, _gp, _rp, _replay) =
         make_tile_with_producers(state_slot, state, SpecConfig::mainnet());
-    let BeaconStateEvent::Status { ssz, head_roots, .. } = tile.status_event(tile.selected_head())
+    let BeaconStateEvent::Status { ssz, head_roots, .. } =
+        tile.status_event(tile.fork_choice.selected_head())
     else {
         panic!("status_event produces Status")
     };
@@ -2346,13 +2350,13 @@ fn an_anchor_whose_state_outran_the_ring_reports_no_head_metadata() {
 
     let tile = anchor_at(edge);
     assert!(
-        tile.head_roots(tile.selected_head()).is_some(),
+        tile.head_roots(tile.fork_choice.selected_head()).is_some(),
         "a state at {edge} still holds slot 31, the oldest slot in its ring"
     );
 
     let tile = anchor_at(edge + 1);
     assert_eq!(
-        tile.head_roots(tile.selected_head()),
+        tile.head_roots(tile.fork_choice.selected_head()),
         None,
         "one slot later that root is gone, and so is the whole snapshot"
     );
@@ -3816,7 +3820,7 @@ fn finalization_prunes_proofs_against_the_finalized_state() {
     forks.tile.maybe_finalize();
 
     let tile = &mut forks.tile;
-    let base = tile.fork_choice.node(0).state_id;
+    let base = tile.fork_choice.base().state_id;
     let both_slashable = {
         let mut g = tile.states.owner().write();
         let mut w = g.validators.roll_from(base.validators_idx);
@@ -4071,7 +4075,7 @@ fn block_known_parent_bad_sig_rejected() {
 
     let _ = tile.try_apply_block(&buf, |_| {});
 
-    assert_eq!(tile.fork_choice.nodes.len(), 1);
+    assert_eq!(tile.fork_choice.blocks().count(), 1);
 }
 
 // ── attestation / aggregate (committee resolution via shuffling cache) ──
@@ -4251,7 +4255,7 @@ fn import_test_block(
     parent_root: B256,
     state_id: StateId,
 ) {
-    let cp = tile.fork_choice.justified_checkpoint;
+    let cp = tile.fork_choice.justified_checkpoint();
     tile.fork_choice.on_block(BlockImport {
         slot,
         block_root,
@@ -5321,7 +5325,7 @@ fn block_ptc_checks_the_parent_slot_and_expands_signers_in_body_order() {
         members[i] = 1;
         members[i + 1] = 2;
     }
-    tile.fork_choice.nodes[0].state_id.epoch_idx = Some({
+    tile.fork_choice.live_state_ids_mut().next().unwrap().epoch_idx = Some({
         let mut state = tile.states.owner().write();
         let mut epoch = state.epoch.roll_fresh();
         epoch.set_ptc_window(window);
@@ -5741,7 +5745,7 @@ fn vote_all_for(tile: &mut BeaconStateTile, block_root: B256) {
 }
 
 fn node_weight(tile: &BeaconStateTile, root: B256) -> u64 {
-    tile.fork_choice.node(tile.fork_choice.find_node_idx(&root).unwrap()).weight
+    tile.fork_choice.weight(&root)
 }
 
 fn voted_weight(tile: &mut BeaconStateTile, root: B256) -> u64 {
@@ -5787,12 +5791,14 @@ fn justified_moves_between_recomputes_weigh_latest_snapshot() {
 
     let cp1 = Checkpoint { epoch: 1, root: [1; 32] };
     let cp2 = Checkpoint { epoch: 2, root: [2; 32] };
-    tile.fork_choice.justified.precompute(cp1, tile.states.read_view(lowered).validators);
-    tile.fork_choice.justified.install(cp1, tile.states.read_view(lowered).validators);
-    tile.fork_choice.justified.install(cp2, tile.states.read_view(slashed).validators);
+    tile.fork_choice
+        .justified_balances()
+        .precompute(cp1, tile.states.read_view(lowered).validators);
+    tile.fork_choice.justified_balances().install(cp1, tile.states.read_view(lowered).validators);
+    tile.fork_choice.justified_balances().install(cp2, tile.states.read_view(slashed).validators);
     tile.fork_choice.recompute_head();
     assert_eq!(node_weight(&tile, anchor), 7 * MAX_EFFECTIVE_BALANCE);
-    assert_eq!(tile.fork_choice.justified.total_weight(), 7 * MAX_EFFECTIVE_BALANCE);
+    assert_eq!(tile.fork_choice.justified_balances().total_weight(), 7 * MAX_EFFECTIVE_BALANCE);
 }
 
 #[test]
@@ -6613,7 +6619,7 @@ fn multi_fork_finalize_promotes_and_rebases() {
     // Sanity: pre-finalize state.
     assert_eq!(forks.tile.states.owner().state().slot_states.finalized_view().slot_number(), 0);
     assert_eq!(forks.block_roots(d_id, &[1, 2]), [F_ROOT, D_ROOT]);
-    assert!(forks.tile.fork_choice.find_node_idx(&F2_ROOT).is_some());
+    assert!(forks.tile.fork_choice.contains(&F2_ROOT));
 
     forks.tile.maybe_finalize();
 
@@ -6623,14 +6629,14 @@ fn multi_fork_finalize_promotes_and_rebases() {
     let tile = &forks.tile;
 
     // (b) F2 pruned from fork choice; F is now node 0 (anchor); D survives.
-    assert!(tile.fork_choice.find_node_idx(&F2_ROOT).is_none(), "F2 dropped");
-    assert_eq!(tile.fork_choice.find_node_idx(&F_ROOT), Some(0), "F is the new anchor");
-    let d_node = tile.fork_choice.find_node_idx(&D_ROOT).expect("D survives");
+    assert!(!tile.fork_choice.contains(&F2_ROOT), "F2 dropped");
+    assert_eq!(tile.fork_choice.base().block_root, F_ROOT, "F is the new anchor");
+    let d_node = tile.fork_choice.block(&D_ROOT).expect("D survives");
 
     // (c) D still reads both roots: F's through the pages the promote moved
     //     into the base, D's through its own. Finalize re-anchored D into a
     //     fresh slot fork, so re-read its bundle from the fork-choice node.
-    let d_rebased = tile.fork_choice.node(d_node).state_id;
+    let d_rebased = d_node.state_id;
     assert_eq!(forks.block_roots(d_rebased, &[1, 2]), [F_ROOT, D_ROOT], "D's roots survive");
 
     // (d) D was the head, so `last_applied` got the same re-anchored
@@ -6645,17 +6651,20 @@ fn multi_fork_finalize_promotes_and_rebases() {
 fn status_reads_the_surviving_head_after_finalization_remaps_its_node() {
     let mut forks = ThreeForks::new();
     // Justification follows finality here, as `lift_checkpoints` would have it.
-    forks.tile.fork_choice.justified_checkpoint = Checkpoint { epoch: 0, root: F_ROOT };
+    forks.tile.fork_choice.set_justified_checkpoint(Checkpoint { epoch: 0, root: F_ROOT });
     let (_, _gp, _rp, mut spine, mut adapter) = tile_with_producers(2);
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     sink.consume(|_: BeaconStateEvent, _| {});
     forks.tile.ticker.set_since_genesis_ms(2 * 12_000);
     forks.tile.loop_body(&mut adapter);
     assert_eq!(Published::drain(&mut sink).last_head().root, D_ROOT);
-    let old_idx = forks.tile.fork_choice.find_node_idx(&D_ROOT).unwrap();
+    let position = |tile: &BeaconStateTile| {
+        tile.fork_choice.blocks().position(|block| block.block_root == D_ROOT).unwrap()
+    };
+    let old_idx = position(&forks.tile);
 
     forks.tile.maybe_finalize();
-    let new_idx = forks.tile.fork_choice.find_node_idx(&D_ROOT).unwrap();
+    let new_idx = position(&forks.tile);
     assert_ne!(old_idx, new_idx, "pruning moved the surviving head's index");
     forks.tile.ticker.set_since_genesis_ms(3 * 12_000);
     forks.tile.loop_body(&mut adapter);
@@ -6747,7 +6756,7 @@ fn el_invalid_staged_block_judges_its_imported_ancestors() {
         (None, Optimistic, Optimistic, D_ROOT),
     ] {
         let mut forks = ThreeForks::new();
-        forks.tile.fork_choice.justified_checkpoint = Checkpoint { epoch: 0, root: F_ROOT };
+        forks.tile.fork_choice.set_justified_checkpoint(Checkpoint { epoch: 0, root: F_ROOT });
         let (_spine, mut adapter) = spine_adapter(&forks.tile);
         let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
         forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
@@ -6761,9 +6770,7 @@ fn el_invalid_staged_block_judges_its_imported_ancestors() {
         forks.tile.handle_engine_response(verdict, &mut adapter.producers);
 
         let fork_choice = &forks.tile.fork_choice;
-        let status = |root| {
-            fork_choice.node(fork_choice.find_node_idx(&root).expect("imported")).execution_status
-        };
+        let status = |root| fork_choice.block(&root).expect("imported").execution_status;
         assert_eq!(status(F_ROOT), f_status, "F, {latest_valid_hash:?}");
         assert_eq!(status(D_ROOT), d_status, "D, {latest_valid_hash:?}");
         assert_eq!(status(F2_ROOT), Optimistic, "F2, {latest_valid_hash:?}");
@@ -6785,7 +6792,7 @@ fn el_invalid_after_a_failed_transition_judges_the_payload_chain_it_extends() {
         [(D_ROOT, Valid, Invalid, F_ROOT), (F_ROOT, Optimistic, Optimistic, D_ROOT)]
     {
         let mut forks = ThreeForks::new();
-        forks.tile.fork_choice.justified_checkpoint = Checkpoint { epoch: 0, root: F_ROOT };
+        forks.tile.fork_choice.set_justified_checkpoint(Checkpoint { epoch: 0, root: F_ROOT });
         forks.tile.ticker.set_since_genesis_ms(3 * 12_000);
         let (_spine, mut adapter) = spine_adapter(&forks.tile);
 
@@ -6818,9 +6825,7 @@ fn el_invalid_after_a_failed_transition_judges_the_payload_chain_it_extends() {
         forks.tile.handle_engine_response(verdict, &mut adapter.producers);
 
         let fork_choice = &forks.tile.fork_choice;
-        let status = |root| {
-            fork_choice.node(fork_choice.find_node_idx(&root).expect("imported")).execution_status
-        };
+        let status = |root| fork_choice.block(&root).expect("imported").execution_status;
         assert_eq!(status(F_ROOT), f_status);
         assert_eq!(status(D_ROOT), d_status);
         assert_eq!(fork_choice.find_head(), head);
@@ -6842,7 +6847,7 @@ fn staged_block_is_rejected_on_release_when_its_parent_turned_invalid() {
     forks.tile.fork_choice.on_payload_invalid(&D_ROOT, None);
     forks.tile.handle_data_columns_available(S_ROOT, 3, &mut adapter.producers);
 
-    assert!(forks.tile.fork_choice.find_node_idx(&S_ROOT).is_none(), "not imported");
+    assert!(!forks.tile.fork_choice.contains(&S_ROOT), "not imported");
     assert_eq!(
         forks.tile.pending_blocks.rejected_reason(&S_ROOT),
         Some(RejectReason::InvalidPayload)
@@ -8615,7 +8620,7 @@ fn concurrent_builder_configs_report_their_winning_bids_total_payment() {
 
     for (id, payment) in [(1, 9), (2, u64::MAX)] {
         bid.execution_payment = payment;
-        let parent = tile.fork_choice.node(tile.fork_choice.find_node_idx(&parent_root).unwrap());
+        let parent = tile.fork_choice.block(&parent_root).unwrap();
         let view = tile.states.read_view(parent.state_id);
         let signing_root = bid_signing_root(
             view.imm,
@@ -9509,13 +9514,14 @@ fn status_carries_the_head_block_ptc_observation() {
     let mut rig = HeadRig::new();
     rig.import_gloas(A_ROOT, 71, A_PREVIOUS, A_CURRENT, false);
     let _ = rig.crank();
-    let observed = |tile: &mut BeaconStateTile| match tile.status_event(tile.selected_head()) {
-        BeaconStateEvent::Status { ssz, head_ptc, .. } => {
-            assert_eq!(*StatusView::head_root(&ssz), A_ROOT);
-            head_ptc
-        }
-        ev => panic!("status_event produced {ev:?}"),
-    };
+    let observed =
+        |tile: &mut BeaconStateTile| match tile.status_event(tile.fork_choice.selected_head()) {
+            BeaconStateEvent::Status { ssz, head_ptc, .. } => {
+                assert_eq!(*StatusView::head_root(&ssz), A_ROOT);
+                head_ptc
+            }
+            ev => panic!("status_event produced {ev:?}"),
+        };
     let blobless = PtcObservation { slot: 71, payload_present: false, blob_data_available: true };
     assert_eq!(observed(&mut rig.tile), blobless);
 

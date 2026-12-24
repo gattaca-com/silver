@@ -1,18 +1,37 @@
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, Epoch, MIN_SEED_LOOKAHEAD, PTC_SIZE, SLOTS_PER_EPOCH, ShufflingId, Slot,
+    B256, Epoch, MIN_SEED_LOOKAHEAD, PTC_SIZE, SLOTS_PER_EPOCH, ShufflingId, Slot, StateId,
 };
-use silver_common::PayloadResolution;
+use silver_common::{EngineFcuReq, PayloadResolution, SyncAncestor};
 
 use super::{
-    ExecutionStatus, ForkChoice, GENESIS_EPOCH, NULL, PROPOSER_SCORE_BOOST_PERCENT, PayloadStatus,
-    REORG_HEAD_WEIGHT_THRESHOLD, ROOT, WeightDelta, committee_fraction,
+    ExecutionStatus, ForkChoice, ForkChoiceNode, GENESIS_EPOCH, NULL, PROPOSER_SCORE_BOOST_PERCENT,
+    PayloadStatus, REORG_HEAD_WEIGHT_THRESHOLD, ROOT, WeightDelta, committee_fraction,
 };
+
+/// Head changes that require a Status even without an import or slot tick.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HeadObservation {
+    pub root: B256,
+    pub optimistic: bool,
+    pub payload: PayloadResolution,
+}
+
+/// Resolved once so each Status uses one fork's head metadata.
+#[derive(Clone, Copy)]
+pub struct SelectedHead {
+    pub observation: HeadObservation,
+    pub slot: Slot,
+    pub state_root: B256,
+    pub state_id: StateId,
+    pub epoch_transition: bool,
+    pub build_on_full: bool,
+}
 
 impl ForkChoice {
     /// Fold `self.weight_deltas` (staged by the caller) into the node weights.
     #[timed]
-    pub fn apply_score_changes(&mut self) {
+    pub(super) fn apply_score_changes(&mut self) {
         debug_assert!(self.weight_deltas.len() >= self.nodes.len());
         self.add_proposer_boost(self.applied_boost_root, -(self.applied_boost_score as i64));
         let withheld = self.boost_parent_is_weak();
@@ -62,8 +81,10 @@ impl ForkChoice {
     /// Spec Gloas `is_head_weak` on the equivocated parent, if any. It weighs
     /// the parent without the boost, so the votes fold first.
     fn boost_parent_is_weak(&mut self) -> bool {
-        let Some((parent, equivocators)) =
-            self.equivocated_boost_parent().zip(self.boost_parent_equivocators)
+        let Some((parent, equivocators)) = self
+            .equivocated_boost_parent()
+            .map(|parent| parent.ix)
+            .zip(self.boost_parent_equivocators)
         else {
             return false;
         };
@@ -76,18 +97,17 @@ impl ForkChoice {
     }
 
     /// The boosted block's parent, when the boost applies only if it is strong.
-    pub fn equivocated_boost_parent(&self) -> Option<usize> {
+    pub fn equivocated_boost_parent(&self) -> Option<&ForkChoiceNode> {
         self.boost_parent_equivocators?;
-        Some(self.nodes[self.find_node_idx(&self.proposer_boost_root)?].parent_ix)
+        self.parent(self.block(&self.proposer_boost_root)?)
     }
 
     /// The conditions of spec Gloas `should_apply_proposer_boost` that hold for
     /// the whole boost: PTC-timely blocks of the parent's slot arrived before
     /// the boosted block's slot began.
     pub(super) fn extends_equivocation(&self, root: &B256) -> bool {
-        let Some(idx) = self.find_node_idx(root) else { return false };
-        let Some(parent) = self.parent(idx) else { return false };
-        let node = &self.nodes[idx];
+        let Some(node) = self.block(root) else { return false };
+        let Some(parent) = self.parent(node) else { return false };
         node.payload.is_gloas &&
             parent.slot + 1 == node.slot &&
             self.nodes.iter().any(|n| {
@@ -99,49 +119,57 @@ impl ForkChoice {
     }
 
     pub fn find_head(&self) -> B256 {
-        let justified_idx = match self.find_node_idx(&self.justified_checkpoint.root) {
-            Some(idx) => idx,
-            None => return self.justified_checkpoint.root,
-        };
-
-        let best_desc = self.resolved_branch_best_desc(justified_idx);
-        if self.node_is_viable_for_head(best_desc) {
-            return self.nodes[best_desc].block_root;
-        }
-
-        debug_assert!(
-            self.node_is_viable_for_head(best_desc),
-            "find_head: non-viable best descendant (proto-array scoring bug)",
-        );
-        self.nodes[justified_idx].block_root
+        self.head().block_root
     }
 
-    pub fn fcu_execution_hashes(&self) -> FcuExecutionHashes {
-        let zero = [0u8; 32];
-        let Some(ji) = self.find_node_idx(&self.justified_checkpoint.root) else {
-            return FcuExecutionHashes {
-                head_root: zero,
-                head_payload_root: zero,
-                head_block_hash: zero,
-                safe_block_hash: zero,
-                finalized_block_hash: zero,
-            };
-        };
+    pub fn head(&self) -> &ForkChoiceNode {
+        &self.nodes[self.head_idx()]
+    }
 
-        let best_desc = self.resolved_branch_best_desc(ji);
-        let head_idx = if self.node_is_viable_for_head(best_desc) { best_desc } else { ji };
+    fn head_idx(&self) -> usize {
+        let justified_idx = self.justified_idx();
+        let best_desc = self.resolved_branch_best_desc(justified_idx);
+        let viable = self.node_is_viable_for_head(best_desc);
+        debug_assert!(viable, "find_head: non-viable best descendant (proto-array scoring bug)");
+        if viable { best_desc } else { justified_idx }
+    }
+
+    /// A prune drops the justified block only if finality conflicts with it.
+    fn justified_idx(&self) -> usize {
+        self.find_node_idx(&self.justified_checkpoint.root).unwrap_or(ROOT)
+    }
+
+    pub fn selected_head(&self) -> SelectedHead {
+        let head = self.head();
+        let epoch = head.slot / SLOTS_PER_EPOCH;
+        SelectedHead {
+            observation: HeadObservation {
+                root: head.block_root,
+                optimistic: self.selected_execution_status(head.ix) != ExecutionStatus::Valid,
+                payload: self.payload_resolution(head.ix),
+            },
+            slot: head.slot,
+            state_root: head.state_root,
+            state_id: head.state_id,
+            epoch_transition: self
+                .parent(head)
+                .is_some_and(|parent| epoch > parent.slot / SLOTS_PER_EPOCH),
+            build_on_full: self.should_build_on_full(head, head.slot + 1),
+        }
+    }
+
+    /// The EL verdict belongs to the block that owns `head_block_hash`, which
+    /// is not the head when the head's own payload resolves EMPTY.
+    pub fn fcu_request(&self) -> EngineFcuReq {
+        let head_idx = self.head_idx();
         let (owner_idx, head_block_hash) = self.head_payload(head_idx);
-        let finalized_block_hash = self
-            .find_node_idx(&self.finalized_checkpoint.root)
-            .map(|i| self.nodes[i].execution_block_hash)
-            .unwrap_or(zero);
-
-        FcuExecutionHashes {
-            head_root: self.nodes[head_idx].block_root,
-            head_payload_root: self.nodes[owner_idx].block_root,
+        let finalized = self.block(&self.finalized_checkpoint.root);
+        EngineFcuReq {
+            block_root: self.nodes[owner_idx].block_root,
             head_block_hash,
-            safe_block_hash: self.nodes[ji].execution_block_hash,
-            finalized_block_hash,
+            safe_block_hash: self.nodes[self.justified_idx()].execution_block_hash,
+            finalized_block_hash: finalized.map_or([0; 32], |block| block.execution_block_hash),
+            is_gloas: self.nodes[head_idx].payload.is_gloas,
         }
     }
 
@@ -157,40 +185,47 @@ impl ForkChoice {
         }
     }
 
-    pub fn selected_execution_status(&self, idx: usize) -> ExecutionStatus {
+    pub(super) fn selected_execution_status(&self, idx: usize) -> ExecutionStatus {
         self.nodes[self.head_payload(idx).0].execution_status
     }
 
     /// Resolves the node's own payload using the same rule as head selection.
-    pub fn payload_resolution(&self, idx: usize) -> PayloadResolution {
+    pub(super) fn payload_resolution(&self, idx: usize) -> PayloadResolution {
         if self.resolves_to_full(idx) { PayloadResolution::Full } else { PayloadResolution::Empty }
     }
 
     #[cfg(any(test, feature = "ef_tests"))]
     pub fn head_payload_present(&self) -> bool {
-        let Some(ji) = self.find_node_idx(&self.justified_checkpoint.root) else {
-            return true;
-        };
-        let head_idx = self.resolved_branch_best_desc(ji);
-        self.resolves_to_full(head_idx)
+        self.resolves_to_full(self.head_idx())
+    }
+
+    #[cfg(any(test, feature = "ef_tests"))]
+    pub fn proposer_boost_root(&self) -> B256 {
+        self.proposer_boost_root
     }
 
     /// Spec `get_checkpoint_block(store, root, epoch)`: nearest ancestor of
     /// `root` with `slot <= epoch_start_slot`.
-    pub fn get_checkpoint_block(&self, root: &B256, epoch_start_slot: Slot) -> Option<B256> {
-        self.checkpoint_block_of(self.find_node_idx(root)?, epoch_start_slot)
+    pub(super) fn checkpoint_block(&self, root: &B256, epoch_start_slot: Slot) -> Option<B256> {
+        Some(self.ancestor_at(self.find_node_idx(root)?, epoch_start_slot)?.block_root)
+    }
+
+    /// The block of `head`'s chain at sync's target, once `head` is past it.
+    pub fn sync_ancestor(&self, head: &B256, target_slot: Slot) -> Option<SyncAncestor> {
+        let head = self.block(head).filter(|head| target_slot != 0 && head.slot > target_slot)?;
+        let block = self.ancestor_at(head.ix, target_slot)?;
+        Some(SyncAncestor { target_slot, block_root: block.block_root, block_slot: block.slot })
     }
 
     pub fn shuffling_dependent_root(&self, root: &B256, epoch: Epoch) -> Option<B256> {
-        self.get_checkpoint_block(root, compute_shuffling_dependent_slot(epoch))
+        self.checkpoint_block(root, compute_shuffling_dependent_slot(epoch))
     }
 
     /// Spec `should_build_on_full`, with the head's payload resolved as head
     /// selection resolves it. FULL implies a verified payload, which covers
     /// the spec's unverified-counts-as-untimely case.
-    pub fn should_build_on_full(&self, head_idx: usize, slot: Slot) -> bool {
-        let head = &self.nodes[head_idx];
-        let full = self.resolves_to_full(head_idx);
+    pub fn should_build_on_full(&self, head: &ForkChoiceNode, slot: Slot) -> bool {
+        let full = self.resolves_to_full(head.ix);
         if head.slot + 1 != slot {
             return full;
         }
@@ -200,29 +235,26 @@ impl ForkChoice {
 
     /// Spec `is_valid_dependent_root`: on some branch the block is, or can
     /// still become, the latest block at or before `dependent_slot`.
-    pub fn is_valid_dependent_root(&self, idx: usize, dependent_slot: Slot) -> bool {
+    pub fn is_valid_dependent_root(&self, block: &ForkChoiceNode, dependent_slot: Slot) -> bool {
+        let idx = block.ix;
         // Children follow their parent in `nodes`.
         self.nodes[idx + 1..].iter().any(|n| n.parent_ix == idx && n.slot > dependent_slot) ||
-            self.find_head() == self.nodes[idx].block_root
+            self.head_idx() == idx
     }
 
     /// Every branch shares the decision block when it precedes the anchor.
     pub(super) fn shares_shuffling(&self, idx: usize, id: ShufflingId) -> bool {
-        self.checkpoint_block_of(idx, id.decision_slot())
-            .is_none_or(|decision_root| decision_root == id.dependent_root)
+        self.ancestor_at(idx, id.decision_slot())
+            .is_none_or(|decision| decision.block_root == id.dependent_root)
     }
 
-    pub fn checkpoint_block_of(&self, mut idx: usize, epoch_start_slot: Slot) -> Option<B256> {
-        loop {
-            let n = &self.nodes[idx];
-            if n.slot <= epoch_start_slot {
-                return Some(n.block_root);
-            }
-            if n.parent_ix == NULL {
-                return None;
-            }
-            idx = n.parent_ix;
+    /// The latest block at or before `slot` on the chain ending at `idx`.
+    pub(super) fn ancestor_at(&self, idx: usize, slot: Slot) -> Option<&ForkChoiceNode> {
+        let mut block = &self.nodes[idx];
+        while block.slot > slot {
+            block = self.parent(block)?;
         }
+        Some(block)
     }
 
     fn node_is_viable_for_head(&self, idx: usize) -> bool {
@@ -251,8 +283,8 @@ impl ForkChoice {
         // ancestor at the finalized epoch's start slot is the finalized root).
         debug_assert_eq!(
             n.descends_from_finalized,
-            self.checkpoint_block_of(idx, self.finalized_checkpoint.epoch * SLOTS_PER_EPOCH) ==
-                Some(self.finalized_checkpoint.root),
+            self.ancestor_at(idx, self.finalized_checkpoint.epoch * SLOTS_PER_EPOCH)
+                .is_some_and(|block| block.block_root == self.finalized_checkpoint.root),
             "stale descends_from_finalized",
         );
         let correct_finalized =
@@ -370,17 +402,6 @@ impl ForkChoice {
         let nb = &self.nodes[b];
         (na.weight, na.block_root) >= (nb.weight, nb.block_root)
     }
-}
-
-/// `head_payload_root` owns `head_block_hash`. It differs from `head_root`
-/// when the head's own payload resolves EMPTY, and the EL verdict on the FCU
-/// belongs to it.
-pub struct FcuExecutionHashes {
-    pub head_root: B256,
-    pub head_payload_root: B256,
-    pub head_block_hash: B256,
-    pub safe_block_hash: B256,
-    pub finalized_block_hash: B256,
 }
 
 /// Spec `compute_shuffling_lookahead_start_slot`: the first slot whose state

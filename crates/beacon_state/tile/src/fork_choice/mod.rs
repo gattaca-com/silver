@@ -1,7 +1,16 @@
-use flux_profiler::timed;
-use silver_beacon_state_data::{B256, Checkpoint, Epoch, SLOTS_PER_EPOCH, Slot, StateId};
+use std::mem;
 
-use crate::{BeaconStateCounters, stf::VoteBatch};
+use flux_profiler::timed;
+use silver_beacon_state_data::{
+    B256, Checkpoint, Epoch, SLOTS_PER_EPOCH, ShufflingId, Slot, StateId, StateView, ValidatorsView,
+};
+use silver_common::{BeaconStateEvent, SYNC_FETCH_CEILING, ticker::SlotTicker};
+
+use crate::{
+    BeaconStateCounters,
+    block::{AppliedBlock, ParsedBlock},
+    stf::VoteBatch,
+};
 
 mod head;
 mod justified_balances;
@@ -13,25 +22,24 @@ mod tests;
 mod vote;
 mod vote_targets;
 
-pub use head::FcuExecutionHashes;
+pub use head::{HeadObservation, SelectedHead};
 pub(crate) use head::{compute_shuffling_dependent_slot, compute_shuffling_lookahead_start_slot};
-pub use justified_balances::JustifiedBalances;
-pub use lookup::NodeLookup;
+use justified_balances::JustifiedBalances;
+use lookup::NodeLookup;
 use node::{Branch, NodeCheckpoints, PtcVotes};
 pub use node::{ExecutionStatus, ForkChoiceNode, PayloadAxis, PayloadStatus};
-use vote::PendingBlockVote;
+use vote::{PendingBlockVote, VoteTracker, WeightDelta};
 pub(crate) use vote::{VoteSource, VoteStatus};
-pub use vote::{VoteTracker, WeightDelta};
 
 /// Pre-allocation hint only — the node table and the state rings both grow
 /// under sustained non-finality.
-pub const FORK_CHOICE_NODES_HINT: usize = 256;
+const FORK_CHOICE_NODES_HINT: usize = 256;
 
-pub(super) const NULL: usize = usize::MAX;
+const NULL: usize = usize::MAX;
 /// `prune` keeps the finalized node first.
-pub(super) const ROOT: usize = 0;
+const ROOT: usize = 0;
 
-pub(super) const GENESIS_EPOCH: Epoch = 0;
+const GENESIS_EPOCH: Epoch = 0;
 
 pub const PROPOSER_SCORE_BOOST_PERCENT: u64 = 40;
 const REORG_HEAD_WEIGHT_THRESHOLD: u64 = 20;
@@ -43,10 +51,10 @@ fn committee_fraction(total_weight: u64, percent: u64) -> u64 {
 
 #[derive(Default)]
 pub struct ForkChoice {
-    pub nodes: Vec<ForkChoiceNode>,
-    pub lookup: NodeLookup,
+    nodes: Vec<ForkChoiceNode>,
+    lookup: NodeLookup,
     finalized_checkpoint: Checkpoint,
-    pub justified_checkpoint: Checkpoint,
+    justified_checkpoint: Checkpoint,
     unrealized_justified_checkpoint: Checkpoint,
     unrealized_finalized_checkpoint: Checkpoint,
 
@@ -54,22 +62,23 @@ pub struct ForkChoice {
     // a timely current-slot block import and zeroed at the next slot boundary.
     // `applied_*` is what the last `apply_score_changes` folded into weights, so
     // the next call can net the previous boost out before applying the current.
-    pub proposer_boost_root: B256,
-    pub(super) applied_boost_root: B256,
-    pub(super) applied_boost_score: u64,
+    proposer_boost_root: B256,
+    applied_boost_root: B256,
+    applied_boost_score: u64,
     /// Weight of the equivocators in the boosted parent's committees. `None`
     /// when the boost applies whatever the parent weighs.
     boost_parent_equivocators: Option<u64>,
 
     vote_tracker: VoteTracker,
     /// Eligible gossip and block votes waiting for their slot to pass.
-    pub(super) pending_votes: VoteBatch,
+    pending_votes: VoteBatch,
     /// Block votes waiting for a missing block or payload.
     pending_block_votes: VoteBatch<PendingBlockVote>,
 
-    pub justified: JustifiedBalances,
+    justified: JustifiedBalances,
+    justified_balances_pending: bool,
 
-    pub(super) current_slot: Slot,
+    current_slot: Slot,
 
     /// `recompute_head` scratch, reused so the per-attestation path stays
     /// allocation-free once warm.
@@ -129,6 +138,7 @@ impl ForkChoice {
         let mut lookup = NodeLookup::default();
 
         nodes.push(ForkChoiceNode {
+            ix: ROOT,
             slot: finalized_slot,
             block_root: finalized_block_root,
             state_root: finalized_state_root,
@@ -177,6 +187,7 @@ impl ForkChoice {
             pending_votes: VoteBatch::with_capacity(capacity / SLOTS_PER_EPOCH as usize),
             pending_block_votes: VoteBatch::default(),
             justified: JustifiedBalances::with_capacity(capacity),
+            justified_balances_pending: false,
             current_slot: finalized_slot,
             weight_deltas: Vec::with_capacity(FORK_CHOICE_NODES_HINT),
             head_moved: false,
@@ -184,14 +195,81 @@ impl ForkChoice {
     }
 
     pub fn take_head_moved(&mut self) -> bool {
-        let head_moved = self.head_moved;
-        self.head_moved = false;
-        head_moved
+        mem::take(&mut self.head_moved)
+    }
+
+    /// Everything `parsed` brings to the store, in the spec's order. `state` is
+    /// its post-state. Its boost folds in at the next `recompute_head`.
+    pub fn import_block(
+        &mut self,
+        parsed: &ParsedBlock,
+        applied: &AppliedBlock,
+        state: &StateView<'_>,
+        ticker: &SlotTicker,
+    ) {
+        let AppliedBlock { execution_block_hash, votes, .. } = applied;
+        let is_gloas = parsed.fork.since_gloas();
+        let (parent_payload_status, bid_block_hash, payload_verified) = if is_gloas {
+            (parsed.parent_payload_status, applied.bid_block_hash, false)
+        } else {
+            (PayloadStatus::Full, *execution_block_hash, true)
+        };
+
+        let current_slot = ticker.current_slot();
+        self.on_tick(current_slot);
+        let is_current_slot = parsed.header.slot == current_slot;
+        let timely = is_current_slot && ticker.is_before_attesting_interval(is_gloas);
+        let ptc_timely = is_current_slot && ticker.is_before_payload_attestation_due(current_slot);
+
+        for (vote, validators) in votes.votes.iter() {
+            if let Some(shuffling) = ShufflingId::from_state(state, vote.target.target_epoch) {
+                self.record_block_vote(*vote, shuffling, validators, state.validators.count());
+            }
+        }
+
+        // Spec `on_block` takes the head before the new block joins the store.
+        let head_before = self.find_head();
+        self.on_block(BlockImport {
+            slot: parsed.header.slot,
+            block_root: parsed.block_root,
+            state_root: parsed.header.state_root,
+            parent_root: parsed.header.parent_root,
+            execution_block_hash: *execution_block_hash,
+            justified: applied.justified,
+            unrealized_justified: applied.unrealized.0,
+            unrealized_finalized: applied.unrealized.1,
+            state_id: applied.id,
+            bid_block_hash,
+            parent_payload_status,
+            payload_verified,
+            is_gloas,
+            timely,
+            ptc_timely,
+            proposer_index: parsed.header.proposer_index,
+        });
+
+        for &idx in &votes.equivocators {
+            self.mark_equivocating(idx as usize);
+        }
+
+        // Spec `update_proposer_boost_root`: the FIRST current-slot block that
+        // arrived before the attesting deadline gets a transient weight bonus,
+        // expired at the next slot boundary by the fork-choice tick, and only
+        // when it shares the head's shuffling dependent root, so a block whose
+        // proposer was chosen on another branch cannot pull the head over.
+        let same_dependent_root = || {
+            let epoch = current_slot / SLOTS_PER_EPOCH;
+            self.shuffling_dependent_root(&head_before, epoch) ==
+                self.shuffling_dependent_root(&parsed.block_root, epoch)
+        };
+        if timely && self.proposer_boost_root == [0u8; 32] && same_dependent_root() {
+            self.set_proposer_boost(parsed.block_root);
+        }
     }
 
     #[timed]
     pub fn on_block(&mut self, b: BlockImport) {
-        if self.find_node_idx(&b.block_root).is_some() {
+        if self.contains(&b.block_root) {
             return;
         }
 
@@ -200,6 +278,7 @@ impl ForkChoice {
         let descends_from_finalized = self.descends_from_finalized(b.slot, &b.block_root, parent);
 
         self.nodes.push(ForkChoiceNode {
+            ix: node_idx,
             slot: b.slot,
             block_root: b.block_root,
             state_root: b.state_root,
@@ -285,8 +364,9 @@ impl ForkChoice {
         }
 
         self.lookup.clear();
-        for i in 0..self.nodes.len() {
-            self.lookup.insert(self.nodes[i].block_root, i);
+        for (i, n) in self.nodes.iter_mut().enumerate() {
+            n.ix = i;
+            self.lookup.insert(n.block_root, i);
         }
         self.vote_tracker.compact_targets();
         self.head_moved = true;
@@ -303,8 +383,39 @@ impl ForkChoice {
     }
 
     #[inline]
-    pub fn find_node_idx(&self, root: &B256) -> Option<usize> {
+    fn find_node_idx(&self, root: &B256) -> Option<usize> {
         self.lookup.get(root)
+    }
+
+    #[inline]
+    pub fn block(&self, root: &B256) -> Option<&ForkChoiceNode> {
+        Some(&self.nodes[self.find_node_idx(root)?])
+    }
+
+    #[cfg(any(test, feature = "ef_tests"))]
+    pub fn block_mut(&mut self, root: &B256) -> &mut ForkChoiceNode {
+        let idx = self.find_node_idx(root).expect("block in fork choice");
+        &mut self.nodes[idx]
+    }
+
+    #[inline]
+    pub fn contains(&self, root: &B256) -> bool {
+        self.find_node_idx(root).is_some()
+    }
+
+    pub fn blocks(&self) -> impl Iterator<Item = &ForkChoiceNode> {
+        self.nodes.iter()
+    }
+
+    /// The oldest block held: the finalized one, once pruned to it.
+    pub fn base(&self) -> &ForkChoiceNode {
+        &self.nodes[ROOT]
+    }
+
+    /// The finalized block's state, until `prune` makes it the base.
+    pub fn state_to_finalize(&self) -> Option<StateId> {
+        let finalized = self.block(&self.finalized_checkpoint.root)?;
+        (finalized.ix != ROOT).then_some(finalized.state_id)
     }
 
     /// Falls back to the finalized slot when we can't find a common ancestor
@@ -333,14 +444,39 @@ impl ForkChoice {
         (a != old_idx).then(|| self.nodes[a].slot)
     }
 
-    #[inline]
-    pub fn node(&self, idx: usize) -> &ForkChoiceNode {
-        &self.nodes[idx]
+    /// The gaps in the chain from `from` down to `floor`, oldest first, and
+    /// where to go on. The walk is bounded by parent links: one link can skip
+    /// more than a whole window.
+    pub fn sync_gaps(
+        &self,
+        from: &B256,
+        floor: Slot,
+        mut emit: impl FnMut(BeaconStateEvent),
+    ) -> Option<(B256, Slot)> {
+        let mut child = self.block(from)?;
+        let mut gaps = [None; SYNC_FETCH_CEILING as usize];
+        for gap in &mut gaps {
+            if child.slot <= floor {
+                break;
+            }
+            let Some(parent) = self.parent(child) else { break };
+            *gap = (child.slot.saturating_sub(parent.slot) > 1).then_some((parent, child));
+            child = parent;
+        }
+
+        for (parent, child) in gaps.into_iter().rev().flatten() {
+            emit(BeaconStateEvent::SyncGap {
+                parent_slot: parent.slot,
+                child_slot: child.slot,
+                child_root: child.block_root,
+            });
+        }
+        (child.slot > floor && self.parent(child).is_some()).then_some((child.block_root, floor))
     }
 
     #[inline]
-    pub fn parent(&self, idx: usize) -> Option<&ForkChoiceNode> {
-        self.nodes.get(self.nodes[idx].parent_ix)
+    fn parent(&self, block: &ForkChoiceNode) -> Option<&ForkChoiceNode> {
+        self.nodes.get(block.parent_ix)
     }
 
     pub fn set_proposer_boost(&mut self, root: B256) {
@@ -349,15 +485,49 @@ impl ForkChoice {
         self.head_moved = true;
     }
 
-    pub fn lift_justified(&mut self, cp: Checkpoint) {
-        if cp.epoch > self.justified_checkpoint.epoch && self.find_node_idx(&cp.root).is_some() {
+    #[inline]
+    pub fn justified_checkpoint(&self) -> Checkpoint {
+        self.justified_checkpoint
+    }
+
+    pub fn justified_balances_stale(&self) -> bool {
+        self.justified.stale(self.justified_checkpoint)
+    }
+
+    /// `validators` of the justified checkpoint's state.
+    pub fn install_justified_balances(&mut self, validators: ValidatorsView<'_>) {
+        self.justified.install(self.justified_checkpoint, validators);
+    }
+
+    /// The checkpoint `epoch` would justify on `head`'s chain, if its balances
+    /// are still to be built.
+    pub fn next_justified(&self, head: &B256, epoch: Epoch) -> Option<Checkpoint> {
+        let root = self.checkpoint_block(head, epoch * SLOTS_PER_EPOCH)?;
+        Some(Checkpoint { epoch, root }).filter(|cp| self.justified.wants_candidate(*cp))
+    }
+
+    pub fn precompute_justified_balances(&mut self, cp: Checkpoint, v: ValidatorsView<'_>) {
+        self.justified.precompute(cp, v);
+    }
+
+    pub fn defer_justified_balances(&mut self) {
+        self.justified_balances_pending = true;
+    }
+
+    /// `false` when none is pending.
+    pub fn take_deferred_justified_balances(&mut self) -> bool {
+        mem::take(&mut self.justified_balances_pending)
+    }
+
+    fn lift_justified(&mut self, cp: Checkpoint) {
+        if cp.epoch > self.justified_checkpoint.epoch && self.contains(&cp.root) {
             self.justified_checkpoint = cp;
             self.head_moved = true;
         }
     }
 
     pub fn lift_finalized(&mut self, cp: Checkpoint) {
-        if cp.epoch > self.finalized_checkpoint.epoch && self.find_node_idx(&cp.root).is_some() {
+        if cp.epoch > self.finalized_checkpoint.epoch && self.contains(&cp.root) {
             self.set_finalized(cp);
         }
     }
@@ -452,7 +622,7 @@ impl ForkChoice {
     }
 
     #[inline]
-    pub fn current_epoch(&self) -> Epoch {
+    fn current_epoch(&self) -> Epoch {
         self.current_slot / SLOTS_PER_EPOCH
     }
 
