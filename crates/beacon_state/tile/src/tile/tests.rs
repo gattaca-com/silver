@@ -55,6 +55,7 @@ use crate::{
     payload_votes::{PTC_MASK_WORDS, PayloadVotes},
     pending_blocks::{BlockArrival, BlockBlocker, ORPHAN_TIMEOUT_SLOTS, ProposerSlot},
     pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
+    proposer_settings::PayloadPurpose,
     shuffling_cache::ShufflingRequest,
     ssz_hash,
     stf::{self, BlockVote, BlockVotes, VoteTarget},
@@ -7617,7 +7618,7 @@ fn published_shuffling_uses_the_selected_branches_active_set() {
 fn register_proposer(tile: &mut BeaconStateTile, validator_index: u64, fee_recipient: [u8; 20]) {
     let mut encoded = [0; ProposerPreparation::SIZE];
     ProposerPreparation { validator_index, fee_recipient }.encode(&mut encoded);
-    tile.proposer_preparations.record(&encoded, 0);
+    tile.proposer_settings.record_preparations(&encoded, 0);
 }
 
 fn engine_requests(sink: &mut SpineAdapter<SilverSpine>) -> Vec<EngineReq> {
@@ -7788,7 +7789,7 @@ fn registered_proposer_gets_a_payload_prepared_on_the_head() {
     register_proposer(&mut tile, 0, [7; 20]);
     tile.payload_attributes.wanted = true;
 
-    assert!(tile.prepare_payload(11, None, &mut adapter.producers).is_ok());
+    assert!(tile.prepare_payload(11, PayloadPurpose::OwnProposer, &mut adapter.producers).is_ok());
     let mut parent_block_numbers = Vec::new();
     sink.consume(|event: BeaconStateEvent, _| {
         if let BeaconStateEvent::PayloadAttributes(attributes) = event {
@@ -7837,8 +7838,12 @@ fn head_that_moves_after_preparation_is_prepared_again() {
     register_proposer(&mut rig.tile, 0, [7; 20]);
     engine_requests(&mut rig.sink);
 
-    let first = rig.tile.prepare_payload(72, None, &mut rig.adapter.producers);
-    assert_eq!(rig.tile.prepare_payload(72, None, &mut rig.adapter.producers), first);
+    let first =
+        rig.tile.prepare_payload(72, PayloadPurpose::OwnProposer, &mut rig.adapter.producers);
+    assert_eq!(
+        rig.tile.prepare_payload(72, PayloadPurpose::OwnProposer, &mut rig.adapter.producers),
+        first
+    );
     assert_eq!(prepared_parents(&mut rig.sink), [ANCHOR_ROOT]);
 
     rig.import(A_ROOT, 71, A_PREVIOUS, A_CURRENT);
@@ -7854,7 +7859,7 @@ fn unregistered_proposer_gets_no_payload_prepared() {
     register_proposer(&mut tile, 1, [7; 20]);
 
     assert_eq!(
-        tile.prepare_payload(11, None, &mut adapter.producers),
+        tile.prepare_payload(11, PayloadPurpose::OwnProposer, &mut adapter.producers),
         Err(ProduceBlockFailure::NoFeeRecipient)
     );
 
@@ -7975,7 +7980,7 @@ fn block_without_a_prepared_payload_prepares_one_then_fetches_it() {
 fn block_with_a_prepared_payload_fetches_it_directly() {
     let (mut tile, _spine, mut adapter, mut sink) = production_rig();
     register_proposer(&mut tile, 0, [7; 20]);
-    assert!(tile.prepare_payload(11, None, &mut adapter.producers).is_ok());
+    assert!(tile.prepare_payload(11, PayloadPurpose::OwnProposer, &mut adapter.producers).is_ok());
     let [EngineReq::PreparePayload(prepare)] = engine_requests(&mut sink)[..] else {
         panic!("expected a payload preparation");
     };
@@ -7992,9 +7997,9 @@ fn block_with_a_prepared_payload_fetches_it_directly() {
 #[test]
 fn default_fee_recipient_pays_a_requested_block_but_not_the_tick() {
     let (mut tile, _spine, mut adapter, mut sink) = production_rig();
-    tile.default_fee_recipient = Some([8; 20]);
+    tile.proposer_settings.set_default_fee_recipient([8; 20]);
 
-    let tick = tile.prepare_payload(11, None, &mut adapter.producers);
+    let tick = tile.prepare_payload(11, PayloadPurpose::OwnProposer, &mut adapter.producers);
     assert_eq!(tick, Err(ProduceBlockFailure::NoFeeRecipient));
     assert!(engine_requests(&mut sink).is_empty());
 
@@ -8062,7 +8067,7 @@ fn prepared_payload_without_a_request_never_expires() {
     let (mut tile, _spine, mut adapter, _sink) = production_rig();
     tile.block_production = BlockProduction::new(Duration::ZERO);
     register_proposer(&mut tile, 0, [7; 20]);
-    tile.prepare_payload(11, None, &mut adapter.producers).unwrap();
+    tile.prepare_payload(11, PayloadPurpose::OwnProposer, &mut adapter.producers).unwrap();
 
     tile.expire_payload_waits(&mut adapter.producers);
     let head = tile.head_block_root();
@@ -8076,7 +8081,7 @@ fn preparing_another_slot_fails_the_requests_on_the_replaced_build() {
     tile.produce_block(5, proposal(&tile, 11), &mut adapter.producers);
     assert_eq!(produced_blocks(&mut sink), [], "waits on the EL");
 
-    tile.prepare_payload(12, Some([1; 20]), &mut adapter.producers).unwrap();
+    tile.prepare_payload(12, PayloadPurpose::Request, &mut adapter.producers).unwrap();
     assert_eq!(produced_blocks(&mut sink), [(5, Some(ProduceBlockFailure::PayloadUnavailable))]);
     let head = tile.head_block_root();
     assert_eq!(tile.block_production.payload_id(11, head), None);
@@ -8445,7 +8450,7 @@ fn a_proposal_waits_on_its_builders_and_falls_back_to_the_pool() {
         ssz_view::{BeaconBlockBodyGloasView, SignedExecutionPayloadBidView},
     };
 
-    use crate::seen_proposer_preferences::ProposerPreferences;
+    use crate::proposer_settings::ProposerPreferences;
 
     let (pre_ssz, block_ssz, _) = sanity_fixture_of("gloas", "empty_block_transition");
     let spec = SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
@@ -8464,7 +8469,7 @@ fn a_proposal_waits_on_its_builders_and_falls_back_to_the_pool() {
     let parent_root = tile.head_block_root();
     let dependent_root =
         tile.fork_choice.shuffling_dependent_root(&parent_root, slot / SLOTS_PER_EPOCH).unwrap();
-    tile.seen_proposer_preferences.seed(
+    tile.proposer_settings.seed_preferences(
         slot,
         dependent_root,
         ProposerPreferences { fee_recipient: bid.fee_recipient, target_gas_limit: bid.gas_limit },
@@ -8538,7 +8543,7 @@ fn concurrent_builder_configs_report_their_winning_bids_total_payment() {
     };
 
     use crate::{
-        seen_proposer_preferences::ProposerPreferences, ssz_hash_gloas::hash_execution_payload_bid,
+        proposer_settings::ProposerPreferences, ssz_hash_gloas::hash_execution_payload_bid,
     };
 
     let (pre_ssz, block_ssz, _) = sanity_fixture_of("gloas", "builder_payment_after_missed_epochs");
@@ -8582,7 +8587,7 @@ fn concurrent_builder_configs_report_their_winning_bids_total_payment() {
     bid.value = 10;
     let dependent_root =
         tile.fork_choice.shuffling_dependent_root(&parent_root, slot / SLOTS_PER_EPOCH).unwrap();
-    tile.seen_proposer_preferences.seed(
+    tile.proposer_settings.seed_preferences(
         slot,
         dependent_root,
         ProposerPreferences { fee_recipient: bid.fee_recipient, target_gas_limit: bid.gas_limit },

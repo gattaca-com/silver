@@ -78,7 +78,7 @@ impl ProductionRig {
         engine_requests(&mut sink);
         produced_blocks(&mut sink);
         sink.consume(|_: BuilderBidsRequest, _| {});
-        tile.default_fee_recipient = Some(bid.fee_recipient);
+        tile.proposer_settings.set_default_fee_recipient(bid.fee_recipient);
         let proposal = Proposal {
             slot,
             parent_root: tile.head_block_root(),

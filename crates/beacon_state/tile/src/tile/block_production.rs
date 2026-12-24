@@ -7,8 +7,8 @@ use std::{
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BUILDER_INDEX_SELF_BUILD, BeaconBlockHeader, BodyFork, BodyOffsets, ExecutionAddress,
-    ExecutionPayloadBid, SLOTS_PER_EPOCH, Slot, StateId, bls::G2_POINT_AT_INFINITY,
+    B256, BUILDER_INDEX_SELF_BUILD, BeaconBlockHeader, BodyFork, BodyOffsets, ExecutionPayloadBid,
+    SLOTS_PER_EPOCH, Slot, StateId, bls::G2_POINT_AT_INFINITY,
 };
 use silver_common::{
     BeaconApiResponse, BidPolicy, BuilderBid, BuilderBidsRequest, BuilderBidsResponse,
@@ -34,9 +34,10 @@ use super::{
     payload_attributes::{PayloadBasis, PayloadContext},
 };
 use crate::{
-    bid_pool::BidBranch,
+    bid_pool::{BidBranch, BidPool},
     block::AppliedBlock,
     payload_execution_requests::requests_layout_at,
+    proposer_settings::PayloadPurpose,
     stf::{self, decode_bid, get_expected_withdrawals},
 };
 
@@ -459,10 +460,10 @@ impl BeaconStateTile {
     pub(super) fn prepare_payload(
         &mut self,
         slot: Slot,
-        fallback_fee_recipient: Option<ExecutionAddress>,
+        purpose: PayloadPurpose,
         producers: &mut Producers,
     ) -> Result<(), ProduceBlockFailure> {
-        let basis = self.payload_basis(slot, fallback_fee_recipient)?;
+        let basis = self.payload_basis(slot, purpose)?;
         self.prepare_payload_on(basis, producers)
     }
 
@@ -509,7 +510,7 @@ impl BeaconStateTile {
             return;
         };
         if slot >= self.ticker.current_slot() {
-            let _ = self.prepare_payload(slot, self.default_fee_recipient, producers);
+            let _ = self.prepare_payload(slot, PayloadPurpose::Refresh, producers);
         }
     }
 
@@ -657,13 +658,7 @@ impl BeaconStateTile {
             if proposal.parent_root != self.head_block_root() {
                 return Err(ProduceBlockFailure::PayloadUnavailable);
             }
-            let fee_recipient = self
-                .fork_choice
-                .shuffling_dependent_root(&proposal.parent_root, proposal.slot / SLOTS_PER_EPOCH)
-                .and_then(|root| self.seen_proposer_preferences.get(proposal.slot, &root))
-                .map(|prefs| prefs.fee_recipient)
-                .or(self.default_fee_recipient);
-            self.prepare_payload(proposal.slot, fee_recipient, producers)?;
+            self.prepare_payload(proposal.slot, PayloadPurpose::Request, producers)?;
         }
         match self.block_production.building_on(proposal.slot, proposal.parent_root) {
             Some(build) if build.stage != PayloadStage::Idle => {
@@ -674,7 +669,7 @@ impl BeaconStateTile {
                 }
                 Ok(())
             }
-            _ => self.prepare_payload(proposal.slot, self.default_fee_recipient, producers),
+            _ => self.prepare_payload(proposal.slot, PayloadPurpose::Request, producers),
         }
     }
 
@@ -1285,7 +1280,7 @@ impl BeaconStateTile {
             ?weight,
             "builder bid verified"
         );
-        let value = u128::from(decoded.value) + u128::from(decoded.execution_payment);
+        let value = BidPool::payout(&decoded);
         Some(WeighedBid { weight, value, entry, signed_bid: bid.signed_bid })
     }
 

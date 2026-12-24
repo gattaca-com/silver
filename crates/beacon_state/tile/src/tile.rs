@@ -40,8 +40,7 @@ use crate::{
     payload_execution_requests::PayloadExecutionRequests,
     pending_blocks::{PendingBlocks, StagedVerdict},
     pending_envelopes::PendingEnvelopes,
-    proposer_preparations::ProposerPreparations,
-    seen_proposer_preferences::SeenProposerPreferences,
+    proposer_settings::ProposerSettings,
     shuffling_cache::ShufflingCache,
     ssz_hash,
     state_store::StateStore,
@@ -65,7 +64,7 @@ mod payload_attributes;
 mod payload_publication;
 mod pending_aggregates;
 mod slashing_detection;
-pub use crate::{feedback::Feedback, validator_custody::ValidatorCustody};
+pub use crate::{feedback::Feedback, proposer_settings::ValidatorCustody};
 
 /// Resolved once so each Status uses one fork's head metadata.
 #[derive(Clone, Copy)]
@@ -135,9 +134,7 @@ pub struct BeaconStateTile {
     votes: Votes,
     aggregates: AggregateBatch,
     sync_contribution_pool: SyncContributionPool,
-    proposer_preparations: ProposerPreparations,
-    validator_custody: ValidatorCustody,
-    default_fee_recipient: Option<ExecutionAddress>,
+    proposer_settings: ProposerSettings,
     payload_attributes: PayloadAttributes,
     block_production: BlockProduction,
     operations: Operations,
@@ -179,7 +176,6 @@ pub struct BeaconStateTile {
     builder_bids: BidPool,
     payload_execution_requests: PayloadExecutionRequests,
     payload_attestation_pool: PayloadAttestationPool,
-    seen_proposer_preferences: SeenProposerPreferences,
 
     verify_weak_subjectivity: bool,
 
@@ -254,9 +250,7 @@ impl BeaconStateTile {
             votes: Votes::new(),
             aggregates: AggregateBatch::new(),
             sync_contribution_pool: SyncContributionPool::new(val_cap),
-            proposer_preparations: ProposerPreparations::default(),
-            validator_custody,
-            default_fee_recipient,
+            proposer_settings: ProposerSettings::new(default_fee_recipient, validator_custody),
             payload_attributes: PayloadAttributes::default(),
             block_production: BlockProduction::new(payload_timeout),
             operations: Operations::new(val_cap),
@@ -279,7 +273,6 @@ impl BeaconStateTile {
             builder_bids: BidPool::default(),
             payload_execution_requests: PayloadExecutionRequests::default(),
             payload_attestation_pool: PayloadAttestationPool::new(val_cap),
-            seen_proposer_preferences: SeenProposerPreferences::default(),
             verify_weak_subjectivity,
             reader: typed::Reader::new(tcaches),
         };
@@ -672,7 +665,7 @@ impl BeaconStateTile {
             return;
         };
         let epoch = self.ticker.current_slot() / SLOTS_PER_EPOCH;
-        self.proposer_preparations.record(encoded, epoch);
+        self.proposer_settings.record_preparations(encoded, epoch);
         self.refresh_payload_preparation(producers);
         self.refresh_payload_attributes(producers);
     }
@@ -752,18 +745,6 @@ impl BeaconStateTile {
         }
     }
 
-    fn raise_validator_custody(&mut self, from_slot: Slot, producers: &mut Producers) {
-        let view = self.states.read_view(self.last_applied);
-        let finalized = view.validators.finalized();
-        let balances = self
-            .proposer_preparations
-            .validator_indices()
-            .map(|index| finalized.effective_balance(index as usize).unwrap_or(0));
-        if let Some(event) = self.validator_custody.raise(balances, from_slot) {
-            producers.produce(event);
-        }
-    }
-
     fn on_fc_lookahead(&mut self, _slot: Slot) {
         // Pre-emptive get_head for next slot.
         // TODO: self.get_head() and cache result
@@ -790,12 +771,11 @@ impl BeaconStateTile {
         self.sync_contribution_pool.prune_before(floor);
         self.payload_attestation_pool.prune_before(floor);
         self.builder_bids.on_slot(slot);
-        self.seen_proposer_preferences.on_slot(slot);
-        self.envelope_arrivals.on_slot(slot);
-        if slot.is_multiple_of(SLOTS_PER_EPOCH) {
-            self.raise_validator_custody(slot + SLOTS_PER_EPOCH, producers);
-            self.proposer_preparations.prune(slot / SLOTS_PER_EPOCH);
+        let head = self.states.read_view(self.last_applied);
+        if let Some(custody_raised) = self.proposer_settings.on_slot(slot, &head) {
+            producers.produce(custody_raised);
         }
+        self.envelope_arrivals.on_slot(slot);
         advanced
     }
 
