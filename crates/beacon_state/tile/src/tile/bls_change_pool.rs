@@ -10,7 +10,7 @@ use silver_common::{
     },
 };
 
-use crate::{tile::Producers, validate};
+use crate::validate;
 
 /// Gossip-verified BLS to execution changes, one per validator: the first
 /// valid change wins, as on gossip, and a block holds at most one change per
@@ -26,8 +26,8 @@ pub(super) struct BlsChangePool {
 }
 
 impl BlsChangePool {
-    pub(super) fn with_producer(&mut self, producers: &Producers) {
-        self.producer.replace(producers.beacon_events);
+    pub(super) fn with_producer(&mut self, events: SpineProducer<BeaconStateEvent>) {
+        self.producer.replace(events);
     }
 
     pub(super) fn insert(&mut self, ssz: &[u8; SIGNED_BLS_CHANGE_SIZE]) {
@@ -77,11 +77,6 @@ impl BlsChangePool {
             }
             keep
         });
-    }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.changes.len()
     }
 }
 

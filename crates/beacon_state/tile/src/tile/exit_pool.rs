@@ -8,7 +8,7 @@ use silver_common::{
     ssz_view::{MAX_VOLUNTARY_EXITS, SIGNED_VOLUNTARY_EXIT_SIZE, SignedVoluntaryExitView},
 };
 
-use crate::{stf, tile::Producers, validate};
+use crate::{stf, validate};
 
 /// Gossip-verified voluntary exits, one per validator: the first valid exit
 /// wins, as on gossip, and a block holds at most one exit per validator.
@@ -23,8 +23,8 @@ pub(super) struct ExitPool {
 }
 
 impl ExitPool {
-    pub(super) fn with_producer(&mut self, producers: &Producers) {
-        self.producer.replace(producers.beacon_events);
+    pub(super) fn with_producer(&mut self, events: SpineProducer<BeaconStateEvent>) {
+        self.producer.replace(events);
     }
 
     pub(super) fn insert(&mut self, ssz: &[u8; SIGNED_VOLUNTARY_EXIT_SIZE]) {
@@ -91,10 +91,5 @@ impl ExitPool {
             }
             keep
         });
-    }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.exits.len()
     }
 }

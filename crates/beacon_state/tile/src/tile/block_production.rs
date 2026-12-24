@@ -935,7 +935,13 @@ impl BeaconStateTile {
             return packed.clear();
         };
         let pre_state = self.states.read_view(parent);
-        self.slashing_pool.select(&self.spec, &pre_state, &mut packed.slashings);
+        self.operations.select(
+            &self.spec,
+            &pre_state,
+            &mut packed.slashings,
+            &mut packed.voluntary_exits,
+            &mut packed.bls_to_execution_changes,
+        );
         let gloas = self.spec.gloas_active_at_slot(proposal.slot);
         let epoch = proposal.slot / SLOTS_PER_EPOCH;
         match self.states.block_shuffling(parent, epoch) {
@@ -965,12 +971,6 @@ impl BeaconStateTile {
             proposal.parent_root,
             &mut packed.sync_aggregate,
         );
-        let pre_state = self.states.read_view(parent);
-        packed.voluntary_exits.clear();
-        let slashed = packed.slashings.offenders();
-        self.exit_pool.select(&self.spec, &pre_state, slashed, &mut packed.voluntary_exits);
-        packed.bls_to_execution_changes.clear();
-        self.bls_change_pool.select(&pre_state, &mut packed.bls_to_execution_changes);
         packed.payload_attestations.clear();
         if gloas {
             self.payload_attestation_pool.select(

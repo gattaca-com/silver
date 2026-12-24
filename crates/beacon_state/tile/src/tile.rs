@@ -26,14 +26,13 @@ use silver_common::{
     typed,
 };
 use silver_config::{PendingBounds, SyncingConfig};
-use silver_slashing::{SlashingDetection, SlashingPool};
 
 use crate::{
     error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
     payload_attestation_pool::PayloadAttestationPool,
     seen_aggregates::SeenAggregates,
-    seen_validators::{SeenIndices, SeenValidators},
+    seen_validators::SeenValidators,
     ssz_hash,
     sync_contribution_pool::SyncContributionPool,
     tile::{
@@ -41,10 +40,9 @@ use crate::{
         attestation_root_memo::AttestationRootMemo,
         bid_pool::BidPool,
         block_production::{BlockProduction, Proposal},
-        bls_change_pool::BlsChangePool,
         envelope_arrivals::EnvelopeArrivals,
-        exit_pool::ExitPool,
         gossip::{BatchedVote, Vote},
+        operations::Operations,
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
         pending_aggregates::PendingAggregates,
@@ -72,6 +70,7 @@ mod finalize;
 mod fork_choice;
 mod fork_data_roots;
 mod gossip;
+mod operations;
 mod orphan_pool;
 mod payload_attributes;
 mod payload_execution_requests;
@@ -82,7 +81,6 @@ mod pending_envelopes;
 mod proposer_preparations;
 mod seen_proposer_preferences;
 mod shuffling_cache;
-mod slashing_detection;
 mod state_store;
 mod validator_custody;
 
@@ -167,18 +165,9 @@ pub struct BeaconStateTile {
     default_fee_recipient: Option<ExecutionAddress>,
     payload_attributes: PayloadAttributes,
     block_production: BlockProduction,
-    seen_exits: SeenIndices,
-    seen_bls_changes: SeenIndices,
-    seen_proposer_slashings: SeenIndices,
-    seen_attester_slashed: SeenIndices,
-    /// The attesters or offenders of the message under check.
+    operations: Operations,
+    /// The attesters of the message under check.
     attesters: Vec<u32>,
-    attester_slashing_sort_buf: Vec<u64>,
-    slashing_pool: SlashingPool,
-    detection: SlashingDetection,
-    proof_handoff_stalled: bool,
-    exit_pool: ExitPool,
-    bls_change_pool: BlsChangePool,
 
     states: StateStore,
 
@@ -270,15 +259,7 @@ impl BeaconStateTile {
         let mut owner = BeaconStateOwner::new(state);
         let val_cap = owner.state().validators.finalized().capacity();
         let validators = owner.state().validators.finalized().validator_count();
-        let detection = SlashingDetection::new(surround_epochs, validators);
-        if surround_epochs > 0 {
-            silver_log::info!(
-                surround_epochs,
-                validators,
-                reserved_mib = detection.reserved_bytes() >> 20,
-                "reserved surround vote history"
-            );
-        }
+        let operations = Operations::new(val_cap, validators, surround_epochs);
         let (anchor, anchor_header) = Self::roll_anchor(&mut owner, expected_root);
         let mut tile = Self {
             sync_target: SyncUpdate::default(),
@@ -302,17 +283,8 @@ impl BeaconStateTile {
             default_fee_recipient,
             payload_attributes: PayloadAttributes::default(),
             block_production: BlockProduction::new(payload_timeout),
-            seen_exits: SeenIndices::new(val_cap),
-            seen_bls_changes: SeenIndices::new(val_cap),
-            seen_proposer_slashings: SeenIndices::new(val_cap),
-            seen_attester_slashed: SeenIndices::new(val_cap),
+            operations,
             attesters: Vec::with_capacity(MAX_ATTESTING_INDICES),
-            attester_slashing_sort_buf: Vec::with_capacity(2 * MAX_ATTESTING_INDICES),
-            slashing_pool: SlashingPool::default(),
-            detection,
-            proof_handoff_stalled: false,
-            exit_pool: ExitPool::default(),
-            bls_change_pool: BlsChangePool::default(),
             attestation_root_memo: AttestationRootMemo::default(),
             last_applied: anchor,
             justified_balances_pending: false,
@@ -1022,6 +994,20 @@ impl BeaconStateTile {
         }
     }
 
+    fn publish_slashings(&mut self, producers: &mut Producers) {
+        if !self.operations.has_proofs(self.ticker.current_slot()) {
+            return;
+        }
+        let head = self.states.read_view(self.canonical_state_id());
+        self.operations.publish_proofs(
+            &head,
+            &self.spec,
+            &self.ticker,
+            &mut self.events_producer,
+            |event| producers.produce(event),
+        );
+    }
+
     fn consume_gossip(
         &mut self,
         adapter: &mut SpineAdapter<SilverSpine>,
@@ -1414,9 +1400,7 @@ impl Tile<SilverSpine> for BeaconStateTile {
 
     fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {
         self.open_tcaches().expect("tcache wiring");
-        self.bls_change_pool.with_producer(&adapter.producers);
-        self.exit_pool.with_producer(&adapter.producers);
-        self.slashing_pool.with_producer(adapter.producers.beacon_events);
+        self.operations.with_producer(adapter.producers.beacon_events);
         true
     }
 

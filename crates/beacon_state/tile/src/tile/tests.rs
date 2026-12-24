@@ -3415,7 +3415,6 @@ fn ve_with_pending_partial_withdrawal_ignored_until_drained() {
     let imm = seed_immutable(&tile);
     let buf = test_signing::sign_voluntary_exit(0, 0, 0, &imm);
     assert_eq!(tile.handle_voluntary_exit(&buf), Feedback::Ignore);
-    assert_eq!(tile.exit_pool.len(), 0);
 
     tile.last_applied.pending_idx = old;
     for id in tile.fork_choice.live_state_ids_mut() {
@@ -3423,6 +3422,7 @@ fn ve_with_pending_partial_withdrawal_ignored_until_drained() {
             id.pending_idx = old;
         }
     }
+    assert!(selected_exits(&tile, tile.canonical_state_id()).is_empty());
     assert_eq!(
         tile.handle_voluntary_exit(&buf),
         Feedback::Accept,
@@ -3557,8 +3557,10 @@ fn as_unsorted_indices_rejected() {
 #[test]
 fn as_unsorted_indices_seen_ignored() {
     let mut tile = make_tile();
-    seed_tile(&mut tile, 4, 0);
-    tile.seen_attester_slashed.mark(1);
+    seed_tile_with_keys(&mut tile, 4, 0);
+    let imm = seed_immutable(&tile);
+    let accepted = test_signing::sign_attester_slashing_double_vote(1, 1, 0, 0, &imm);
+    assert_eq!(tile.handle_attester_slashing(&accepted), Feedback::Accept);
     let ia1 = build_ia_with_indices(0, 0xAA, &[3, 1]);
     let ia2 = build_ia_with_indices(0, 0xBB, &[1, 0]);
     let buf = wrap_attester_slashing(&ia1, &ia2);
@@ -3585,11 +3587,16 @@ fn as_zero_intersection_with_valid_sigs_ignored() {
     assert_eq!(tile.handle_attester_slashing(&buf), Feedback::Ignore);
 }
 
-// Reads the private pool because the tile has no block-production consumer.
+/// The slashings, exits and credential changes a block may carry on `state`.
+fn selected(tile: &BeaconStateTile, state: StateId) -> (Selection, Vec<u8>, Vec<u8>) {
+    let (mut slashings, mut exits, mut changes) = Default::default();
+    let view = tile.states.read_view(state);
+    tile.operations.select(&tile.spec, &view, &mut slashings, &mut exits, &mut changes);
+    (slashings, exits, changes)
+}
+
 fn pooled(tile: &BeaconStateTile) -> (Vec<[u8; PROPOSER_SLASHING_SIZE]>, Option<Vec<u8>>) {
-    let view = tile.states.read_view(tile.canonical_state_id());
-    let mut selection = Selection::default();
-    tile.slashing_pool.select(&tile.spec, &view, &mut selection);
+    let (selection, ..) = selected(tile, tile.canonical_state_id());
     let proposer_slashings = selection.proposer_slashings().as_chunks().0.to_vec();
     let attester_slashing = selection.attester_slashings().get(size_of::<u32>()..);
     (proposer_slashings, attester_slashing.map(<[u8]>::to_vec))
@@ -3727,10 +3734,13 @@ fn as_ignored_before_any_check_from_the_disabled_epoch() {
     for slashing in [&valid[..], &[]] {
         assert_eq!(tile.handle_attester_slashing(slashing), Feedback::Ignore);
     }
-    assert!(!tile.seen_attester_slashed.contains(0));
 
     Arc::make_mut(&mut tile.spec).attester_slashings_disabled_epoch = 3;
-    assert_eq!(tile.handle_attester_slashing(&valid), Feedback::Accept);
+    assert_eq!(
+        tile.handle_attester_slashing(&valid),
+        Feedback::Accept,
+        "an ignored slashing does not mark its offenders seen"
+    );
 }
 
 #[test]
@@ -3791,7 +3801,7 @@ fn finalization_prunes_proofs_against_the_finalized_state() {
     for vi in [0u64, 1] {
         let mut proof = [0u8; PROPOSER_SLASHING_SIZE];
         proof[8..16].copy_from_slice(&vi.to_le_bytes());
-        forks.tile.slashing_pool.insert_proposer_slashing(
+        forks.tile.operations.slashing_pool().insert_proposer_slashing(
             &proof,
             &head,
             &mut forks.tile.events_producer,
@@ -3809,9 +3819,7 @@ fn finalization_prunes_proofs_against_the_finalized_state() {
         w.set_slashed(1, false);
         StateId { validators_idx: w.commit(), ..base }
     };
-    let view = tile.states.read_view(both_slashable);
-    let mut selection = Selection::default();
-    tile.slashing_pool.select(&tile.spec, &view, &mut selection);
+    let (selection, ..) = selected(tile, both_slashable);
     let offenders: Vec<_> = selection
         .proposer_slashings()
         .as_chunks()
@@ -3876,7 +3884,7 @@ fn bls_change_accept() {
 fn slashing_pool_publishes_admissions_and_prunes() {
     let (mut tile, _gp, _rp, _spine, mut adapter) = tile_with_producers(1);
     seed_tile_with_keys(&mut tile, 4, 0);
-    tile.slashing_pool.with_producer(adapter.producers.beacon_events);
+    tile.operations.with_producer(adapter.producers.beacon_events);
     // The consumer attaches on first use; what was produced before is unseen.
     adapter.consume(|_: BeaconStateEvent, _| {});
     let mut proof = [0u8; PROPOSER_SLASHING_SIZE];
@@ -3887,7 +3895,11 @@ fn slashing_pool_publishes_admissions_and_prunes() {
     let head_id = tile.canonical_state_id();
     let admission = {
         let head = tile.states.read_view(head_id);
-        tile.slashing_pool.insert_proposer_slashing(&proof, &head, &mut tile.events_producer)
+        tile.operations.slashing_pool().insert_proposer_slashing(
+            &proof,
+            &head,
+            &mut tile.events_producer,
+        )
     };
     assert_eq!(admission, Admission::Stored);
 
@@ -3912,7 +3924,7 @@ fn slashing_pool_publishes_admissions_and_prunes() {
         w.set_slashed(1, true);
         w.commit()
     };
-    tile.slashing_pool.prune(&tile.states.read_view(StateId { validators_idx, ..head_id }));
+    tile.operations.prune(&tile.states.read_view(StateId { validators_idx, ..head_id }), 0);
     assert_eq!(drain(&mut adapter), [PoolChange::ProposerSlashingRemoved { id }]);
 }
 
@@ -3928,25 +3940,22 @@ fn tile_with_pooled_exits(vis: &[u64]) -> BeaconStateTile {
     tile
 }
 
-fn selected_exits(tile: &BeaconStateTile, state: StateId, slashed: &[usize]) -> Vec<u64> {
-    let mut out = Vec::new();
-    tile.exit_pool.select(&tile.spec, &tile.states.read_view(state), slashed, &mut out);
-    out.chunks_exact(SIGNED_VOLUNTARY_EXIT_SIZE)
+fn selected_exits(tile: &BeaconStateTile, state: StateId) -> Vec<u64> {
+    let (_, exits, _) = selected(tile, state);
+    exits
+        .chunks_exact(SIGNED_VOLUNTARY_EXIT_SIZE)
         .map(|c| SignedVoluntaryExitView::validator_index(c.try_into().unwrap()))
         .collect()
 }
 
 #[test]
 fn exit_pool_packs_accepted_exits_in_validator_order() {
-    let tile = tile_with_pooled_exits(&[1, 0]);
-    assert_eq!(tile.exit_pool.len(), 2);
+    let mut tile = tile_with_pooled_exits(&[1, 0]);
     let head = tile.canonical_state_id();
-    assert_eq!(selected_exits(&tile, head, &[]), [0, 1]);
-    assert_eq!(
-        selected_exits(&tile, head, &[0]),
-        [1],
-        "an exit after its slashing fails the block"
-    );
+    assert_eq!(selected_exits(&tile, head), [0, 1]);
+    let slashing = test_signing::sign_proposer_slashing(0, 0, 0, &seed_immutable(&tile));
+    assert_eq!(tile.handle_proposer_slashing(&slashing), Feedback::Accept);
+    assert_eq!(selected_exits(&tile, head), [1], "an exit after its slashing fails the block");
 }
 
 #[test]
@@ -3963,9 +3972,9 @@ fn exit_pool_holds_exits_until_withdrawals_drain() {
         });
         pw.commit()
     };
-    assert!(selected_exits(&tile, StateId { pending_idx, ..head }, &[]).is_empty());
-    tile.exit_pool.prune(&tile.states.read_view(StateId { pending_idx, ..head }));
-    assert_eq!(tile.exit_pool.len(), 1, "includable once the withdrawal is paid out");
+    assert!(selected_exits(&tile, StateId { pending_idx, ..head }).is_empty());
+    tile.operations.prune(&tile.states.read_view(StateId { pending_idx, ..head }), 0);
+    assert_eq!(selected_exits(&tile, head), [0], "includable once the withdrawal is paid out");
 }
 
 #[test]
@@ -3978,9 +3987,8 @@ fn exit_pool_prunes_exits_whose_exit_is_initiated() {
         w.set_exit_epoch(0, 300);
         w.commit()
     };
-    tile.exit_pool.prune(&tile.states.read_view(StateId { validators_idx, ..head }));
-    assert_eq!(tile.exit_pool.len(), 1);
-    assert_eq!(selected_exits(&tile, head, &[]), [1]);
+    tile.operations.prune(&tile.states.read_view(StateId { validators_idx, ..head }), 0);
+    assert_eq!(selected_exits(&tile, head), [1]);
 }
 
 #[test]
@@ -3994,9 +4002,7 @@ fn bls_change_pool_packs_until_credentials_change() {
     assert_eq!(tile.handle_bls_to_execution_change(&rebuf), Feedback::AlreadySeen);
 
     let head = tile.canonical_state_id();
-    let mut out = Vec::new();
-    tile.bls_change_pool.select(&tile.states.read_view(head), &mut out);
-    assert_eq!(out, buf, "the first valid change, alone");
+    assert_eq!(selected(&tile, head).2, buf, "the first valid change, alone");
 
     let validators_idx = {
         let mut g = tile.states.owner().write();
@@ -4004,12 +4010,10 @@ fn bls_change_pool_packs_until_credentials_change() {
         w.set_credentials(0, Withdrawals([0x01; 32]));
         w.commit()
     };
-    let changed = tile.states.read_view(StateId { validators_idx, ..head });
-    out.clear();
-    tile.bls_change_pool.select(&changed, &mut out);
-    assert!(out.is_empty(), "credentials already changed");
-    tile.bls_change_pool.prune(&changed);
-    assert_eq!(tile.bls_change_pool.len(), 0);
+    let changed = StateId { validators_idx, ..head };
+    assert!(selected(&tile, changed).2.is_empty(), "credentials already changed");
+    tile.operations.prune(&tile.states.read_view(changed), 0);
+    assert!(selected(&tile, head).2.is_empty());
 }
 
 #[test]
@@ -8957,13 +8961,17 @@ fn pooled_slashings_land_in_the_produced_block() {
         &build_ia_with_indices(epoch, 0xAA, &indices),
         &build_ia_with_indices(epoch, 0xBB, &indices),
     );
-    tile.slashing_pool.insert_proposer_slashing(&equivocation, &head, &mut tile.events_producer);
-    tile.slashing_pool.insert_proposer_slashing(
+    tile.operations.slashing_pool().insert_proposer_slashing(
+        &equivocation,
+        &head,
+        &mut tile.events_producer,
+    );
+    tile.operations.slashing_pool().insert_proposer_slashing(
         &proposer_slashing(count + 5),
         &head,
         &mut tile.events_producer,
     );
-    tile.slashing_pool.insert_attester_slashing(
+    tile.operations.slashing_pool().insert_attester_slashing(
         &double_vote,
         &voters,
         &head,
@@ -9298,7 +9306,11 @@ fn pooled_exits_and_bls_changes_land_in_the_produced_block() {
     }
     equivocation[208 + 80] = 1;
     let head = tile.states.read_view(tile.canonical_state_id());
-    tile.slashing_pool.insert_proposer_slashing(&equivocation, &head, &mut tile.events_producer);
+    tile.operations.slashing_pool().insert_proposer_slashing(
+        &equivocation,
+        &head,
+        &mut tile.events_producer,
+    );
 
     let (block, _) =
         produce_fixture_block(&mut tile, &mut boundary, &mut spine, &mut adapter, &block_ssz);

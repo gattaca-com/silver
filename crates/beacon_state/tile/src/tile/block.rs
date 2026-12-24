@@ -431,6 +431,36 @@ impl BeaconStateTile {
         }
     }
 
+    /// Closed gossip keys cannot add evidence, so they skip hashing and BLS.
+    /// They still decode the body, as the spec rejects malformed payloads at
+    /// any key. Pulled blocks still run the full validation path, as sync
+    /// may need either block.
+    pub(super) fn admit_block(
+        &mut self,
+        data: &[u8],
+        source: BlockSource,
+        pre_verified: bool,
+    ) -> Result<ParsedBlock, PrecheckError> {
+        if source == BlockSource::Gossip &&
+            SignedBeaconBlockView::check_size(data) &&
+            let Err(closed) = self
+                .operations
+                .admit_proposal(data, || self.states.read_view(self.canonical_state_id()))
+        {
+            self.decode_body(data)?;
+            return Err(closed);
+        }
+        let parsed = self.parse_and_verify_block(data, pre_verified)?;
+        self.operations.record_proposal(data, &parsed.header.body_root, source)?;
+        // After `record_proposal`, so a refused block still closes its slot to
+        // the proposer's next block.
+        if let Err(err) = self.check_distant_proposer(&parsed) {
+            silver_log::warn!(head_slot = self.head_state_slot(), "{err}");
+            return Err(err);
+        }
+        Ok(parsed)
+    }
+
     #[timed]
     pub(super) fn parse_and_verify_block(
         &mut self,
@@ -462,10 +492,7 @@ impl BeaconStateTile {
 
     /// The parent's lookahead ends with the epoch after it, so a block further
     /// out has its proposer read from its own epoch-start state.
-    pub(super) fn check_distant_proposer(
-        &mut self,
-        parsed: &ParsedBlock,
-    ) -> Result<(), PrecheckError> {
+    fn check_distant_proposer(&mut self, parsed: &ParsedBlock) -> Result<(), PrecheckError> {
         let slot = parsed.header.slot;
         if lookahead_proposer(&self.states.read_view(parsed.parent_state_id), slot).is_some() {
             return Ok(());
@@ -722,7 +749,7 @@ impl BeaconStateTile {
         })
     }
 
-    pub(super) fn decode_body<'a>(&self, data: &'a [u8]) -> Result<BodyOffsets<'a>, PrecheckError> {
+    fn decode_body<'a>(&self, data: &'a [u8]) -> Result<BodyOffsets<'a>, PrecheckError> {
         debug_assert!(SignedBeaconBlockView::check_size(data));
         let block_slot = SignedBeaconBlockView::slot(data);
         let body = SignedBeaconBlockView::body(data);
