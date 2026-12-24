@@ -1,5 +1,5 @@
 use super::*;
-use crate::tile::pending_aggregates::{MAX_BLOCKS, MAX_PER_BLOCK};
+use crate::pending_aggregates::{MAX_BLOCKS, MAX_PER_BLOCK, PendingAggregates};
 
 const TOPIC: GossipTopic = GossipTopic::BeaconAggregateAndProof;
 
@@ -24,7 +24,7 @@ fn request_only_on_third_distinct_sender() {
     };
     tile.on_gossip(local, &mut adapter.producers);
     tile.flush_aggregates(&mut adapter.producers);
-    assert!(tile.pending_aggregates.take(&root).is_none());
+    assert!(tile.vote_pools.pending_aggregates.take(&root).is_none());
     for (i, peer) in [0, 0, 1, 1, 0, 2, 3, 2].into_iter().enumerate() {
         let msg = from_peer(gossip_msg(&mut gossip, &aggregate, TOPIC), peer, i as u64);
         tile.on_gossip(msg, &mut adapter.producers);
@@ -36,8 +36,8 @@ fn request_only_on_third_distinct_sender() {
             assert!(requests.is_empty(), "unexpected request at {i}");
         }
     }
-    assert!(!tile.attestation_pool.has_seen_aggregator(slot / SLOTS_PER_EPOCH, 0));
-    assert!(tile.attestation_pool.next_buffered(0, |_| true).is_none());
+    assert!(!tile.vote_pools.attestations.has_seen_aggregator(slot / SLOTS_PER_EPOCH, 0));
+    assert!(tile.vote_pools.attestations.next_buffered(0, |_| true).is_none());
 }
 
 #[test]
@@ -56,7 +56,7 @@ fn defer_before_signatures_then_revalidate_each_on_import() {
     tile.on_gossip(good, &mut adapter.producers);
     tile.flush_aggregates(&mut adapter.producers);
     assert!(tile.sig_batch.is_empty(), "unknown roots must contribute no BLS work");
-    assert!(!tile.attestation_pool.has_seen_aggregator(slot / SLOTS_PER_EPOCH, 0));
+    assert!(!tile.vote_pools.attestations.has_seen_aggregator(slot / SLOTS_PER_EPOCH, 0));
     adapter.consume(|_: PeerEvent, _| panic!("premature gossip verdict"));
 
     tile.fork_choice
@@ -71,8 +71,8 @@ fn defer_before_signatures_then_revalidate_each_on_import() {
     });
     assert_eq!(rejected, [bad.stream_id.peer()]);
     assert_eq!(relayed, [good.ssz]);
-    assert!(tile.attestation_pool.has_seen_aggregator(slot / SLOTS_PER_EPOCH, 0));
-    assert!(tile.pending_aggregates.take(&root).is_none());
+    assert!(tile.vote_pools.attestations.has_seen_aggregator(slot / SLOTS_PER_EPOCH, 0));
+    assert!(tile.vote_pools.pending_aggregates.take(&root).is_none());
     assert_eq!(voted_weight(&mut tile, root), MAX_EFFECTIVE_BALANCE);
 }
 
@@ -96,7 +96,7 @@ fn expired_relay_copy_does_not_prevent_validation_on_import() {
         .on_block(BlockImport { slot, ..anchor_child(root, tile.states.last_applied()) });
     tile.retry_pending_aggregates(&root, &mut adapter.producers);
     adapter.consume(|_: PeerEvent, _| panic!("expired relay copy produced a verdict"));
-    assert!(tile.attestation_pool.has_seen_aggregator(slot / SLOTS_PER_EPOCH, 0));
+    assert!(tile.vote_pools.attestations.has_seen_aggregator(slot / SLOTS_PER_EPOCH, 0));
     assert_eq!(voted_weight(&mut tile, root), MAX_EFFECTIVE_BALANCE);
 }
 
@@ -118,7 +118,7 @@ fn time_spent_waiting_for_the_block_does_not_penalise_the_sender() {
         .on_block(BlockImport { slot, ..anchor_child(root, tile.states.last_applied()) });
     tile.retry_pending_aggregates(&root, &mut adapter.producers);
     adapter.consume(|_: PeerEvent, _| panic!("penalty or relay for a locally expired aggregate"));
-    assert!(!tile.attestation_pool.has_seen_aggregator(0, 0));
+    assert!(!tile.vote_pools.attestations.has_seen_aggregator(0, 0));
 }
 
 #[test]
@@ -142,8 +142,8 @@ fn queued_reads_do_not_pin_the_cache_and_expired_reads_are_skipped() {
     adapter.consume(|_: PeerEvent, _| {});
     tile.retry_pending_aggregates(&root, &mut adapter.producers);
     adapter.consume(|_: PeerEvent, _| panic!("stale read produced a verdict"));
-    assert!(tile.pending_aggregates.take(&root).is_none());
-    assert!(!tile.attestation_pool.has_seen_aggregator(slot / SLOTS_PER_EPOCH, 0));
+    assert!(tile.vote_pools.pending_aggregates.take(&root).is_none());
+    assert!(!tile.vote_pools.attestations.has_seen_aggregator(slot / SLOTS_PER_EPOCH, 0));
 }
 
 #[test]

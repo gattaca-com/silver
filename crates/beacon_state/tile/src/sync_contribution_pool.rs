@@ -425,7 +425,8 @@ impl SyncContributionPool {
     }
 
     #[timed]
-    pub fn prune_before(&mut self, floor: Slot) {
+    pub fn on_slot(&mut self, slot: Slot) {
+        let floor = slot.saturating_sub(1);
         self.floor = floor;
         self.entries.retain(|key, _| key.slot >= floor);
         self.received.retain(|key, _| key.slot >= floor);
@@ -794,7 +795,7 @@ mod tests {
 
         insert_received(&mut pool, SUBCOMMITTEE, BLOCK_ROOT, &[(1, 0)]);
         assert_ne!(pool_aggregate(&pool), EMPTY_SYNC_AGGREGATE);
-        pool.prune_before(SLOT + 1);
+        pool.on_slot(SLOT + 2);
         assert_eq!(pool_aggregate(&pool), EMPTY_SYNC_AGGREGATE);
         assert_eq!(
             insert_received(&mut pool, SUBCOMMITTEE, BLOCK_ROOT, &[(1, 0)]),
@@ -847,7 +848,7 @@ mod tests {
             InsertOutcome::Inserted
         );
 
-        pool.prune_before(SLOT + 1);
+        pool.on_slot(SLOT + 2);
 
         assert_eq!(pool.contribution_ssz(SLOT, SUBCOMMITTEE, BLOCK_ROOT), None);
         assert!(pool.contribution_ssz(SLOT + 1, SUBCOMMITTEE, other_root).is_some());
