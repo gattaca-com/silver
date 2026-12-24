@@ -127,16 +127,21 @@ impl ForkChoice {
     }
 
     fn head_idx(&self) -> usize {
-        let justified_idx = self.justified_idx();
+        self.head_above(self.justified_idx())
+    }
+
+    fn head_above(&self, justified_idx: usize) -> usize {
         let best_desc = self.resolved_branch_best_desc(justified_idx);
         let viable = self.node_is_viable_for_head(best_desc);
         debug_assert!(viable, "find_head: non-viable best descendant (proto-array scoring bug)");
         if viable { best_desc } else { justified_idx }
     }
 
-    /// A prune drops the justified block only if finality conflicts with it.
+    /// Finality on a branch that conflicts with the justified block prunes it,
+    /// and no head is safe to follow then.
     fn justified_idx(&self) -> usize {
-        self.find_node_idx(&self.justified_checkpoint.root).unwrap_or(ROOT)
+        self.find_node_idx(&self.justified_checkpoint.root)
+            .expect("finality conflicts with the justified block")
     }
 
     pub fn selected_head(&self) -> SelectedHead {
@@ -161,13 +166,14 @@ impl ForkChoice {
     /// The EL verdict belongs to the block that owns `head_block_hash`, which
     /// is not the head when the head's own payload resolves EMPTY.
     pub fn fcu_request(&self) -> EngineFcuReq {
-        let head_idx = self.head_idx();
+        let justified_idx = self.justified_idx();
+        let head_idx = self.head_above(justified_idx);
         let (owner_idx, head_block_hash) = self.head_payload(head_idx);
         let finalized = self.block(&self.finalized_checkpoint.root);
         EngineFcuReq {
             block_root: self.nodes[owner_idx].block_root,
             head_block_hash,
-            safe_block_hash: self.nodes[self.justified_idx()].execution_block_hash,
+            safe_block_hash: self.nodes[justified_idx].execution_block_hash,
             finalized_block_hash: finalized.map_or([0; 32], |block| block.execution_block_hash),
             is_gloas: self.nodes[head_idx].payload.is_gloas,
         }

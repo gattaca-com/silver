@@ -78,8 +78,8 @@ component-check:
 		my $foreign = join '|', 'tile', @others;
 		for my $file (@files) {
 			open my $in, '<', $file or die "$file: $!\n";
-			my $code = do { local $/; <$in> } =~ s{//.*}{}gr;
-			my @named = $code =~ /\bBeaconStateTile\b/g;
+			my $code = do { local $/; <$in> } =~ s{//.*}{}gr =~ s/\br#//gr =~ s/\s*::\s*/::/gr;
+			my @named = $code =~ /\bBeaconStateTile\b|\b(?:crate|super|self) as \w+|(?<![\w:])(?:$foreign)::/g;
 			while ($code =~ /\b(?:(?:crate|super|self)::)+(\{(?:[^{}]|(?1))*\}|\w+)/g) {
 				my $path = $1 =~ s/^\{|\}$//gr;
 				1 while $path =~ s/\{[^{}]*\}//;
