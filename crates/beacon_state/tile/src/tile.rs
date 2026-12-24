@@ -8,7 +8,6 @@ use flux::{
     spine::{FluxSpine, SpineAdapter, SpineProducers},
     tile::Tile,
 };
-use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BeaconStateOwner, BeaconStateReader, Checkpoint, CheckpointState,
     Epoch, ExecutionAddress, SLOTS_PER_EPOCH, Slot, SpecConfig, StateId,
@@ -25,7 +24,7 @@ use silver_common::{
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
     typed,
 };
-use silver_config::{PendingBounds, SyncingConfig};
+use silver_config::SyncingConfig;
 use silver_slashing::{SlashingDetection, SlashingPool};
 
 use crate::{
@@ -40,16 +39,15 @@ use crate::{
         attestation_pool::{AttestationPool, UnknownRootVotes},
         attestation_root_memo::AttestationRootMemo,
         bid_pool::BidPool,
+        block_intake::BlockIntake,
         block_production::{BlockProduction, Proposal},
         bls_change_pool::BlsChangePool,
-        envelope_arrivals::EnvelopeArrivals,
         exit_pool::ExitPool,
         gossip::{BatchedVote, Vote},
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
         pending_aggregates::PendingAggregates,
-        pending_blocks::{PendingBlocks, StagedVerdict},
-        pending_envelopes::{BLOCK_WAIT_SLOTS, PendingEnvelopes},
+        pending_blocks::StagedVerdict,
         proposer_preparations::ProposerPreparations,
         seen_proposer_preferences::SeenProposerPreferences,
         state_store::StateStore,
@@ -63,6 +61,7 @@ mod precomputed_epochs;
 pub mod attestation_root_memo;
 mod bid_pool;
 mod block;
+mod block_intake;
 mod block_production;
 mod bls_change_pool;
 mod envelope_arrivals;
@@ -187,7 +186,7 @@ pub struct BeaconStateTile {
 
     justified_balances_pending: bool,
 
-    bootstrap_root: B256,
+    intake: BlockIntake,
     last_seen_head_root: B256,
     replay_sync_gaps: bool,
     remaining_sync_gaps: Option<(usize, Slot)>,
@@ -207,19 +206,11 @@ pub struct BeaconStateTile {
     /// reasons: no two of them are ever live at once, and sharing lets them
     /// reuse each other's cache of hashed signing roots.
     sig_batch: bls::SigBatch,
-    pending_blocks: PendingBlocks,
-    /// Gloas: payload envelopes seen before their block entered fork choice.
-    pending_envelopes: PendingEnvelopes,
-    /// Signature → block root.
-    el_rejected_envelopes: FxHashMap<[u8; 96], B256>,
-    envelope_arrivals: EnvelopeArrivals,
     /// Gload: payload bids for the current slot
     payload_bids_pool: BidPool,
     payload_execution_requests: PayloadExecutionRequests,
     payload_attestation_pool: PayloadAttestationPool,
     seen_proposer_preferences: SeenProposerPreferences,
-    /// Resolved pending-buffer admission / eviction / fallback bounds.
-    pending_bounds: PendingBounds,
 
     verify_weak_subjectivity: bool,
 
@@ -316,7 +307,7 @@ impl BeaconStateTile {
             attestation_root_memo: AttestationRootMemo::default(),
             last_applied: anchor,
             justified_balances_pending: false,
-            bootstrap_root: [0; 32],
+            intake: BlockIntake::new(syncing.pending),
             last_seen_head_root: [0u8; 32],
             replay_sync_gaps: false,
             remaining_sync_gaps: None,
@@ -325,15 +316,10 @@ impl BeaconStateTile {
             initial_status_emitted: false,
             cached_fork_digest: None,
             sig_batch: bls::SigBatch::new(),
-            pending_blocks: PendingBlocks::new(&syncing.pending),
-            pending_envelopes: PendingEnvelopes::new(syncing.pending.max_dc),
-            el_rejected_envelopes: FxHashMap::default(),
-            envelope_arrivals: EnvelopeArrivals::default(),
             payload_bids_pool: BidPool::default(),
             payload_execution_requests: PayloadExecutionRequests::default(),
             payload_attestation_pool: PayloadAttestationPool::new(val_cap),
             seen_proposer_preferences: SeenProposerPreferences::default(),
-            pending_bounds: syncing.pending,
             verify_weak_subjectivity,
             reader: typed::Reader::new(tcaches),
         };
@@ -474,7 +460,7 @@ impl BeaconStateTile {
         };
 
         let trusted = Checkpoint { epoch: slot.div_ceil(SLOTS_PER_EPOCH), root: block_root };
-        self.bootstrap_root = block_root;
+        self.intake.set_bootstrap(block_root);
         self.last_seen_head_root = block_root;
 
         // A checkpoint state can be ahead of its latest block. Peers need
@@ -619,9 +605,7 @@ impl BeaconStateTile {
         let blob_count = view.slot.state().latest_execution_payload_bid.blob_kzg_commitments.len();
         let head_ptc = PtcObservation {
             slot: node.slot,
-            payload_present: self
-                .envelope_arrivals
-                .timely(&curr.root, self.ticker.slot_duration().as_millis() as u64),
+            payload_present: self.intake.is_envelope_timely(&curr.root, &self.ticker),
             blob_data_available: blob_count == 0 || !self.columns_pending(&curr.root, node.slot),
         };
         let epoch = node.slot / SLOTS_PER_EPOCH;
@@ -850,7 +834,7 @@ impl BeaconStateTile {
         self.attestation_root_memo.prune_before(floor);
         self.payload_bids_pool.on_slot(slot);
         self.seen_proposer_preferences.on_slot(slot);
-        self.envelope_arrivals.on_slot(slot);
+        self.intake.drop_old_arrivals(slot);
         if slot.is_multiple_of(SLOTS_PER_EPOCH) {
             self.raise_validator_custody(slot + SLOTS_PER_EPOCH, producers);
             self.proposer_preparations.prune(slot / SLOTS_PER_EPOCH);
@@ -861,7 +845,7 @@ impl BeaconStateTile {
     fn handle_engine_response(&mut self, eng_resp: EngineResp, producers: &mut Producers) {
         match eng_resp {
             EngineResp::NewPayload(r) => {
-                match self.pending_blocks.on_payload_verdict(&r.block_root, r.status) {
+                match self.intake.on_staged_verdict(&r.block_root, r.status) {
                     StagedVerdict::Rejected { dropped_from, parent_root } => {
                         if let Some(source) = dropped_from {
                             silver_log::warn!(
@@ -907,7 +891,7 @@ impl BeaconStateTile {
             silver_log::trace!(
                 topic = ?m.topic,
                 p2p_peer = ?m.stream_id.peer(),
-                staged_len = tile.pending_blocks.staged_len(),
+                staged_len = tile.intake.staged_len(),
                 head_slot = tile.head_state_slot(),
                 "gossip dropped: BeaconState in Syncing mode"
             );
@@ -921,9 +905,7 @@ impl BeaconStateTile {
 
         match self.ticker.tick() {
             TickEvent::SlotStart(slot) => {
-                self.expire_orphans(slot, &mut adapter.producers);
-                self.pending_envelopes
-                    .drop_signed_before((slot + 1).saturating_sub(BLOCK_WAIT_SLOTS));
+                self.intake.expire(slot, &mut adapter.producers);
                 self.block_production.prune_before(slot, &mut adapter.producers);
                 let prev_head = self.fork_choice.find_head();
                 let advanced = self.slot_tick(slot, &mut adapter.producers);
@@ -1102,14 +1084,7 @@ impl BeaconStateTile {
             }
         }
         let floor = self.data_availability_floor();
-        let dropped = self.pending_blocks.drop_staged_through(floor);
-        if dropped > 0 {
-            silver_log::warn!(
-                dropped,
-                floor,
-                "staged blocks dropped: at or below the data availability floor"
-            );
-        }
+        self.intake.drop_staged_through(floor);
         self.release_envelopes_awaiting_columns(floor, producers);
     }
 
@@ -1250,10 +1225,7 @@ impl BeaconStateTile {
         status: PayloadValidationStatus,
         latest_valid_hash: Option<B256>,
     ) {
-        if matches!(
-            self.pending_blocks.on_payload_verdict(&block_root, status),
-            StagedVerdict::NotStaged
-        ) {
+        if matches!(self.intake.on_staged_verdict(&block_root, status), StagedVerdict::NotStaged) {
             self.on_payload_verdict(&block_root, latest_valid_hash, status, |_| {});
         }
     }
@@ -1261,7 +1233,7 @@ impl BeaconStateTile {
     /// A setup block the vector declares failed: recorded as a failed
     /// transition, as importing it would.
     pub fn ef_mark_block_failed(&mut self, block_root: B256, slot: Slot) {
-        self.pending_blocks.reject(block_root, slot, RejectReason::FailedTransition, None);
+        self.intake.reject(block_root, slot, RejectReason::FailedTransition, None);
     }
 
     /// An envelope seen on gossip and verified against its bid, with the EL
@@ -1364,7 +1336,7 @@ impl BeaconStateTile {
                 if self.fork_choice.is_payload_verified(&block_root) {
                     return Feedback::AlreadySeen;
                 }
-                if !gossip::envelope_block_hash_matches(ssz) {
+                if !crate::validate::envelope_block_hash_matches(ssz) {
                     return Feedback::reject("envelope block hash");
                 }
                 self.mark_envelope_verified(block_root, ssz);
@@ -1372,7 +1344,7 @@ impl BeaconStateTile {
                 Feedback::Accept
             }
             gossip::EnvelopeCheck::AwaitBlock(block_root)
-                if self.pending_blocks.failed_transition(&block_root) =>
+                if self.intake.failed_transition(&block_root) =>
             {
                 Feedback::reject("envelope block failed validation")
             }

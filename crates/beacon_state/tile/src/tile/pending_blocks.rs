@@ -1,14 +1,15 @@
 use std::collections::hash_map::Entry;
 
+use flux::spine::SpineProducers;
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, BeaconBlockHeader, Slot, StateId};
 use silver_common::{
     BlockSource, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, P2pStreamId, PayloadValidationStatus,
-    Pending, Released, Waiting, hex32, routes::BlockPin,
+    Pending, Released, SyncNeed, Waiting, hex32, routes::BlockPin,
 };
 use silver_config::PendingBounds;
 
-use super::block::StagedBlock;
+use super::{Producers, block::StagedBlock};
 use crate::error::RejectReason;
 
 const MAX_ORPHANS_PER_PARENT: usize = 4;
@@ -32,9 +33,19 @@ impl BlockBlocker {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ProposerSlot {
-    pub(super) slot: Slot,
-    pub(super) proposer_index: u64,
-    pub(super) scheduled: bool,
+    slot: Slot,
+    proposer_index: u64,
+    scheduled: bool,
+}
+
+impl ProposerSlot {
+    pub(super) fn new(slot: Slot, proposer_index: u64, scheduled: bool) -> Self {
+        Self { slot, proposer_index, scheduled }
+    }
+
+    pub(super) fn slot(&self) -> Slot {
+        self.slot
+    }
 }
 
 /// Eviction order: unscheduled before scheduled, then oldest first.
@@ -45,12 +56,12 @@ struct Rank {
 }
 
 pub(super) struct BlockMeta {
-    pub(super) root: B256,
-    pub(super) slot: Slot,
+    root: B256,
+    slot: Slot,
     proposer_index: u64,
     rank: Rank,
-    pub(super) arrival: BlockArrival,
-    pub(super) parked_at: Slot,
+    arrival: BlockArrival,
+    parked_at: Slot,
 }
 
 impl BlockMeta {
@@ -63,6 +74,19 @@ impl BlockMeta {
         let ProposerSlot { slot, proposer_index, scheduled } = proposer_slot;
         let rank = Rank { scheduled, slot };
         Self { root, slot, proposer_index, rank, arrival, parked_at }
+    }
+
+    pub(super) fn arrival(&self) -> &BlockArrival {
+        &self.arrival
+    }
+
+    pub(super) fn refetch_lapped(&self, producers: &mut Producers) {
+        silver_log::warn!(
+            block = hex32(&self.root),
+            slot = self.slot,
+            "parked block lapped in the tcache before its dependency arrived; re-requesting"
+        );
+        producers.produce(SyncNeed::missing_block(self.root, self.slot));
     }
 
     fn expired(&self, wall_slot: Slot) -> bool {

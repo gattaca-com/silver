@@ -1190,7 +1190,7 @@ impl HeadRig {
         self.gossip.loop_start();
         let meta = EnvelopeMeta::new(slot, EnvelopeArrival::Network(BlockSource::Rpc));
         let verdict = EnvelopeBlocker::Verdict(block_root);
-        self.tile.pending_envelopes.park(verdict, silver_common::Pending { read, meta });
+        self.tile.intake.envelopes().park(verdict, silver_common::Pending { read, meta });
     }
 
     fn verdict(&mut self, block_root: B256, status: PayloadValidationStatus) {
@@ -2578,14 +2578,14 @@ fn pending_admission_window_bounds() {
     let mut tile = make_tile_at_wall_slot(50);
     seed_tile(&mut tile, 4, 10);
     let fin = tile.head_finalized_checkpoint().epoch * SLOTS_PER_EPOCH;
-    let tol = tile.pending_bounds.future_tolerance;
+    let tol = tile.intake.bounds().future_tolerance;
     // At/below the finalized boundary: rejected.
-    assert!(!tile.within_pending_window(fin));
+    assert!(!tile.intake.within_window(fin, fin, &tile.ticker));
     // Above finalized and within the future tolerance: admitted.
-    assert!(tile.within_pending_window(fin + 1));
-    assert!(tile.within_pending_window(50 + tol));
+    assert!(tile.intake.within_window(fin + 1, fin, &tile.ticker));
+    assert!(tile.intake.within_window(50 + tol, fin, &tile.ticker));
     // Beyond the future tolerance: rejected.
-    assert!(!tile.within_pending_window(50 + tol + 1));
+    assert!(!tile.intake.within_window(50 + tol + 1, fin, &tile.ticker));
 }
 
 struct TestSpine {
@@ -2648,7 +2648,7 @@ fn park_orphan_idx(
     idx: u64,
     proposer_slot: ProposerSlot,
 ) -> bool {
-    let msg = gossip_pending(tile, gp, proposer_slot.slot);
+    let msg = gossip_pending(tile, gp, proposer_slot.slot());
     tile.buffer_orphan(root_with(idx, 0x00), root_with(idx, 0xFF), msg, proposer_slot, producers)
 }
 
@@ -2790,7 +2790,7 @@ fn parked_orphan_pins_its_bytes_until_replay() {
     // chases it; a lapped child would have had to ask for itself.
     tile.replay_blocked(BlockBlocker::ParentImported(A_ROOT), &mut adapter.producers);
     assert_eq!(missing_blocks(&mut sink), [(A_ROOT, 11)], "the replayed child is intact");
-    assert_eq!(tile.pending_blocks.orphan_parents(), 1);
+    assert_eq!(tile.intake.blocks().orphan_parents(), 1);
 }
 
 /// Once its reader runs most of a ring ahead, a parked child's pin is dropped
@@ -2815,7 +2815,7 @@ fn lapped_orphan_is_requested_at_its_parents_import() {
     tile.replay_blocked(BlockBlocker::ParentImported(parent_root), &mut adapter.producers);
     let child_root = silver_common::block_root_fulu(&child);
     assert_eq!(missing_blocks(&mut sink), [(child_root, 11)], "the lost child is fetched again");
-    assert_eq!(tile.pending_blocks.orphan_parents(), 0);
+    assert_eq!(tile.intake.blocks().orphan_parents(), 0);
 }
 
 /// A lapped child is not held, and its fetched copy parks in its place, so
@@ -2836,12 +2836,12 @@ fn fetched_copy_replaces_a_lapped_orphan() {
         tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
         tile.reader.free();
     }
-    assert!(!tile.pending_blocks.holds(&child_root));
+    assert!(!tile.intake.holds_block(&child_root));
 
     let (_, ssz) = publish_block_bytes(&mut rp, &child);
     tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
     let blocker = BlockBlocker::ParentImported(parent_root);
-    assert_eq!(tile.pending_blocks.len_of(blocker), 1, "the copy takes the lapped one's place");
+    assert_eq!(tile.intake.blocks().len_of(blocker), 1, "the copy takes the lapped one's place");
     missing_blocks(&mut sink);
 
     tile.replay_blocked(blocker, &mut adapter.producers);
@@ -2864,21 +2864,21 @@ fn orphans_expire_while_following() {
     assert_eq!(missing_blocks(&mut sink), [(parent, slot)]);
     let parked_at = tile.ticker.current_slot();
 
-    tile.expire_orphans(parked_at + ORPHAN_TIMEOUT_SLOTS, &mut adapter.producers);
-    assert_eq!(tile.pending_blocks.orphan_parents(), 1, "kept within the timeout");
+    tile.intake.expire(parked_at + ORPHAN_TIMEOUT_SLOTS, &mut adapter.producers);
+    assert_eq!(tile.intake.blocks().orphan_parents(), 1, "kept within the timeout");
     assert!(missing_blocks(&mut sink).is_empty());
 
-    tile.expire_orphans(parked_at + ORPHAN_TIMEOUT_SLOTS + 1, &mut adapter.producers);
-    assert_eq!(tile.pending_blocks.orphan_parents(), 0, "dropped after the timeout");
+    tile.intake.expire(parked_at + ORPHAN_TIMEOUT_SLOTS + 1, &mut adapter.producers);
+    assert_eq!(tile.intake.blocks().orphan_parents(), 0, "dropped after the timeout");
     assert_eq!(missing_blocks(&mut sink), [(parent, slot)], "the parent is requested again");
 }
 
 fn unscheduled(slot: Slot, proposer_index: u64) -> ProposerSlot {
-    ProposerSlot { slot, proposer_index, scheduled: false }
+    ProposerSlot::new(slot, proposer_index, false)
 }
 
 fn scheduled(slot: Slot, proposer_index: u64) -> ProposerSlot {
-    ProposerSlot { slot, proposer_index, scheduled: true }
+    ProposerSlot::new(slot, proposer_index, true)
 }
 
 /// Any registered key can sign orphans the head cannot check. Once old ones
@@ -2897,12 +2897,12 @@ fn old_orphans_make_room_for_fresh_ones() {
         assert!(tile.handle_gossip(msg.ssz, msg, false, &mut adapter.producers));
     };
 
-    let cap = tile.pending_bounds.max_parents as u64;
+    let cap = tile.intake.bounds().max_parents as u64;
     for idx in 0..cap {
         let (slot, proposer_index) = (1 + idx / 3, idx % 3);
         gossip(&mut tile, &empty_block_at(slot, proposer_index, root_with(idx, 0xAB)));
     }
-    assert_eq!(tile.pending_blocks.orphan_parents() as u64, cap);
+    assert_eq!(tile.intake.blocks().orphan_parents() as u64, cap);
     assert_eq!(missing_blocks(&mut sink).len() as u64, cap);
 
     let child_slot = 81;
@@ -2911,12 +2911,12 @@ fn old_orphans_make_room_for_fresh_ones() {
     for (proposer_index, parent) in [(expected, [0x5A; 32]), ((expected + 1) % 3, [0x5B; 32])] {
         let child = empty_block_at(child_slot, proposer_index, parent);
         gossip(&mut tile, &child);
-        assert!(tile.pending_blocks.holds(&block_root_fulu(&child)), "proposer {proposer_index}");
+        assert!(tile.intake.holds_block(&block_root_fulu(&child)), "proposer {proposer_index}");
         assert_eq!(missing_blocks(&mut sink), [(parent, child_slot)]);
     }
-    assert_eq!(tile.pending_blocks.orphan_parents() as u64, cap);
+    assert_eq!(tile.intake.blocks().orphan_parents() as u64, cap);
     let oldest_held = (0..3).filter(|&idx| {
-        tile.pending_blocks.len_of(BlockBlocker::ParentImported(root_with(idx, 0xAB))) > 0
+        tile.intake.blocks().len_of(BlockBlocker::ParentImported(root_with(idx, 0xAB))) > 0
     });
     assert_eq!(oldest_held.count(), 1, "two parents of the oldest slot are evicted");
 }
@@ -2930,7 +2930,7 @@ fn full_pool_evicts_only_lower_ranked_orphans() {
     seed_tile(&mut tile, 4, 10);
     let (gp, producers) = (&mut gp, &mut adapter.producers);
     let slot = tile.head_state_slot() + 1;
-    let cap = tile.pending_bounds.max_parents as u64;
+    let cap = tile.intake.bounds().max_parents as u64;
     assert!(park_orphan_idx(&mut tile, gp, producers, 0, scheduled(slot, 0)));
     for idx in 1..cap {
         assert!(park_orphan_idx(&mut tile, gp, producers, idx, unscheduled(slot, idx)));
@@ -2941,7 +2941,7 @@ fn full_pool_evicts_only_lower_ranked_orphans() {
     assert!(park_orphan_idx(&mut tile, gp, producers, cap + 1, fresher), "fresher slot");
     let older_scheduled = scheduled(slot - 1, cap + 2);
     assert!(park_orphan_idx(&mut tile, gp, producers, cap + 2, older_scheduled), "scheduled");
-    assert_eq!(tile.pending_blocks.orphan_parents() as u64, cap);
+    assert_eq!(tile.intake.blocks().orphan_parents() as u64, cap);
 
     let fresh = cap + 3;
     for idx in fresh..fresh + cap - 2 {
@@ -2949,8 +2949,8 @@ fn full_pool_evicts_only_lower_ranked_orphans() {
     }
     let late = unscheduled(slot + 2, fresh + cap);
     assert!(!park_orphan_idx(&mut tile, gp, producers, fresh + cap, late), "scheduled stay");
-    assert!(tile.pending_blocks.holds(&root_with(0, 0xFF)));
-    assert!(tile.pending_blocks.holds(&root_with(cap + 2, 0xFF)));
+    assert!(tile.intake.holds_block(&root_with(0, 0xFF)));
+    assert!(tile.intake.holds_block(&root_with(cap + 2, 0xFF)));
 }
 
 /// An ancestor fetched by root ranks as fresh as the orphan waiting on it, so
@@ -2961,17 +2961,17 @@ fn ancestor_ranks_as_its_waiting_orphan() {
     seed_tile(&mut tile, 4, 10);
     let (gp, producers) = (&mut gp, &mut adapter.producers);
     let slot = tile.head_state_slot() + 2;
-    let cap = tile.pending_bounds.max_parents as u64;
+    let cap = tile.intake.bounds().max_parents as u64;
     assert!(park_orphan_idx(&mut tile, gp, producers, 0, unscheduled(slot + 1, 0)));
     for idx in 1..cap {
         assert!(park_orphan_idx(&mut tile, gp, producers, idx, unscheduled(slot, idx)));
     }
 
     let ancestor = unscheduled(slot - 1, cap);
-    let msg = gossip_pending(&mut tile, gp, ancestor.slot);
+    let msg = gossip_pending(&mut tile, gp, ancestor.slot());
     let (grandparent, parent) = (root_with(cap, 0x00), root_with(0, 0x00));
     assert!(tile.buffer_orphan(grandparent, parent, msg, ancestor, producers));
-    assert_eq!(tile.pending_blocks.orphan_parents() as u64, cap);
+    assert_eq!(tile.intake.blocks().orphan_parents() as u64, cap);
 }
 
 /// Spec `beacon_block` gossip IGNOREs all but the first block of a proposer
@@ -2987,7 +2987,7 @@ fn proposer_parks_one_gossip_orphan_per_slot() {
     let mut gossip = |tile: &mut BeaconStateTile, bytes: &[u8]| {
         let msg = gossip_msg(&mut gp, bytes, GossipTopic::BeaconBlock);
         assert!(tile.handle_gossip(msg.ssz, msg, false, &mut adapter.producers));
-        tile.pending_blocks.holds(&block_root_fulu(bytes))
+        tile.intake.holds_block(&block_root_fulu(bytes))
     };
 
     assert!(gossip(&mut tile, &empty_block_at(81, 1, [0x5A; 32])));
@@ -2998,7 +2998,7 @@ fn proposer_parks_one_gossip_orphan_per_slot() {
 
     let (_, ssz) = publish_block_bytes(&mut rp, &second);
     tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
-    assert!(tile.pending_blocks.holds(&block_root_fulu(&second)), "fetched by root");
+    assert!(tile.intake.holds_block(&block_root_fulu(&second)), "fetched by root");
 }
 
 /// The per-parent cap yields the same way: anyone may sign siblings under a
@@ -3019,8 +3019,8 @@ fn scheduled_orphan_evicts_an_unscheduled_sibling() {
     }
 
     assert!(park(&mut tile, idx + 1, scheduled(slot, idx + 1)));
-    assert!(tile.pending_blocks.holds(&root_with(idx + 1, 0xFF)));
-    assert_eq!(tile.pending_blocks.len_of(BlockBlocker::ParentImported(parent)) as u64, idx);
+    assert!(tile.intake.holds_block(&root_with(idx + 1, 0xFF)));
+    assert_eq!(tile.intake.blocks().len_of(BlockBlocker::ParentImported(parent)) as u64, idx);
 }
 
 /// Signed envelope just well-formed enough to reach the block lookup: the
@@ -3075,14 +3075,17 @@ fn backfill_block_response_is_not_parked() {
     for kind in [DataKind::Block, DataKind::Envelope] {
         let ssz = rpc_block(&mut rp, 11, unknown_parent);
         tile.on_rpc_inbound(response(kind, Origin::Backfill, ssz), &mut adapter.producers);
-        assert!(tile.pending_blocks.orphan_parents() == 0, "backfill {kind:?} response not parked");
+        assert!(
+            tile.intake.blocks().orphan_parents() == 0,
+            "backfill {kind:?} response not parked"
+        );
     }
 
     // Control: the live origin on the same bytes *does* park, so the
     // assertions above are about the guard and not about malformed input.
     let ssz = rpc_block(&mut rp, 11, unknown_parent);
     tile.on_rpc_inbound(response(DataKind::Block, Origin::Live, ssz), &mut adapter.producers);
-    assert_eq!(tile.pending_blocks.orphan_parents(), 1, "live block parks on its missing parent");
+    assert_eq!(tile.intake.blocks().orphan_parents(), 1, "live block parks on its missing parent");
 }
 
 #[test]
@@ -3111,10 +3114,10 @@ fn block_outside_the_requested_range_is_dropped_and_charged() {
     };
 
     assert_eq!(deliver(&mut tile, 12), 1, "slot 11 was not asked for");
-    assert_eq!(tile.pending_blocks.orphan_parents(), 0, "the block is dropped");
+    assert_eq!(tile.intake.blocks().orphan_parents(), 0, "the block is dropped");
 
     assert_eq!(deliver(&mut tile, 11), 0);
-    assert_eq!(tile.pending_blocks.orphan_parents(), 1, "a block in the range parks");
+    assert_eq!(tile.intake.blocks().orphan_parents(), 1, "a block in the range parks");
 }
 
 #[test]
@@ -3146,7 +3149,7 @@ fn envelope_outside_the_requested_range_is_dropped_before_parking() {
         }
     });
     assert_eq!(charges, [application_id]);
-    assert!(!tile.pending_envelopes.holds(&root));
+    assert!(!tile.intake.holds_envelope(&root));
 }
 
 /// Storage's historical envelopes ride the same response queue. Their block
@@ -3175,7 +3178,7 @@ fn backfill_envelope_response_is_not_parked() {
         let ssz = rpc_envelope(&mut rp, unknown_root);
         tile.on_rpc_inbound(response(kind, Origin::Backfill, ssz), &mut adapter.producers);
         assert!(
-            !tile.pending_envelopes.holds(&unknown_root),
+            !tile.intake.holds_envelope(&unknown_root),
             "backfill {kind:?} response not parked"
         );
     }
@@ -3191,35 +3194,35 @@ fn replayed_envelope_before_its_block_imports_parks() {
 
     let waiting_root = [0xE6u8; 32];
     tile.replay_envelope(write_ssz(&mut replay, &empty_signed_envelope(11, waiting_root)), |_| {});
-    assert!(tile.pending_envelopes.holds(&waiting_root));
+    assert!(tile.intake.holds_envelope(&waiting_root));
 }
 
 #[test]
 fn orphan_below_cap_is_buffered() {
     let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
     seed_tile(&mut tile, 4, 10); // Following, finalized epoch 0
-    let cap = tile.pending_bounds.max_parents;
+    let cap = tile.intake.bounds().max_parents;
     for i in 0..cap as u64 - 1 {
         buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, i);
     }
-    assert_eq!(tile.pending_blocks.orphan_parents(), cap - 1);
+    assert_eq!(tile.intake.blocks().orphan_parents(), cap - 1);
     // A new distinct missing parent while below the cap is buffered.
     buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, u64::MAX);
-    assert_eq!(tile.pending_blocks.orphan_parents(), cap, "orphan buffered below cap");
+    assert_eq!(tile.intake.blocks().orphan_parents(), cap, "orphan buffered below cap");
 }
 
 #[test]
 fn orphan_at_cap_is_refused() {
     let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
     seed_tile(&mut tile, 4, 10);
-    let cap = tile.pending_bounds.max_parents;
+    let cap = tile.intake.bounds().max_parents;
     for i in 0..cap as u64 {
         buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, i);
     }
-    assert_eq!(tile.pending_blocks.orphan_parents(), cap);
+    assert_eq!(tile.intake.blocks().orphan_parents(), cap);
     // At the cap, a new distinct missing parent is refused — chain capped.
     buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, u64::MAX);
-    assert_eq!(tile.pending_blocks.orphan_parents(), cap, "orphan refused at cap");
+    assert_eq!(tile.intake.blocks().orphan_parents(), cap, "orphan refused at cap");
 }
 
 #[test]
@@ -3227,7 +3230,7 @@ fn orphan_too_far_ahead_falls_back_to_syncing() {
     let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
     seed_tile(&mut tile, 4, 10); // Following, head slot 10
     let head = tile.head_state_slot();
-    let limit = tile.pending_bounds.max_chain_len as u64;
+    let limit = tile.intake.bounds().max_chain_len as u64;
 
     // At the edge of the gap: still buffered (by-root backtrack).
     let edge = head + limit;
@@ -3239,7 +3242,7 @@ fn orphan_too_far_ahead_falls_back_to_syncing() {
         unscheduled(edge, 0),
         &mut adapter.producers,
     );
-    assert_eq!(tile.pending_blocks.orphan_parents(), 1, "edge orphan buffered");
+    assert_eq!(tile.intake.blocks().orphan_parents(), 1, "edge orphan buffered");
 
     // One slot past the gap: refused before insert, syncing takes over.
     let beyond = head + limit + 1;
@@ -3251,7 +3254,7 @@ fn orphan_too_far_ahead_falls_back_to_syncing() {
         unscheduled(beyond, 0),
         &mut adapter.producers,
     );
-    assert_eq!(tile.pending_blocks.orphan_parents(), 1, "too-far orphan not buffered");
+    assert_eq!(tile.intake.blocks().orphan_parents(), 1, "too-far orphan not buffered");
 }
 
 /// The gap bound is not a Following-only courtesy: syncing is when the tip is
@@ -3262,7 +3265,7 @@ fn orphan_too_far_ahead_is_refused_while_syncing_too() {
     let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
     seed_tile(&mut tile, 4, 10);
     tile.sync_target = SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] };
-    let beyond = tile.head_state_slot() + tile.pending_bounds.max_chain_len as u64 + 1;
+    let beyond = tile.head_state_slot() + tile.intake.bounds().max_chain_len as u64 + 1;
 
     let msg = gossip_pending(&mut tile, &mut gp, beyond);
     tile.buffer_orphan(
@@ -3274,7 +3277,7 @@ fn orphan_too_far_ahead_is_refused_while_syncing_too() {
     );
 
     assert!(
-        tile.pending_blocks.orphan_parents() == 0,
+        tile.intake.blocks().orphan_parents() == 0,
         "a far-ahead orphan is left to the range walk"
     );
 }
@@ -3291,9 +3294,9 @@ fn duplicate_orphan_not_rebuffered() {
     };
     buffer(&mut tile, &mut gp, &mut adapter.producers);
     buffer(&mut tile, &mut gp, &mut adapter.producers);
-    assert_eq!(tile.pending_blocks.orphan_parents(), 1, "same parent");
+    assert_eq!(tile.intake.blocks().orphan_parents(), 1, "same parent");
     assert_eq!(
-        tile.pending_blocks.len_of(BlockBlocker::ParentImported(parent)),
+        tile.intake.blocks().len_of(BlockBlocker::ParentImported(parent)),
         1,
         "duplicate block_root dropped"
     );
@@ -3319,7 +3322,7 @@ fn duplicate_payload_orphan_not_rebuffered() {
         );
     }
     assert_eq!(
-        tile.pending_blocks.len_of(BlockBlocker::ParentPayloadVerified(parent)),
+        tile.intake.blocks().len_of(BlockBlocker::ParentPayloadVerified(parent)),
         1,
         "duplicate block_root dropped"
     );
@@ -3330,11 +3333,11 @@ fn duplicate_payload_orphan_not_rebuffered() {
 fn payload_waiters_are_not_crowded_out_by_orphans() {
     let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
     seed_tile(&mut tile, 4, 10);
-    let cap = tile.pending_bounds.max_parents;
+    let cap = tile.intake.bounds().max_parents;
     for i in 0..cap as u64 {
         buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, i);
     }
-    assert_eq!(tile.pending_blocks.orphan_parents(), cap);
+    assert_eq!(tile.intake.blocks().orphan_parents(), cap);
 
     let (parent, block_root) = (root_with(u64::MAX, 0x00), root_with(u64::MAX, 0xFF));
     let slot = tile.head_state_slot() + 1;
@@ -4148,7 +4151,7 @@ fn block_import_preserves_the_previous_vote_until_the_voted_block_arrives() {
         };
         let ssz = gossip_pending(tile, &mut gossip, slot).read;
         let staged = StagedBlock::with_state_id(parsed, id, ssz, BlockSource::Gossip, votes);
-        tile.pending_blocks.stage(staged);
+        tile.intake.stage(staged);
         tile.handle_data_columns_available(block_root, slot, &mut adapter.producers);
     };
 
@@ -4736,7 +4739,7 @@ fn column_release_promotes_votes_on_the_payload() {
     let read = tile.reader.acquire_in::<routes::EnvelopeCaches>(rpc_envelope(&mut rp, unseen));
     let meta = EnvelopeMeta::new(slot, EnvelopeArrival::Network(BlockSource::Gossip));
     let columns = EnvelopeBlocker::ColumnsAvailable(unseen);
-    assert!(tile.pending_envelopes.park(columns, silver_common::Pending { read, meta }));
+    assert!(tile.intake.envelopes().park(columns, silver_common::Pending { read, meta }));
     tile.on_payload_verdict(&unseen, None, PayloadValidationStatus::Valid, |_| {});
     tile.promote_unknown_root_votes(&mut adapter.producers);
     assert!(buffered(&tile), "the verdict alone leaves the payload unverified");
@@ -5809,7 +5812,7 @@ fn vote_for_transition_failed_block_is_rejected() {
     let (slot, ci, _, _) = find_committee_for_vi0(&tile);
     let subnet = expected_subnet(&tile, slot, ci);
     let failed = [0xAA; 32];
-    tile.pending_blocks.reject(failed, slot, RejectReason::FailedTransition, None);
+    tile.intake.reject(failed, slot, RejectReason::FailedTransition, None);
     let single = test_signing::sign_single_attestation(
         0,
         0,
@@ -6579,7 +6582,7 @@ impl ThreeForks {
             fork: BlockFork::Fulu { payload_roots: Default::default() },
             parent_payload_status: PayloadStatus::Full,
         };
-        self.tile.pending_blocks.stage(StagedBlock::with_state_id(
+        self.tile.intake.stage(StagedBlock::with_state_id(
             parsed,
             id,
             ssz,
@@ -6682,7 +6685,7 @@ fn staged_blocks_follow_finalization() {
 
     forks.tile.maybe_finalize();
 
-    let held = &mut forks.tile.pending_blocks;
+    let held = forks.tile.intake.blocks();
     assert!(!held.is_staged(&S2_ROOT), "S2 dropped with F2");
     assert!(held.is_staged(&S_ROOT), "S survives");
     let s_rebased = *held.state_ids_mut().next().expect("S is the only staged block");
@@ -6714,7 +6717,7 @@ fn el_invalid_drops_staged_block() {
     });
     forks.tile.handle_engine_response(verdict, &mut adapter.producers);
 
-    assert!(!forks.tile.pending_blocks.is_staged(&S_ROOT), "no longer waiting");
+    assert!(!forks.tile.intake.blocks().is_staged(&S_ROOT), "no longer waiting");
     let mut rejected = Vec::new();
     sink.consume(|event: BeaconStateEvent, _| {
         if let BeaconStateEvent::BlockRejected { block_root, .. } = event {
@@ -6799,7 +6802,7 @@ fn el_invalid_after_a_failed_transition_judges_the_payload_chain_it_extends() {
         let Feedback::Reject { block_root: Some(block_root), .. } = feedback else {
             panic!("the transition fails: {feedback:?}");
         };
-        assert!(forks.tile.pending_blocks.failed_transition(&block_root));
+        assert!(forks.tile.intake.failed_transition(&block_root));
 
         let verdict = EngineResp::NewPayload(EngineNewPayloadResp {
             block_root,
@@ -6834,10 +6837,7 @@ fn staged_block_is_rejected_on_release_when_its_parent_turned_invalid() {
     forks.tile.handle_data_columns_available(S_ROOT, 3, &mut adapter.producers);
 
     assert!(forks.tile.fork_choice.find_node_idx(&S_ROOT).is_none(), "not imported");
-    assert_eq!(
-        forks.tile.pending_blocks.rejected_reason(&S_ROOT),
-        Some(RejectReason::InvalidPayload)
-    );
+    assert_eq!(forks.tile.intake.rejected_reason(&S_ROOT), Some(RejectReason::InvalidPayload));
     let (mut rejected, mut persisted) = (Vec::new(), 0);
     sink.consume(|event: BeaconStateEvent, _| match event {
         BeaconStateEvent::BlockRejected { block_root, .. } => rejected.push(block_root),
@@ -6861,8 +6861,8 @@ fn el_valid_is_kept_on_a_staged_block() {
         latest_valid_hash: None,
     });
     forks.tile.handle_engine_response(verdict, &mut adapter.producers);
-    assert!(forks.tile.pending_blocks.is_staged(&S_ROOT), "Valid does not drop the hold");
-    let staged = forks.tile.pending_blocks.mark_available(S_ROOT, 3).expect("released");
+    assert!(forks.tile.intake.blocks().is_staged(&S_ROOT), "Valid does not drop the hold");
+    let staged = forks.tile.intake.mark_available(S_ROOT, 3).expect("released");
     assert!(staged.el_valid);
 }
 
@@ -6905,7 +6905,7 @@ fn el_invalid_staged_block_is_remembered_as_rejected() {
 fn child_of_transition_failed_block_is_rejected() {
     const X_ROOT: B256 = [0x06; 32];
     let mut forks = ThreeForks::new();
-    forks.tile.pending_blocks.reject(X_ROOT, 3, RejectReason::FailedTransition, None);
+    forks.tile.intake.reject(X_ROOT, 3, RejectReason::FailedTransition, None);
 
     forks.tile.ticker.set_since_genesis_ms(4 * 12_000);
     let child = empty_block_at(4, 0, X_ROOT);
@@ -6939,12 +6939,12 @@ fn a_finalized_target_drops_staged_blocks_at_or_below_it() {
 
     let head = SyncUpdate::SyncingHead { head_root: [9; 32], head_slot: 40 };
     forks.tile.on_sync_update(head, &mut adapter.producers);
-    assert!(forks.tile.pending_blocks.is_staged(&S_ROOT), "a head target keeps the DA gate");
+    assert!(forks.tile.intake.blocks().is_staged(&S_ROOT), "a head target keeps the DA gate");
 
     let finalized = SyncUpdate::SyncingFinalized { target_epoch: 2, target_root: [8; 32] };
     forks.tile.on_sync_update(finalized, &mut adapter.producers);
-    assert!(!forks.tile.pending_blocks.is_staged(&S_ROOT), "a finalized target lifts it");
-    assert!(forks.tile.pending_blocks.is_staged(&T_ROOT), "but not above the target");
+    assert!(!forks.tile.intake.blocks().is_staged(&S_ROOT), "a finalized target lifts it");
+    assert!(forks.tile.intake.blocks().is_staged(&T_ROOT), "but not above the target");
 }
 
 /// The columns tile and range sync still fetch columns above a finalized
@@ -6982,9 +6982,9 @@ fn pruned_staged_block_takes_its_children() {
 
     forks.tile.maybe_finalize();
 
-    assert!(!forks.tile.pending_blocks.is_staged(&S2_ROOT), "S2 dropped with F2");
+    assert!(!forks.tile.intake.blocks().is_staged(&S2_ROOT), "S2 dropped with F2");
     assert_eq!(
-        forks.tile.pending_blocks.len_of(BlockBlocker::ParentImported(S2_ROOT)),
+        forks.tile.intake.blocks().len_of(BlockBlocker::ParentImported(S2_ROOT)),
         0,
         "its child goes with it"
     );
@@ -6999,7 +6999,7 @@ fn availability_outlives_a_failed_release() {
     let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
     forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
 
-    let held = &mut forks.tile.pending_blocks;
+    let held = forks.tile.intake.blocks();
     assert!(held.mark_available(S_ROOT, 3).is_some(), "the held block is released");
     assert!(held.is_available(&S_ROOT), "availability is kept until finalization");
 }
@@ -9425,12 +9425,12 @@ fn gloas_columns_available_releases_the_parked_envelope() {
         forks.tile.reader.acquire_in::<routes::EnvelopeCaches>(rpc_envelope(&mut rp, D_ROOT));
     let meta = EnvelopeMeta::new(2, EnvelopeArrival::Network(BlockSource::Gossip));
     let columns = EnvelopeBlocker::ColumnsAvailable(D_ROOT);
-    forks.tile.pending_envelopes.park(columns, silver_common::Pending { read, meta });
+    forks.tile.intake.envelopes().park(columns, silver_common::Pending { read, meta });
 
     forks.tile.handle_data_columns_available(D_ROOT, 2, &mut adapter.producers);
 
-    assert!(!forks.tile.pending_envelopes.holds(&D_ROOT));
-    assert!(forks.tile.pending_blocks.is_available(&D_ROOT), "availability outlives the release");
+    assert!(!forks.tile.intake.holds_envelope(&D_ROOT));
+    assert!(forks.tile.intake.is_available(&D_ROOT), "availability outlives the release");
 }
 
 /// An envelope verified against its block waits only on columns, so a
@@ -9449,12 +9449,12 @@ fn verified_envelope_parks_beside_a_signed_one_from_its_signer() {
         ssz[108..116].copy_from_slice(&7u64.to_le_bytes());
         let read = forks.tile.reader.acquire_in::<routes::EnvelopeCaches>(write_ssz(&mut rp, &ssz));
         let meta = EnvelopeMeta::new(2, EnvelopeArrival::Network(BlockSource::Gossip));
-        forks.tile.pending_envelopes.park(blocker, silver_common::Pending { read, meta });
+        forks.tile.intake.envelopes().park(blocker, silver_common::Pending { read, meta });
     };
     park(EnvelopeBlocker::BlockImported(F2_ROOT), F2_ROOT);
     park(EnvelopeBlocker::ColumnsAvailable(D_ROOT), D_ROOT);
 
-    let envelopes = &forks.tile.pending_envelopes;
+    let envelopes = forks.tile.intake.envelopes();
     assert!(envelopes.holds(&F2_ROOT) && envelopes.holds(&D_ROOT));
     assert!(!envelopes.admits_signed(&[0xAB; 32], 2, 7));
     assert!(envelopes.admits_signed(&[0xAB; 32], 3, 7));
@@ -9475,7 +9475,7 @@ fn status_carries_the_head_block_ptc_observation() {
     let blobless = PtcObservation { slot: 71, payload_present: false, blob_data_available: true };
     assert_eq!(observed(&mut rig.tile), blobless);
 
-    rig.tile.envelope_arrivals.record(A_ROOT, 71, 71 * 12_000);
+    rig.tile.intake.record_envelope_arrival(A_ROOT, 71, &rig.tile.ticker);
     assert_eq!(observed(&mut rig.tile), PtcObservation { payload_present: true, ..blobless });
 }
 
@@ -9543,10 +9543,10 @@ fn held_blocks_at_or_below_the_finalized_slot_are_dropped() {
     let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
     forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
 
-    forks.tile.pending_blocks.drop_outdated(2, |_| true);
-    assert!(forks.tile.pending_blocks.is_staged(&S_ROOT));
-    forks.tile.pending_blocks.drop_outdated(3, |_| true);
-    assert!(!forks.tile.pending_blocks.is_staged(&S_ROOT));
+    forks.tile.intake.blocks().drop_outdated(2, |_| true);
+    assert!(forks.tile.intake.blocks().is_staged(&S_ROOT));
+    forks.tile.intake.blocks().drop_outdated(3, |_| true);
+    assert!(!forks.tile.intake.blocks().is_staged(&S_ROOT));
 }
 
 #[test]
@@ -9567,13 +9567,8 @@ fn a_rejected_block_drops_its_orphans() {
     seed_tile(&mut tile, 4, 10);
     buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, 1);
     let (parent, child) = (root_with(1, 0x00), root_with(1, 0xFF));
-    assert!(tile.pending_blocks.holds(&child));
+    assert!(tile.intake.holds_block(&child));
 
-    tile.pending_blocks.reject(
-        parent,
-        tile.head_state_slot(),
-        RejectReason::FailedTransition,
-        None,
-    );
-    assert!(!tile.pending_blocks.holds(&child));
+    tile.intake.reject(parent, tile.head_state_slot(), RejectReason::FailedTransition, None);
+    assert!(!tile.intake.holds_block(&child));
 }

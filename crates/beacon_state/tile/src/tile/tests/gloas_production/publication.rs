@@ -4,7 +4,10 @@ use silver_common::{
 };
 
 use super::*;
-use crate::{error::EnvelopeError, tile::gossip::MIN_TRANSACTION_GAS};
+use crate::{
+    error::EnvelopeError,
+    tile::{gossip::MIN_TRANSACTION_GAS, pending_envelopes::BLOCK_WAIT_SLOTS},
+};
 
 impl ProductionRig {
     fn self_build_for_publication(blobs: u8) -> (Self, Vec<u8>, Vec<u8>) {
@@ -602,7 +605,7 @@ fn unanswered_envelope_lapped_in_its_ring_is_fetched_again() {
     rig.next_slot();
     assert!(engine_requests(&mut rig.sink).is_empty());
     assert!(rig.sync_needs().contains(&SyncNeed::missing_envelope(root, rig.proposal.slot)));
-    assert!(!rig.tile.pending_envelopes.awaits_verdict(&root));
+    assert!(!rig.tile.intake.envelopes().awaits_verdict(&root));
 }
 
 /// Peers can keep serving a rejected envelope back, and each copy would
@@ -726,7 +729,7 @@ impl UnseenBlockRig {
     }
 
     fn holds(&self, root: &B256) -> bool {
-        self.rig.tile.pending_envelopes.holds(root)
+        self.rig.tile.intake.holds_envelope(root)
     }
 }
 
@@ -752,7 +755,7 @@ fn keyless_forgery_cannot_displace_the_parked_envelope() {
     assert_eq!(u.rig.gossip_envelope(&forged), Feedback::Ignore, "held root costs no BLS");
 
     u.import_block();
-    assert!(u.rig.tile.pending_envelopes.awaits_verdict(&root), "the real one reached the EL");
+    assert!(u.rig.tile.intake.envelopes().awaits_verdict(&root), "the real one reached the EL");
     u.rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
     assert!(u.rig.tile.fork_choice.is_payload_verified(&root));
 }
@@ -815,9 +818,9 @@ fn parked_envelope_is_dropped_once_its_block_wait_ends() {
     let (signed, root, slot) = (u.signed.clone(), u.root, u.rig.proposal.slot);
     u.rig.gossip_envelope(&signed);
 
-    u.rig.tile.pending_envelopes.drop_signed_before(slot);
+    u.rig.tile.intake.envelopes().drop_signed_before(slot);
     assert!(u.holds(&root));
-    u.rig.tile.pending_envelopes.drop_signed_before(slot + 1);
+    u.rig.tile.intake.envelopes().drop_signed_before(slot + 1);
     assert!(!u.holds(&root));
 }
 
@@ -834,7 +837,7 @@ fn synced_envelope_parks_past_the_block_wait_and_applies_at_import() {
     u.rig.sync_needs();
 
     u.import_block();
-    assert!(u.rig.tile.pending_envelopes.awaits_verdict(&root), "it reached the EL");
+    assert!(u.rig.tile.intake.envelopes().awaits_verdict(&root), "it reached the EL");
     assert!(!u.rig.sync_needs().contains(&SyncNeed::missing_envelope(root, slot)));
 }
 
@@ -889,10 +892,10 @@ fn synced_envelope_is_dropped_once_its_slot_finalizes() {
     let (signed, root, slot) = (u.signed.clone(), u.root, u.rig.proposal.slot);
     u.rig.rpc_envelope(&signed);
 
-    u.rig.tile.pending_envelopes.drop_signed_before(slot + 1);
-    u.rig.tile.pending_envelopes.drop_synced_through(slot - 1);
+    u.rig.tile.intake.envelopes().drop_signed_before(slot + 1);
+    u.rig.tile.intake.envelopes().drop_synced_through(slot - 1);
     assert!(u.holds(&root));
-    u.rig.tile.pending_envelopes.drop_synced_through(slot);
+    u.rig.tile.intake.envelopes().drop_synced_through(slot);
     assert!(!u.holds(&root));
 }
 
@@ -1027,11 +1030,11 @@ fn verified_envelope_reaches_the_el_before_its_columns_arrive() {
     assert!(matches!(engine_requests(&mut rig.sink)[..], [EngineReq::NewPayloadEnvelope(_)]));
 
     rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
-    assert!(rig.tile.pending_envelopes.holds(&root), "waits on columns");
+    assert!(rig.tile.intake.holds_envelope(&root), "waits on columns");
     assert!(!rig.tile.fork_choice.is_payload_verified(&root));
 
     rig.columns_available(root);
-    assert!(!rig.tile.pending_envelopes.holds(&root));
+    assert!(!rig.tile.intake.holds_envelope(&root));
     assert!(rig.tile.fork_choice.is_payload_verified(&root));
 }
 
@@ -1039,10 +1042,10 @@ fn verified_envelope_reaches_the_el_before_its_columns_arrive() {
 fn columns_available_before_the_verdict_skip_the_column_wait() {
     let (mut rig, _, root) = ProductionRig::gossiped_envelope();
     rig.columns_available(root);
-    assert!(rig.tile.pending_envelopes.awaits_verdict(&root), "the columns end no wait yet");
+    assert!(rig.tile.intake.envelopes().awaits_verdict(&root), "the columns end no wait yet");
 
     rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
-    assert!(!rig.tile.pending_envelopes.holds(&root));
+    assert!(!rig.tile.intake.holds_envelope(&root));
     assert!(rig.tile.fork_choice.is_payload_verified(&root));
 }
 

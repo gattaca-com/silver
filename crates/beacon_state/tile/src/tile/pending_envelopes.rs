@@ -29,7 +29,7 @@ pub(super) enum EnvelopeBlocker {
 }
 
 impl EnvelopeBlocker {
-    fn root(self) -> B256 {
+    pub(super) fn root(self) -> B256 {
         match self {
             Self::BlockImported(root) | Self::Verdict(root) | Self::ColumnsAvailable(root) => root,
         }
@@ -37,14 +37,22 @@ impl EnvelopeBlocker {
 }
 
 pub(super) struct EnvelopeMeta {
-    pub(super) slot: Slot,
-    pub(super) arrival: EnvelopeArrival,
+    slot: Slot,
+    arrival: EnvelopeArrival,
     unanswered: bool,
 }
 
 impl EnvelopeMeta {
     pub(super) fn new(slot: Slot, arrival: EnvelopeArrival) -> Self {
         Self { slot, arrival, unanswered: false }
+    }
+
+    pub(super) fn slot(&self) -> Slot {
+        self.slot
+    }
+
+    pub(super) fn arrival(&self) -> EnvelopeArrival {
+        self.arrival
     }
 }
 
