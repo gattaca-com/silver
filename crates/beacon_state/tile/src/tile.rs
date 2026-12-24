@@ -16,10 +16,10 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
-    DataColumnsEvent, DataKind, EngineResp, GossipKind, GossipTopic, HeadChange, HeadRoots,
-    NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus, PtcObservation, ReplayBlock,
-    RequestId, RpcInbound, RpcResponse, SidecarBidResponse, SilverSpine, SyncAncestor, SyncUpdate,
-    TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer, hex32, routes,
+    DataColumnsEvent, DataKind, EngineResp, GossipKind, GossipTopic, HeadRoots, NewGossipMsg,
+    Origin, PayloadValidationStatus, PtcObservation, ReplayBlock, RequestId, RpcInbound,
+    RpcResponse, SidecarBidResponse, SilverSpine, SyncAncestor, SyncUpdate, TCacheError,
+    TCacheProducer, TCacheRead, TCacheTable, TProducer, hex32, routes,
     ssz_view::{STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
     typed,
@@ -35,6 +35,8 @@ use crate::{
     envelope_arrivals::EnvelopeArrivals,
     error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
+    gossip_bans::GossipBans,
+    last_announced::{HeadObservation, LastAnnounced},
     operations::Operations,
     payload_attestation_pool::PayloadAttestationPool,
     payload_execution_requests::PayloadExecutionRequests,
@@ -71,14 +73,6 @@ pub use crate::{feedback::Feedback, proposer_settings::ValidatorCustody};
 struct SelectedHead {
     observation: HeadObservation,
     idx: usize,
-}
-
-/// Head changes that require a Status even without an import or slot tick.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct HeadObservation {
-    root: B256,
-    optimistic: bool,
-    payload: PayloadResolution,
 }
 
 struct Votes {
@@ -128,7 +122,7 @@ pub struct BeaconStateTile {
     fork_choice: ForkChoice,
     shuffling_cache: Box<ShufflingCache>,
     events_producer: TProducer,
-    gossip_bans: gossip::GossipBans,
+    gossip_bans: GossipBans,
     attestation_pool: AttestationPool,
     pending_aggregates: PendingAggregates,
     votes: Votes,
@@ -149,15 +143,7 @@ pub struct BeaconStateTile {
     justified_balances_pending: bool,
 
     bootstrap_root: B256,
-    last_seen_head_root: B256,
-    replay_sync_gaps: bool,
-    remaining_sync_gaps: Option<(usize, Slot)>,
-    /// Kept separate from the reorg marker: an early Status must not hide a
-    /// reorg that the end-of-loop check has yet to report.
-    emitted_head: Option<HeadObservation>,
-    sent_fcu: Option<[B256; 3]>,
-
-    initial_status_emitted: bool,
+    last_announced: LastAnnounced,
     cached_fork_digest: Option<(Epoch, [u8; 4])>,
 
     /// Every BLS verification the tile runs, for blocks and for gossip alike.
@@ -244,7 +230,7 @@ impl BeaconStateTile {
             fork_choice: ForkChoice::default(),
             shuffling_cache: ShufflingCache::with_capacity(val_cap),
             events_producer,
-            gossip_bans: gossip::GossipBans::default(),
+            gossip_bans: GossipBans::default(),
             attestation_pool: AttestationPool::new(val_cap),
             pending_aggregates: PendingAggregates::new(),
             votes: Votes::new(),
@@ -259,12 +245,7 @@ impl BeaconStateTile {
             last_applied: anchor,
             justified_balances_pending: false,
             bootstrap_root: [0; 32],
-            last_seen_head_root: [0u8; 32],
-            replay_sync_gaps: false,
-            remaining_sync_gaps: None,
-            emitted_head: None,
-            sent_fcu: None,
-            initial_status_emitted: false,
+            last_announced: LastAnnounced::default(),
             cached_fork_digest: None,
             sig_batch: bls::SigBatch::new(),
             pending_blocks: PendingBlocks::new(syncing.pending),
@@ -413,7 +394,7 @@ impl BeaconStateTile {
 
         let trusted = Checkpoint { epoch: slot.div_ceil(SLOTS_PER_EPOCH), root: block_root };
         self.bootstrap_root = block_root;
-        self.last_seen_head_root = block_root;
+        self.last_announced = LastAnnounced::new(header.slot, block_root);
 
         // A checkpoint state can be ahead of its latest block. Peers need
         // the block's slot in Status.
@@ -443,24 +424,14 @@ impl BeaconStateTile {
         self.fork_choice.justified.precompute(trusted, view.validators);
     }
 
-    fn fork_digest(&mut self) -> [u8; 4] {
-        let epoch = self.ticker.current_slot() / SLOTS_PER_EPOCH;
-        if let Some((cached_epoch, d)) = self.cached_fork_digest &&
-            cached_epoch == epoch
-        {
-            return d;
+    fn fork_digest(&mut self, epoch: Epoch) -> [u8; 4] {
+        if let Some((_, digest)) = self.cached_fork_digest.filter(|&(cached, _)| cached == epoch) {
+            return digest;
         }
-
         let gvr = self.states.read_view(self.last_applied).imm.genesis_validators_root;
-        let d = self.spec.fork_digest_at(epoch, &gvr);
-        self.cached_fork_digest = Some((epoch, d));
-        d
-    }
-
-    fn enr_fork_id(&mut self) -> [u8; 16] {
-        let digest = self.fork_digest();
-        let epoch = self.ticker.current_slot() / SLOTS_PER_EPOCH;
-        self.spec.enr_fork_id(epoch, digest)
+        let digest = self.spec.fork_digest_at(epoch, &gvr);
+        self.cached_fork_digest = Some((epoch, digest));
+        digest
     }
 
     pub fn assert_within_weak_subjectivity(&mut self) {
@@ -479,8 +450,12 @@ impl BeaconStateTile {
         );
     }
 
-    fn status_payload(&mut self, head_root: B256, head_idx: usize) -> [u8; STATUS_V2_SIZE] {
-        let fork_digest = self.fork_digest();
+    fn status_payload(
+        &self,
+        fork_digest: [u8; 4],
+        head_root: B256,
+        head_idx: usize,
+    ) -> [u8; STATUS_V2_SIZE] {
         let slot = self.fork_choice.node(head_idx).slot;
         let finalized = self.fork_choice.finalized_checkpoint();
 
@@ -539,14 +514,7 @@ impl BeaconStateTile {
     fn status_event(&mut self, head: SelectedHead) -> BeaconStateEvent {
         let curr = head.observation;
         let roots = self.head_roots(head);
-        let prev = self.emitted_head.filter(|_| roots.is_some());
-        let head_change = match prev {
-            Some(prev) if prev.root != curr.root || prev.optimistic != curr.optimistic => {
-                HeadChange::Head
-            }
-            Some(prev) if prev.payload != curr.payload => HeadChange::Payload,
-            _ => HeadChange::None,
-        };
+        let head_change = self.last_announced.record_status(curr, roots.is_some());
 
         let node = self.fork_choice.node(head.idx);
         let view = self.states.read_view(node.state_id);
@@ -569,14 +537,17 @@ impl BeaconStateTile {
             .parent(head.idx)
             .is_some_and(|parent| epoch > parent.slot / SLOTS_PER_EPOCH);
         let build_on_full = self.fork_choice.should_build_on_full(head.idx, node.slot + 1);
+        let wall_slot = self.ticker.current_slot();
+        let wall_epoch = wall_slot / SLOTS_PER_EPOCH;
+        let digest = self.fork_digest(wall_epoch);
 
         BeaconStateEvent::Status {
-            ssz: self.status_payload(curr.root, head.idx),
+            ssz: self.status_payload(digest, curr.root, head.idx),
             latest_block_slot: self.last_applied_block_slot(),
             sync_ancestor: self.sync_ancestor(head),
-            wall_slot: self.ticker.current_slot(),
+            wall_slot,
             head_optimistic: curr.optimistic,
-            enr_fork_id: self.enr_fork_id(),
+            enr_fork_id: self.spec.enr_fork_id(wall_epoch, digest),
             head_roots: roots,
             head_payload: curr.payload,
             head_ptc,
@@ -592,7 +563,6 @@ impl BeaconStateTile {
 
     fn publish_selected_head(&mut self, head: SelectedHead, producers: &mut Producers) {
         let event = self.status_event(head);
-        self.emitted_head = Some(head.observation);
         producers.produce(event);
         self.refresh_payload_preparation(producers);
         self.refresh_payload_attributes(producers);
@@ -685,11 +655,19 @@ impl BeaconStateTile {
 
     fn announce_head_change(&mut self, producers: &mut Producers) {
         let head = self.selected_head();
-        self.publish_chain_change(head, producers);
-        if Some(head.observation) != self.emitted_head {
+        let root = head.observation.root;
+        let slot = self.fork_choice.node(head.idx).slot;
+        let reorg = self
+            .last_announced
+            .record_head(slot, root, |seen| self.fork_choice.lca_slot(seen, root));
+        if let Some(reorg) = reorg {
+            producers.produce(reorg);
+        }
+        self.publish_sync_gaps(producers);
+        if self.last_announced.needs_status(&head.observation) {
             self.publish_selected_head(head, producers);
         }
-        self.send_fcu_on_change(producers);
+        self.send_fcu(false, producers);
     }
 
     /// Returns `true` iff at least one slot was processed (so head_slot
@@ -1009,10 +987,7 @@ impl BeaconStateTile {
         if target.is_syncing() != self.sync_target.is_syncing() {
             silver_log::info!(from = ?self.sync_target, to = ?target, "BeaconState mode transition");
         }
-        // Wait until the batch has finished pruning fork choice before
-        // starting a walk that can continue into the next pass.
-        self.replay_sync_gaps =
-            target.is_syncing() && (self.replay_sync_gaps || target != self.sync_target);
+        self.last_announced.on_sync_target(self.sync_target, target);
         self.sync_target = target;
         // A batch can cross the target before Control's selection reaches us.
         if let Some(slot) = target.target_slot().filter(|&s| s != 0) {
@@ -1345,15 +1320,14 @@ impl Tile<SilverSpine> for BeaconStateTile {
         self.resend_unanswered_envelopes(wall_slot, &mut adapter.producers);
         // Finish a deep branch change before any new input can prune or replace its
         // nodes.
-        if let Some((idx, floor)) = self.remaining_sync_gaps.take() {
-            self.remaining_sync_gaps = self.publish_sync_gaps(idx, floor, &mut adapter.producers);
+        if self.last_announced.has_sync_gaps() {
+            self.publish_sync_gaps(&mut adapter.producers);
             adapter.mark_work();
             return;
         }
-        if !self.initial_status_emitted {
+        if !self.last_announced.any_status() {
             silver_log::info!("producing initial status");
             self.publish_status(&mut adapter.producers);
-            self.initial_status_emitted = true;
         }
 
         if !self.sync_target.is_syncing() {
@@ -1362,9 +1336,9 @@ impl Tile<SilverSpine> for BeaconStateTile {
             self.syncing_loop(adapter)
         }
 
-        if self.fork_choice.take_head_moved() || self.replay_sync_gaps {
+        if self.fork_choice.take_head_moved() || self.last_announced.replays_sync_gaps() {
             self.announce_head_change(&mut adapter.producers);
-            if self.remaining_sync_gaps.is_some() {
+            if self.last_announced.has_sync_gaps() {
                 adapter.mark_work();
             }
         }

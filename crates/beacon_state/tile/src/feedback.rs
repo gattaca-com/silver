@@ -2,7 +2,7 @@ use std::fmt::{self, Debug};
 
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
-    SyncNeed, hex32,
+    BeaconStateEvent, LocalGossipFailure, MessageId, SyncNeed, hex32,
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
 };
 use silver_slashing::Offence;
@@ -82,6 +82,29 @@ impl Feedback {
 
     pub(crate) const fn reject_block(block_root: B256, reason: &'static str) -> Self {
         Self::Reject { block_root: Some(block_root), reason }
+    }
+
+    pub(crate) fn local_verdict(self, hash: MessageId) -> BeaconStateEvent {
+        let result = match self {
+            Self::Accept => Ok(()),
+            Self::Reject { .. } => Err(LocalGossipFailure::Invalid),
+            // Already on the network is published, as fallback validator
+            // clients that submit to several nodes rely on.
+            Self::AlreadySeen | Self::BlockKnown(_) => Ok(()),
+            Self::Slashable(offence) => Err(match offence {
+                Offence::DoubleProposal => LocalGossipFailure::ConflictingProposal,
+                Offence::DoubleVote => LocalGossipFailure::ConflictingAttestation,
+                Offence::SurroundVote => LocalGossipFailure::SurroundVote,
+            }),
+            Self::TooOld => Err(LocalGossipFailure::TooOld),
+            Self::Future => Err(LocalGossipFailure::Future),
+            _ => Err(LocalGossipFailure::Unverifiable),
+        };
+        let block_root = match self {
+            Self::BlockKnown(block_root) => Some(block_root),
+            _ => None,
+        };
+        BeaconStateEvent::LocalGossipVerdict { hash, result, block_root }
     }
 
     pub(crate) fn outside_window(clock: &SlotTicker, slot: Slot) -> Self {
