@@ -44,13 +44,13 @@ impl BeaconStateTile {
             }
             EpochBoundaryPrecompute::Shuffle { epoch } => {
                 let start = self.epoch_start_state(self.last_applied, epoch * SLOTS_PER_EPOCH);
-                let view = self.state.read_view(start);
+                let view = self.states.owner.read_view(start);
                 match ShufflingRequest::pair(&view, epoch + 1) {
                     None => EpochBoundaryPrecompute::Idle,
                     Some(requests) => {
                         let ids = requests.map(|request| request.id());
                         // `all` stops at the first shuffle not yet cached.
-                        let cache = &mut self.shuffling_cache;
+                        let cache = &mut self.states.shuffling_cache;
                         if requests.into_iter().all(|r| cache.precompute_shuffling(r, &ids)) {
                             let [next, current] = ids;
                             EpochBoundaryPrecompute::Aggregate { id: current, then: Some(next) }
@@ -61,8 +61,8 @@ impl BeaconStateTile {
                 }
             }
             EpochBoundaryPrecompute::Aggregate { id, then } => {
-                let view = self.state.read_view(self.last_applied);
-                match (self.shuffling_cache.precompute_committee_aggs(&view, id), then) {
+                let view = self.states.owner.read_view(self.last_applied);
+                match (self.states.shuffling_cache.precompute_committee_aggs(&view, id), then) {
                     (false, _) => EpochBoundaryPrecompute::Aggregate { id, then },
                     (true, Some(id)) => EpochBoundaryPrecompute::Aggregate { id, then: None },
                     (true, None) => EpochBoundaryPrecompute::Idle,
@@ -79,7 +79,7 @@ impl BeaconStateTile {
         let from_state = self.slot_state_at(from);
         let from_epoch = from_state.slot / SLOTS_PER_EPOCH;
         let root = from_state.latest_block_root;
-        if epoch <= from_epoch || self.precomputed_epochs.find(root, epoch).is_some() {
+        if epoch <= from_epoch || self.states.precomputed_epochs.find(root, epoch).is_some() {
             return false;
         }
         // A sync batch imports in one turn, and a job crosses one boundary.
@@ -88,16 +88,16 @@ impl BeaconStateTile {
             return false;
         }
 
-        let job = match &mut self.epoch_transition_job {
+        let job = match &mut self.states.epoch_transition_job {
             Some(job) if job.is_for(root, epoch) => job,
             stale => stale.insert(EpochTransitionJob::new(root, epoch, from)),
         };
-        if job.run_piece(&mut self.state, &self.spec, &mut self.stf_scratch) {
+        if job.run_piece(&mut self.states.owner, &self.spec, &mut self.states.stf_scratch) {
             return true;
         }
         let start = job.state;
-        self.epoch_transition_job = None;
-        self.precomputed_epochs.insert(root, epoch, start);
+        self.states.epoch_transition_job = None;
+        self.states.precomputed_epochs.insert(root, epoch, start);
         false
     }
 

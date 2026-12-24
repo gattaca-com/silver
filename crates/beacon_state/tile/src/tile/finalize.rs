@@ -44,8 +44,8 @@ impl BeaconStateTile {
         let finalized_slot = fork_choice.finalized_checkpoint().epoch * SLOTS_PER_EPOCH;
         self.pending_blocks
             .drop_outdated(finalized_slot, |parent| fork_choice.find_node_idx(parent).is_some());
-        self.precomputed_epochs.drop_outdated(fork_choice);
-        self.epoch_transition_job.take_if(|job| job.is_outdated(fork_choice));
+        self.states.precomputed_epochs.drop_outdated(fork_choice);
+        self.states.epoch_transition_job.take_if(|job| job.is_outdated(fork_choice));
         self.block_production.drop_outdated(|parent| fork_choice.find_node_idx(parent).is_some());
         self.payload_execution_requests
             .drop_outdated(|root| fork_choice.find_node_idx(root).is_some());
@@ -56,7 +56,7 @@ impl BeaconStateTile {
         {
             // The head's rebased bundle must publish in the same seqlock
             // window as the tier rewrites.
-            let mut guard = self.state.write();
+            let mut guard = self.states.owner.write();
 
             // `on_slot_start` may have rolled the head past the last node, and
             // staged blocks hold committed ids of their own: neither is a
@@ -66,8 +66,13 @@ impl BeaconStateTile {
                 self.fork_choice
                     .live_state_ids_mut()
                     .chain(iter::once(&mut self.last_applied))
-                    .chain(self.precomputed_epochs.state_ids_mut())
-                    .chain(self.epoch_transition_job.as_mut().map(EpochTransitionJob::state_id_mut))
+                    .chain(self.states.precomputed_epochs.state_ids_mut())
+                    .chain(
+                        self.states
+                            .epoch_transition_job
+                            .as_mut()
+                            .map(EpochTransitionJob::state_id_mut),
+                    )
                     .chain(self.pending_blocks.state_ids_mut())
                     .chain(self.block_production.state_ids_mut()),
             );
@@ -78,7 +83,7 @@ impl BeaconStateTile {
         self.clear_finalized_held(fin_slot);
         self.detection.proposals.prune_finalized(fin_slot);
 
-        let finalized = self.state.read_view(self.fork_choice.node(0).state_id);
+        let finalized = self.states.read_view(self.fork_choice.node(0).state_id);
         self.slashing_pool.prune(&finalized);
         self.exit_pool.prune(&finalized);
         self.bls_change_pool.prune(&finalized);

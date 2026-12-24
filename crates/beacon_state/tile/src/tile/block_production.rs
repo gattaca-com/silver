@@ -443,7 +443,7 @@ impl BeaconStateTile {
     }
 
     pub(super) fn proposer_on_head(&self, slot: Slot) -> Option<u64> {
-        let head = self.state.read_view(self.last_applied);
+        let head = self.states.read_view(self.last_applied);
         let head_epoch_start = head.slot.state().slot / SLOTS_PER_EPOCH * SLOTS_PER_EPOCH;
         let proposer = head.epoch.proposer_at(slot.checked_sub(head_epoch_start)? as usize);
         if proposer.is_none() {
@@ -574,7 +574,7 @@ impl BeaconStateTile {
             Err(failure) => build.local = Some(Err(failure)),
         }
         let bids = if proposal.builder_config_hash.is_some() {
-            let view = self.state.read_view(parent);
+            let view = self.states.read_view(parent);
             producers.produce(BuilderBidsRequest {
                 request_id,
                 slot: proposal.slot,
@@ -629,7 +629,7 @@ impl BeaconStateTile {
             return true;
         }
         // Never committed, as in `prepare_payload`.
-        let fork = self.state.apply_block_view(parent);
+        let fork = self.states.owner.apply_block_view(parent);
         let parent_header = &fork.view.slot.state().latest_execution_payload_header;
         let request = SidecarBidRequest {
             slot: proposal.slot,
@@ -696,7 +696,7 @@ impl BeaconStateTile {
         };
         let parent = self.epoch_start_state(from, proposal.slot);
         let proposer = self
-            .state
+            .states
             .read_view(parent)
             .epoch
             .proposer_at((proposal.slot % SLOTS_PER_EPOCH) as usize)
@@ -711,7 +711,7 @@ impl BeaconStateTile {
         proposer: u64,
         proposal: &Proposal,
     ) -> bool {
-        let view = self.state.read_view(parent);
+        let view = self.states.read_view(parent);
         let signing_root = stf::randao_signing_root(view.imm, &view.epoch, proposal.slot);
         let pubkey = view.validators.pubkey_decompressed(proposer as usize);
         self.sig_batch.clear();
@@ -935,11 +935,11 @@ impl BeaconStateTile {
         let Ok((parent, _)) = self.proposal_parent(proposal) else {
             return packed.clear();
         };
-        let pre_state = self.state.read_view(parent);
+        let pre_state = self.states.owner.read_view(parent);
         self.slashing_pool.select(&self.spec, &pre_state, &mut packed.slashings);
         let gloas = self.spec.gloas_active_at_slot(proposal.slot);
         let epoch = proposal.slot / SLOTS_PER_EPOCH;
-        match self.shuffling_cache.for_block(&pre_state, epoch) {
+        match self.states.shuffling_cache.for_block(&pre_state, epoch) {
             Some(shuffling) => {
                 let rewards = AttestationRewards::new(
                     &pre_state,
@@ -1169,7 +1169,7 @@ impl BeaconStateTile {
         let parent_hash = if full {
             node.payload.bid_block_hash
         } else {
-            self.state.read_view(node.state_id).slot.state().latest_block_hash
+            self.states.read_view(node.state_id).slot.state().latest_block_hash
         };
         Ok((parent_hash, full))
     }
@@ -1222,7 +1222,7 @@ impl BeaconStateTile {
             }
         };
         let parent_requests = self.parent_requests(full, &proposal.parent_root, proposal.slot);
-        let parent_state = self.state.read_view(parent);
+        let parent_state = self.states.read_view(parent);
         Some(BidCommitment {
             signed_bid,
             value: wei_from_gwei(value),
@@ -1305,7 +1305,7 @@ impl BeaconStateTile {
         {
             return Err(ProduceBlockFailure::Invalid);
         }
-        let genesis_time = self.state.read_view(self.last_applied).imm.genesis_time;
+        let genesis_time = self.states.read_view(self.last_applied).imm.genesis_time;
         if ExecutionPayloadView::slot_number(execution) != proposal.slot ||
             *ExecutionPayloadView::parent_hash(execution) != branch.parent_hash ||
             ExecutionPayloadView::timestamp(execution) !=
@@ -1350,7 +1350,7 @@ impl BeaconStateTile {
             parent_block_root: proposal.parent_root,
             block_hash: [0; 32],
             prev_randao: self
-                .state
+                .states
                 .read_view(parent)
                 .randao_mixes
                 .at_epoch(proposal.slot / SLOTS_PER_EPOCH),
@@ -1435,7 +1435,7 @@ impl BeaconStateTile {
         }
 
         let (parent, proposer_index) = self.proposal_parent(&proposal)?;
-        let eth1_data = self.state.read_view(parent).slot.state().eth1_data.to_ssz();
+        let eth1_data = self.states.read_view(parent).slot.state().eth1_data.to_ssz();
         let body = BeaconBlockBodyFulu {
             randao_reveal: &proposal.randao_reveal,
             eth1_data: &eth1_data,
@@ -1503,7 +1503,7 @@ impl BeaconStateTile {
         let slot = proposal.slot;
         let (parent, proposer_index) = self.proposal_parent(&proposal)?;
         let body_fork = self.spec.body_fork_at_slot(slot);
-        let eth1_data = self.state.read_view(parent).slot.state().eth1_data.to_ssz();
+        let eth1_data = self.states.read_view(parent).slot.state().eth1_data.to_ssz();
         let body = BeaconBlockBodyGloas {
             randao_reveal: &proposal.randao_reveal,
             eth1_data: (body_fork == BodyFork::Gloas).then_some(&eth1_data),
@@ -1542,7 +1542,7 @@ impl BeaconStateTile {
         let envelope_header = if let Some(payload) = &payload {
             let (bytes, _) = payload.buffer().map_err(|_| ProduceBlockFailure::Internal)?;
             let frame = PayloadFrame::parse(bytes).ok_or(ProduceBlockFailure::Invalid)?;
-            let view = self.state.read_view(*post_state.state_id_mut());
+            let view = self.states.read_view(*post_state.state_id_mut());
             if !stf::payload_withdrawals_match_expected(&view, frame.execution_payload) {
                 silver_log::warn!(slot, "local payload withdrawals differ from the proposed state");
                 return Err(ProduceBlockFailure::Invalid);
@@ -1601,7 +1601,7 @@ impl BeaconStateTile {
         let slot = proposal.slot;
         let bid = SignedBuilderBidFuluView::message(signed_bid);
         let (parent, proposer_index) = self.proposal_parent(&proposal)?;
-        let eth1_data = self.state.read_view(parent).slot.state().eth1_data.to_ssz();
+        let eth1_data = self.states.read_view(parent).slot.state().eth1_data.to_ssz();
         let body = BeaconBlockBodyFulu {
             randao_reveal: &proposal.randao_reveal,
             eth1_data: &eth1_data,
@@ -1704,8 +1704,8 @@ impl BeaconStateTile {
         let slot = header.slot;
         let epoch = slot / SLOTS_PER_EPOCH;
         let shuffling = {
-            let view = self.state.read_view(parent);
-            self.shuffling_cache.for_block(&view, epoch).ok_or_else(|| {
+            let view = self.states.owner.read_view(parent);
+            self.states.shuffling_cache.for_block(&view, epoch).ok_or_else(|| {
                 silver_log::error!(
                     epoch,
                     state_epoch = view.slot.current_epoch(),
@@ -1714,8 +1714,8 @@ impl BeaconStateTile {
                 ProduceBlockFailure::Internal
             })?
         };
-        let mut fork = self.state.apply_block_view(parent);
-        let mut votes = self.stf_scratch.votes.take();
+        let mut fork = self.states.owner.apply_block_view(parent);
+        let mut votes = self.states.stf_scratch.votes.take();
         let input = BlockInput {
             header: &*header,
             block_root: [0; 32],
@@ -1727,13 +1727,13 @@ impl BeaconStateTile {
             &self.spec,
             &mut fork,
             &input,
-            &mut self.stf_scratch,
+            &mut self.states.stf_scratch,
             &mut votes,
         );
         header.state_root = match state_root {
             Ok(state_root) => state_root,
             Err(e) => {
-                self.stf_scratch.votes.recycle(votes);
+                self.states.stf_scratch.votes.recycle(votes);
                 silver_log::warn!(?e, slot, "assembled block fails the state transition");
                 return Err(ProduceBlockFailure::Invalid);
             }

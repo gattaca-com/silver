@@ -25,7 +25,7 @@ impl ProductionRig {
         let root =
             *ExecutionPayloadEnvelopeView::beacon_block_root(&built.envelope_header.unwrap());
         let proposer = u64::from_le_bytes(block[8..16].try_into().unwrap()) as usize;
-        let view = rig.tile.state.read_view(rig.tile.canonical_state_id());
+        let view = rig.tile.states.read_view(rig.tile.canonical_state_id());
         let domain = bls::compute_domain(
             bls::DOMAIN_BEACON_PROPOSER,
             rig.tile.spec.fork_version_at(rig.proposal.slot / SLOTS_PER_EPOCH),
@@ -73,7 +73,7 @@ impl ProductionRig {
     /// without reading the envelope's block, which may be unknown.
     fn sign_envelope_as(&self, signed: &mut [u8], signer: usize) {
         let envelope = SignedExecutionPayloadEnvelopeView::message(signed);
-        let view = self.tile.state.read_view(self.tile.canonical_state_id());
+        let view = self.tile.states.read_view(self.tile.canonical_state_id());
         let domain = bls::compute_domain(
             bls::DOMAIN_BEACON_BUILDER,
             self.tile.spec.fork_version_at(self.proposal.slot / SLOTS_PER_EPOCH),
@@ -91,7 +91,7 @@ impl ProductionRig {
         let envelope = SignedExecutionPayloadEnvelopeView::message(signed);
         let root = ExecutionPayloadEnvelopeView::beacon_block_root(envelope);
         let node = self.tile.fork_choice.node(self.tile.fork_choice.find_node_idx(root).unwrap());
-        let view = self.tile.state.read_view(node.state_id);
+        let view = self.tile.states.read_view(node.state_id);
         let domain = bls::compute_domain(
             bls::DOMAIN_BEACON_BUILDER,
             view.epoch.fork_version_at(view.slot.current_epoch()),
@@ -466,9 +466,9 @@ fn finalized_block_below_its_epoch_start_accepts_its_envelope() {
     assert_eq!(rig.gossip_envelope(&signed), Feedback::Ignore, "settled below finality");
 
     let mut checkpoint = rig.tile.epoch_start_state(state_id, boundary);
-    rig.tile.state.write().finalize(checkpoint, [&mut checkpoint]);
+    rig.tile.states.owner.write().finalize(checkpoint, [&mut checkpoint]);
     let mut bytes = Vec::new();
-    rig.tile.state.state().encode_ssz(&mut bytes).unwrap();
+    rig.tile.states.owner.state().encode_ssz(&mut bytes).unwrap();
     let spec = (*rig.tile.spec).clone();
     drop(rig);
 
@@ -941,7 +941,7 @@ fn transaction_bound_is_checked_before_the_signature() {
     u.rig.sign_envelope_as(&mut forged, u.proposer + 1);
 
     let idx = u.rig.tile.fork_choice.find_node_idx(&u.root).unwrap();
-    let rv = u.rig.tile.state.read_view(u.rig.tile.fork_choice.node(idx).state_id);
+    let rv = u.rig.tile.states.read_view(u.rig.tile.fork_choice.node(idx).state_id);
     let verified = stf::verify_execution_payload_envelope(&rv, &u.rig.tile.spec, &forged, 0);
     assert!(matches!(verified, Err(EnvelopeError::TooManyTransactions { count: 1, max: 0 })));
 }
@@ -953,7 +953,7 @@ fn envelope_for_an_unseen_block_over_the_transaction_bound_is_rejected_unparked(
         SignedExecutionPayloadEnvelopeView::message(&u.signed),
     );
     let parent_idx = u.rig.tile.fork_choice.find_node_idx(&parent).unwrap();
-    let rv = u.rig.tile.state.read_view(u.rig.tile.fork_choice.node(parent_idx).state_id);
+    let rv = u.rig.tile.states.read_view(u.rig.tile.fork_choice.node(parent_idx).state_id);
     let parent_gas_limit = rv.slot.state().latest_execution_payload_bid.gas_limit;
     let max = (stf::max_gas_limit_after(parent_gas_limit) / MIN_TRANSACTION_GAS) as usize;
 

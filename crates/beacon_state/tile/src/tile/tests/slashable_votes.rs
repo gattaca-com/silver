@@ -60,9 +60,9 @@ impl Votes {
 
     /// The first committee in `epoch` that `wanted` accepts.
     fn duty_where(&mut self, epoch: Epoch, wanted: impl Fn(Slot, &[u32]) -> bool) -> Duty {
-        let view = self.tile.state.read_view(self.tile.canonical_state_id());
+        let view = self.tile.states.owner.read_view(self.tile.canonical_state_id());
         let request = ShufflingRequest::new(&view, epoch).expect("shuffling");
-        let shuffling = self.tile.shuffling_cache.get(request);
+        let shuffling = self.tile.states.shuffling_cache.get(request);
         let (slot, ci) = (epoch * SLOTS_PER_EPOCH..(epoch + 1) * SLOTS_PER_EPOCH)
             .flat_map(|slot| (0..shuffling.committees_per_slot).map(move |ci| (slot, ci)))
             .find(|&(slot, ci)| wanted(slot, shuffling.committee(slot, ci)))
@@ -424,9 +424,9 @@ fn signed_epoch(
     validators: usize,
 ) -> Vec<([u8; SINGLE_ATT_SIZE], u64)> {
     let bbr = tile.head_block_root();
-    let view = tile.state.read_view(tile.canonical_state_id());
+    let view = tile.states.owner.read_view(tile.canonical_state_id());
     let request = ShufflingRequest::new(&view, 0).expect("epoch 0 shuffling");
-    let shuffling = tile.shuffling_cache.get(request);
+    let shuffling = tile.states.shuffling_cache.get(request);
     let domain = bls::compute_domain(
         bls::DOMAIN_BEACON_ATTESTER,
         view.epoch.fork_version_at(0),
