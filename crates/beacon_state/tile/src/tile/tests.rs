@@ -33,7 +33,7 @@ use silver_common::{
 };
 #[cfg(feature = "ef_tests")]
 use silver_common::{ProducedBlock, SidecarBidRequest, SidecarBidResponse};
-use silver_config::EngineConfig;
+use silver_config::{EngineConfig, PendingBounds};
 use silver_slashing::{Admission, Selection};
 use silver_ssz::ssz_view::{
     EXECUTION_PAYLOAD_ENVELOPE_MIN, SYNC_SUBCOMMITTEE_BITS_SIZE, SyncCommitteeContributionView,
@@ -42,16 +42,10 @@ use silver_ssz::ssz_view::{
 
 #[cfg(feature = "ef_tests")]
 use super::block_production::BodyOperations;
-use super::{
-    block::{StagedBlock, lookahead_proposer},
-    block_production::Proposal,
-    pending_blocks::{BlockArrival, BlockBlocker, ORPHAN_TIMEOUT_SLOTS, ProposerSlot},
-    pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
-    *,
-};
+use super::{block::lookahead_proposer, block_production::Proposal, *};
 use crate::{
     attestation_pool::is_aggregator,
-    block::ParsedBlock,
+    block::{ParsedBlock, StagedBlock},
     counters::BeaconStateCounters,
     error::{PrecheckError, RejectReason},
     fork_choice::{
@@ -59,6 +53,8 @@ use crate::{
     },
     merkle,
     payload_votes::{PTC_MASK_WORDS, PayloadVotes},
+    pending_blocks::{BlockArrival, BlockBlocker, ORPHAN_TIMEOUT_SLOTS, ProposerSlot},
+    pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     shuffling_cache::ShufflingRequest,
     ssz_hash,
     stf::{self, BlockVote, BlockVotes, VoteTarget},
@@ -2579,17 +2575,22 @@ fn block_relay_requires_the_expected_proposer() {
 
 #[test]
 fn pending_admission_window_bounds() {
-    let mut tile = make_tile_at_wall_slot(50);
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(50);
     seed_tile(&mut tile, 4, 10);
     let fin = tile.head_finalized_checkpoint().epoch * SLOTS_PER_EPOCH;
-    let tol = tile.pending_bounds.future_tolerance;
+    let tol = PendingBounds::default().future_tolerance;
+    let mut within = |slot| {
+        let msg = gossip_pending(&mut tile, &mut gp, slot);
+        let (parent, root) = (root_with(slot, 0x00), root_with(slot, 0xFF));
+        tile.buffer_orphan(parent, root, msg, unscheduled(slot, 0), &mut adapter.producers)
+    };
     // At/below the finalized boundary: rejected.
-    assert!(!tile.within_pending_window(fin));
+    assert!(!within(fin));
     // Above finalized and within the future tolerance: admitted.
-    assert!(tile.within_pending_window(fin + 1));
-    assert!(tile.within_pending_window(50 + tol));
+    assert!(within(fin + 1));
+    assert!(within(50 + tol));
     // Beyond the future tolerance: rejected.
-    assert!(!tile.within_pending_window(50 + tol + 1));
+    assert!(!within(50 + tol + 1));
 }
 
 struct TestSpine {
@@ -2901,7 +2902,7 @@ fn old_orphans_make_room_for_fresh_ones() {
         assert!(tile.handle_gossip(msg.ssz, msg, false, &mut adapter.producers));
     };
 
-    let cap = tile.pending_bounds.max_parents as u64;
+    let cap = PendingBounds::default().max_parents as u64;
     for idx in 0..cap {
         let (slot, proposer_index) = (1 + idx / 3, idx % 3);
         gossip(&mut tile, &empty_block_at(slot, proposer_index, root_with(idx, 0xAB)));
@@ -2934,7 +2935,7 @@ fn full_pool_evicts_only_lower_ranked_orphans() {
     seed_tile(&mut tile, 4, 10);
     let (gp, producers) = (&mut gp, &mut adapter.producers);
     let slot = tile.head_state_slot() + 1;
-    let cap = tile.pending_bounds.max_parents as u64;
+    let cap = PendingBounds::default().max_parents as u64;
     assert!(park_orphan_idx(&mut tile, gp, producers, 0, scheduled(slot, 0)));
     for idx in 1..cap {
         assert!(park_orphan_idx(&mut tile, gp, producers, idx, unscheduled(slot, idx)));
@@ -2965,7 +2966,7 @@ fn ancestor_ranks_as_its_waiting_orphan() {
     seed_tile(&mut tile, 4, 10);
     let (gp, producers) = (&mut gp, &mut adapter.producers);
     let slot = tile.head_state_slot() + 2;
-    let cap = tile.pending_bounds.max_parents as u64;
+    let cap = PendingBounds::default().max_parents as u64;
     assert!(park_orphan_idx(&mut tile, gp, producers, 0, unscheduled(slot + 1, 0)));
     for idx in 1..cap {
         assert!(park_orphan_idx(&mut tile, gp, producers, idx, unscheduled(slot, idx)));
@@ -3202,7 +3203,7 @@ fn replayed_envelope_before_its_block_imports_parks() {
 fn orphan_below_cap_is_buffered() {
     let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
     seed_tile(&mut tile, 4, 10); // Following, finalized epoch 0
-    let cap = tile.pending_bounds.max_parents;
+    let cap = PendingBounds::default().max_parents;
     for i in 0..cap as u64 - 1 {
         buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, i);
     }
@@ -3216,7 +3217,7 @@ fn orphan_below_cap_is_buffered() {
 fn orphan_at_cap_is_refused() {
     let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
     seed_tile(&mut tile, 4, 10);
-    let cap = tile.pending_bounds.max_parents;
+    let cap = PendingBounds::default().max_parents;
     for i in 0..cap as u64 {
         buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, i);
     }
@@ -3231,7 +3232,7 @@ fn orphan_too_far_ahead_falls_back_to_syncing() {
     let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
     seed_tile(&mut tile, 4, 10); // Following, head slot 10
     let head = tile.head_state_slot();
-    let limit = tile.pending_bounds.max_chain_len as u64;
+    let limit = PendingBounds::default().max_chain_len as u64;
 
     // At the edge of the gap: still buffered (by-root backtrack).
     let edge = head + limit;
@@ -3266,7 +3267,7 @@ fn orphan_too_far_ahead_is_refused_while_syncing_too() {
     let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
     seed_tile(&mut tile, 4, 10);
     tile.sync_target = SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] };
-    let beyond = tile.head_state_slot() + tile.pending_bounds.max_chain_len as u64 + 1;
+    let beyond = tile.head_state_slot() + PendingBounds::default().max_chain_len as u64 + 1;
 
     let msg = gossip_pending(&mut tile, &mut gp, beyond);
     tile.buffer_orphan(
@@ -3334,7 +3335,7 @@ fn duplicate_payload_orphan_not_rebuffered() {
 fn payload_waiters_are_not_crowded_out_by_orphans() {
     let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
     seed_tile(&mut tile, 4, 10);
-    let cap = tile.pending_bounds.max_parents;
+    let cap = PendingBounds::default().max_parents;
     for i in 0..cap as u64 {
         buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, i);
     }
@@ -9482,10 +9483,16 @@ fn verified_envelope_parks_beside_a_signed_one_from_its_signer() {
     park(EnvelopeBlocker::BlockImported(F2_ROOT), F2_ROOT);
     park(EnvelopeBlocker::ColumnsAvailable(D_ROOT), D_ROOT);
 
-    let envelopes = &forks.tile.pending_envelopes;
+    forks.tile.ticker.set_current_slot(3);
+    let signed = |slot| {
+        let mut ssz = empty_signed_envelope(slot, [0xAB; 32]);
+        ssz[108..116].copy_from_slice(&7u64.to_le_bytes());
+        ssz
+    };
+    let (envelopes, clock) = (&forks.tile.pending_envelopes, &forks.tile.ticker);
     assert!(envelopes.holds(&F2_ROOT) && envelopes.holds(&D_ROOT));
-    assert!(!envelopes.admits_signed(&[0xAB; 32], 2, 7));
-    assert!(envelopes.admits_signed(&[0xAB; 32], 3, 7));
+    assert!(!envelopes.admits_signed(&[0xAB; 32], &signed(2), clock));
+    assert!(envelopes.admits_signed(&[0xAB; 32], &signed(3), clock));
 }
 
 #[test]

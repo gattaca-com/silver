@@ -4,7 +4,9 @@ use silver_common::{
 };
 
 use super::*;
-use crate::{error::EnvelopeError, tile::gossip::MIN_TRANSACTION_GAS};
+use crate::{
+    error::EnvelopeError, pending_envelopes::BLOCK_WAIT_SLOTS, tile::gossip::MIN_TRANSACTION_GAS,
+};
 
 impl ProductionRig {
     fn self_build_for_publication(blobs: u8) -> (Self, Vec<u8>, Vec<u8>) {
@@ -815,9 +817,9 @@ fn parked_envelope_is_dropped_once_its_block_wait_ends() {
     let (signed, root, slot) = (u.signed.clone(), u.root, u.rig.proposal.slot);
     u.rig.gossip_envelope(&signed);
 
-    u.rig.tile.pending_envelopes.drop_signed_before(slot);
+    u.rig.tile.pending_envelopes.expire(slot + BLOCK_WAIT_SLOTS - 1);
     assert!(u.holds(&root));
-    u.rig.tile.pending_envelopes.drop_signed_before(slot + 1);
+    u.rig.tile.pending_envelopes.expire(slot + BLOCK_WAIT_SLOTS);
     assert!(!u.holds(&root));
 }
 
@@ -889,10 +891,10 @@ fn synced_envelope_is_dropped_once_its_slot_finalizes() {
     let (signed, root, slot) = (u.signed.clone(), u.root, u.rig.proposal.slot);
     u.rig.rpc_envelope(&signed);
 
-    u.rig.tile.pending_envelopes.drop_signed_before(slot + 1);
-    u.rig.tile.pending_envelopes.drop_synced_through(slot - 1);
+    u.rig.tile.pending_envelopes.expire(slot + BLOCK_WAIT_SLOTS);
+    u.rig.tile.pending_envelopes.drop_outdated(slot - 1, |_| true);
     assert!(u.holds(&root));
-    u.rig.tile.pending_envelopes.drop_synced_through(slot);
+    u.rig.tile.pending_envelopes.drop_outdated(slot, |_| true);
     assert!(!u.holds(&root));
 }
 

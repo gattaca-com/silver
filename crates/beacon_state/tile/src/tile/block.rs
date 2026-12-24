@@ -15,14 +15,13 @@ use silver_common::{
 
 use super::{
     BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, gossip::EnvelopeCheck,
-    pending_blocks::BlockBlocker, pending_envelopes::EnvelopeArrival,
 };
-#[cfg(test)]
-use crate::stf::BlockVotes;
 use crate::{
-    block::{AppliedBlock, ParsedBlock},
+    block::{AppliedBlock, ParsedBlock, StagedBlock},
     error::{PrecheckError, RejectReason},
     fork_choice::{BlockImport, ExecutionStatus, ForkChoiceNode, PayloadStatus},
+    pending_blocks::BlockBlocker,
+    pending_envelopes::EnvelopeArrival,
 };
 
 /// Fulu proposer selection via `proposer_lookahead`, fixed at the state's
@@ -31,41 +30,6 @@ pub(super) fn lookahead_proposer(rv: &StateView<'_>, block_slot: Slot) -> Option
     let state_epoch = rv.slot.slot_number() / SLOTS_PER_EPOCH;
     let lookahead_idx = block_slot.checked_sub(state_epoch * SLOTS_PER_EPOCH)?;
     rv.epoch.proposer_at(lookahead_idx as usize)
-}
-
-/// A block whose post-state is committed but which waits for its data columns
-/// before entering fork choice. The pin keeps its bytes until import.
-pub(super) struct StagedBlock {
-    pub(super) parsed: ParsedBlock,
-    applied: AppliedBlock,
-    pub(super) ssz: BlockPin,
-    pub(super) source: BlockSource,
-    pub(super) el_valid: bool,
-}
-
-impl StagedBlock {
-    pub(super) fn state_id_mut(&mut self) -> &mut StateId {
-        &mut self.applied.id
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_state_id(
-        parsed: ParsedBlock,
-        id: StateId,
-        ssz: BlockPin,
-        source: BlockSource,
-        votes: BlockVotes,
-    ) -> Self {
-        let applied = AppliedBlock {
-            id,
-            justified: Default::default(),
-            unrealized: Default::default(),
-            execution_block_hash: [0u8; 32],
-            bid_block_hash: [0u8; 32],
-            votes,
-        };
-        Self { parsed, applied, ssz, source, el_valid: false }
-    }
 }
 
 impl BeaconStateTile {
@@ -137,7 +101,7 @@ impl BeaconStateTile {
         };
 
         let waits_for_columns = self.waits_for_columns(&parsed);
-        if waits_for_columns && self.pending_blocks.staged_len() >= self.pending_bounds.max_dc {
+        if waits_for_columns && !self.pending_blocks.can_stage() {
             silver_log::warn!(
                 block = hex32(&parsed.block_root),
                 "too many blocks awaiting data availability; dropped"
@@ -366,7 +330,7 @@ impl BeaconStateTile {
                     return;
                 }
                 let arrival = EnvelopeArrival::Disk;
-                self.park_unchecked_envelope(block_root, acquired.clone(), data, arrival);
+                self.pending_envelopes.park_unchecked(block_root, acquired.clone(), data, arrival);
             }
             EnvelopeCheck::Ignore | EnvelopeCheck::Reject => {
                 silver_log::warn!("replayed on-disk envelope rejected")
@@ -706,12 +670,7 @@ impl BeaconStateTile {
         if self.fork_choice.find_node_idx(&block_root).is_some() {
             return Err(PrecheckError::BlockKnown { block_root });
         }
-        if self.pending_blocks.is_staged(&block_root) {
-            return Err(PrecheckError::AwaitingData { block_root });
-        }
-        if let Some(reason) = self.pending_blocks.rejected_reason(&block_root) {
-            return Err(PrecheckError::Rejected { block_root, reason });
-        }
+        self.pending_blocks.check_block(block_root)?;
 
         // EIP-8560 binds importing a block; its transition still allows them.
         if self.spec.attester_slashings_disabled_at(block_epoch) &&
@@ -732,15 +691,7 @@ impl BeaconStateTile {
             });
         }
 
-        if let Some(reason) = self.pending_blocks.rejected_reason(&parent_root) {
-            let payload_processed = self.pending_blocks.payload_processed(&parent_root);
-            return Err(PrecheckError::ParentRejected {
-                parent_root,
-                block_root,
-                reason,
-                payload_processed,
-            });
-        }
+        self.pending_blocks.check_parent(parent_root, block_root)?;
         let Some(parent_idx) = self.fork_choice.find_node_idx(&parent_root) else {
             let last_applied_slot = self.head_state_slot();
             return Err(PrecheckError::ParentMissing {

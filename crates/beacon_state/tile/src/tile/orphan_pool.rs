@@ -3,29 +3,14 @@ use silver_beacon_state_data::{B256, SLOTS_PER_EPOCH, Slot};
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, P2pStreamId, PeerEvent, Pending, RpcOffence,
     RpcSeverity, SyncNeed, Unblocked, hex32,
-    metrics::timed,
     routes::BlockPin,
     ssz_view::{ExecutionPayloadBidView, SignedBeaconBlockView},
 };
 
-use super::{
-    BeaconStateTile, Feedback, Producers,
-    pending_blocks::{BlockArrival, BlockBlocker, BlockMeta, ProposerSlot},
-};
+use super::{BeaconStateTile, Feedback, Producers};
+use crate::pending_blocks::{BlockArrival, BlockBlocker, BlockMeta, ProposerSlot};
 
 impl BeaconStateTile {
-    #[timed]
-    pub(super) fn clear_finalized_held(&mut self, finalized_slot: u64) {
-        silver_log::debug!(
-            orphan_parents = self.pending_blocks.orphan_parents(),
-            finalized_slot,
-            "clear held blocks at finalization"
-        );
-        self.pending_blocks.clear_outdated(finalized_slot);
-
-        self.pending_envelopes.drop_synced_through(finalized_slot);
-    }
-
     pub(super) fn met(&self, blocker: BlockBlocker) -> bool {
         match blocker {
             BlockBlocker::ParentImported(root) => self.fork_choice.find_node_idx(&root).is_some(),
@@ -44,45 +29,19 @@ impl BeaconStateTile {
         producers: &mut Producers,
     ) -> bool {
         let block_slot = proposer_slot.slot;
-        if !self.within_pending_window(block_slot) {
-            silver_log::debug!(
-                block_slot,
-                wall_slot = self.ticker.current_slot(),
-                "orphan outside the pending window; dropped"
-            );
-            return false;
-        }
-
+        let finalized_slot = self.head_finalized_checkpoint().epoch * SLOTS_PER_EPOCH;
         let head_slot = self.head_state_slot();
-        if block_slot.saturating_sub(head_slot) > self.pending_bounds.max_chain_len as u64 {
-            silver_log::warn!(
-                block_slot,
-                head_slot,
-                limit = self.pending_bounds.max_chain_len,
-                "orphan too far ahead"
-            );
-            return false;
-        }
 
         let blocker = BlockBlocker::ParentImported(parent_root);
         debug_assert!(!self.met(blocker));
-        if !self.pending_blocks.park(blocker, self.pending_block(block_root, proposer_slot, block))
-        {
+        let pending = self.pending_block(block_root, proposer_slot, block);
+        if !self.pending_blocks.park(blocker, pending, finalized_slot, head_slot) {
             return false;
         }
         if !self.pending_blocks.holds(&parent_root) {
             producers.produce(SyncNeed::missing_block(parent_root, block_slot));
         }
         true
-    }
-
-    /// True iff `block_slot` is inside the pending admission window:
-    /// above the finalized boundary and at most `future_tolerance` slots ahead
-    /// of the wall clock.
-    pub(super) fn within_pending_window(&self, block_slot: Slot) -> bool {
-        let finalized_slot = self.head_finalized_checkpoint().epoch * SLOTS_PER_EPOCH;
-        block_slot > finalized_slot &&
-            block_slot <= self.ticker.current_slot() + self.pending_bounds.future_tolerance
     }
 
     /// Following only: while syncing, parents arrive by range, not by root,
@@ -120,8 +79,10 @@ impl BeaconStateTile {
     ) -> bool {
         let blocker = BlockBlocker::ParentPayloadVerified(parent_root);
         debug_assert!(!self.met(blocker));
-        if !self.pending_blocks.park(blocker, self.pending_block(block_root, proposer_slot, block))
-        {
+        let finalized_slot = self.head_finalized_checkpoint().epoch * SLOTS_PER_EPOCH;
+        let head_slot = self.head_state_slot();
+        let pending = self.pending_block(block_root, proposer_slot, block);
+        if !self.pending_blocks.park(blocker, pending, finalized_slot, head_slot) {
             return false;
         }
         self.pending_envelopes.request(parent_root, proposer_slot.slot, producers);
