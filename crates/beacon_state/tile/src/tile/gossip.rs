@@ -555,7 +555,7 @@ impl BeaconStateTile {
             return Feedback::reject("bid malformed");
         };
         let signature = SignedExecutionPayloadBidView::signature(signed_bid);
-        if let Err(feedback) = self.payload_bids_pool.admit(&bid, &self.ticker) {
+        if let Err(feedback) = self.builder_bids.admit(&bid, &self.ticker) {
             return feedback;
         }
         let proposing = self
@@ -565,7 +565,7 @@ impl BeaconStateTile {
         // Our own proposal still weighs a higher bid past the limit, else a
         // builder could show us only its low bids.
         match self.check_bid_on_parent(&bid, signature, |_, has_room| has_room || proposing) {
-            Ok(has_room) => self.payload_bids_pool.record(bid, *signature, has_room),
+            Ok(has_room) => self.builder_bids.record(bid, *signature, has_room),
             Err(feedback) => feedback,
         }
     }
@@ -636,7 +636,7 @@ impl BeaconStateTile {
                 return Err(Feedback::Ignore);
             }
         }
-        let has_room = self.payload_bids_pool.has_room(bid, registry.bid_limit(bid.builder_index));
+        let has_room = self.builder_bids.has_room(bid, registry.bid_limit(bid.builder_index));
         if !accepts_builder(builder, has_room) {
             return Err(Feedback::Ignore);
         }

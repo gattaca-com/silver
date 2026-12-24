@@ -176,7 +176,7 @@ pub struct BeaconStateTile {
     pending_envelopes: PendingEnvelopes,
     envelope_arrivals: EnvelopeArrivals,
     /// Gload: payload bids for the current slot
-    payload_bids_pool: BidPool,
+    builder_bids: BidPool,
     payload_execution_requests: PayloadExecutionRequests,
     payload_attestation_pool: PayloadAttestationPool,
     seen_proposer_preferences: SeenProposerPreferences,
@@ -276,7 +276,7 @@ impl BeaconStateTile {
             pending_blocks: PendingBlocks::new(syncing.pending),
             pending_envelopes: PendingEnvelopes::new(syncing.pending.max_dc),
             envelope_arrivals: EnvelopeArrivals::default(),
-            payload_bids_pool: BidPool::default(),
+            builder_bids: BidPool::default(),
             payload_execution_requests: PayloadExecutionRequests::default(),
             payload_attestation_pool: PayloadAttestationPool::new(val_cap),
             seen_proposer_preferences: SeenProposerPreferences::default(),
@@ -789,7 +789,7 @@ impl BeaconStateTile {
         self.pending_aggregates.on_slot(slot);
         self.sync_contribution_pool.prune_before(floor);
         self.payload_attestation_pool.prune_before(floor);
-        self.payload_bids_pool.on_slot(slot);
+        self.builder_bids.on_slot(slot);
         self.seen_proposer_preferences.on_slot(slot);
         self.envelope_arrivals.on_slot(slot);
         if slot.is_multiple_of(SLOTS_PER_EPOCH) {

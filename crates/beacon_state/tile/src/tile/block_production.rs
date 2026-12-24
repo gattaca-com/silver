@@ -1194,7 +1194,7 @@ impl BeaconStateTile {
                 builder = Some(bid);
             }
         }
-        let p2p = self.payload_bids_pool.best(&branch).filter(|(bid, _)| {
+        let p2p = self.builder_bids.best(&branch).filter(|(bid, _)| {
             let admitted = bid.value >= proposal.bid_policy.min_bid;
             if !admitted {
                 silver_log::info!(

@@ -8418,7 +8418,7 @@ fn a_gloas_block_commits_to_the_pooled_bid() {
     let empty = produce(&mut tile, unpooled).expect("built empty");
     assert!(is_empty_self_build(&produced_bid(&tile, empty)));
 
-    tile.payload_bids_pool.record(
+    tile.builder_bids.record(
         bid.clone(),
         *SignedExecutionPayloadBidView::signature(signed_bid),
         true,
@@ -8470,7 +8470,7 @@ fn a_proposal_waits_on_its_builders_and_falls_back_to_the_pool() {
         ProposerPreferences { fee_recipient: bid.fee_recipient, target_gas_limit: bid.gas_limit },
         false,
     );
-    tile.payload_bids_pool.record(
+    tile.builder_bids.record(
         bid.clone(),
         *SignedExecutionPayloadBidView::signature(signed_bid),
         true,
