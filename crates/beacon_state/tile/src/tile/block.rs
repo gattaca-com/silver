@@ -16,8 +16,8 @@ use silver_common::{
 use super::{
     BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, gossip::EnvelopeCheck,
 };
-pub(super) use crate::block::{AppliedBlock, ParsedBlock, StagedBlock};
 use crate::{
+    block::{AppliedBlock, ParsedBlock, StagedBlock},
     error::{PrecheckError, RejectReason},
     fork_choice::{BlockImport, ExecutionStatus, ForkChoiceNode, PayloadStatus},
     pending_blocks::BlockBlocker,
@@ -429,7 +429,8 @@ impl BeaconStateTile {
         if let Some(applied) = self.block_production.take_produced_state(&parsed.block_root) {
             return Ok(applied);
         }
-        match self.states.apply(&self.spec, parsed, data, &mut self.sig_batch) {
+        let shufflings = &mut self.shuffling_cache;
+        match self.states.apply(&self.spec, shufflings, parsed, data, &mut self.sig_batch) {
             Ok(applied) => Ok(applied),
             Err(e) => {
                 silver_log::error!(
