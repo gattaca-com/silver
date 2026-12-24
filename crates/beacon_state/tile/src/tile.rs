@@ -30,6 +30,7 @@ use silver_config::{PendingBounds, SyncingConfig};
 use crate::{
     error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
+    operations::Operations,
     payload_attestation_pool::PayloadAttestationPool,
     seen_aggregates::SeenAggregates,
     seen_validators::SeenValidators,
@@ -42,7 +43,6 @@ use crate::{
         block_production::{BlockProduction, Proposal},
         envelope_arrivals::EnvelopeArrivals,
         gossip::{BatchedVote, Vote},
-        operations::Operations,
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
         pending_aggregates::PendingAggregates,
@@ -62,15 +62,12 @@ pub mod attestation_root_memo;
 mod bid_pool;
 mod block;
 mod block_production;
-mod bls_change_pool;
 mod envelope_arrivals;
 mod epoch_boundary_precompute;
-mod exit_pool;
 mod finalize;
 mod fork_choice;
 mod fork_data_roots;
 mod gossip;
-mod operations;
 mod orphan_pool;
 mod payload_attributes;
 mod payload_execution_requests;

@@ -12,13 +12,16 @@ use silver_common::{
 };
 use silver_slashing::{Offence, Selection, SignedHeader, SlashingDetection, SlashingPool};
 
-use super::{bls_change_pool::BlsChangePool, exit_pool::ExitPool};
+use self::{bls_change_pool::BlsChangePool, exit_pool::ExitPool};
 use crate::{
     error::{PrecheckError, VoluntaryExitError},
     feedback::Feedback,
     seen_validators::SeenIndices,
     ssz_hash, stf, validate,
 };
+
+mod bls_change_pool;
+mod exit_pool;
 
 /// The operations a block carries besides votes and deposits: voluntary exits,
 /// credential changes and slashings.
