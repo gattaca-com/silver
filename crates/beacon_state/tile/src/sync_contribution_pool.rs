@@ -206,7 +206,7 @@ impl SyncContributionPool {
     /// Keeps a verified gossip contribution when it covers more positions
     /// than the one held for its key.
     #[timed]
-    pub fn insert_received(
+    fn insert_received(
         &mut self,
         slot: Slot,
         subcommittee_index: u64,

@@ -66,7 +66,7 @@ impl PayloadAttestationPool {
 
     /// `signature` is one PTC member's, verified, over `data`; `positions`
     /// are every PTC position the member holds.
-    pub fn insert(
+    fn insert(
         &mut self,
         block_root: &B256,
         slot: Slot,
