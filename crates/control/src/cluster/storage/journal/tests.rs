@@ -1,4 +1,7 @@
+use raft::{eraftpb::EntryType, util::entry_approximate_size};
+
 use super::*;
+use crate::cluster::persistence::MAX_RECORD_ENTRY_BYTES;
 
 fn identity() -> StorageIdentity {
     StorageIdentity::new(1, [3, 1, 2]).unwrap()
@@ -234,4 +237,31 @@ fn unknown_format_and_malformed_batches_fail_closed() {
         Frame::finish(&mut bytes, start);
         assert!(replay(&bytes).is_err());
     }
+}
+
+/// The smallest entries cost the most record bytes for their approximate
+/// size, beside the largest snapshot and conf state.
+#[test]
+fn a_full_unstable_budget_and_a_full_snapshot_fit_one_checkpoint() {
+    let mut entry = Entry { index: u64::MAX - 1, term: u64::MAX - 1, ..Entry::default() };
+    entry.set_entry_type(EntryType::EntryConfChange);
+    let count = MAX_RECORD_ENTRY_BYTES / entry_approximate_size(&entry);
+    let entries = vec![entry; count];
+
+    let mut snapshot = Snapshot { data: vec![7; MAX_SNAPSHOT_BYTES].into(), ..Snapshot::default() };
+    let metadata = snapshot.mut_metadata();
+    metadata.index = u64::MAX - 1;
+    metadata.term = u64::MAX - 1;
+    let ids =
+        |first: u64| (first..first + MAX_CLUSTER_VOTERS as u64).map(|id| u64::MAX - id).collect();
+    let conf_state = metadata.mut_conf_state();
+    conf_state.voters = ids(1);
+    conf_state.voters_outgoing = ids(11);
+    conf_state.learners = ids(21);
+    conf_state.learners_next = ids(11);
+    conf_state.auto_leave = true;
+    let hard_state =
+        HardState { term: u64::MAX, vote: u64::MAX, commit: u64::MAX, ..HardState::default() };
+
+    Record::checkpoint(&snapshot, &entries, &hard_state).unwrap();
 }

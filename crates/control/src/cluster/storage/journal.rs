@@ -12,8 +12,8 @@ use silver_common::MAX_CLUSTER_VOTERS;
 use super::super::{
     generated,
     lock_store::MAX_SNAPSHOT_BYTES,
-    log_entries::{LogEntries, TermBounds, check_snapshot_metadata},
-    persistence::RecoveredStorage,
+    log_entries::{check_entries, check_snapshot_metadata},
+    persistence::{MAX_RECORD_BYTES, RecoveredStorage},
     raft_storage::validate_snapshot,
     voters::Voters,
     wire::{from_wire_entry, from_wire_snapshot, to_wire_entry, to_wire_snapshot},
@@ -22,7 +22,6 @@ use super::super::{
 const MAGIC: &[u8; 8] = b"SLVRAFT\x02";
 const LEGACY_MAGIC: &[u8; 8] = b"SLVRAFT\x01";
 const FRAME_HEADER_LEN: usize = 16;
-const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,8 +138,7 @@ impl LogState {
             }
             // An overwrite's preceding term is checked against the stored log on replay.
             let floor = if first.index > self.last_index { self.last_term } else { 0 };
-            next.last_term = LogEntries(entries)
-                .check(first.index, TermBounds { floor, ceiling: hard_state.term })
+            next.last_term = check_entries(entries, first.index, floor, hard_state.term)
                 .map_err(|error| invalid_data(format!("invalid Raft entry: {error:?}")))?;
             next.last_index = first.index + (entries.len() as u64 - 1);
         }

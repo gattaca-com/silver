@@ -1,4 +1,4 @@
-use std::{collections::hash_map::Entry, io};
+use std::{collections::hash_map::Entry, io, mem};
 
 use bytes::{BufMut, BytesMut};
 use fxhash::FxHashMap;
@@ -6,6 +6,7 @@ use silver_common::{MAX_CLUSTER_MESSAGE_BYTES, SLOTS_PER_EPOCH};
 
 use super::{
     command::{AttestationLockCommand, BlockKey, BlockLockCommand},
+    membership::MAX_MEMBERSHIP_SNAPSHOT_LEN,
     metrics::ClusterCounters,
 };
 
@@ -24,6 +25,23 @@ const SNAPSHOT_EVICTED_LEN: usize = 8 + 8;
 // below this.
 const _: () = assert!(MAX_SNAPSHOT_BYTES / SNAPSHOT_EVICTED_LEN <= u32::MAX as usize);
 
+/// Block locks live from the minimum slot, about one epoch behind the wall
+/// slot, so this leaves the minimum slot three epochs of lag.
+const MAX_BLOCK_LOCKS: usize = 4 * SLOTS_PER_EPOCH as usize;
+/// A held validator costs a vote in every ring bucket plus an evicted source.
+const VALIDATOR_SNAPSHOT_LEN: usize = LOCK_RING_SIZE * SNAPSHOT_VOTE_LEN + SNAPSHOT_EVICTED_LEN;
+/// So many distinct validators fit one snapshot in the worst case. Then every
+/// compaction runs, and a new member's snapshot always fits.
+const MAX_VALIDATORS: usize = (MAX_SNAPSHOT_BYTES -
+    MAX_MEMBERSHIP_SNAPSHOT_LEN -
+    SNAPSHOT_FIXED_LEN -
+    MAX_BLOCK_LOCKS * SNAPSHOT_BLOCK_LEN) /
+    VALIDATOR_SNAPSHOT_LEN;
+/// Votes whose source lags the target floor by more are refused. Evicted
+/// sources that lag it by as much then never refuse a vote, so they are
+/// dropped. That lag is about 18 days without justification.
+const MAX_SOURCE_LAG: u64 = 4096;
+
 /// Result of applying a committed attestation or block lock command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockResult {
@@ -40,9 +58,13 @@ pub enum LockResult {
     /// Surrounds or is surrounded by a selected attestation.
     Surrounding,
     /// The replicated retention floor or the epoch ring has advanced beyond
-    /// this message.
+    /// this message, or its source lags the target floor by over
+    /// `MAX_SOURCE_LAG`.
     TooOld,
     Invalid,
+    /// The store holds as many validators, or block locks, as one snapshot
+    /// fits, and this would add one more.
+    Full,
 }
 
 /// Anti-equivocation state shared by standalone and replicated admission.
@@ -53,20 +75,81 @@ pub(crate) struct SlashingLockStore {
     /// commands.
     minimum_slot: u64,
     minimum_target: u64,
-    locks: [EpochLocks; LOCK_RING_SIZE],
-    /// Maximum evicted source per validator. Targets below `minimum_target` are
-    /// refused, so a new vote surrounds an evicted vote exactly when its
-    /// source is lower.
-    evicted_sources: FxHashMap<u64, u64>,
+    ring: [EpochBucket; LOCK_RING_SIZE],
+    /// Only validators that hold a vote or an evicted source.
+    validators: FxHashMap<u64, ValidatorLocks>,
+    evicted_sources: usize,
     blocks: FxHashMap<BlockKey, [u8; 32]>,
 }
 
-#[derive(Debug, Default)]
-struct EpochLocks {
+#[derive(Debug, Clone, Copy, Default)]
+struct EpochBucket {
     /// The absolute epoch occupying this modulo bucket. The tag prevents a
     /// late older command from clearing locks for a newer colliding epoch.
     epoch: Option<u64>,
-    attestations: FxHashMap<u64, Vote>,
+    votes: usize,
+}
+
+impl EpochBucket {
+    fn snapshot_len(&self) -> usize {
+        match self.epoch {
+            Some(_) => SNAPSHOT_BUCKET_LEN + self.votes * SNAPSHOT_VOTE_LEN,
+            None => 1,
+        }
+    }
+
+    /// Keeps the epoch tag even when its votes expired: it prevents ring reuse
+    /// by older commands.
+    fn encode_header(&self, bytes: &mut BytesMut) {
+        let Some(epoch) = self.epoch else {
+            return bytes.put_u8(0);
+        };
+        bytes.put_u8(1);
+        bytes.extend_from_slice(&epoch.to_le_bytes());
+        bytes.extend_from_slice(&(self.votes as u32).to_le_bytes());
+    }
+}
+
+#[derive(Debug, Default)]
+struct ValidatorLocks {
+    /// One vote per ring bucket.
+    votes: [Option<Vote>; LOCK_RING_SIZE],
+    /// Maximum source of the evicted votes, or 0, which no vote can surround.
+    /// Targets below `minimum_target` are refused, so a new vote surrounds an
+    /// evicted vote exactly when its source is lower.
+    evicted_source: u64,
+}
+
+impl ValidatorLocks {
+    fn is_surround_vote(
+        &self,
+        ring: &[EpochBucket; LOCK_RING_SIZE],
+        source: u64,
+        target: u64,
+    ) -> bool {
+        source < self.evicted_source ||
+            ring.iter().zip(&self.votes).any(|(bucket, vote)| {
+                let (Some(epoch), Some(vote)) = (bucket.epoch, vote) else {
+                    return false;
+                };
+                (source < vote.source && epoch < target) || (vote.source < source && target < epoch)
+            })
+    }
+
+    fn evict(&mut self, expired: [bool; LOCK_RING_SIZE], source_floor: u64) {
+        for (vote, expired) in self.votes.iter_mut().zip(expired) {
+            if expired && let Some(vote) = vote.take() {
+                self.evicted_source = self.evicted_source.max(vote.source);
+            }
+        }
+        if self.evicted_source <= source_floor {
+            self.evicted_source = 0;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.evicted_source == 0 && self.votes.iter().all(Option::is_none)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -87,45 +170,48 @@ impl SlashingLockStore {
             return LockResult::TooOld;
         }
 
-        let bucket = target as usize % LOCK_RING_SIZE;
-        match self.locks[bucket].epoch {
-            Some(bucket_epoch) if bucket_epoch > target => return LockResult::TooOld,
-            Some(bucket_epoch) if bucket_epoch < target => {
-                self.evict_below(bucket_epoch + 1);
-                self.locks[bucket].epoch = Some(target);
+        let index = target as usize % LOCK_RING_SIZE;
+        match self.ring[index].epoch {
+            Some(epoch) if epoch > target => return LockResult::TooOld,
+            Some(epoch) if epoch < target => {
+                self.evict_below(epoch + 1);
+                self.ring[index].epoch = Some(target);
             }
-            None => self.locks[bucket].epoch = Some(target),
+            None => self.ring[index].epoch = Some(target),
             Some(_) => {}
         }
 
+        // The rotation above may have raised it, and dropped the evicted
+        // sources this vote could surround.
+        let source_floor = self.source_floor();
         let validator = cmd.key.attester_index;
-        match self.locks[bucket].attestations.get(&validator) {
-            Some(vote) if vote.data_hash == cmd.data_hash => {
-                return LockResult::AlreadyAcceptedSame;
+        let is_full = self.validators.len() >= MAX_VALIDATORS;
+        let held = self.validators.get_mut(&validator);
+        if let Some(vote) = held.as_ref().and_then(|locks| locks.votes[index]) {
+            return if vote.data_hash == cmd.data_hash {
+                LockResult::AlreadyAcceptedSame
+            } else {
+                LockResult::Conflicting
+            };
+        }
+        if source < source_floor {
+            return LockResult::TooOld;
+        }
+        let vote = Some(Vote { data_hash: cmd.data_hash, source });
+        match held {
+            Some(locks) if locks.is_surround_vote(&self.ring, source, target) => {
+                return LockResult::Surrounding;
             }
-            Some(_) => return LockResult::Conflicting,
-            None => {}
+            Some(locks) => locks.votes[index] = vote,
+            None if is_full => return LockResult::Full,
+            None => self.validators.entry(validator).or_default().votes[index] = vote,
         }
-        if self.is_surround_vote(validator, source, target) {
-            return LockResult::Surrounding;
-        }
-        self.locks[bucket]
-            .attestations
-            .insert(validator, Vote { data_hash: cmd.data_hash, source });
+        self.ring[index].votes += 1;
         LockResult::Accepted
     }
 
-    fn is_surround_vote(&self, validator: u64, source: u64, target: u64) -> bool {
-        if self.evicted_sources.get(&validator).is_some_and(|&evicted| source < evicted) {
-            return true;
-        }
-        self.locks.iter().any(|bucket| {
-            let (Some(epoch), Some(vote)) = (bucket.epoch, bucket.attestations.get(&validator))
-            else {
-                return false;
-            };
-            (source < vote.source && epoch < target) || (vote.source < source && target < epoch)
-        })
+    fn source_floor(&self) -> u64 {
+        self.minimum_target.saturating_sub(MAX_SOURCE_LAG)
     }
 
     fn evict_below(&mut self, minimum_target: u64) {
@@ -134,22 +220,29 @@ impl SlashingLockStore {
         }
 
         self.minimum_target = minimum_target;
-        for bucket in &mut self.locks {
-            if bucket.epoch.is_some_and(|epoch| epoch < minimum_target) {
-                for (&validator, vote) in &bucket.attestations {
-                    let evicted = self.evicted_sources.entry(validator).or_insert(vote.source);
-                    *evicted = (*evicted).max(vote.source);
-                }
-                bucket.attestations.clear();
+        let source_floor = self.source_floor();
+        let expired =
+            self.ring.map(|bucket| bucket.epoch.is_some_and(|epoch| epoch < minimum_target));
+        for (bucket, expired) in self.ring.iter_mut().zip(expired) {
+            if expired {
+                bucket.votes = 0;
             }
         }
+        self.evicted_sources = 0;
+        self.validators.retain(|_, locks| {
+            locks.evict(expired, source_floor);
+            self.evicted_sources += usize::from(locks.evicted_source != 0);
+            !locks.is_empty()
+        });
     }
 
     pub(crate) fn apply_block(&mut self, cmd: &BlockLockCommand) -> LockResult {
         if cmd.key.slot < self.minimum_slot {
             return LockResult::TooOld;
         }
+        let is_full = self.blocks.len() >= MAX_BLOCK_LOCKS;
         match self.blocks.entry(cmd.key) {
+            Entry::Vacant(_) if is_full => LockResult::Full,
             Entry::Vacant(entry) => {
                 entry.insert(cmd.root);
                 LockResult::Accepted
@@ -163,41 +256,35 @@ impl SlashingLockStore {
         self.minimum_slot
     }
 
+    /// The latest slot that any floor, epoch tag or block lock implies. Past
+    /// the wall clock, they would refuse honest votes as too old.
+    pub(super) fn latest_slot(&self) -> u64 {
+        let latest_epoch =
+            self.ring.iter().filter_map(|bucket| bucket.epoch).fold(self.minimum_target, u64::max);
+        self.blocks
+            .keys()
+            .map(|key| key.slot)
+            .fold(self.minimum_slot, u64::max)
+            .max(latest_epoch.saturating_mul(SLOTS_PER_EPOCH))
+    }
+
     pub(super) fn snapshot_len(&self) -> usize {
         SNAPSHOT_FIXED_LEN +
             self.len() * SNAPSHOT_VOTE_LEN +
-            self.evicted_sources.len() * SNAPSHOT_EVICTED_LEN +
+            self.evicted_sources * SNAPSHOT_EVICTED_LEN +
             self.blocks.len() * SNAPSHOT_BLOCK_LEN
     }
 
     pub(super) fn encode_snapshot(&self, bytes: &mut BytesMut) -> io::Result<()> {
-        if bytes.len() + self.snapshot_len() > MAX_SNAPSHOT_BYTES {
+        let len = self.snapshot_len();
+        if bytes.len() + len > MAX_SNAPSHOT_BYTES {
             return Err(invalid_snapshot("lock snapshot exceeds transport limit"));
         }
+        bytes.reserve(len);
         bytes.extend_from_slice(SNAPSHOT_MAGIC);
         bytes.extend_from_slice(&self.minimum_slot.to_le_bytes());
         bytes.extend_from_slice(&self.minimum_target.to_le_bytes());
-        for bucket in &self.locks {
-            let Some(epoch) = bucket.epoch else {
-                bytes.put_u8(0);
-                continue;
-            };
-            // Keep the epoch tag even when its locks expired: it prevents ring reuse by
-            // older commands.
-            bytes.put_u8(1);
-            bytes.extend_from_slice(&epoch.to_le_bytes());
-            bytes.extend_from_slice(&(bucket.attestations.len() as u32).to_le_bytes());
-            for (validator, vote) in &bucket.attestations {
-                bytes.extend_from_slice(&validator.to_le_bytes());
-                bytes.extend_from_slice(&vote.data_hash);
-                bytes.extend_from_slice(&vote.source.to_le_bytes());
-            }
-        }
-        bytes.extend_from_slice(&(self.evicted_sources.len() as u32).to_le_bytes());
-        for (validator, source) in &self.evicted_sources {
-            bytes.extend_from_slice(&validator.to_le_bytes());
-            bytes.extend_from_slice(&source.to_le_bytes());
-        }
+        self.encode_validators(bytes);
         bytes.extend_from_slice(&(self.blocks.len() as u32).to_le_bytes());
         for (key, root) in &self.blocks {
             bytes.extend_from_slice(&key.proposer_index.to_le_bytes());
@@ -205,6 +292,39 @@ impl SlashingLockStore {
             bytes.extend_from_slice(root);
         }
         Ok(())
+    }
+
+    /// Splits the reserved space into one part per list, so one pass over the
+    /// validators fills every list.
+    fn encode_validators(&self, bytes: &mut BytesMut) {
+        let mut free = bytes.split_off(bytes.len());
+        let mut buckets = self.ring.map(|bucket| {
+            let rest = free.split_off(bucket.snapshot_len());
+            let mut votes = mem::replace(&mut free, rest);
+            bucket.encode_header(&mut votes);
+            votes
+        });
+        let mut evicted = free;
+        evicted.extend_from_slice(&(self.evicted_sources as u32).to_le_bytes());
+
+        for (validator, locks) in &self.validators {
+            for (votes, vote) in buckets.iter_mut().zip(&locks.votes) {
+                if let Some(vote) = vote {
+                    votes.extend_from_slice(&validator.to_le_bytes());
+                    votes.extend_from_slice(&vote.data_hash);
+                    votes.extend_from_slice(&vote.source.to_le_bytes());
+                }
+            }
+            if locks.evicted_source != 0 {
+                evicted.extend_from_slice(&validator.to_le_bytes());
+                evicted.extend_from_slice(&locks.evicted_source.to_le_bytes());
+            }
+        }
+
+        for votes in buckets {
+            bytes.unsplit(votes);
+        }
+        bytes.unsplit(evicted);
     }
 
     /// Checks the invariants `apply` keeps, so a snapshot cannot build a
@@ -222,44 +342,84 @@ impl SlashingLockStore {
             minimum_target: u64::from_le_bytes(cursor.take()?),
             ..Self::default()
         };
-        for (index, bucket) in store.locks.iter_mut().enumerate() {
-            match cursor.take::<1>()?[0] {
-                0 => continue,
-                1 => {}
-                _ => return Err(invalid_snapshot("invalid snapshot epoch tag")),
-            }
-            let epoch = u64::from_le_bytes(cursor.take()?);
-            if epoch as usize % LOCK_RING_SIZE != index {
-                return Err(invalid_snapshot("snapshot epoch is in the wrong ring bucket"));
-            }
-            bucket.epoch = Some(epoch);
-            let count = cursor.count(SNAPSHOT_VOTE_LEN)?;
-            bucket.attestations.reserve(count);
-            for _ in 0..count {
-                let validator = u64::from_le_bytes(cursor.take()?);
-                let vote =
-                    Vote { data_hash: cursor.take()?, source: u64::from_le_bytes(cursor.take()?) };
-                if bucket.attestations.insert(validator, vote).is_some() {
-                    return Err(invalid_snapshot("duplicate validator in snapshot epoch"));
-                }
-            }
+        if store.minimum_target < store.minimum_slot / SLOTS_PER_EPOCH {
+            return Err(invalid_snapshot("snapshot target floor is below its slot floor"));
         }
-        let count = cursor.count(SNAPSHOT_EVICTED_LEN)?;
-        store.evicted_sources.reserve(count);
-        for _ in 0..count {
-            let validator = u64::from_le_bytes(cursor.take()?);
-            let source = u64::from_le_bytes(cursor.take()?);
-            if store.evicted_sources.insert(validator, source).is_some() {
-                return Err(invalid_snapshot("duplicate validator in evicted sources"));
-            }
+        for index in 0..LOCK_RING_SIZE {
+            store.decode_bucket(&mut cursor, index)?;
         }
+        store.decode_evicted_sources(&mut cursor)?;
         let count = cursor.count(SNAPSHOT_BLOCK_LEN)?;
         store.decode_blocks(&mut cursor, count)?;
         if !cursor.0.is_empty() {
             return Err(invalid_snapshot("trailing attestation snapshot bytes"));
         }
-        store.check_consistency()?;
+        // A store from before the caps may hold more than they allow. It
+        // refuses only new entries until it shrinks below them.
         Ok(store)
+    }
+
+    fn decode_bucket(&mut self, cursor: &mut SnapshotCursor, index: usize) -> io::Result<()> {
+        match cursor.take::<1>()?[0] {
+            0 => return Ok(()),
+            1 => {}
+            _ => return Err(invalid_snapshot("invalid snapshot epoch tag")),
+        }
+        let epoch = u64::from_le_bytes(cursor.take()?);
+        if epoch as usize % LOCK_RING_SIZE != index {
+            return Err(invalid_snapshot("snapshot epoch is in the wrong ring bucket"));
+        }
+        let votes = cursor.count(SNAPSHOT_VOTE_LEN)?;
+        if epoch < self.minimum_target && votes != 0 {
+            return Err(invalid_snapshot("snapshot keeps votes below the target floor"));
+        }
+        self.ring[index] = EpochBucket { epoch: Some(epoch), votes };
+        self.reserve_validators(votes);
+        for _ in 0..votes {
+            let validator = u64::from_le_bytes(cursor.take()?);
+            let vote =
+                Vote { data_hash: cursor.take()?, source: u64::from_le_bytes(cursor.take()?) };
+            if vote.source > epoch {
+                return Err(invalid_snapshot("snapshot vote source is after its target"));
+            }
+            if self.validators.entry(validator).or_default().votes[index].replace(vote).is_some() {
+                return Err(invalid_snapshot("duplicate validator in snapshot epoch"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Most validators are in every list of a snapshot, so each list reserves
+    /// only what the ones before it did not.
+    fn reserve_validators(&mut self, count: usize) {
+        self.validators.reserve(count.saturating_sub(self.validators.len()));
+    }
+
+    /// Snapshots cut before the source floor existed still hold sources at or
+    /// below it. They can never refuse a vote, so they are dropped, not
+    /// refused.
+    fn decode_evicted_sources(&mut self, cursor: &mut SnapshotCursor) -> io::Result<()> {
+        let floor = self.source_floor();
+        let count = cursor.count(SNAPSHOT_EVICTED_LEN)?;
+        self.reserve_validators(count);
+        for _ in 0..count {
+            let validator = u64::from_le_bytes(cursor.take()?);
+            let source = u64::from_le_bytes(cursor.take()?);
+            if source <= floor {
+                continue;
+            }
+            if source >= self.minimum_target {
+                return Err(invalid_snapshot(
+                    "snapshot evicted source is not below the target floor",
+                ));
+            }
+            let locks = self.validators.entry(validator).or_default();
+            if mem::replace(&mut locks.evicted_source, source) != 0 {
+                return Err(invalid_snapshot("duplicate validator in evicted sources"));
+            }
+            self.evicted_sources += 1;
+        }
+        Ok(())
     }
 
     fn decode_blocks(&mut self, cursor: &mut SnapshotCursor, count: usize) -> io::Result<()> {
@@ -278,47 +438,34 @@ impl SlashingLockStore {
         Ok(())
     }
 
-    fn check_consistency(&self) -> io::Result<()> {
-        if self.minimum_target < self.minimum_slot / SLOTS_PER_EPOCH {
-            return Err(invalid_snapshot("snapshot target floor is below its slot floor"));
-        }
-        for bucket in &self.locks {
-            let Some(epoch) = bucket.epoch else {
-                continue;
-            };
-            if epoch < self.minimum_target && !bucket.attestations.is_empty() {
-                return Err(invalid_snapshot("snapshot keeps votes below the target floor"));
-            }
-            if bucket.attestations.values().any(|vote| vote.source > epoch) {
-                return Err(invalid_snapshot("snapshot vote source is after its target"));
-            }
-        }
-        if self.evicted_sources.values().any(|&source| source >= self.minimum_target) {
-            return Err(invalid_snapshot("snapshot evicted source is not below the target floor"));
-        }
-        Ok(())
+    /// Each validator holds one vote at epoch 1, so the store fits a snapshot
+    /// only when `votes` is below the snapshot limit.
+    #[cfg(test)]
+    pub(super) fn with_votes_at_epoch_one(votes: usize) -> Self {
+        let mut store = Self::default();
+        store.ring[1] = EpochBucket { epoch: Some(1), votes };
+        let vote = Some(Vote { data_hash: [0; 32], source: 0 });
+        store.validators.extend((0..votes as u64).map(|validator| {
+            (validator, ValidatorLocks { votes: [None, vote], ..ValidatorLocks::default() })
+        }));
+        store
     }
 
     #[cfg(test)]
     pub(super) fn oversized() -> Self {
-        let mut store = Self::default();
-        let bucket = &mut store.locks[1];
-        bucket.epoch = Some(1);
-        let votes = (MAX_SNAPSHOT_BYTES / SNAPSHOT_VOTE_LEN) as u64 + 1;
-        let vote = Vote { data_hash: [0; 32], source: 0 };
-        bucket.attestations.extend((0..votes).map(|validator| (validator, vote)));
-        store
+        Self::with_votes_at_epoch_one(MAX_SNAPSHOT_BYTES / SNAPSHOT_VOTE_LEN + 1)
     }
 
     pub(super) fn len(&self) -> usize {
-        self.locks.iter().map(|bucket| bucket.attestations.len()).sum()
+        self.ring.iter().map(|bucket| bucket.votes).sum()
     }
 
     pub(super) fn sample(&self) {
         ClusterCounters::MinimumSlot.set(self.minimum_slot);
         ClusterCounters::LockedVotes.set(self.len() as u64);
         ClusterCounters::BlockLocks.set(self.blocks.len() as u64);
-        ClusterCounters::EvictedSources.set(self.evicted_sources.len() as u64);
+        ClusterCounters::EvictedSources.set(self.evicted_sources as u64);
+        ClusterCounters::HeldValidators.set(self.validators.len() as u64);
     }
 
     pub(crate) fn advance_minimum_slot(&mut self, minimum_slot: u64) {
@@ -484,24 +631,125 @@ mod tests {
         assert_eq!(restored.apply(&vote(9, 2, 7)), LockResult::Accepted);
     }
 
-    #[test]
-    fn snapshot_fits_the_documented_cluster_capacity() {
+    /// Every validator holds a vote in both buckets and an evicted source.
+    fn full_store() -> SlashingLockStore {
         let mut store = SlashingLockStore::default();
-        for slot in 0..=SLOTS_PER_EPOCH {
+        for slot in 0..MAX_BLOCK_LOCKS as u64 {
             assert_eq!(store.apply_block(&block(slot, slot, 1)), LockResult::Accepted);
         }
-        for target in 1..=3 {
-            for validator in 0..149_753 {
+        for target in 2..=4 {
+            for validator in 0..MAX_VALIDATORS as u64 {
                 assert_eq!(store.apply(&vote(validator, target - 1, target)), LockResult::Accepted);
             }
         }
+        store
+    }
 
+    #[test]
+    fn a_full_store_fits_one_snapshot_and_refuses_only_new_entries() {
+        let mut store = full_store();
+        assert_eq!(store.validators.len(), MAX_VALIDATORS);
+        assert_eq!(store.evicted_sources, MAX_VALIDATORS);
+        assert!(store.snapshot_len() + MAX_MEMBERSHIP_SNAPSHOT_LEN <= MAX_SNAPSHOT_BYTES);
         assert!(store.encoded().is_ok());
+
+        let new = MAX_VALIDATORS as u64;
+        assert_eq!(store.apply(&vote(new, 4, 5)), LockResult::Full);
+        assert_eq!(store.apply(&vote(0, 4, 5)), LockResult::Accepted, "held validators vote on");
+        assert_eq!(store.apply_block(&block(0, 99, 1)), LockResult::Full);
+        assert_eq!(store.apply_block(&block(0, 0, 1)), LockResult::AlreadyAcceptedSame);
+    }
+
+    #[test]
+    fn a_store_past_the_caps_restores_and_refuses_only_new_entries() {
+        let store = SlashingLockStore::with_votes_at_epoch_one(MAX_VALIDATORS + 1);
+        let mut restored = SlashingLockStore::decode_snapshot(&store.encoded().unwrap()).unwrap();
+        assert_eq!(restored.validators.len(), MAX_VALIDATORS + 1);
+
+        let new = MAX_VALIDATORS as u64 + 1;
+        assert_eq!(restored.apply(&vote(new, 0, 1)), LockResult::Full);
+        assert_eq!(restored.apply(&vote(0, 1, 2)), LockResult::Accepted);
     }
 
     #[test]
     fn oversized_snapshot_is_an_error_not_a_panic() {
         assert!(SlashingLockStore::oversized().encoded().is_err());
+    }
+
+    #[test]
+    fn evicted_sources_age_out_and_free_their_place() {
+        let mut store = SlashingLockStore::default();
+        assert_eq!(store.apply(&vote(7, 3, 4)), LockResult::Accepted);
+        store.advance_minimum_slot(5 * SLOTS_PER_EPOCH);
+        assert_eq!(store.validators[&7].evicted_source, 3);
+        assert_eq!(store.validators.len(), 1);
+
+        let floor_target = 3 + MAX_SOURCE_LAG;
+        store.advance_minimum_slot(floor_target * SLOTS_PER_EPOCH);
+        assert_eq!(store.source_floor(), 3);
+        assert_eq!(store.evicted_sources, 0);
+        assert_eq!(store.validators.len(), 0);
+
+        let target = floor_target;
+        assert_eq!(store.apply(&vote(7, 2, target)), LockResult::TooOld, "source below floor");
+        assert_eq!(store.apply(&vote(7, 3, target)), LockResult::Accepted);
+        assert_eq!(store.validators.len(), 1);
+    }
+
+    #[test]
+    fn a_held_vote_repeats_as_the_same_after_the_floor_passes_its_source() {
+        let mut store = SlashingLockStore::default();
+        let target = MAX_SOURCE_LAG + 2;
+        assert_eq!(store.apply(&vote(7, 1, target)), LockResult::Accepted);
+        store.advance_minimum_slot(target * SLOTS_PER_EPOCH);
+        assert_eq!(store.source_floor(), 2);
+
+        assert_eq!(store.apply(&vote(7, 1, target)), LockResult::AlreadyAcceptedSame);
+        assert_eq!(store.apply(&vote(8, 1, target)), LockResult::TooOld);
+    }
+
+    #[test]
+    fn a_source_dropped_while_its_validator_votes_on_keeps_it_held() {
+        let mut store = SlashingLockStore::default();
+        let target = MAX_SOURCE_LAG + 1;
+        assert_eq!(store.apply(&vote(7, 0, target)), LockResult::Accepted);
+        assert_eq!(store.apply(&vote(7, 1, target + 1)), LockResult::Accepted);
+        store.advance_minimum_slot((target + 1) * SLOTS_PER_EPOCH);
+
+        assert_eq!(store.evicted_sources, 0, "source 0 is at the floor");
+        assert_eq!(store.validators.len(), 1);
+    }
+
+    #[test]
+    fn snapshot_drops_sources_at_the_floor_and_recounts_validators() {
+        let mut store = SlashingLockStore::default();
+        store.apply(&vote(7, 1, 3));
+        store.apply(&vote(8, 2, 4));
+        store.advance_minimum_slot(5 * SLOTS_PER_EPOCH);
+        store.minimum_target = 1 + MAX_SOURCE_LAG;
+        store.minimum_slot = store.minimum_target * SLOTS_PER_EPOCH;
+
+        let restored = SlashingLockStore::decode_snapshot(&store.encoded().unwrap()).unwrap();
+
+        assert_eq!(restored.evicted_sources, 1);
+        assert_eq!(restored.validators[&8].evicted_source, 2);
+        assert_eq!(restored.validators.len(), 1);
+    }
+
+    #[test]
+    fn latest_slot_covers_floors_epoch_tags_and_blocks() {
+        let mut store = SlashingLockStore::default();
+        assert_eq!(store.latest_slot(), 0);
+        store.advance_minimum_slot(70);
+        assert_eq!(store.latest_slot(), 70);
+        store.apply(&vote(7, 2, 3));
+        assert_eq!(store.latest_slot(), 3 * SLOTS_PER_EPOCH);
+        store.apply_block(&block(99, 3, 1));
+        assert_eq!(store.latest_slot(), 99);
+        store.minimum_target = 5;
+        assert_eq!(store.latest_slot(), 5 * SLOTS_PER_EPOCH);
+        store.minimum_target = u64::MAX;
+        assert_eq!(store.latest_slot(), u64::MAX);
     }
 
     #[test]
@@ -516,11 +764,11 @@ mod tests {
         assert!(SlashingLockStore::decode_snapshot(&consistent().encoded().unwrap()).is_ok());
 
         let mut source_after_target = consistent();
-        source_after_target.locks[0].attestations.get_mut(&7).unwrap().source = 5;
+        source_after_target.validators.get_mut(&7).unwrap().votes[0].as_mut().unwrap().source = 5;
         let mut vote_below_floor = consistent();
         vote_below_floor.minimum_target = 5;
         let mut evicted_at_floor = consistent();
-        evicted_at_floor.evicted_sources.insert(8, 4);
+        evicted_at_floor.validators.get_mut(&8).unwrap().evicted_source = 4;
         let mut target_below_slot = consistent();
         target_below_slot.minimum_slot = 5 * SLOTS_PER_EPOCH;
         for store in [source_after_target, vote_below_floor, evicted_at_floor, target_below_slot] {
@@ -531,7 +779,7 @@ mod tests {
     #[test]
     fn duplicate_evicted_sources_are_rejected() {
         let mut store = SlashingLockStore::default();
-        store.apply(&vote(7, 0, 3));
+        store.apply(&vote(7, 1, 3));
         store.advance_minimum_slot(4 * SLOTS_PER_EPOCH);
         let mut bytes = store.encoded().unwrap();
         let blocks_at = bytes.len() - 4;
@@ -688,8 +936,6 @@ mod tests {
     #[test]
     fn epoch_ring_reuses_a_bucket_without_losing_newer_locks() {
         let mut store = SlashingLockStore::default();
-        assert_eq!(store.locks.len(), 2);
-
         assert_eq!(store.apply(&command_for(10, 7, 1)), LockResult::Accepted);
         assert_eq!(store.apply(&command_for(10, 8, 2)), LockResult::Accepted);
         assert_eq!(store.apply(&command_for(40, 7, 3)), LockResult::Accepted);

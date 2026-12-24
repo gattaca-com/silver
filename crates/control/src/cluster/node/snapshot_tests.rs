@@ -9,6 +9,7 @@ use super::*;
 use crate::cluster::{
     AttestationKey, SlashingLockStore,
     log_entries::LogError,
+    member_message_check::MAX_TERM_STEP,
     membership::{ClusterMembership, member_ids},
     raft_storage::validate_snapshot,
     test_address,
@@ -37,16 +38,20 @@ fn command(validator: u64, root: u8) -> AttestationLockCommand {
 }
 
 fn snapshot(index: u64) -> Snapshot {
-    snapshot_of(index, 68, ConfState { voters: vec![1, 2, 3], ..ConfState::default() })
+    snapshot_of(index, 68, three_voters())
 }
 
 fn snapshot_of(index: u64, minimum_slot: u64, members: ConfState) -> Snapshot {
-    let mut state = SlashingLockStore::default();
-    state.advance_minimum_slot(minimum_slot);
-    state.apply(&command(7, 1));
+    let mut locks = SlashingLockStore::default();
+    locks.advance_minimum_slot(minimum_slot);
+    locks.apply(&command(7, 1));
+    snapshot_with(index, locks, members)
+}
+
+fn snapshot_with(index: u64, locks: SlashingLockStore, members: ConfState) -> Snapshot {
     let mut data = BytesMut::new();
     let member_ids: Vec<_> = member_ids(&members).collect();
-    ReplicatedState { locks: state, membership: ClusterMembership::new(&member_ids) }
+    ReplicatedState { locks, membership: ClusterMembership::new(&member_ids) }
         .encode_snapshot(&mut data)
         .unwrap();
     let mut snapshot = Snapshot { data: data.freeze(), ..Snapshot::default() };
@@ -58,15 +63,45 @@ fn snapshot_of(index: u64, minimum_slot: u64, members: ConfState) -> Snapshot {
 }
 
 fn snapshot_message(snapshot: Snapshot) -> Message {
-    let mut message = Message {
-        from: 2,
-        to: 1,
-        term: 2,
-        msg_type: MessageType::MsgSnapshot,
-        ..Message::default()
-    };
+    let mut message = from_leader(MessageType::MsgSnapshot);
     message.set_snapshot(snapshot);
     message
+}
+
+fn three_voters() -> ConfState {
+    ConfState { voters: vec![1, 2, 3], ..ConfState::default() }
+}
+
+fn synced_node() -> (SlashingProtectionCluster, Instant) {
+    let now = Instant::now();
+    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
+    node.set_startup_wall_slot(99);
+    (node, now)
+}
+
+/// Applied `snapshot(10)`, so it follows node 2 at term 2.
+fn restored_node() -> (SlashingProtectionCluster, Instant) {
+    let (mut node, now) = synced_node();
+    node.step(snapshot_message(snapshot(10)), now, 100).unwrap();
+    node.spin(now, 100, |_| {}).unwrap();
+    (node, now)
+}
+
+fn from_leader(msg_type: MessageType) -> Message {
+    Message { msg_type, from: 2, to: 1, term: 2, ..Message::default() }
+}
+
+#[track_caller]
+fn assert_refused(
+    node: &mut SlashingProtectionCluster,
+    message: Message,
+    expected: MemberMessageError,
+) {
+    let result = node.step(message, Instant::now(), 100);
+    assert!(
+        matches!(result, Err(ClusterError::MemberMessage(error)) if error == expected),
+        "expected {expected:?}, got {result:?}"
+    );
 }
 
 fn quiet(node: &SlashingProtectionCluster) -> bool {
@@ -75,9 +110,7 @@ fn quiet(node: &SlashingProtectionCluster) -> bool {
 
 #[test]
 fn snapshot_installation_and_acknowledgement_wait_for_durability() {
-    let now = Instant::now();
-    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
-    node.set_startup_wall_slot(99);
+    let (mut node, now) = synced_node();
     node.persistence.paused = true;
     node.step(snapshot_message(snapshot(10)), now, 100).unwrap();
     node.spin(now, 100, |_| panic!("snapshot acknowledged before sync")).unwrap();
@@ -99,11 +132,7 @@ fn snapshot_installation_and_acknowledgement_wait_for_durability() {
 
 #[test]
 fn snapshot_below_the_commit_index_is_not_decoded() {
-    let now = Instant::now();
-    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
-    node.set_startup_wall_slot(99);
-    node.step(snapshot_message(snapshot(10)), now, 100).unwrap();
-    node.spin(now, 100, |_| {}).unwrap();
+    let (mut node, now) = restored_node();
 
     let mut stale = snapshot(9);
     stale.data = vec![0; 20].into();
@@ -115,10 +144,8 @@ fn snapshot_below_the_commit_index_is_not_decoded() {
 
 #[test]
 fn snapshot_with_a_floor_past_the_clock_is_refused() {
-    let now = Instant::now();
-    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
-    node.set_startup_wall_slot(99);
-    let members = ConfState { voters: vec![1, 2, 3], ..ConfState::default() };
+    let (mut node, now) = synced_node();
+    let members = three_voters();
     for minimum_slot in [102, u64::MAX] {
         let ahead = snapshot_of(10, minimum_slot, members.clone());
         assert!(matches!(
@@ -131,11 +158,42 @@ fn snapshot_with_a_floor_past_the_clock_is_refused() {
     assert_eq!(node.state.locks.minimum_slot(), 101);
 }
 
+/// Each would refuse honest votes as too old, or fill the block locks, until
+/// the clock reaches it. The journal keeps it across a restart.
+#[test]
+fn snapshot_with_locks_past_the_clock_is_refused() {
+    let (mut node, now) = synced_node();
+    let members = three_voters();
+    let epoch_lock = |slot| {
+        let mut locks = SlashingLockStore::default();
+        let key = AttestationKey { attester_index: 7, slot };
+        let target = slot / SLOTS_PER_EPOCH;
+        locks.apply(&AttestationLockCommand { key, target, ..command(7, 1) });
+        locks
+    };
+    let block_lock = |slot| {
+        let mut locks = SlashingLockStore::default();
+        locks.apply_block(&BlockLockCommand {
+            key: BlockKey { proposer_index: 7, slot },
+            root: [1; 32],
+        });
+        locks
+    };
+    for locks in [epoch_lock(4 * SLOTS_PER_EPOCH), epoch_lock(u64::MAX), block_lock(102)] {
+        let ahead = snapshot_with(10, locks, members.clone());
+        assert!(matches!(
+            node.step(snapshot_message(ahead), now, 100),
+            Err(ClusterError::MemberMessage(MemberMessageError::SnapshotAheadOfClock { .. }))
+        ));
+    }
+    node.step(snapshot_message(snapshot_with(10, block_lock(101), members)), now, 100).unwrap();
+    node.spin(now, 100, |_| {}).unwrap();
+    assert!(!node.is_failed());
+}
+
 #[test]
 fn senders_are_checked_against_their_role() {
-    let now = Instant::now();
-    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
-    node.set_startup_wall_slot(99);
+    let (mut node, now) = synced_node();
     let members = ConfState { voters: vec![1, 2, 3], learners: vec![4], ..ConfState::default() };
     node.step(snapshot_message(snapshot_of(10, 68, members)), now, 100).unwrap();
     node.spin(now, 100, |_| {}).unwrap();
@@ -152,11 +210,7 @@ fn senders_are_checked_against_their_role() {
         }),
     ];
     for (message, expected) in refused {
-        let result = node.step(message, now, 100);
-        assert!(
-            matches!(result, Err(ClusterError::MemberMessage(error)) if error == expected),
-            "expected {expected:?}, got {result:?}"
-        );
+        assert_refused(&mut node, message, expected);
     }
     assert_eq!(node.node.raft.term, 2, "no refused message moved the term");
     node.step(message(MessageType::MsgAppendResponse, 4), now, 100).unwrap();
@@ -166,37 +220,54 @@ fn senders_are_checked_against_their_role() {
 /// another term, or a heartbeat commits past its log.
 #[test]
 fn forged_append_and_heartbeat_are_refused_on_a_follower() {
-    let now = Instant::now();
-    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
-    node.set_startup_wall_slot(99);
-    node.step(snapshot_message(snapshot(10)), now, 100).unwrap();
-    node.spin(now, 100, |_| {}).unwrap();
+    let (mut node, now) = restored_node();
     assert_eq!(node.node.raft.raft_log.committed, 10);
 
-    let leader = |msg_type| Message { msg_type, from: 2, to: 1, term: 2, ..Message::default() };
     let append = Message {
         index: 10,
         log_term: 2,
         entries: vec![Entry { index: 5, term: 9, ..Entry::default() }].into(),
-        ..leader(MessageType::MsgAppend)
+        ..from_leader(MessageType::MsgAppend)
     };
-    assert!(matches!(
-        node.step(append, now, 100),
-        Err(ClusterError::MemberMessage(MemberMessageError::Log(LogError::IndexGap {
-            expected: 11,
-            actual: 5
-        })))
-    ));
-    let heartbeat = Message { commit: 1_000, ..leader(MessageType::MsgHeartbeat) };
-    assert!(matches!(
-        node.step(heartbeat, now, 100),
-        Err(ClusterError::MemberMessage(MemberMessageError::CommitPastLog {
-            commit: 1_000,
-            last_index: 10
-        }))
-    ));
+    let index_gap = MemberMessageError::Log(LogError::IndexGap { expected: 11, actual: 5 });
+    assert_refused(&mut node, append, index_gap);
+    let heartbeat = Message { commit: 1_000, ..from_leader(MessageType::MsgHeartbeat) };
+    assert_refused(&mut node, heartbeat, MemberMessageError::CommitPastLog {
+        commit: 1_000,
+        last_index: 10,
+    });
     node.spin(now, 100, |_| {}).unwrap();
     assert!(!node.is_failed());
+}
+
+/// raft-rs panics on each of these, or drops its term to 0, which the journal
+/// then refuses.
+#[test]
+fn messages_raft_mistakes_for_local_ones_are_refused() {
+    let (mut node, now) = restored_node();
+
+    let message = |msg_type, term| Message { term, ..from_leader(msg_type) };
+    let append = |entries: Vec<Entry>| Message {
+        index: 1_000,
+        commit: 1_000,
+        entries: entries.into(),
+        ..from_leader(MessageType::MsgAppend)
+    };
+    let unexpected_term = |msg_type, term| MemberMessageError::UnexpectedTerm { msg_type, term };
+    let missing_log_term = MemberMessageError::MissingLogTerm { index: 1_000 };
+    let refused = [
+        (message(MessageType::MsgPropose, 2), unexpected_term(MessageType::MsgPropose, 2)),
+        (message(MessageType::MsgHeartbeat, 0), unexpected_term(MessageType::MsgHeartbeat, 0)),
+        (message(MessageType::MsgRequestVote, 0), unexpected_term(MessageType::MsgRequestVote, 0)),
+        (append(Vec::new()), missing_log_term),
+        (append(vec![Entry { index: 1_001, term: 2, ..Entry::default() }]), missing_log_term),
+    ];
+    for (message, expected) in refused {
+        assert_refused(&mut node, message, expected);
+    }
+    node.spin(now, 100, |_| {}).unwrap();
+    assert!(!node.is_failed());
+    assert_eq!(node.node.raft.term, 2);
 }
 
 /// raft-rs persists a message's entries and snapshot under the message's
@@ -204,54 +275,77 @@ fn forged_append_and_heartbeat_are_refused_on_a_follower() {
 /// the node keeps running.
 #[test]
 fn log_terms_outside_the_message_bounds_are_refused() {
-    let now = Instant::now();
-    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
-    node.set_startup_wall_slot(99);
-    node.step(snapshot_message(snapshot(10)), now, 100).unwrap();
-    node.spin(now, 100, |_| {}).unwrap();
+    let (mut node, now) = restored_node();
 
     let append = |term| Message {
-        msg_type: MessageType::MsgAppend,
-        from: 2,
-        to: 1,
-        term: 2,
         index: 10,
         log_term: 2,
         entries: vec![Entry { index: 11, term, ..Entry::default() }].into(),
-        ..Message::default()
+        ..from_leader(MessageType::MsgAppend)
     };
     for (term, floor) in [(3, 2), (1, 2)] {
-        let result = node.step(append(term), now, 100);
         let expected = LogError::Term { index: 11, term, floor, ceiling: 2 };
-        assert!(
-            matches!(result, Err(ClusterError::MemberMessage(MemberMessageError::Log(error)))
-                if error == expected),
-            "expected {expected:?}, got {result:?}"
-        );
+        assert_refused(&mut node, append(term), MemberMessageError::Log(expected));
     }
 
     let mut ahead = snapshot(20);
     ahead.mut_metadata().term = 3;
-    assert!(matches!(
-        node.step(snapshot_message(ahead), now, 100),
-        Err(ClusterError::MemberMessage(MemberMessageError::Log(LogError::SnapshotMetadata {
-            index: 20,
-            term: 3,
-            ceiling: 2
-        })))
-    ));
+    let expected = LogError::SnapshotMetadata { index: 20, term: 3, ceiling: 2 };
+    assert_refused(&mut node, snapshot_message(ahead), MemberMessageError::Log(expected));
     node.spin(now, 100, |_| {}).unwrap();
     assert!(!node.is_failed());
     assert_eq!(node.node.raft.term, 2);
 }
 
+/// raft-rs restores a snapshot at its commit index when the terms differ, and
+/// storage then refuses it as out of date.
 #[test]
-fn a_term_far_past_the_local_term_is_refused() {
-    let now = Instant::now();
-    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
-    node.set_startup_wall_slot(99);
+fn snapshot_with_another_term_at_the_commit_index_is_refused() {
+    let (mut node, now) = restored_node();
+
+    let mut conflicting = snapshot(10);
+    conflicting.mut_metadata().term = 1;
+    assert_refused(
+        &mut node,
+        snapshot_message(conflicting),
+        MemberMessageError::SnapshotConflict { index: 10, term: 1 },
+    );
     node.step(snapshot_message(snapshot(10)), now, 100).unwrap();
     node.spin(now, 100, |_| {}).unwrap();
+    assert!(!node.is_failed());
+}
+
+/// raft-rs panics if it campaigns after it handed a snapshot over and before
+/// that snapshot applies: it looks for the entries the snapshot replaced.
+#[test]
+fn a_node_restoring_a_snapshot_does_not_campaign() {
+    let (mut node, now) = synced_node();
+    node.persistence.paused = true;
+    node.step(snapshot_message(snapshot(10)), now, 100).unwrap();
+    node.spin(now, 100, |_| {}).unwrap();
+    assert!(node.persistence.is_pending());
+
+    node.step(from_leader(MessageType::MsgTimeoutNow), now, 100).unwrap();
+    let mut later = now;
+    for _ in 0..10 {
+        later += Duration::from_secs(10);
+        node.spin(later, 100, |_| {}).unwrap();
+    }
+    assert_eq!(node.node.raft.state, StateRole::Follower);
+
+    node.persistence.paused = false;
+    node.spin(later, 100, |_| {}).unwrap();
+    assert_eq!(node.node.raft.raft_log.applied, 10);
+    while node.node.raft.state == StateRole::Follower {
+        later += Duration::from_secs(10);
+        node.spin(later, 100, |_| {}).unwrap();
+    }
+    assert!(!node.is_failed());
+}
+
+#[test]
+fn a_term_far_past_the_local_term_is_refused() {
+    let (mut node, now) = restored_node();
 
     let response = |term| Message {
         msg_type: MessageType::MsgAppendResponse,
@@ -260,14 +354,9 @@ fn a_term_far_past_the_local_term_is_refused() {
         term,
         ..Message::default()
     };
-    let limit = 2 + (1 << 20);
-    assert!(matches!(
-        node.step(response(limit + 1), now, 100),
-        Err(ClusterError::MemberMessage(MemberMessageError::TermTooFar {
-            term,
-            local_term: 2
-        })) if term == limit + 1
-    ));
+    let limit = 2 + MAX_TERM_STEP;
+    let expected = MemberMessageError::TermTooFar { term: limit + 1, local_term: 2 };
+    assert_refused(&mut node, response(limit + 1), expected);
     assert_eq!(node.node.raft.term, 2);
     node.step(response(limit), now, 100).unwrap();
     assert_eq!(node.node.raft.term, limit);
@@ -275,21 +364,49 @@ fn a_term_far_past_the_local_term_is_refused() {
 
 #[test]
 fn snapshot_below_the_local_floor_is_refused_before_raft() {
-    let now = Instant::now();
-    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
-    node.set_startup_wall_slot(99);
-    node.step(snapshot_message(snapshot(10)), now, 100).unwrap();
-    node.spin(now, 100, |_| {}).unwrap();
+    let (mut node, now) = restored_node();
 
-    let members = ConfState { voters: vec![1, 2, 3], ..ConfState::default() };
-    assert!(matches!(
-        node.step(snapshot_message(snapshot_of(20, 60, members)), now, 100),
-        Err(ClusterError::MemberMessage(MemberMessageError::SnapshotFloorRegressed {
-            minimum_slot: 60,
-            local_minimum_slot: 68
-        }))
-    ));
+    let regressed = snapshot_message(snapshot_of(20, 60, three_voters()));
+    assert_refused(&mut node, regressed, MemberMessageError::SnapshotFloorRegressed {
+        minimum_slot: 60,
+        local_minimum_slot: 68,
+    });
     node.spin(now, 100, |_| {}).unwrap();
+    assert!(!node.is_failed());
+}
+
+/// Appends taken while a journal write is pending persist as one record, so
+/// past its budget they wait for the leader to resend them.
+#[test]
+fn appends_past_one_journal_record_wait_for_the_pending_write() {
+    let (mut node, now) = restored_node();
+
+    let append = |index: u64, context_len| Message {
+        index: index - 1,
+        log_term: 2,
+        entries: vec![Entry {
+            index,
+            term: 2,
+            data: ReplicatedCommand::AdvanceMinimumSlot(68).encode().into(),
+            context: vec![0; context_len].into(),
+            ..Entry::default()
+        }]
+        .into(),
+        ..from_leader(MessageType::MsgAppend)
+    };
+    node.persistence.paused = true;
+    node.step(append(11, 0), now, 100).unwrap();
+    node.spin(now, 100, |_| {}).unwrap();
+    assert!(node.persistence.is_pending());
+    node.step(append(12, 0), now, 100).unwrap();
+
+    node.step(append(13, MAX_RECORD_ENTRY_BYTES), now, 100).unwrap();
+    assert_eq!(node.node.raft.raft_log.last_index(), 12, "deferred");
+
+    node.persistence.paused = false;
+    node.spin(now, 100, |_| {}).unwrap();
+    node.step(append(13, MAX_RECORD_ENTRY_BYTES), now, 100).unwrap();
+    assert_eq!(node.node.raft.raft_log.last_index(), 13);
     assert!(!node.is_failed());
 }
 
@@ -297,17 +414,9 @@ fn snapshot_below_the_local_floor_is_refused_before_raft() {
 /// restored, so the snapshot is checked against it at ingress.
 #[test]
 fn snapshot_below_a_committed_but_unapplied_floor_is_refused() {
-    let now = Instant::now();
-    let mut node = SlashingProtectionCluster::in_memory(config(1), now).unwrap();
-    node.set_startup_wall_slot(99);
-    node.step(snapshot_message(snapshot(10)), now, 100).unwrap();
-    node.spin(now, 100, |_| {}).unwrap();
+    let (mut node, now) = restored_node();
 
     let advance = Message {
-        msg_type: MessageType::MsgAppend,
-        from: 2,
-        to: 1,
-        term: 2,
         index: 10,
         log_term: 2,
         commit: 11,
@@ -318,7 +427,7 @@ fn snapshot_below_a_committed_but_unapplied_floor_is_refused() {
             ..Entry::default()
         }]
         .into(),
-        ..Message::default()
+        ..from_leader(MessageType::MsgAppend)
     };
     node.persistence.paused = true;
     node.step(advance, now, 100).unwrap();
@@ -330,14 +439,11 @@ fn snapshot_below_a_committed_but_unapplied_floor_is_refused() {
     assert_eq!(node.state.locks.minimum_slot(), 68);
     assert_eq!(node.persistence.pending_ready().and_then(PersistedReady::minimum_slot), Some(69));
 
-    let members = ConfState { voters: vec![1, 2, 3], ..ConfState::default() };
-    assert!(matches!(
-        node.step(snapshot_message(snapshot_of(20, 68, members)), now, 100),
-        Err(ClusterError::MemberMessage(MemberMessageError::SnapshotFloorRegressed {
-            minimum_slot: 68,
-            local_minimum_slot: 69
-        }))
-    ));
+    let regressed = snapshot_message(snapshot_of(20, 68, three_voters()));
+    assert_refused(&mut node, regressed, MemberMessageError::SnapshotFloorRegressed {
+        minimum_slot: 68,
+        local_minimum_slot: 69,
+    });
     node.persistence.paused = false;
     node.spin(now, 100, |_| {}).unwrap();
     assert!(!node.is_failed());
@@ -357,10 +463,7 @@ fn invalid_snapshot_payload_or_membership_is_refused() {
         } else {
             snapshot.data = vec![0; 20].into();
         }
-        assert!(matches!(
-            node.step(snapshot_message(snapshot), now, 100),
-            Err(ClusterError::MemberMessage(MemberMessageError::Snapshot))
-        ));
+        assert_refused(&mut node, snapshot_message(snapshot), MemberMessageError::Snapshot);
         node.spin(now, 100, |_| panic!("released invalid snapshot")).unwrap();
         assert!(!node.is_failed());
     }

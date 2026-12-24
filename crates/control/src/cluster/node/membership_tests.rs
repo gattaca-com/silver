@@ -10,6 +10,7 @@ use silver_common::{
 use super::*;
 use crate::cluster::{
     AttestationKey,
+    member_message_check::MAX_TERM_STEP,
     membership::{Member, member_ids},
     membership_operation::membership_change,
     test_address,
@@ -595,6 +596,30 @@ fn joiner_added_under_load_catches_up_by_snapshot() {
         cluster.round();
     }
     panic!("joiner received no snapshot");
+}
+
+/// One forged response raises every member's term by the full step. A joiner
+/// still starts at term 0, and must be able to replace the member at fault.
+#[test]
+fn joiner_catches_up_after_a_member_inflated_the_term() {
+    let mut cluster = Cluster::in_memory(Instant::now());
+    cluster.elect();
+    let now = cluster.now;
+    for node in &mut cluster.nodes {
+        let inflated = Message {
+            msg_type: MessageType::MsgAppendResponse,
+            from: node.node_id() % 3 + 1,
+            to: node.node_id(),
+            term: node.node.raft.term + MAX_TERM_STEP,
+            ..Message::default()
+        };
+        node.step(inflated, now, WALL_SLOT).unwrap();
+    }
+    let leader = cluster.elect();
+    cluster.commit_attestation(leader, 1);
+
+    cluster.add_joiner(4);
+    assert!(cluster.node(4).node.raft.term > MAX_TERM_STEP);
 }
 
 /// The dead voter never answers again; nodes 1 and 2 form a quorum in both

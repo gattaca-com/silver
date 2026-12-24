@@ -83,6 +83,7 @@ pub(super) fn cluster_commit_record(c: &NodeClusterCommit) -> ClusterCommit {
             ClusterOutcome::TooOld => ClusterOutcomeCode::TooOld,
             ClusterOutcome::Invalid => ClusterOutcomeCode::Invalid,
             ClusterOutcome::TimedOut => ClusterOutcomeCode::TimedOut,
+            ClusterOutcome::Full => ClusterOutcomeCode::Full,
         },
     }
 }
