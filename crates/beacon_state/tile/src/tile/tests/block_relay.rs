@@ -294,6 +294,102 @@ fn a_blob_block_is_relayed_once_across_staging_and_import() {
     assert!(imported.relays().is_empty(), "DA completion does not relay the block again");
 }
 
+/// 400 ms before `block_ssz`'s slot, inside the gossip clock disparity.
+fn rig_before_slot(pre_ssz: &[u8], block_ssz: &[u8]) -> BlockPublications {
+    let slot = SignedBeaconBlockView::slot(block_ssz);
+    let mut rig = BlockPublications::at_wall_slot(pre_ssz, slot - 1, SyncUpdate::Following);
+    let slot_ms = rig.tile.ticker.slot_duration().as_millis() as u64;
+    rig.tile.ticker.set_since_genesis_ms(slot * slot_ms - 400);
+    rig.tile.loop_body(&mut rig.adapter);
+    rig.drain();
+    rig
+}
+
+#[test]
+fn early_block_is_relayed_at_once_and_boosted_when_its_slot_starts() {
+    let (pre_ssz, block_ssz) = sanity_fixture("attestation");
+    let expected = fulu_relayed(&block_ssz);
+    for target in SYNC_MODES {
+        let mut rig = rig_before_slot(&pre_ssz, &block_ssz);
+        rig.on_gossip(&block_ssz);
+        rig.tile.sync_target = target;
+        rig.tile.loop_body(&mut rig.adapter);
+        let early = rig.drain();
+        assert_eq!(early.relays(), [expected]);
+        assert_eq!(stages_of(&early.receipts()), [BlockStage::AwaitSlot]);
+        assert!(rig.tile.fork_choice.find_node_idx(&expected.block_root).is_none());
+
+        rig.on_rpc_block(&block_ssz);
+        assert_eq!(stages_of(&rig.drain().receipts()), [BlockStage::AwaitSlot], "a repeat");
+
+        rig.tile.ticker.set_current_slot(expected.slot);
+        rig.tile.loop_body(&mut rig.adapter);
+        let started = rig.drain();
+        assert!(started.relays().is_empty(), "relayed on arrival");
+        assert_eq!(stages_of(&started.receipts()), [BlockStage::Applied]);
+        let idx = rig.tile.fork_choice.find_node_idx(&expected.block_root).expect("imported");
+        assert!(rig.tile.fork_choice.node(idx).timely);
+        assert_eq!(rig.tile.fork_choice.proposer_boost_root, expected.block_root);
+        assert_eq!(rig.tile.fork_choice_head(), expected.block_root);
+    }
+}
+
+#[test]
+fn early_block_the_el_rejects_before_its_slot_is_never_imported() {
+    let (pre_ssz, block_ssz) = sanity_fixture("attestation");
+    let Relayed { slot, block_root } = fulu_relayed(&block_ssz);
+    for target in SYNC_MODES {
+        let mut rig = rig_before_slot(&pre_ssz, &block_ssz);
+        rig.on_gossip(&block_ssz);
+        rig.drain();
+        rig.tile.sync_target = target;
+
+        rig.sink.produce(EngineResp::NewPayload(EngineNewPayloadResp {
+            block_root,
+            status: PayloadValidationStatus::Invalid,
+            latest_valid_hash: None,
+        }));
+        rig.tile.ticker.set_current_slot(slot);
+        rig.tile.loop_body(&mut rig.adapter);
+
+        let started = rig.drain();
+        assert!(started.receipts().is_empty(), "{target:?}");
+        assert_eq!(started.rejected(&block_ssz), [BlockSource::Gossip], "{target:?}");
+    }
+}
+
+#[test]
+fn early_blob_block_waits_for_both_its_columns_and_its_slot() {
+    let (pre_ssz, block_ssz) = sanity_fixture("one_blob");
+    let Relayed { slot, block_root } = fulu_relayed(&block_ssz);
+    for columns_first in [true, false] {
+        let mut rig = rig_before_slot(&pre_ssz, &block_ssz);
+        rig.on_gossip(&block_ssz);
+        assert_eq!(stages_of(&rig.drain().receipts()), [BlockStage::AwaitData]);
+
+        let start_slot = |rig: &mut BlockPublications| {
+            rig.tile.ticker.set_current_slot(slot);
+            rig.tile.loop_body(&mut rig.adapter);
+        };
+        let deliver_columns = |rig: &mut BlockPublications| {
+            rig.tile.handle_data_columns_available(block_root, slot, &mut rig.adapter.producers);
+        };
+        let steps: [&dyn Fn(&mut BlockPublications); 2] = if columns_first {
+            [&deliver_columns, &start_slot]
+        } else {
+            [&start_slot, &deliver_columns]
+        };
+
+        steps[0](&mut rig);
+        assert!(rig.drain().receipts().is_empty(), "columns_first={columns_first}");
+        assert!(rig.tile.pending_blocks.is_staged(&block_root));
+
+        steps[1](&mut rig);
+        assert_eq!(stages_of(&rig.drain().receipts()), [BlockStage::Applied]);
+        assert_eq!(rig.tile.fork_choice.proposer_boost_root, block_root);
+    }
+}
+
 /// A missing parent fails precheck before signature verification. The parent's
 /// import retries the child through the block handler.
 #[test]

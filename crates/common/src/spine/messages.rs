@@ -1676,6 +1676,9 @@ pub enum BlockStage {
     AwaitParent,
     /// State transition committed.
     AwaitData,
+    /// State transition committed, no data missing, but the slot has not
+    /// started.
+    AwaitSlot,
     Applied,
     AlreadyKnown,
 }

@@ -2614,7 +2614,7 @@ impl BeaconStateTile {
 
     /// A local block the parse did not relay, held by a `consensus` level or
     /// staged before it arrived, is relayed once its transition has passed; a
-    /// block waiting on its columns has passed it.
+    /// block waiting on its columns or its slot has passed it.
     pub(super) fn relay_once_applied(
         &self,
         m: &NewGossipMsg,

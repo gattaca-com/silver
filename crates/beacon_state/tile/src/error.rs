@@ -52,7 +52,7 @@ pub enum PrecheckError {
     PastSlot { block_slot: Slot, parent_slot: Slot },
     #[error("block already imported: block_root=0x{}", b256_hex(block_root))]
     BlockKnown { block_root: B256 },
-    #[error("block awaiting data availability: block_root=0x{}", b256_hex(block_root))]
+    #[error("block awaiting its data columns or its slot: block_root=0x{}", b256_hex(block_root))]
     AwaitingData { block_root: B256 },
     #[error("block already rejected: block_root=0x{} reason={reason:?}", b256_hex(block_root))]
     Rejected { block_root: B256, reason: RejectReason },
