@@ -45,8 +45,6 @@ use super::block_production::Operations;
 use super::{
     block::{ParsedBlock, StagedBlock, lookahead_proposer},
     block_production::Proposal,
-    pending_blocks::{BlockArrival, BlockBlocker, ORPHAN_TIMEOUT_SLOTS, ProposerSlot},
-    pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     state_store::Committees,
     *,
 };
@@ -58,6 +56,8 @@ use crate::{
     },
     merkle,
     payload_votes::{PTC_MASK_WORDS, PayloadVotes},
+    pending_blocks::{BlockArrival, BlockBlocker, ORPHAN_TIMEOUT_SLOTS, ProposerSlot},
+    pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     ssz_hash,
     stf::{self, BlockVote, BlockVotes, VoteTarget},
     test_signing,

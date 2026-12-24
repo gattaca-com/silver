@@ -31,6 +31,7 @@ use crate::{
     error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
     payload_attestation_pool::PayloadAttestationPool,
+    pending_blocks::StagedVerdict,
     seen_aggregates::SeenAggregates,
     seen_validators::{SeenIndices, SeenValidators},
     ssz_hash,
@@ -47,7 +48,6 @@ use crate::{
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
         pending_aggregates::PendingAggregates,
-        pending_blocks::StagedVerdict,
         proposer_preparations::ProposerPreparations,
         seen_proposer_preferences::SeenProposerPreferences,
         state_store::StateStore,
@@ -64,7 +64,6 @@ mod block;
 mod block_intake;
 mod block_production;
 mod bls_change_pool;
-mod envelope_arrivals;
 mod epoch_boundary_precompute;
 mod exit_pool;
 mod finalize;
@@ -76,8 +75,6 @@ mod payload_attributes;
 mod payload_execution_requests;
 mod payload_publication;
 mod pending_aggregates;
-mod pending_blocks;
-mod pending_envelopes;
 mod proposer_preparations;
 mod seen_proposer_preferences;
 mod shuffling_cache;

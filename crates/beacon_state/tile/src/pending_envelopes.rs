@@ -1,10 +1,10 @@
 use std::mem;
 
-use flux::spine::SpineProducers;
+use flux::spine::{FluxSpine, SpineProducers};
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
-    BlockSource, EngineNewPayloadEnvelopeReq, EngineReq, Pending, SyncNeed, Unblocked, Waiting,
-    hex32,
+    BlockSource, EngineNewPayloadEnvelopeReq, EngineReq, Pending, SilverSpine, SyncNeed, Unblocked,
+    Waiting, hex32,
     routes::EnvelopePin,
     ssz_view::{
         ExecutionPayloadEnvelopeView as Envelope,
@@ -12,7 +12,7 @@ use silver_common::{
     },
 };
 
-use super::Producers;
+type Producers = <SilverSpine as FluxSpine>::Producers;
 
 /// Slots a signed envelope waits for its block, its own included. A block
 /// later than that has its envelope fetched by root, like any other.

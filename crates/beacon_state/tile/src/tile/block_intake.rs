@@ -13,20 +13,18 @@ use silver_common::{
 };
 use silver_config::PendingBounds;
 
-use super::{
-    Producers,
+use super::Producers;
+use crate::{
     block::StagedBlock,
     envelope_arrivals::EnvelopeArrivals,
+    error::{PrecheckError, RejectReason},
+    feedback::Feedback,
     pending_blocks::{
         BlockArrival, BlockBlocker, BlockMeta, PendingBlocks, ProposerSlot, StagedVerdict,
     },
     pending_envelopes::{
         BLOCK_WAIT_SLOTS, EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta, PendingEnvelopes,
     },
-};
-use crate::{
-    error::{PrecheckError, RejectReason},
-    feedback::Feedback,
     validate,
 };
 

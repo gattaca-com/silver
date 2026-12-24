@@ -1,16 +1,17 @@
 use std::collections::hash_map::Entry;
 
-use flux::spine::SpineProducers;
+use flux::spine::{FluxSpine, SpineProducers};
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, BeaconBlockHeader, Slot, StateId};
 use silver_common::{
     BlockSource, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, P2pStreamId, PayloadValidationStatus,
-    Pending, Released, SyncNeed, Waiting, hex32, routes::BlockPin,
+    Pending, Released, SilverSpine, SyncNeed, Waiting, hex32, routes::BlockPin,
 };
 use silver_config::PendingBounds;
 
-use super::{Producers, block::StagedBlock};
-use crate::error::RejectReason;
+use crate::{block::StagedBlock, error::RejectReason};
+
+type Producers = <SilverSpine as FluxSpine>::Producers;
 
 const MAX_ORPHANS_PER_PARENT: usize = 4;
 /// A parent still missing this many wall slots after the park is not coming
