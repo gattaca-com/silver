@@ -125,7 +125,7 @@ impl BlockBuild {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Operations<'a> {
+pub(super) struct BodyOperations<'a> {
     pub(super) proposer_slashings: &'a [u8],
     pub(super) attester_slashings: &'a [u8],
     pub(super) attestations: &'a [u8],
@@ -136,7 +136,7 @@ pub(super) struct Operations<'a> {
     pub(super) payload_attestations: &'a [u8],
 }
 
-impl Operations<'static> {
+impl BodyOperations<'static> {
     pub(super) const NONE: Self = Self {
         proposer_slashings: &[],
         attester_slashings: &[],
@@ -180,8 +180,8 @@ impl PackedOperations {
         self.payload_attestations.clear();
     }
 
-    fn operations(&self) -> Operations<'_> {
-        Operations {
+    fn operations(&self) -> BodyOperations<'_> {
+        BodyOperations {
             proposer_slashings: self.slashings.proposer_slashings(),
             attester_slashings: self.slashings.attester_slashings(),
             attestations: &self.attestations,
@@ -937,7 +937,13 @@ impl BeaconStateTile {
             return packed.clear();
         };
         let pre_state = self.states.read_view(parent);
-        self.slashing_pool.select(&self.spec, &pre_state, &mut packed.slashings);
+        self.operations.select(
+            &self.spec,
+            &pre_state,
+            &mut packed.slashings,
+            &mut packed.voluntary_exits,
+            &mut packed.bls_to_execution_changes,
+        );
         let gloas = self.spec.gloas_active_at_slot(proposal.slot);
         let epoch = proposal.slot / SLOTS_PER_EPOCH;
         match self.shuffling_cache.for_block(&pre_state, epoch) {
@@ -967,11 +973,6 @@ impl BeaconStateTile {
             proposal.parent_root,
             &mut packed.sync_aggregate,
         );
-        packed.voluntary_exits.clear();
-        let slashed = packed.slashings.offenders();
-        self.exit_pool.select(&self.spec, &pre_state, slashed, &mut packed.voluntary_exits);
-        packed.bls_to_execution_changes.clear();
-        self.bls_change_pool.select(&pre_state, &mut packed.bls_to_execution_changes);
         packed.payload_attestations.clear();
         if gloas {
             self.payload_attestation_pool.select(
@@ -1007,7 +1008,7 @@ impl BeaconStateTile {
         &mut self,
         proposal: Proposal,
         payload: TCacheRead,
-        operations: Operations<'_>,
+        operations: BodyOperations<'_>,
     ) -> Result<ProducedBlock, ProduceBlockFailure> {
         self.build_with_fallbacks(proposal, operations, |tile, operations| {
             tile.build_block(proposal, payload, operations)
@@ -1020,14 +1021,14 @@ impl BeaconStateTile {
     fn build_with_fallbacks(
         &mut self,
         proposal: Proposal,
-        operations: Operations<'_>,
-        mut build: impl FnMut(&mut Self, Operations<'_>) -> Result<BuiltBlock, ProduceBlockFailure>,
+        operations: BodyOperations<'_>,
+        mut build: impl FnMut(&mut Self, BodyOperations<'_>) -> Result<BuiltBlock, ProduceBlockFailure>,
     ) -> Result<ProducedBlock, ProduceBlockFailure> {
         if let Some(block) = self.cached_block(&proposal) {
             return Ok(block);
         }
 
-        let without_exits = Operations { voluntary_exits: &[], ..operations };
+        let without_exits = BodyOperations { voluntary_exits: &[], ..operations };
         let retry_without_exits =
             self.spec.gloas_active_at_slot(proposal.slot) && without_exits != operations;
         let last_tried = if retry_without_exits { without_exits } else { operations };
@@ -1043,12 +1044,12 @@ impl BeaconStateTile {
                 failure => Err(failure),
             })
             .or_else(|failure| match failure {
-                ProduceBlockFailure::Invalid if last_tried != Operations::NONE => {
+                ProduceBlockFailure::Invalid if last_tried != BodyOperations::NONE => {
                     silver_log::warn!(
                         slot = proposal.slot,
                         "packed operations fail the block; built without them"
                     );
-                    build(self, Operations::NONE)
+                    build(self, BodyOperations::NONE)
                 }
                 failure => Err(failure),
             })?;
@@ -1138,7 +1139,7 @@ impl BeaconStateTile {
         &mut self,
         proposal: Proposal,
         builds_on_full_parent: bool,
-        build: impl FnMut(&mut Self, Operations<'_>) -> Result<BuiltBlock, ProduceBlockFailure>,
+        build: impl FnMut(&mut Self, BodyOperations<'_>) -> Result<BuiltBlock, ProduceBlockFailure>,
     ) -> Result<ProducedBlock, ProduceBlockFailure> {
         let mut packed = mem::take(&mut self.block_production.packed);
         self.pack_operations(&proposal, builds_on_full_parent, &mut packed);
@@ -1412,7 +1413,7 @@ impl BeaconStateTile {
         &mut self,
         proposal: Proposal,
         payload: TCacheRead,
-        operations: Operations<'_>,
+        operations: BodyOperations<'_>,
     ) -> Result<BuiltBlock, ProduceBlockFailure> {
         let slot = proposal.slot;
         let acquired = self.reader.acquire_in::<routes::BoundaryProcessing>(payload);
@@ -1501,7 +1502,7 @@ impl BeaconStateTile {
         &mut self,
         proposal: Proposal,
         commitment: &BidCommitment,
-        operations: Operations<'_>,
+        operations: BodyOperations<'_>,
     ) -> Result<BuiltBlock, ProduceBlockFailure> {
         let slot = proposal.slot;
         let (parent, proposer_index) = self.proposal_parent(&proposal)?;
@@ -1601,7 +1602,7 @@ impl BeaconStateTile {
         &mut self,
         proposal: Proposal,
         signed_bid: &[u8],
-        operations: Operations<'_>,
+        operations: BodyOperations<'_>,
     ) -> Result<BuiltBlock, ProduceBlockFailure> {
         let slot = proposal.slot;
         let bid = SignedBuilderBidFuluView::message(signed_bid);

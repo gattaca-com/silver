@@ -20,16 +20,13 @@ use silver_common::{
     metrics::timed,
     routes::{BeaconState, BlockPin, ControlGossip, EnvelopePin, PayloadCaches, PersistCaches},
     ssz_view::{
-        AttestationDataView, AttesterSlashingView, BuilderExitRequestView,
-        ExecutionPayloadEnvelopeView as Envelope, ExecutionPayloadView,
-        PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_SLASHING_SIZE, PayloadAttestationDataView,
-        PayloadAttestationMessageView, ProposerPreferencesView as Prefs, ProposerSlashingView,
-        SIGNED_BLS_CHANGE_SIZE, SIGNED_PROPOSER_PREFERENCES_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE,
-        SINGLE_ATT_SIZE, SYNC_COMMITTEE_MSG_SIZE, SignedAggregateAndProofView,
-        SignedBeaconBlockView, SignedBlsToExecutionChangeView,
+        AttestationDataView, BuilderExitRequestView, ExecutionPayloadEnvelopeView as Envelope,
+        ExecutionPayloadView, PAYLOAD_ATTESTATION_MESSAGE_SIZE, PayloadAttestationDataView,
+        PayloadAttestationMessageView, ProposerPreferencesView as Prefs,
+        SIGNED_PROPOSER_PREFERENCES_SIZE, SINGLE_ATT_SIZE, SYNC_COMMITTEE_MSG_SIZE,
+        SignedAggregateAndProofView, SignedBeaconBlockView,
         SignedExecutionPayloadEnvelopeView as SignedPayload, SignedProposerPreferencesView,
-        SignedSyncCommitteeProofView, SignedVoluntaryExitView, SingleAttestationView,
-        SyncCommitteeView,
+        SignedSyncCommitteeProofView, SingleAttestationView, SyncCommitteeView,
     },
     typed::Pin,
 };
@@ -46,7 +43,7 @@ use super::{
 };
 use crate::{
     counters::BeaconStateCounters,
-    error::{EnvelopeError, RejectReason, VoluntaryExitError},
+    error::{EnvelopeError, RejectReason},
     fork_choice::{
         PayloadAxis, VoteSource, VoteStatus, compute_shuffling_dependent_slot,
         compute_shuffling_lookahead_start_slot,
@@ -2048,202 +2045,54 @@ impl BeaconStateTile {
 
     #[timed]
     pub(super) fn handle_voluntary_exit(&mut self, data: &[u8]) -> Feedback {
-        if data.len() != SIGNED_VOLUNTARY_EXIT_SIZE {
+        let Ok(exit) = data.try_into() else {
             return Feedback::reject("exit size");
-        }
-        let buf: &[u8; SIGNED_VOLUNTARY_EXIT_SIZE] =
-            data[..SIGNED_VOLUNTARY_EXIT_SIZE].try_into().unwrap();
-        let exit_epoch = SignedVoluntaryExitView::epoch(buf);
-        let vi = SignedVoluntaryExitView::validator_index(buf);
-
-        if self.seen_exits.contains(vi as usize) {
-            return Feedback::AlreadySeen;
-        }
-        let exit_start = exit_epoch.saturating_mul(SLOTS_PER_EPOCH);
-        if self.ticker.is_future_slot(exit_start, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
-            return Feedback::Ignore;
-        }
-        let canon_id = self.canonical_state_id();
-        let view = self.states.read_view(canon_id);
-        let current_epoch = view.slot.current_epoch();
-        match validate::validate_exit_eligibility(&self.spec, &view.validators, vi, current_epoch) {
-            Ok(()) => {}
-            Err(VoluntaryExitError::AlreadyExiting { .. }) => return Feedback::Ignore,
-            Err(e) => {
-                silver_log::debug!(error = %e, "voluntary_exit gossip rejected");
-                return Feedback::reject("exit invalid");
-            }
-        }
-
-        if stf::get_pending_balance_to_withdraw(&view.pending, vi as u32) != 0 {
-            return Feedback::Ignore;
-        }
-
-        let object_root = ssz_hash::hash_tree_root_voluntary_exit(exit_epoch, vi);
-        let imm = view.imm;
-        let domain = bls::compute_domain(
-            bls::DOMAIN_VOLUNTARY_EXIT,
-            imm.capella_fork_version,
-            &imm.genesis_validators_root,
-        );
-        let signing_root = bls::compute_signing_root(&object_root, &domain);
-        let sig = SignedVoluntaryExitView::signature(buf);
-        if !bls::verify_one(view.validators.pubkey_decompressed(vi as usize), sig, &signing_root) {
-            return Feedback::reject("exit bad signature");
-        }
-        self.seen_exits.mark(vi as usize);
-        self.exit_pool.insert(buf);
-        Feedback::Accept
+        };
+        let head = self.states.read_view(self.canonical_state_id());
+        self.operations.pool_exit(exit, &head, &self.spec, &self.ticker)
     }
 
     pub(super) fn handle_proposer_slashing(&mut self, data: &[u8]) -> Feedback {
-        if data.len() != PROPOSER_SLASHING_SIZE {
+        let Ok(slashing) = data.try_into() else {
             return Feedback::reject("proposer slashing size");
-        }
-        let buf: &[u8; PROPOSER_SLASHING_SIZE] = data[..PROPOSER_SLASHING_SIZE].try_into().unwrap();
-        let proposer_index = ProposerSlashingView::h1_proposer_index(buf) as usize;
-        if self.seen_proposer_slashings.contains(proposer_index) {
-            return Feedback::AlreadySeen;
-        }
-        if let Err(e) = validate::validate_proposer_slashing(buf) {
-            silver_log::debug!(error = %e, "proposer_slashing gossip rejected");
-            return Feedback::reject("proposer slashing invalid");
-        }
-        let canon_id = self.canonical_state_id();
-        let view = self.states.read_view(canon_id);
-        let current_epoch = view.slot.current_epoch();
-        if proposer_index >= view.validators.count() {
-            return Feedback::reject("proposer slashing index out of range");
-        }
-        if !view.validators.is_slashable(proposer_index, current_epoch) {
-            return Feedback::reject("proposer not slashable");
-        }
-
-        let h1_epoch = ProposerSlashingView::h1_slot(buf) / SLOTS_PER_EPOCH;
-        let fv = view.epoch.fork_version_at(h1_epoch);
-        let domain =
-            bls::compute_domain(bls::DOMAIN_BEACON_PROPOSER, fv, &view.imm.genesis_validators_root);
-        let sr1 = stf::signing_root_for_block_header(&buf[0..208], &domain);
-        let sr2 = stf::signing_root_for_block_header(&buf[208..416], &domain);
-        let sig1 = ProposerSlashingView::h1_signature(buf);
-        let sig2 = ProposerSlashingView::h2_signature(buf);
-        let pubkey = view.validators.pubkey_decompressed(proposer_index);
-
-        self.sig_batch.clear();
-        self.sig_batch.push_one(pubkey, sig1, sr1);
-        self.sig_batch.push_one(pubkey, sig2, sr2);
-        if !self.sig_batch.verify_all() {
-            return Feedback::reject("proposer slashing bad signature");
-        }
-        self.seen_proposer_slashings.mark(proposer_index);
-        let admission =
-            self.slashing_pool.insert_proposer_slashing(buf, &view, &mut self.events_producer);
-        silver_log::info!(proposer_index, ?admission, "proposer slashing pooled");
-        Feedback::Accept
-    }
-
-    pub(super) fn attester_slashings_disabled(&self) -> bool {
-        self.spec.attester_slashings_disabled_at(self.seen_window_epoch())
+        };
+        let head = self.states.read_view(self.canonical_state_id());
+        self.operations.pool_proposer_slashing(
+            slashing,
+            &head,
+            &mut self.sig_batch,
+            &mut self.events_producer,
+        )
     }
 
     pub(super) fn handle_attester_slashing(&mut self, data: &[u8]) -> Feedback {
-        if self.attester_slashings_disabled() {
-            return Feedback::Ignore;
-        }
-        if !AttesterSlashingView::check_size(data) {
-            return Feedback::reject("attester slashing size");
-        }
-        let canon_id = self.canonical_state_id();
-        let slashed = &mut self.attesters;
-        let feedback = {
-            let view = self.states.read_view(canon_id);
-            // Spec order: no validator left to slash is an IGNORE before any
-            // validity REJECT.
-            let seen = |vi| self.seen_attester_slashed.contains(vi);
-            match stf::attester_slashing_names_unseen(
-                data,
-                seen,
-                &mut self.attester_slashing_sort_buf,
-            ) {
-                None => Feedback::reject("attester slashing invalid"),
-                Some(false) => Feedback::Ignore,
-                Some(true) => {
-                    let valid = stf::validate_attester_slashing_for_gossip(
-                        &view,
-                        data,
-                        slashed,
-                        &mut self.sig_batch,
-                    );
-                    if valid {
-                        Feedback::Accept
-                    } else {
-                        Feedback::reject("attester slashing bad signature")
-                    }
-                }
-            }
+        let head = self.states.read_view(self.canonical_state_id());
+        let offenders = match self.operations.pool_attester_slashing(
+            data,
+            &head,
+            &self.spec,
+            &self.ticker,
+            &mut self.sig_batch,
+            &mut self.events_producer,
+        ) {
+            Ok(offenders) => offenders,
+            Err(feedback) => return feedback,
         };
         // Mark the equivocators (spec `on_attester_slashing`) so fork choice
         // excludes them. Idempotent; removes any live LMD weight next recompute.
-        if feedback == Feedback::Accept {
-            for &idx in slashed.iter() {
-                self.fork_choice.mark_equivocating(idx as usize);
-                self.seen_attester_slashed.mark(idx as usize);
-            }
-            let view = self.states.read_view(canon_id);
-            let admission = self.slashing_pool.insert_attester_slashing(
-                data,
-                slashed,
-                &view,
-                &mut self.events_producer,
-            );
-            silver_log::info!(offenders = slashed.len(), ?admission, "attester slashing pooled");
+        for &idx in offenders {
+            self.fork_choice.mark_equivocating(idx as usize);
         }
-        feedback
+        Feedback::Accept
     }
 
     #[timed]
     pub(super) fn handle_bls_to_execution_change(&mut self, data: &[u8]) -> Feedback {
-        if data.len() != SIGNED_BLS_CHANGE_SIZE {
+        let Ok(change) = data.try_into() else {
             return Feedback::reject("bls change size");
-        }
-        let buf: &[u8; SIGNED_BLS_CHANGE_SIZE] = data[..SIGNED_BLS_CHANGE_SIZE].try_into().unwrap();
-
-        let canon_id = self.canonical_state_id();
-        let view = self.states.read_view(canon_id);
-
-        let vi_u = SignedBlsToExecutionChangeView::validator_index(buf);
-        let vi = vi_u as usize;
-        if self.seen_bls_changes.contains(vi) {
-            return Feedback::AlreadySeen;
-        }
-        if vi >= view.validators.count() {
-            return Feedback::reject("bls change validator out of range");
-        }
-        let from_pubkey = SignedBlsToExecutionChangeView::from_bls_pubkey(buf);
-        let to_address = SignedBlsToExecutionChangeView::to_execution_address(buf);
-        if let Err(e) =
-            validate::validate_bls_to_execution_change(&view.validators, vi_u, from_pubkey)
-        {
-            silver_log::debug!(error = %e, "bls_to_execution_change gossip rejected");
-            return Feedback::reject("bls change invalid");
-        }
-
-        let object_root = ssz_hash::hash_tree_root_bls_change(vi_u, from_pubkey, to_address);
-        let imm = view.imm;
-        let domain = bls::compute_domain(
-            bls::DOMAIN_BLS_TO_EXECUTION_CHANGE,
-            imm.genesis_fork_version,
-            &imm.genesis_validators_root,
-        );
-        let signing_root = bls::compute_signing_root(&object_root, &domain);
-        let sig = SignedBlsToExecutionChangeView::signature(buf);
-        // Signer is the message's `from_bls_pubkey`, not a cached key.
-        if !bls::verify_one_compressed(from_pubkey, sig, &signing_root) {
-            return Feedback::reject("bls change bad signature");
-        }
-        self.seen_bls_changes.mark(vi);
-        self.bls_change_pool.insert(buf);
-        Feedback::Accept
+        };
+        let head = self.states.read_view(self.canonical_state_id());
+        self.operations.pool_bls_change(change, &head)
     }
 
     pub(super) fn discard_gossip(&mut self, m: &NewGossipMsg) {

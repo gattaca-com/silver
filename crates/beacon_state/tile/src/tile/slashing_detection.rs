@@ -1,5 +1,5 @@
 use flux::spine::SpineProducers;
-use silver_beacon_state_data::{Slot, StateReadView};
+use silver_beacon_state_data::Slot;
 use silver_common::{
     BeaconStateEvent, BlockSource, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, SlashingKind,
     TCacheProducer, TProducer,
@@ -10,7 +10,7 @@ use silver_common::{
 use silver_slashing::{Offence, SignedHeader};
 
 use super::{BeaconStateTile, Producers};
-use crate::{block::ParsedBlock, error::PrecheckError, seen_validators::SeenIndices};
+use crate::{block::ParsedBlock, error::PrecheckError, operations::Operations};
 
 impl BeaconStateTile {
     /// Closed gossip keys cannot add evidence, so they skip hashing and BLS.
@@ -28,7 +28,7 @@ impl BeaconStateTile {
             let proposer_index = SignedBeaconBlockView::proposer_index(data);
             if self.detection.proposals.is_closed(slot, proposer_index, |index| {
                 let head = self.states.read_view(self.canonical_state_id());
-                slashable(&head, &self.seen_proposer_slashings, index)
+                self.operations.slashable(SlashingKind::Proposer, &head, index)
             }) {
                 self.decode_body(data)?;
                 return Err(PrecheckError::SecondProposal { slot, proposer_index });
@@ -81,12 +81,13 @@ impl BeaconStateTile {
         if !self.detection.has_proofs(wall_slot) {
             return;
         }
-        let attester_slashings_disabled = self.attester_slashings_disabled();
+        let attester_slashings_disabled =
+            Operations::attester_slashings_disabled(&self.spec, &self.ticker);
         let head = self.states.read_view(self.canonical_state_id());
-        let (proposers, attesters) = (&self.seen_proposer_slashings, &self.seen_attester_slashed);
         let (events, stalled) = (&mut self.events_producer, &mut self.proof_handoff_stalled);
 
-        let slashable_proposer = |index| slashable(&head, proposers, index);
+        let slashable_proposer =
+            |index| self.operations.slashable(SlashingKind::Proposer, &head, index);
         if let Some(proof) = self.detection.proposals.next_proof(slashable_proposer) {
             let slot = ProposerSlashingView::h1_slot(proof);
             let proposer_index = ProposerSlashingView::h1_proposer_index(proof);
@@ -97,7 +98,8 @@ impl BeaconStateTile {
             }
         }
 
-        let slashable_attester = |index| slashable(&head, attesters, index);
+        let slashable_attester =
+            |index| self.operations.slashable(SlashingKind::Attester, &head, index);
         let verifiable =
             |epoch| self.spec.fork_version_at(epoch) == head.epoch.fork_version_at(epoch);
         if let Some(proof) =
@@ -150,13 +152,4 @@ fn publish_slashing(
     *stalled = false;
     producers.produce(BeaconStateEvent::PublishSlashing { kind, ssz: ssz_read });
     true
-}
-
-/// Spec `is_slashable_validator` at the head's epoch, for a validator no seen
-/// slashing covers yet.
-fn slashable(head: &StateReadView<'_>, seen: &SeenIndices, index: u64) -> bool {
-    let index = index as usize;
-    !seen.contains(index) &&
-        index < head.validators.count() &&
-        head.validators.is_slashable(index, head.slot.current_epoch())
 }

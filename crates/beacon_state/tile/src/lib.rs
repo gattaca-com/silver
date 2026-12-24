@@ -5,6 +5,7 @@ pub mod counters;
 pub mod error;
 mod feedback;
 mod fork_choice;
+mod operations;
 mod payload_attestation_pool;
 mod payload_votes;
 mod seen_aggregates;

@@ -68,8 +68,6 @@ impl BeaconStateTile {
         self.detection.proposals.prune_finalized(finalized_slot);
 
         let finalized = self.states.read_view(self.fork_choice.node(0).state_id);
-        self.slashing_pool.prune(&finalized);
-        self.exit_pool.prune(&finalized);
-        self.bls_change_pool.prune(&finalized);
+        self.operations.prune(&finalized);
     }
 }
