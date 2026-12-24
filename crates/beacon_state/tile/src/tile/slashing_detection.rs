@@ -9,8 +9,8 @@ use silver_common::{
 };
 use silver_slashing::{Offence, SignedHeader};
 
-use super::{BeaconStateTile, Producers, block::ParsedBlock, seen_validators::SeenIndices};
-use crate::error::PrecheckError;
+use super::{BeaconStateTile, Producers, seen_validators::SeenIndices};
+use crate::{block::ParsedBlock, error::PrecheckError};
 
 impl BeaconStateTile {
     /// Closed gossip keys cannot add evidence, so they skip hashing and BLS.
@@ -27,7 +27,7 @@ impl BeaconStateTile {
             let slot = SignedBeaconBlockView::slot(data);
             let proposer_index = SignedBeaconBlockView::proposer_index(data);
             if self.detection.proposals.is_closed(slot, proposer_index, |index| {
-                let head = self.state.read_view(self.canonical_state_id());
+                let head = self.states.read_view(self.canonical_state_id());
                 slashable(&head, &self.seen_proposer_slashings, index)
             }) {
                 self.decode_body(data)?;
@@ -82,7 +82,7 @@ impl BeaconStateTile {
             return;
         }
         let attester_slashings_disabled = self.attester_slashings_disabled();
-        let head = self.state.read_view(self.canonical_state_id());
+        let head = self.states.read_view(self.canonical_state_id());
         let (proposers, attesters) = (&self.seen_proposer_slashings, &self.seen_attester_slashed);
         let (events, stalled) = (&mut self.events_producer, &mut self.proof_handoff_stalled);
 

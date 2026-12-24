@@ -9,11 +9,10 @@ use flux::{
     spine::{FluxSpine, SpineAdapter, SpineProducers},
     tile::Tile,
 };
-use flux_profiler::timed;
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BeaconStateOwner, BeaconStateReader, Checkpoint, CheckpointState,
-    Epoch, ExecutionAddress, SLOTS_PER_EPOCH, Slot, SlotState, SpecConfig, StateId,
+    Epoch, ExecutionAddress, SLOTS_PER_EPOCH, Slot, SpecConfig, StateId,
     bls::{self, CheckedSignature, Signature, SignatureChecker},
     hash_tree_root_block_header,
 };
@@ -33,7 +32,9 @@ use silver_slashing::{Offence, SlashingDetection, SlashingPool};
 use crate::{
     error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
-    ssz_hash, stf,
+    shuffling_cache::ShufflingCache,
+    ssz_hash,
+    state_store::StateStore,
     tile::{
         attestation_pool::{AttestationPool, UnknownRootVotes},
         attestation_root_memo::AttestationRootMemo,
@@ -41,9 +42,7 @@ use crate::{
         block_production::{BlockProduction, Proposal},
         bls_change_pool::BlsChangePool,
         envelope_arrivals::EnvelopeArrivals,
-        epoch_boundary_precompute::{EpochBoundaryPrecompute, EpochTransitionJob},
         exit_pool::ExitPool,
-        fork_data_roots::ForkDataRoots,
         gossip::BatchedVote,
         payload_attestation_pool::PayloadAttestationPool,
         payload_attributes::PayloadAttributes,
@@ -51,19 +50,15 @@ use crate::{
         pending_aggregates::PendingAggregates,
         pending_blocks::{PendingBlocks, StagedVerdict},
         pending_envelopes::{BLOCK_WAIT_SLOTS, PendingEnvelopes},
-        precomputed_epochs::PrecomputedEpochs,
         proposer_preparations::ProposerPreparations,
         seen_aggregates::SeenAggregates,
         seen_proposer_preferences::SeenProposerPreferences,
         seen_validators::{SeenIndices, SeenValidators},
-        shuffling_cache::ShufflingCache,
         sync_contribution_pool::SyncContributionPool,
     },
-    weak_subjectivity::{weak_subjectivity_period_fulu, weak_subjectivity_period_gloas},
 };
 
 mod attestation_pool;
-mod precomputed_epochs;
 // `pub` for the crate's `attestation_root_memo` criterion bench.
 pub mod attestation_root_memo;
 mod bid_pool;
@@ -71,11 +66,9 @@ mod block;
 mod block_production;
 mod bls_change_pool;
 mod envelope_arrivals;
-mod epoch_boundary_precompute;
 mod exit_pool;
 mod finalize;
 mod fork_choice;
-mod fork_data_roots;
 mod gossip;
 mod orphan_pool;
 mod payload_attestation_pool;
@@ -89,7 +82,6 @@ mod proposer_preparations;
 mod seen_aggregates;
 mod seen_proposer_preferences;
 mod seen_validators;
-mod shuffling_cache;
 mod slashing_detection;
 mod sync_contribution_pool;
 mod validator_custody;
@@ -259,24 +251,20 @@ pub struct BeaconStateTile {
     seen_bls_changes: SeenIndices,
     seen_proposer_slashings: SeenIndices,
     seen_attester_slashed: SeenIndices,
+    /// The attesters or offenders of the message under check.
+    attesters: Vec<u32>,
     attester_slashing_sort_buf: Vec<u64>,
     slashing_pool: SlashingPool,
     detection: SlashingDetection,
     proof_handoff_stalled: bool,
     exit_pool: ExitPool,
     bls_change_pool: BlsChangePool,
-    fork_data_roots: ForkDataRoots,
 
-    /// Canonical in-process state: finalized base + per-fork per-tier rings.
-    /// Other tiles read via `state.reader()` (raw-ptr + seqlock).
-    state: BeaconStateOwner,
+    states: StateStore,
 
     /// Index bundle of the canonical head's post-state.
     last_applied: StateId,
 
-    precomputed_epochs: PrecomputedEpochs,
-    boundary_precompute: EpochBoundaryPrecompute,
-    epoch_transition_job: Option<EpochTransitionJob>,
     justified_balances_pending: bool,
 
     bootstrap_root: B256,
@@ -291,7 +279,6 @@ pub struct BeaconStateTile {
     initial_status_emitted: bool,
     cached_fork_digest: Option<(Epoch, [u8; 4])>,
 
-    stf_scratch: stf::StfScratch,
     /// Every BLS verification the tile runs, for blocks and for gossip alike.
     ///
     /// A block's pre-validation pass collects its signatures here, then
@@ -377,7 +364,7 @@ impl BeaconStateTile {
             sync_target: SyncUpdate::default(),
             ticker,
             spec,
-            state: owner,
+            states: StateStore::new(owner),
             fork_choice: ForkChoice::default(),
             shuffling_cache: ShufflingCache::with_capacity(val_cap),
             events_producer,
@@ -403,6 +390,7 @@ impl BeaconStateTile {
             seen_bls_changes: SeenIndices::new(val_cap),
             seen_proposer_slashings: SeenIndices::new(val_cap),
             seen_attester_slashed: SeenIndices::new(val_cap),
+            attesters: Vec::with_capacity(MAX_ATTESTING_INDICES),
             attester_slashing_sort_buf: Vec::with_capacity(2 * MAX_ATTESTING_INDICES),
             slashing_pool: SlashingPool::default(),
             detection,
@@ -410,11 +398,7 @@ impl BeaconStateTile {
             exit_pool: ExitPool::default(),
             bls_change_pool: BlsChangePool::default(),
             attestation_root_memo: AttestationRootMemo::default(),
-            fork_data_roots: ForkDataRoots::default(),
             last_applied: anchor,
-            precomputed_epochs: PrecomputedEpochs::default(),
-            boundary_precompute: EpochBoundaryPrecompute::Idle,
-            epoch_transition_job: None,
             justified_balances_pending: false,
             bootstrap_root: [0; 32],
             last_seen_head_root: [0u8; 32],
@@ -424,7 +408,6 @@ impl BeaconStateTile {
             sent_fcu: None,
             initial_status_emitted: false,
             cached_fork_digest: None,
-            stf_scratch: stf::StfScratch::new(val_cap),
             sig_batch: bls::SigBatch::new(),
             pending_blocks: PendingBlocks::new(&syncing.pending),
             pending_envelopes: PendingEnvelopes::new(syncing.pending.max_dc),
@@ -468,30 +451,23 @@ impl BeaconStateTile {
     /// A read handle on the owned state, for wiring other tiles (lock-free
     /// seqlock reads). Valid across the anchor publish — same allocation.
     pub fn reader(&self) -> BeaconStateReader {
-        self.state.reader()
+        self.states.reader()
     }
 
     pub fn head_block_root(&self) -> B256 {
-        self.slot_state_at(self.last_applied).latest_block_root
+        self.states.slot_state(self.last_applied).latest_block_root
     }
 
     pub fn fork_choice_head(&self) -> B256 {
         self.fork_choice.find_head()
     }
 
-    /// Effective `SlotState` for a state bundle, resolved through its
-    /// slot-group view (the slot tier lives in `slot_states`, keyed by
-    /// `slot_idx`).
-    fn slot_state_at(&self, state_id: StateId) -> &SlotState {
-        self.state.state().slot_states.view(state_id.slot_idx).state()
-    }
-
     pub fn head_state_slot(&self) -> Slot {
-        self.slot_state_at(self.last_applied).slot
+        self.states.slot_state(self.last_applied).slot
     }
 
     pub fn head_validator_count(&self) -> usize {
-        self.state.state().validators.view(self.last_applied.validators_idx).count()
+        self.states.validator_count(self.last_applied)
     }
 
     /// Fork-choice finalized epoch — advances only when `finalize` promotes a
@@ -511,7 +487,7 @@ impl BeaconStateTile {
     /// post-state. Reads the epoch delta if the head fork owns one; otherwise
     /// falls back to the finalized base epoch state.
     fn head_checkpoints(&self) -> (Checkpoint, Checkpoint) {
-        let es = self.state.state().epoch.view_opt(self.last_applied.epoch_idx).state();
+        let es = self.states.epoch_state(self.last_applied);
         (es.current_justified_checkpoint, es.finalized_checkpoint)
     }
 
@@ -523,7 +499,7 @@ impl BeaconStateTile {
     /// BeaconState. Used by integration tests to cross-check tile-applied
     /// STF output against EF post-state vectors.
     pub fn head_state_root(&mut self) -> B256 {
-        let rv = self.state.read_view(self.last_applied);
+        let rv = self.states.read_view(self.last_applied);
         ssz_hash::hash_tree_root_state(&rv)
     }
 
@@ -564,10 +540,10 @@ impl BeaconStateTile {
         header: BeaconBlockHeader,
         validators_capacity: usize,
     ) {
-        let slot = self.state.state().slot_states.finalized_view().slot_number();
+        let slot = self.states.slot_state(anchor).slot;
 
         let (block_root, anchor_payload) = {
-            let rv = self.state.read_view(anchor);
+            let rv = self.states.read_view(anchor);
             let slot_state = rv.slot.state();
             let anchor_payload = if rv.since_gloas() {
                 AnchorPayload::Gloas {
@@ -598,14 +574,14 @@ impl BeaconStateTile {
             self.spec.gloas_fork_epoch,
         );
 
-        self.state.publish_state_id(anchor);
+        self.states.publish(anchor);
 
         self.assert_within_weak_subjectivity();
 
         // Warm {E-1, E, E+1} shufflings and aggregates before the first
         // message, so no block or attestation pays a shuffle inline.
         let anchor_epoch = slot / SLOTS_PER_EPOCH;
-        let view = self.state.read_view(anchor);
+        let view = self.states.read_view(anchor);
         self.shuffling_cache.protect_head(&view);
         self.shuffling_cache.precompute(&view, anchor_epoch + 1);
         self.shuffling_cache.precompute(&view, anchor_epoch);
@@ -620,7 +596,7 @@ impl BeaconStateTile {
             return d;
         }
 
-        let gvr = self.state.state().immutable.genesis_validators_root;
+        let gvr = self.states.read_view(self.last_applied).imm.genesis_validators_root;
         let d = self.spec.fork_digest_at(epoch, &gvr);
         self.cached_fork_digest = Some((epoch, d));
         d
@@ -637,15 +613,7 @@ impl BeaconStateTile {
             return;
         }
 
-        let ws_period = {
-            let view = self.state.read_view(self.last_applied);
-            if view.since_gloas() {
-                weak_subjectivity_period_gloas(&self.spec, &view, &mut self.stf_scratch.active)
-            } else {
-                weak_subjectivity_period_fulu(&self.spec, &view, &mut self.stf_scratch.active)
-            }
-        };
-
+        let ws_period = self.states.weak_subjectivity_period(&self.spec, self.last_applied);
         let checkpoint_epoch = self.head_state_slot() / SLOTS_PER_EPOCH;
         let current_epoch = self.ticker.current_slot() / SLOTS_PER_EPOCH;
         assert!(
@@ -675,7 +643,7 @@ impl BeaconStateTile {
 
     /// Slot of the last applied block, which may differ from the selected head.
     fn last_applied_block_slot(&self) -> Slot {
-        self.slot_state_at(self.last_applied).latest_block_header.slot
+        self.states.slot_state(self.last_applied).latest_block_header.slot
     }
 
     fn selected_head(&self) -> SelectedHead {
@@ -692,7 +660,7 @@ impl BeaconStateTile {
     fn head_roots(&self, head: SelectedHead) -> Option<HeadRoots> {
         let node = self.fork_choice.node(head.idx);
         let epoch = node.slot / SLOTS_PER_EPOCH;
-        let view = self.state.read_view(node.state_id);
+        let view = self.states.read_view(node.state_id);
         let state_slot = view.slot.state().slot;
         let dependent =
             |epoch| view.block_roots.duty_dependent_root(epoch, head.observation.root, state_slot);
@@ -726,7 +694,7 @@ impl BeaconStateTile {
         };
 
         let node = self.fork_choice.node(head.idx);
-        let view = self.state.read_view(node.state_id);
+        let view = self.states.read_view(node.state_id);
         let epoch_state = view.epoch.state();
         crate::BeaconStateCounters::HeadFinalizedEpoch.set(epoch_state.finalized_checkpoint.epoch);
         crate::BeaconStateCounters::HeadCurrentJustifiedEpoch
@@ -848,7 +816,7 @@ impl BeaconStateTile {
     }
 
     fn post_shufflings(&mut self, emit: impl FnMut(BeaconStateEvent)) {
-        let view = self.state.read_view(self.last_applied);
+        let view = self.states.read_view(self.last_applied);
         self.shuffling_cache.post_fresh(&view, &mut self.events_producer, emit);
     }
 
@@ -857,7 +825,7 @@ impl BeaconStateTile {
         if !self.sync_target.is_syncing() {
             self.post_shufflings(emit);
         }
-        self.state.publish_state_id(self.last_applied);
+        self.states.publish(self.last_applied);
     }
 
     fn announce_head_change(&mut self, producers: &mut Producers) {
@@ -873,14 +841,13 @@ impl BeaconStateTile {
     /// definitely advanced, and finalized may have advanced via an epoch
     /// transition along the way).
     fn on_slot_start(&mut self, target_slot: Slot, emit: impl FnMut(BeaconStateEvent)) -> bool {
-        let curr_slot = self.slot_state_at(self.last_applied).slot;
+        let curr_slot = self.states.slot_state(self.last_applied).slot;
         if target_slot <= curr_slot {
             return false;
         }
 
-        let new_id = self.state_at(self.last_applied, target_slot);
-        self.last_applied = new_id;
-        self.shuffling_cache.protect_head(&self.state.read_view(new_id));
+        self.last_applied = self.states.state_at(&self.spec, self.last_applied, target_slot);
+        self.shuffling_cache.protect_head(&self.states.read_view(self.last_applied));
         self.publish_head_state(emit);
         // Empty-slot epoch transitions can advance justified/finalized in the
         // head post-state; reflect that in fork choice before finalizing.
@@ -889,51 +856,20 @@ impl BeaconStateTile {
         true
     }
 
-    fn state_at(&mut self, from: StateId, slot: Slot) -> StateId {
-        let from = self.epoch_start_state(from, slot);
-        if self.slot_state_at(from).slot == slot {
-            return from;
-        }
-        Self::process_slots_advance(&mut self.state, &self.spec, &mut self.stf_scratch, from, slot)
-    }
-
-    /// `from` advanced to the first slot of `slot`'s epoch when `slot` is in a
-    /// later one, else `from`.
-    #[timed]
     fn epoch_start_state(&mut self, from: StateId, slot: Slot) -> StateId {
-        let epoch = slot / SLOTS_PER_EPOCH;
-        let from_state = self.slot_state_at(from);
-        if epoch <= from_state.slot / SLOTS_PER_EPOCH {
-            return from;
-        }
-        let root = from_state.latest_block_root;
-        if let Some(start) = self.precomputed_epochs.find(root, epoch) {
-            return start;
-        }
-
-        let (state, spec, scratch) = (&mut self.state, &self.spec, &mut self.stf_scratch);
-        let start = match self.epoch_transition_job.take_if(|job| job.is_for(root, epoch)) {
-            Some(job) => job.finish(state, spec, scratch),
-            None => {
-                Self::process_slots_advance(state, spec, scratch, from, epoch * SLOTS_PER_EPOCH)
-            }
-        };
-        self.precomputed_epochs.insert(root, epoch, start);
-        start
+        self.states.epoch_start(&self.spec, from, slot)
     }
 
-    /// Always a child fork: `process_epoch` shifts `proposer_lookahead` in the
-    /// shared epoch entry, and sibling blocks still build on `from`.
-    fn process_slots_advance(
-        state: &mut BeaconStateOwner,
-        spec: &SpecConfig,
-        scratch: &mut stf::StfScratch,
-        from: StateId,
-        to: Slot,
-    ) -> StateId {
-        let mut fork = state.apply_block_view(from);
-        stf::process_slots(spec, &mut fork, to, scratch);
-        fork.commit()
+    /// `false` when idle.
+    fn boundary_precompute_step(&mut self) -> bool {
+        // A sync batch imports in one turn.
+        let at_once = self.sync_target.is_syncing();
+        let shufflings = &mut self.shuffling_cache;
+        self.states.boundary_precompute_step(&self.spec, shufflings, self.last_applied, at_once)
+    }
+
+    fn run_boundary_precompute(&mut self) {
+        while self.boundary_precompute_step() {}
     }
 
     /// 3/4 into `slot`. Covers a boundary the block path did not reach
@@ -949,13 +885,13 @@ impl BeaconStateTile {
     /// and next-epoch duties asked for at the boundary meet the old state.
     fn precompute_epoch_start(&mut self, slot: Slot) {
         let epoch = slot / SLOTS_PER_EPOCH;
-        if epoch > self.slot_state_at(self.last_applied).slot / SLOTS_PER_EPOCH {
+        if epoch > self.states.slot_state(self.last_applied).slot / SLOTS_PER_EPOCH {
             self.precompute_next_epoch_shuffling(epoch);
         }
     }
 
     fn raise_validator_custody(&mut self, from_slot: Slot, producers: &mut Producers) {
-        let view = self.state.read_view(self.last_applied);
+        let view = self.states.read_view(self.last_applied);
         let finalized = view.validators.finalized();
         let balances = self
             .proposer_preparations
@@ -982,7 +918,7 @@ impl BeaconStateTile {
             // Head-derived epoch, never the wall clock (wall-clock epochs
             // diverge from the head during sync and poison the cache).
             // Covers epochs with no blocks, where no post-apply hook fired.
-            let state_epoch = self.slot_state_at(self.last_applied).slot / SLOTS_PER_EPOCH;
+            let state_epoch = self.states.slot_state(self.last_applied).slot / SLOTS_PER_EPOCH;
             self.precompute_next_epoch_shuffling(state_epoch);
         }
         self.fork_choice_tick(|event| producers.produce(event));
@@ -1167,9 +1103,7 @@ impl BeaconStateTile {
 
         self.post_shufflings(|event| adapter.producers.produce(event));
 
-        let head = self.state.read_view(self.last_applied);
-        let signatures = &mut self.stf_scratch.deposit_signatures;
-        if signatures.verify_before_gloas(self.spec.gloas_fork_epoch, &head) {
+        if self.states.verify_deposits_before_gloas(&self.spec, self.last_applied) {
             adapter.mark_work();
         }
     }
@@ -1435,7 +1369,7 @@ impl BeaconStateTile {
     pub fn ef_set_state_finalized_checkpoint(&mut self, block_root: &B256, cp: Checkpoint) {
         let old = self.ef_state_of(block_root);
         let epoch_idx = {
-            let mut g = self.state.write();
+            let mut g = self.states.owner().write();
             let mut w = g.epoch.roll_inheriting(old.epoch_idx);
             w.state_mut().finalized_checkpoint = cp;
             w.commit()
@@ -1446,7 +1380,7 @@ impl BeaconStateTile {
     /// Overwrites `block_root`'s post-state committed bid `gas_limit` in a
     /// child fork.
     pub fn ef_set_state_bid_gas_limit(&mut self, block_root: &B256, gas_limit: u64) {
-        let mut fork = self.state.apply_block_view(self.ef_state_of(block_root));
+        let mut fork = self.states.draft(self.ef_state_of(block_root));
         fork.view.slot.state_mut().latest_execution_payload_bid.gas_limit = gas_limit;
         let new = fork.commit();
         self.ef_replace_state(block_root, new);

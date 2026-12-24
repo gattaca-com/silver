@@ -17,12 +17,10 @@ use silver_common::{
 };
 use silver_ssz::ssz_view::PAYLOAD_ATTESTATION_MESSAGE_SIZE;
 
-use super::{
-    BeaconStateTile, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, SelectedHead,
-    shuffling_cache::ShufflingRequest,
-};
+use super::{BeaconStateTile, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, SelectedHead};
 use crate::{
     fork_choice::PTC_MASK_WORDS,
+    shuffling_cache::ShufflingRequest,
     stf,
     tile::{Feedback, gossip::PreparedPtc},
 };
@@ -66,7 +64,7 @@ impl BeaconStateTile {
         }
 
         let sid = self.justified_state();
-        let validators = self.state.read_view(sid).validators;
+        let validators = self.states.read_view(sid).validators;
         self.fork_choice.justified.install(jc, validators);
     }
 
@@ -103,7 +101,7 @@ impl BeaconStateTile {
         let Some(sid) = self.checkpoint_state(cp) else {
             return;
         };
-        let validators = self.state.read_view(sid).validators;
+        let validators = self.states.read_view(sid).validators;
         self.fork_choice.justified.precompute(cp, validators);
     }
 
@@ -128,7 +126,7 @@ impl BeaconStateTile {
         self.weigh_boost_parent_equivocators();
         self.fork_choice.recompute_head();
         self.follow_head(emit);
-        self.shuffling_cache.protect_head(&self.state.read_view(self.last_applied));
+        self.shuffling_cache.protect_head(&self.states.read_view(self.last_applied));
     }
 
     /// Runs on every recompute: a slashing can add equivocators mid-slot.
@@ -137,13 +135,13 @@ impl BeaconStateTile {
         let justified = self.justified_state();
         let node = self.fork_choice.node(parent);
         let slot = node.slot;
-        let view = self.state.read_view(node.state_id);
+        let view = self.states.read_view(node.state_id);
         let request = ShufflingRequest::new(&view, slot / SLOTS_PER_EPOCH)
             .expect("shuffling decision is in the block's state history");
         let shuffling = self.shuffling_cache.get(request);
         let committees = (0..shuffling.committees_per_slot)
             .flat_map(|index| shuffling.committee(slot, index).iter().copied());
-        let validators = self.state.read_view(justified).validators;
+        let validators = self.states.read_view(justified).validators;
         self.fork_choice.weigh_boost_parent_equivocators(committees, validators);
     }
 
@@ -152,11 +150,12 @@ impl BeaconStateTile {
     /// far as `last_applied` was.
     fn follow_head(&mut self, emit: impl FnMut(BeaconStateEvent)) {
         let head = self.canonical_state_id();
-        let head_slot = self.slot_state_at(head).slot;
-        if self.slot_state_at(head).latest_block_root == self.head_block_root() {
+        let head_slot = self.states.slot_state(head).slot;
+        if self.states.slot_state(head).latest_block_root == self.head_block_root() {
             return;
         }
-        self.last_applied = self.state_at(head, head_slot.max(self.head_state_slot()));
+        let slot = head_slot.max(self.head_state_slot());
+        self.last_applied = self.states.state_at(&self.spec, head, slot);
         self.publish_head_state(emit);
     }
 
@@ -291,7 +290,7 @@ impl BeaconStateTile {
         if node.slot != slot {
             return None;
         }
-        let view = self.state.read_view(node.state_id);
+        let view = self.states.read_view(node.state_id);
         let committee =
             stf::get_ptc(&view.epoch, self.spec.gloas_fork_epoch, view.slot.current_epoch(), slot)?;
         Some((view, PayloadCommittee(committee)))
@@ -338,11 +337,10 @@ impl BeaconStateTile {
         }
 
         let pubkey = *rv.validators.pubkey_decompressed(validator_index as usize);
-        let genesis_validators_root = rv.imm.genesis_validators_root;
         let fork_version = rv.epoch.fork_version_at(slot / SLOTS_PER_EPOCH);
         let domain = bls::domain_from_fork_data(
             bls::DOMAIN_PTC_ATTESTER,
-            &self.fork_data_roots.root(fork_version, &genesis_validators_root),
+            &self.states.fork_data_root(fork_version),
         );
         let signing_root =
             bls::compute_signing_root(&stf::hash_payload_attestation_data(data), &domain);

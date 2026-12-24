@@ -1,14 +1,14 @@
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BeaconBlockHeader, BodyFork, BodyOffsets, Checkpoint, Epoch, ForkWriter, SLOTS_PER_EPOCH,
-    ShufflingId, Slot, StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
+    B256, BeaconBlockHeader, BodyFork, BodyOffsets, Epoch, SLOTS_PER_EPOCH, ShufflingId, Slot,
+    StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
     SyncNeed, TCacheRead, hex32,
     routes::{BlockPin, BlockRead, EnvelopePin, PayloadCaches, StorageDelivery},
-    ssz_hash::{BlockFork, HashedBody},
+    ssz_hash::HashedBody,
     ssz_view::{self, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView},
     typed::Read,
 };
@@ -17,11 +17,12 @@ use super::{
     BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, gossip::EnvelopeCheck,
     pending_blocks::BlockBlocker, pending_envelopes::EnvelopeArrival,
 };
+#[cfg(test)]
+use crate::stf::BlockVotes;
 use crate::{
-    Error,
-    error::{BlockError, PrecheckError, RejectReason},
+    block::{AppliedBlock, ParsedBlock},
+    error::{PrecheckError, RejectReason},
     fork_choice::{BlockImport, ExecutionStatus, ForkChoiceNode, PayloadStatus},
-    stf::{self, BlockInput},
 };
 
 /// Fulu proposer selection via `proposer_lookahead`, fixed at the state's
@@ -30,65 +31,6 @@ pub(super) fn lookahead_proposer(rv: &StateView<'_>, block_slot: Slot) -> Option
     let state_epoch = rv.slot.slot_number() / SLOTS_PER_EPOCH;
     let lookahead_idx = block_slot.checked_sub(state_epoch * SLOTS_PER_EPOCH)?;
     rv.epoch.proposer_at(lookahead_idx as usize)
-}
-
-pub(super) struct ParsedBlock {
-    pub(super) header: BeaconBlockHeader,
-    pub(super) block_root: B256,
-    pub(super) has_data_columns: bool,
-    pub(super) parent_state_id: StateId,
-    pub(super) fork: BlockFork,
-    pub(super) parent_payload_status: PayloadStatus,
-}
-
-pub(super) struct AppliedBlock {
-    id: StateId,
-    justified: Checkpoint,
-    unrealized: (Checkpoint, Checkpoint),
-    execution_block_hash: B256,
-    bid_block_hash: B256,
-    votes: stf::BlockVotes,
-}
-
-impl AppliedBlock {
-    /// Snapshots what the import reads off the live fork, then commits it.
-    pub(super) fn commit(
-        fork: ForkWriter<'_>,
-        header: &BeaconBlockHeader,
-        block_fork: BlockFork,
-        votes: stf::BlockVotes,
-    ) -> Self {
-        let es = fork.epoch_view().state();
-        let justified = es.current_justified_checkpoint;
-        // Spec `compute_pulled_up_tip`: the j/f this post-state would realize at
-        // its epoch boundary, read-only on the live view.
-        let unrealized = stf::unrealized_checkpoints(&fork.view, es, header.slot / SLOTS_PER_EPOCH);
-        let slot_state = fork.view.slot.state();
-        let execution_block_hash = if block_fork.since_gloas() {
-            slot_state.latest_block_hash
-        } else {
-            slot_state.latest_execution_payload_header.block_hash
-        };
-        let bid_block_hash = slot_state.latest_execution_payload_bid.block_hash;
-
-        Self {
-            id: fork.commit(),
-            justified,
-            unrealized,
-            execution_block_hash,
-            bid_block_hash,
-            votes,
-        }
-    }
-
-    pub(super) fn state_id_mut(&mut self) -> &mut StateId {
-        &mut self.id
-    }
-
-    /// Gwei.
-    pub(super) fn proposer_reward(&self) -> u64 {
-        self.votes.proposer_reward
-    }
 }
 
 /// A block whose post-state is committed but which waits for its data columns
@@ -112,11 +54,11 @@ impl StagedBlock {
         id: StateId,
         ssz: BlockPin,
         source: BlockSource,
-        votes: stf::BlockVotes,
+        votes: BlockVotes,
     ) -> Self {
         let applied = AppliedBlock {
             id,
-            justified: Checkpoint::default(),
+            justified: Default::default(),
             unrealized: Default::default(),
             execution_block_hash: [0u8; 32],
             bid_block_hash: [0u8; 32],
@@ -334,7 +276,7 @@ impl BeaconStateTile {
     /// Syncing runs it at once: a batch imports in one turn, so the next block
     /// would arrive before any later turn.
     pub(super) fn precompute_next_epoch_shuffling(&mut self, epoch: Epoch) {
-        self.boundary_precompute.request(epoch);
+        self.states.request_boundary_precompute(epoch);
         if self.sync_target.is_syncing() {
             self.run_boundary_precompute();
         }
@@ -468,11 +410,11 @@ impl BeaconStateTile {
         parsed: &ParsedBlock,
     ) -> Result<(), PrecheckError> {
         let slot = parsed.header.slot;
-        if lookahead_proposer(&self.state.read_view(parsed.parent_state_id), slot).is_some() {
+        if lookahead_proposer(&self.states.read_view(parsed.parent_state_id), slot).is_some() {
             return Ok(());
         }
         let epoch_start = self.epoch_start_state(parsed.parent_state_id, slot);
-        let expected = lookahead_proposer(&self.state.read_view(epoch_start), slot)
+        let expected = lookahead_proposer(&self.states.read_view(epoch_start), slot)
             .expect("an epoch-start state's lookahead covers its own epoch");
         let got = parsed.header.proposer_index;
         if got != expected {
@@ -520,7 +462,11 @@ impl BeaconStateTile {
         parsed: &ParsedBlock,
         data: &[u8],
     ) -> Result<AppliedBlock, Feedback> {
-        match self.apply_stf_and_commit(parsed, data) {
+        if let Some(applied) = self.block_production.take_produced_state(&parsed.block_root) {
+            return Ok(applied);
+        }
+        let shufflings = &mut self.shuffling_cache;
+        match self.states.apply(&self.spec, shufflings, parsed, data, &mut self.sig_batch) {
             Ok(applied) => Ok(applied),
             Err(e) => {
                 silver_log::error!(
@@ -582,7 +528,7 @@ impl BeaconStateTile {
                 Some(parent_root),
             );
             producers.produce(BeaconStateEvent::BlockRejected { block_root, source });
-            self.stf_scratch.votes.recycle(applied.votes);
+            self.states.recycle(applied.votes);
             return;
         }
 
@@ -594,7 +540,7 @@ impl BeaconStateTile {
                 "staged block evicted from the tcache before its data columns arrived; re-requesting"
             );
             producers.produce(SyncNeed::missing_block(block_root, slot));
-            self.stf_scratch.votes.recycle(applied.votes);
+            self.states.recycle(applied.votes);
             return;
         };
 
@@ -603,73 +549,6 @@ impl BeaconStateTile {
             self.fork_choice.on_payload_valid(&block_root);
         }
         self.announce_imported(block_root, slot, data, ssz.to_read(), source, producers);
-    }
-
-    /// Run the per-block STF against a COW child of the parent post-state and
-    /// commit it. Holds the `&mut self.state` borrow for the whole transition
-    /// (ending at `commit`), then returns the committed `StateId`, the post-
-    /// state justified checkpoint, and the execution block hash.
-    #[timed]
-    fn apply_stf_and_commit(
-        &mut self,
-        parsed: &ParsedBlock,
-        data: &[u8],
-    ) -> crate::Result<AppliedBlock> {
-        if let Some(applied) = self.block_production.take_produced_state(&parsed.block_root) {
-            return Ok(applied);
-        }
-        let block_epoch = parsed.header.slot / SLOTS_PER_EPOCH;
-
-        // The parent's epoch-start state when the block crossed a boundary;
-        // `apply_block` bridges the rest.
-        let parent = self.epoch_start_state(parsed.parent_state_id, parsed.header.slot);
-
-        // Per-block attester shuffling against the pre-block state (active set
-        // + seed for an epoch are fixed at its prior boundary). Done before
-        // the held-writer view takes the `&mut self.state` borrow. Reuse the
-        // branch-aware cache so consecutive same-epoch blocks skip the
-        // O(rounds·n) shuffle.
-        let sref = {
-            let view = self.state.read_view(parent);
-            self.shuffling_cache.for_block(&view, block_epoch).ok_or_else(|| {
-                silver_log::error!(
-                    block_epoch,
-                    state_epoch = view.slot.current_epoch(),
-                    "block shuffling unavailable from the parent state"
-                );
-                Error::invalid_block(parsed.header.state_root, BlockError::SlotStateMismatch {
-                    block: parsed.header.slot,
-                    state: view.slot.slot_number(),
-                })
-            })?
-        };
-
-        let body =
-            BodyOffsets::validated(SignedBeaconBlockView::body(data), parsed.fork.body_fork())
-                .map_err(|e| Error::invalid_block(parsed.header.state_root, e.into()))?;
-        let mut fork = self.state.apply_block_view(parent);
-        let mut votes = self.stf_scratch.votes.take();
-        let input = BlockInput {
-            header: &parsed.header,
-            block_root: parsed.block_root,
-            body,
-            fork: parsed.fork,
-            shuffling: &sref,
-        };
-        let transition = stf::apply_block(
-            &self.spec,
-            &mut fork,
-            &input,
-            &mut self.stf_scratch,
-            &mut self.sig_batch,
-            &mut votes,
-        );
-        if let Err(e) = transition {
-            self.stf_scratch.votes.recycle(votes);
-            return Err(e);
-        }
-
-        Ok(AppliedBlock::commit(fork, &parsed.header, parsed.fork, votes))
     }
 
     /// Fork-choice import and head publish; the tick-to-attestable window
@@ -705,7 +584,7 @@ impl BeaconStateTile {
         let ptc_timely =
             is_current_slot && self.ticker.is_before_payload_attestation_due(current_slot);
 
-        let view = self.state.read_view(new_id);
+        let view = self.states.read_view(new_id);
         for (vote, validators) in votes.votes.iter() {
             if let Some(shuffling) = ShufflingId::from_state(&view, vote.target.target_epoch) {
                 self.fork_choice.record_block_vote(
@@ -741,7 +620,7 @@ impl BeaconStateTile {
         for &idx in &votes.equivocators {
             self.fork_choice.mark_equivocating(idx as usize);
         }
-        self.stf_scratch.votes.recycle(votes);
+        self.states.recycle(votes);
 
         // Spec `update_proposer_boost_root`: the FIRST current-slot block that
         // arrived before the attesting deadline gets a transient weight bonus,
@@ -876,7 +755,7 @@ impl BeaconStateTile {
         let parent_node = self.fork_choice.node(parent_idx);
         let parent_state_id = parent_node.state_id;
 
-        let rv = self.state.read_view(parent_state_id);
+        let rv = self.states.read_view(parent_state_id);
         let parent_slot = rv.slot.slot_number();
 
         let parent_payload_status = if is_gloas {
@@ -976,7 +855,7 @@ impl BeaconStateTile {
     /// The proposer's key is read from `state_id`, where its index must exist.
     fn verify_block_signature(&self, data: &[u8], state_id: StateId, block_root: &B256) -> bool {
         let block_epoch = SignedBeaconBlockView::slot(data) / SLOTS_PER_EPOCH;
-        let rv = self.state.read_view(state_id);
+        let rv = self.states.read_view(state_id);
         let fork_version = self.spec.fork_version_at(block_epoch);
         let proposer_index = SignedBeaconBlockView::proposer_index(data);
         let proposer_pubkey = rv.validators.pubkey_decompressed(proposer_index as usize);
@@ -1006,7 +885,7 @@ impl BeaconStateTile {
             .find_node_idx(parent_root)
             .map(|idx| self.fork_choice.node(idx).state_id);
         let state_id = parent_state_id.unwrap_or(self.last_applied);
-        let rv = self.state.read_view(state_id);
+        let rv = self.states.read_view(state_id);
 
         let block_slot = SignedBeaconBlockView::slot(data);
         let proposer_index = SignedBeaconBlockView::proposer_index(data);

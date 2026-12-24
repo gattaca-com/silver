@@ -35,7 +35,7 @@ struct ProductionRig {
 
 impl ProductionRig {
     fn separate_parent_payloads(&mut self) {
-        let mut fork = self.tile.state.apply_block_view(self.tile.last_applied);
+        let mut fork = self.tile.states.draft(self.tile.last_applied);
         let state = fork.view.slot.state_mut();
         state.latest_block_hash = [0x11; 32];
         state.latest_execution_payload_bid.parent_block_hash = [0x11; 32];

@@ -81,7 +81,7 @@ impl BeaconStateTile {
                     .ok_or(LocalGossipFailure::Unverifiable)?,
             )
         };
-        let view = self.state.read_view(state_id);
+        let view = self.states.read_view(state_id);
         let state = view.slot.state();
         if self.fork_choice.nodes.iter().any(|node| {
             node.block_root == block_root && node.execution_status == ExecutionStatus::Invalid

@@ -9,7 +9,6 @@ use flux_profiler::timed;
 use silver_beacon_state_data::{
     B256, BUILDER_INDEX_SELF_BUILD, BeaconBlockHeader, BodyFork, BodyOffsets, ExecutionAddress,
     ExecutionPayloadBid, SLOTS_PER_EPOCH, Slot, StateId, bls::G2_POINT_AT_INFINITY,
-    hash_tree_root_block_header,
 };
 use silver_common::{
     BeaconApiResponse, BidPolicy, BuilderBid, BuilderBidsRequest, BuilderBidsResponse,
@@ -33,11 +32,13 @@ use silver_ssz::block_body::{BeaconBlockBodyFulu, BeaconBlockBodyGloas, EMPTY_SY
 use super::{
     BeaconStateTile, Feedback, Producers,
     bid_pool::BidBranch,
-    block::AppliedBlock,
     payload_attributes::{PayloadBasis, PayloadContext},
     payload_execution_requests::requests_layout_at,
 };
-use crate::stf::{self, BlockInput, decode_bid, get_expected_withdrawals};
+use crate::{
+    block::AppliedBlock,
+    stf::{self, decode_bid, get_expected_withdrawals},
+};
 
 mod attestation_rewards;
 mod bid_weight;
@@ -390,7 +391,7 @@ impl BlockProduction {
         self.built
             .iter_mut()
             .flat_map(|built| built.post_state.iter_mut())
-            .map(|post_state| post_state.state_id_mut())
+            .map(|post_state| &mut post_state.id)
     }
 }
 
@@ -443,7 +444,7 @@ impl BeaconStateTile {
     }
 
     pub(super) fn proposer_on_head(&self, slot: Slot) -> Option<u64> {
-        let head = self.state.read_view(self.last_applied);
+        let head = self.states.read_view(self.last_applied);
         let head_epoch_start = head.slot.state().slot / SLOTS_PER_EPOCH * SLOTS_PER_EPOCH;
         let proposer = head.epoch.proposer_at(slot.checked_sub(head_epoch_start)? as usize);
         if proposer.is_none() {
@@ -574,7 +575,7 @@ impl BeaconStateTile {
             Err(failure) => build.local = Some(Err(failure)),
         }
         let bids = if proposal.builder_config_hash.is_some() {
-            let view = self.state.read_view(parent);
+            let view = self.states.read_view(parent);
             producers.produce(BuilderBidsRequest {
                 request_id,
                 slot: proposal.slot,
@@ -629,7 +630,7 @@ impl BeaconStateTile {
             return true;
         }
         // Never committed, as in `prepare_payload`.
-        let fork = self.state.apply_block_view(parent);
+        let fork = self.states.draft(parent);
         let parent_header = &fork.view.slot.state().latest_execution_payload_header;
         let request = SidecarBidRequest {
             slot: proposal.slot,
@@ -696,7 +697,7 @@ impl BeaconStateTile {
         };
         let parent = self.epoch_start_state(from, proposal.slot);
         let proposer = self
-            .state
+            .states
             .read_view(parent)
             .epoch
             .proposer_at((proposal.slot % SLOTS_PER_EPOCH) as usize)
@@ -711,7 +712,7 @@ impl BeaconStateTile {
         proposer: u64,
         proposal: &Proposal,
     ) -> bool {
-        let view = self.state.read_view(parent);
+        let view = self.states.read_view(parent);
         let signing_root = stf::randao_signing_root(view.imm, &view.epoch, proposal.slot);
         let pubkey = view.validators.pubkey_decompressed(proposer as usize);
         self.sig_batch.clear();
@@ -935,7 +936,7 @@ impl BeaconStateTile {
         let Ok((parent, _)) = self.proposal_parent(proposal) else {
             return packed.clear();
         };
-        let pre_state = self.state.read_view(parent);
+        let pre_state = self.states.read_view(parent);
         self.slashing_pool.select(&self.spec, &pre_state, &mut packed.slashings);
         let gloas = self.spec.gloas_active_at_slot(proposal.slot);
         let epoch = proposal.slot / SLOTS_PER_EPOCH;
@@ -1169,7 +1170,7 @@ impl BeaconStateTile {
         let parent_hash = if full {
             node.payload.bid_block_hash
         } else {
-            self.state.read_view(node.state_id).slot.state().latest_block_hash
+            self.states.read_view(node.state_id).slot.state().latest_block_hash
         };
         Ok((parent_hash, full))
     }
@@ -1222,7 +1223,7 @@ impl BeaconStateTile {
             }
         };
         let parent_requests = self.parent_requests(full, &proposal.parent_root, proposal.slot);
-        let parent_state = self.state.read_view(parent);
+        let parent_state = self.states.read_view(parent);
         Some(BidCommitment {
             signed_bid,
             value: wei_from_gwei(value),
@@ -1305,7 +1306,7 @@ impl BeaconStateTile {
         {
             return Err(ProduceBlockFailure::Invalid);
         }
-        let genesis_time = self.state.read_view(self.last_applied).imm.genesis_time;
+        let genesis_time = self.states.read_view(self.last_applied).imm.genesis_time;
         if ExecutionPayloadView::slot_number(execution) != proposal.slot ||
             *ExecutionPayloadView::parent_hash(execution) != branch.parent_hash ||
             ExecutionPayloadView::timestamp(execution) !=
@@ -1350,7 +1351,7 @@ impl BeaconStateTile {
             parent_block_root: proposal.parent_root,
             block_hash: [0; 32],
             prev_randao: self
-                .state
+                .states
                 .read_view(parent)
                 .randao_mixes
                 .at_epoch(proposal.slot / SLOTS_PER_EPOCH),
@@ -1435,7 +1436,7 @@ impl BeaconStateTile {
         }
 
         let (parent, proposer_index) = self.proposal_parent(&proposal)?;
-        let eth1_data = self.state.read_view(parent).slot.state().eth1_data.to_ssz();
+        let eth1_data = self.states.read_view(parent).slot.state().eth1_data.to_ssz();
         let body = BeaconBlockBodyFulu {
             randao_reveal: &proposal.randao_reveal,
             eth1_data: &eth1_data,
@@ -1468,7 +1469,9 @@ impl BeaconStateTile {
             state_root: [0; 32],
             body_root,
         };
-        let (block_root, post_state) = self.seal(&mut header, parent, offsets, block_fork)?;
+        let shufflings = &mut self.shuffling_cache;
+        let (block_root, post_state) =
+            self.states.seal(&self.spec, shufflings, &mut header, parent, offsets, block_fork)?;
         let (contents, payload_at) =
             self.write_contents(&header, &body, offsets.fixed(), frame.cell_proofs.len())?;
 
@@ -1481,7 +1484,7 @@ impl BeaconStateTile {
                 payload: Some(acquired.to_read().into_untyped()),
                 envelope_header: None,
                 execution_payload_value: frame.block_value,
-                consensus_block_value: wei_from_gwei(post_state.proposer_reward().into()),
+                consensus_block_value: wei_from_gwei(post_state.votes.proposer_reward.into()),
                 builder_entry: None,
                 body_root,
             },
@@ -1503,7 +1506,7 @@ impl BeaconStateTile {
         let slot = proposal.slot;
         let (parent, proposer_index) = self.proposal_parent(&proposal)?;
         let body_fork = self.spec.body_fork_at_slot(slot);
-        let eth1_data = self.state.read_view(parent).slot.state().eth1_data.to_ssz();
+        let eth1_data = self.states.read_view(parent).slot.state().eth1_data.to_ssz();
         let body = BeaconBlockBodyGloas {
             randao_reveal: &proposal.randao_reveal,
             eth1_data: (body_fork == BodyFork::Gloas).then_some(&eth1_data),
@@ -1534,7 +1537,9 @@ impl BeaconStateTile {
             state_root: [0; 32],
             body_root,
         };
-        let (block_root, mut post_state) = self.seal(&mut header, parent, offsets, block_fork)?;
+        let shufflings = &mut self.shuffling_cache;
+        let (block_root, post_state) =
+            self.states.seal(&self.spec, shufflings, &mut header, parent, offsets, block_fork)?;
         let execution_parent = self.execution_parent(slot, proposal.parent_root)?;
         let payload = commitment
             .local
@@ -1542,7 +1547,7 @@ impl BeaconStateTile {
         let envelope_header = if let Some(payload) = &payload {
             let (bytes, _) = payload.buffer().map_err(|_| ProduceBlockFailure::Internal)?;
             let frame = PayloadFrame::parse(bytes).ok_or(ProduceBlockFailure::Invalid)?;
-            let view = self.state.read_view(*post_state.state_id_mut());
+            let view = self.states.read_view(post_state.id);
             if !stf::payload_withdrawals_match_expected(&view, frame.execution_payload) {
                 silver_log::warn!(slot, "local payload withdrawals differ from the proposed state");
                 return Err(ProduceBlockFailure::Invalid);
@@ -1579,7 +1584,7 @@ impl BeaconStateTile {
                 payload: payload.as_ref().map(|pin| pin.to_read().into_untyped()),
                 envelope_header,
                 execution_payload_value: commitment.value,
-                consensus_block_value: wei_from_gwei(post_state.proposer_reward().into()),
+                consensus_block_value: wei_from_gwei(post_state.votes.proposer_reward.into()),
                 builder_entry: commitment.builder_entry,
                 body_root,
             },
@@ -1601,7 +1606,7 @@ impl BeaconStateTile {
         let slot = proposal.slot;
         let bid = SignedBuilderBidFuluView::message(signed_bid);
         let (parent, proposer_index) = self.proposal_parent(&proposal)?;
-        let eth1_data = self.state.read_view(parent).slot.state().eth1_data.to_ssz();
+        let eth1_data = self.states.read_view(parent).slot.state().eth1_data.to_ssz();
         let body = BeaconBlockBodyFulu {
             randao_reveal: &proposal.randao_reveal,
             eth1_data: &eth1_data,
@@ -1634,7 +1639,9 @@ impl BeaconStateTile {
             state_root: [0; 32],
             body_root,
         };
-        let (block_root, post_state) = self.seal(&mut header, parent, offsets, block_fork)?;
+        let shufflings = &mut self.shuffling_cache;
+        let (block_root, post_state) =
+            self.states.seal(&self.spec, shufflings, &mut header, parent, offsets, block_fork)?;
         let mut body_parts: [&[u8]; 10] = [&[]; 10];
         body_parts[0] = offsets.fixed();
         body_parts[1..].copy_from_slice(&body.variable_fields());
@@ -1649,7 +1656,7 @@ impl BeaconStateTile {
                 payload: None,
                 envelope_header: None,
                 execution_payload_value: *BuilderBidFuluView::value(bid),
-                consensus_block_value: wei_from_gwei(post_state.proposer_reward().into()),
+                consensus_block_value: wei_from_gwei(post_state.votes.proposer_reward.into()),
                 builder_entry: None,
                 body_root,
             },
@@ -1690,59 +1697,6 @@ impl BeaconStateTile {
             );
             ProduceBlockFailure::Internal
         })
-    }
-
-    /// Fills `state_root`, and commits the post-state.
-    #[timed]
-    fn seal(
-        &mut self,
-        header: &mut BeaconBlockHeader,
-        parent: StateId,
-        body: BodyOffsets<'_>,
-        block_fork: BlockFork,
-    ) -> Result<(B256, AppliedBlock), ProduceBlockFailure> {
-        let slot = header.slot;
-        let epoch = slot / SLOTS_PER_EPOCH;
-        let shuffling = {
-            let view = self.state.read_view(parent);
-            self.shuffling_cache.for_block(&view, epoch).ok_or_else(|| {
-                silver_log::error!(
-                    epoch,
-                    state_epoch = view.slot.current_epoch(),
-                    "production shuffling unavailable from the parent state"
-                );
-                ProduceBlockFailure::Internal
-            })?
-        };
-        let mut fork = self.state.apply_block_view(parent);
-        let mut votes = self.stf_scratch.votes.take();
-        let input = BlockInput {
-            header: &*header,
-            block_root: [0; 32],
-            body,
-            fork: block_fork,
-            shuffling: &shuffling,
-        };
-        let state_root = stf::post_state_root_unchecked(
-            &self.spec,
-            &mut fork,
-            &input,
-            &mut self.stf_scratch,
-            &mut votes,
-        );
-        header.state_root = match state_root {
-            Ok(state_root) => state_root,
-            Err(e) => {
-                self.stf_scratch.votes.recycle(votes);
-                silver_log::warn!(?e, slot, "assembled block fails the state transition");
-                return Err(ProduceBlockFailure::Invalid);
-            }
-        };
-
-        // The root commits to the state root, so the transition ran without it.
-        let block_root = hash_tree_root_block_header(header);
-        fork.view.slot.state_mut().latest_block_root = block_root;
-        Ok((block_root, AppliedBlock::commit(fork, header, block_fork, votes)))
     }
 
     /// SSZ `BlockContents` without the payload frame's parts. Returns where

@@ -1,11 +1,14 @@
 #![allow(clippy::result_large_err)]
 
+mod block;
 pub mod counters;
 pub mod error;
 mod fork_choice;
 pub mod shuffling;
+mod shuffling_cache;
 pub mod ssz_hash;
 pub mod ssz_hash_gloas;
+mod state_store;
 pub mod stf;
 pub mod tile;
 mod validate;
