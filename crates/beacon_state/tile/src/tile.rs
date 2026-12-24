@@ -467,7 +467,7 @@ impl BeaconStateTile {
     }
 
     pub fn head_validator_count(&self) -> usize {
-        self.states.read_view(self.last_applied).validators.count()
+        self.states.validator_count(self.last_applied)
     }
 
     /// Fork-choice finalized epoch — advances only when `finalize` promotes a
@@ -487,8 +487,7 @@ impl BeaconStateTile {
     /// post-state. Reads the epoch delta if the head fork owns one; otherwise
     /// falls back to the finalized base epoch state.
     fn head_checkpoints(&self) -> (Checkpoint, Checkpoint) {
-        let view = self.states.read_view(self.last_applied);
-        let es = view.epoch.state();
+        let es = self.states.epoch_state(self.last_applied);
         (es.current_justified_checkpoint, es.finalized_checkpoint)
     }
 
