@@ -43,7 +43,7 @@ export const EL_VERDICT = ['valid', 'invalid', 'syncing', 'accepted'];
 export const CLUSTER_PROGRESS = ['follower', 'probe', 'replicate', 'snapshot'];
 export const ClusterDuty = { Attestation: 0, Block: 1 };
 export const CLUSTER_DUTY = ['attestation', 'block'];
-export const CLUSTER_OUTCOME = ['accepted', 'same', 'conflicting', 'surrounding', 'too old', 'invalid', 'timed out'];
+export const CLUSTER_OUTCOME = ['accepted', 'same', 'conflicting', 'surrounding', 'too old', 'invalid', 'timed out', 'store full'];
 
 const PEER_LEN = 48;
 const USER_AGENT_MAX = 64;

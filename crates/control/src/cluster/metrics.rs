@@ -29,6 +29,8 @@ silver_common::declare_counters! {
         LockedVotes: gauge,
         BlockLocks: gauge,
         EvictedSources: gauge,
+        // Distinct validators in the lock store; new ones are refused at its cap.
+        HeldValidators: gauge,
         SnapshotIndex: gauge,
         ProposalsSubmitted,
         ProposalsCommitted,
@@ -41,10 +43,12 @@ silver_common::declare_counters! {
         AttestationLockSurrounding,
         AttestationLockTooOld,
         AttestationLockInvalid,
+        AttestationLockFull,
         BlockLockAccepted,
         BlockLockSame,
         BlockLockConflicting,
         BlockLockTooOld,
+        BlockLockFull,
         AdmissionFuture,
         AdmissionTooOld,
         AdmissionBeforeFloor,
@@ -57,8 +61,12 @@ silver_common::declare_counters! {
         Compactions,
         // Leaders ignored for appending entries ahead of this node's clock.
         LeadersBoycotted,
-        // Compactions skipped because the lock snapshot exceeded the transport limit.
+        // Compactions skipped because the lock snapshot exceeded the transport limit,
+        // or the uncommitted entries exceeded one journal record.
         CompactionsSkipped,
+        // Appends dropped because the entries not yet written would outgrow one
+        // journal record; the leader resends them.
+        AppendsDeferred,
         // Size of the last encoded lock snapshot.
         SnapshotBytes: gauge,
         InboundInvalid,
@@ -84,6 +92,7 @@ impl LockResult {
             Self::Surrounding => ClusterCounters::AttestationLockSurrounding,
             Self::TooOld => ClusterCounters::AttestationLockTooOld,
             Self::Invalid => ClusterCounters::AttestationLockInvalid,
+            Self::Full => ClusterCounters::AttestationLockFull,
         }
         .inc();
     }
@@ -94,6 +103,7 @@ impl LockResult {
             Self::AlreadyAcceptedSame => ClusterCounters::BlockLockSame,
             Self::Conflicting => ClusterCounters::BlockLockConflicting,
             Self::TooOld => ClusterCounters::BlockLockTooOld,
+            Self::Full => ClusterCounters::BlockLockFull,
             Self::Surrounding | Self::Invalid => unreachable!("block locks are keyed by slot"),
         }
         .inc();
@@ -107,6 +117,7 @@ impl LockResult {
             Self::Surrounding => ClusterOutcome::Surrounding,
             Self::TooOld => ClusterOutcome::TooOld,
             Self::Invalid => ClusterOutcome::Invalid,
+            Self::Full => ClusterOutcome::Full,
         }
     }
 }

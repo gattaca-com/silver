@@ -14,7 +14,7 @@ use super::generated as wire;
 /// `Entry`. raft-rs batches appends with no size limit, so the message limit
 /// sets the cap. Only one small leader entry of each kind is pending at once.
 /// Every other entry carries a 32-byte context and a command, over 64 bytes.
-pub(super) const MAX_ENTRIES_PER_MESSAGE: usize = MAX_CLUSTER_MESSAGE_BYTES / 64;
+const MAX_ENTRIES_PER_MESSAGE: usize = MAX_CLUSTER_MESSAGE_BYTES / 64;
 const ENTRIES_FIELD: u32 = 7;
 
 /// Encode directly into the outbound TCache. Buffa computes the exact wire

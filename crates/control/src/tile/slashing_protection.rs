@@ -1617,6 +1617,7 @@ fn lock_response(result: LockResult, conflict: LocalGossipFailure) -> LocalGossi
         LockResult::Surrounding => Err(LocalGossipFailure::SurroundVote),
         LockResult::TooOld => Err(LocalGossipFailure::TooOld),
         LockResult::Invalid => Err(LocalGossipFailure::Invalid),
+        LockResult::Full => Err(LocalGossipFailure::LocksFull),
     }
 }
 

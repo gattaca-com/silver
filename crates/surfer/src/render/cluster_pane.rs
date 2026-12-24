@@ -170,6 +170,7 @@ fn refused_column(counters: &ClusterCounterValues) -> Vec<Line<'static>> {
         entry("surrounding", alarm(counters, &["AttestationLockSurrounding"])),
         entry("block conflicting", alarm(counters, &["BlockLockConflicting"])),
         entry("too old", alarm(counters, &["AttestationLockTooOld", "BlockLockTooOld"])),
+        entry("store full", alarm(counters, &["AttestationLockFull", "BlockLockFull"])),
     ]
 }
 

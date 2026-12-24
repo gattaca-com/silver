@@ -152,6 +152,7 @@ pub enum ClusterOutcomeCode {
     TooOld = 4,
     Invalid = 5,
     TimedOut = 6,
+    Full = 7,
 }
 
 /// One locally proposed lock, once committed or timed out. `slot_offset_us`

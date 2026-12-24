@@ -82,6 +82,7 @@ const REFUSALS = [
   [['AttestationLockSurrounding'], 'att surrounding', SERIES_MAX - 1, 'dashed'],
   [['BlockLockConflicting'], 'block conflicting', SERIES_MAX - 2, null],
   [['AttestationLockTooOld', 'BlockLockTooOld'], 'too old', SERIES_MAX - 2, 'dashed'],
+  [['AttestationLockFull', 'BlockLockFull'], 'store full', SERIES_MAX - 3, 'dashed'],
 ];
 
 function summed(nodes, names) {
