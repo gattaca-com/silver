@@ -495,7 +495,7 @@ fn vote_flush_timing() {
                 let message =
                     gossip_msg(&mut rig.gossip, vote, GossipTopic::BeaconAttestation(*subnet));
                 rig.tile.defer_vote(message, &mut rig.adapter.producers);
-                if rig.tile.votes.batch.is_empty() {
+                if rig.tile.vote_batch.deferred.is_empty() {
                     rig.tile.reader.free();
                 }
             }

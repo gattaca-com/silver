@@ -67,19 +67,19 @@ mod pending_aggregates;
 mod slashing_detection;
 pub use crate::{feedback::Feedback, proposer_settings::ValidatorCustody};
 
-struct Votes {
+struct SingleVoteBatch {
     // Pinned: the tail moves as later reads in the same pass arrive.
-    batch: Vec<BatchedVote>,
+    deferred: Vec<BatchedVote>,
     prepared: Vec<(BatchedVote, Unverified<Vote>)>,
     checker: SignatureChecker,
     checked: Vec<Option<CheckedSignature>>,
     pending: Vec<(BatchedVote, Unverified<Vote>, CheckedSignature)>,
 }
 
-impl Votes {
+impl SingleVoteBatch {
     fn new() -> Self {
         Self {
-            batch: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
+            deferred: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
             prepared: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
             checker: SignatureChecker::with_capacity(gossip::VOTE_BATCH_CAP),
             checked: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
@@ -89,9 +89,9 @@ impl Votes {
 }
 
 struct AggregateBatch {
-    // Pinned until the flush, like `Votes::batch`.
-    batch: Vec<BatchedVote>,
-    /// Index into `batch` and aggregate signature of each aggregate whose
+    // Pinned until the flush, like `SingleVoteBatch::deferred`.
+    deferred: Vec<BatchedVote>,
+    /// Index into `deferred` and aggregate signature of each aggregate whose
     /// signatures joined the tile's `sig_batch`.
     pending: Vec<(usize, Signature)>,
 }
@@ -99,7 +99,7 @@ struct AggregateBatch {
 impl AggregateBatch {
     fn new() -> Self {
         Self {
-            batch: Vec::with_capacity(gossip::AGGREGATE_BATCH_CAP),
+            deferred: Vec::with_capacity(gossip::AGGREGATE_BATCH_CAP),
             pending: Vec::with_capacity(gossip::AGGREGATE_BATCH_CAP),
         }
     }
@@ -116,8 +116,8 @@ pub struct BeaconStateTile {
     gossip_bans: GossipBans,
     attestation_pool: AttestationPool,
     pending_aggregates: PendingAggregates,
-    votes: Votes,
-    aggregates: AggregateBatch,
+    vote_batch: SingleVoteBatch,
+    aggregate_batch: AggregateBatch,
     sync_contribution_pool: SyncContributionPool,
     proposer_settings: ProposerSettings,
     payload_attributes: PayloadAttributes,
@@ -220,8 +220,8 @@ impl BeaconStateTile {
             gossip_bans: GossipBans::default(),
             attestation_pool: AttestationPool::new(val_cap),
             pending_aggregates: PendingAggregates::new(),
-            votes: Votes::new(),
-            aggregates: AggregateBatch::new(),
+            vote_batch: SingleVoteBatch::new(),
+            aggregate_batch: AggregateBatch::new(),
             sync_contribution_pool: SyncContributionPool::new(val_cap),
             proposer_settings: ProposerSettings::new(default_fee_recipient, validator_custody),
             payload_attributes: PayloadAttributes::default(),

@@ -4464,8 +4464,8 @@ fn attestation_batch_flush_applies_all() {
 
     tile.flush_votes(&mut adapter.producers);
     assert_eq!(voted_weight(&mut tile, bbr), 2 * MAX_EFFECTIVE_BALANCE);
-    assert!(tile.votes.batch.is_empty());
-    assert!(tile.votes.pending.is_empty());
+    assert!(tile.vote_batch.deferred.is_empty());
+    assert!(tile.vote_batch.pending.is_empty());
     assert_eq!(non_block_relays(&mut adapter), expected_topics);
 }
 
@@ -4533,7 +4533,7 @@ fn rejection_blocks_later_votes_from_the_same_peer_and_subnet_until_the_next_slo
     });
     assert_eq!(rejections, 1);
     tile.on_gossip(good, &mut adapter.producers);
-    assert!(tile.votes.batch.is_empty());
+    assert!(tile.vote_batch.deferred.is_empty());
     let other = NewGossipMsg { topic: GossipTopic::BeaconAttestation(subnet ^ 1), ..good };
     assert!(!tile.gossip_bans.contains(&other));
     let local = NewGossipMsg { stream_id: LOCAL_GOSSIP_STREAM_ID, ..good };
@@ -4951,7 +4951,7 @@ fn sync_message_batch_applies_and_marks_seen() {
         SyncCommitteeContributionView::aggregation_bits(&contribution),
         &[0xff; SYNC_SUBCOMMITTEE_BITS_SIZE]
     );
-    assert!(tile.votes.batch.is_empty() && tile.votes.pending.is_empty());
+    assert!(tile.vote_batch.deferred.is_empty() && tile.vote_batch.pending.is_empty());
     assert_eq!(non_block_relays(&mut adapter), [GossipTopic::SyncCommittee(1)]);
 }
 
@@ -7400,7 +7400,11 @@ impl AggBatchRig {
             seqs.push(msg.ssz.seq());
             self.tile.on_gossip(msg, &mut adapter.producers);
         }
-        assert_eq!(self.tile.aggregates.batch.len(), aggregates.len(), "deferred until the flush");
+        assert_eq!(
+            self.tile.aggregate_batch.deferred.len(),
+            aggregates.len(),
+            "deferred until the flush"
+        );
         assert!(relayed(&mut adapter).is_empty());
         self.tile.flush_aggregates(&mut adapter.producers);
         let relays = relayed(&mut adapter);
@@ -7480,13 +7484,13 @@ fn agg_batch_passes_votes_and_contributions_but_not_other_topics() {
     let contribution =
         gossip_msg(&mut rig.gossip, &[0; 8], GossipTopic::SyncCommitteeContributionAndProof);
     rig.tile.on_gossip(contribution, &mut adapter.producers);
-    assert_eq!(rig.tile.aggregates.batch.len(), 1);
+    assert_eq!(rig.tile.aggregate_batch.deferred.len(), 1);
     assert!(!rig.seen(rig.vi_a));
 
     let exit = gossip_msg(&mut rig.gossip, &[0; 8], GossipTopic::VoluntaryExit);
     rig.tile.on_gossip(exit, &mut adapter.producers);
-    assert!(rig.tile.aggregates.batch.is_empty());
-    assert!(rig.tile.votes.batch.is_empty());
+    assert!(rig.tile.aggregate_batch.deferred.is_empty());
+    assert!(rig.tile.vote_batch.deferred.is_empty());
     assert!(rig.seen(rig.vi_a));
 }
 
@@ -7657,7 +7661,7 @@ fn following_services_ticks_and_duties_between_full_gossip_passes() {
         tile.loop_body(&mut adapter);
         assert_eq!(tile.head_state_slot(), slot);
         assert!(sink.consume_one(|r: BeaconApiResponse, _| assert_eq!(r.request_id(), slot)));
-        assert!(tile.votes.batch.is_empty());
+        assert!(tile.vote_batch.deferred.is_empty());
 
         sink.consume(|event: BeaconStateEvent, _| {
             if matches!(event, BeaconStateEvent::LocalGossipVerdict { .. }) {

@@ -305,14 +305,14 @@ impl BeaconStateTile {
     pub(super) fn defer_vote(&mut self, vote: NewGossipMsg, producers: &mut Producers) {
         let pin = self.reader.acquire_in::<PersistCaches>(vote.ssz);
         let relay = self.pin_relay(&vote);
-        self.votes.batch.push(BatchedVote { vote, pin, relay });
-        if self.votes.batch.len() >= VOTE_BATCH_CAP {
+        self.vote_batch.deferred.push(BatchedVote { vote, pin, relay });
+        if self.vote_batch.deferred.len() >= VOTE_BATCH_CAP {
             self.flush_votes(producers);
         }
     }
 
     pub(super) fn flush_votes(&mut self, producers: &mut Producers) {
-        if !self.votes.batch.is_empty() {
+        if !self.vote_batch.deferred.is_empty() {
             self.verify_and_commit_votes(producers);
         }
     }
@@ -323,20 +323,20 @@ impl BeaconStateTile {
     /// per-message verification so only the culprits are rejected.
     #[timed]
     fn verify_and_commit_votes(&mut self, producers: &mut Producers) {
-        debug_assert!(!self.votes.batch.is_empty());
-        BeaconStateCounters::VoteBatchSize.set(self.votes.batch.len() as u64);
+        debug_assert!(!self.vote_batch.deferred.is_empty());
+        BeaconStateCounters::VoteBatchSize.set(self.vote_batch.deferred.len() as u64);
 
         self.prepare_votes(producers);
 
         let batch_ok = self.sig_batch.verify_all();
-        if !batch_ok && !self.votes.pending.is_empty() {
+        if !batch_ok && !self.vote_batch.pending.is_empty() {
             BeaconStateCounters::VoteBatchFallback.inc();
         }
 
         let mut accepted = false;
         let mut committed_ptc = false;
-        self.votes.pending.reverse();
-        while let Some((batched, p, sig)) = self.votes.pending.pop() {
+        self.vote_batch.pending.reverse();
+        while let Some((batched, p, sig)) = self.vote_batch.pending.pop() {
             let m = batched.vote;
             if self.gossip_bans.blocked_in_batch(&m) {
                 continue;
@@ -400,12 +400,12 @@ impl BeaconStateTile {
     fn prepare_votes(&mut self, producers: &mut Producers) {
         self.sig_batch.clear();
         debug_assert!(
-            self.votes.prepared.is_empty() &&
-                self.votes.checked.is_empty() &&
-                self.votes.pending.is_empty()
+            self.vote_batch.prepared.is_empty() &&
+                self.vote_batch.checked.is_empty() &&
+                self.vote_batch.pending.is_empty()
         );
 
-        let mut batch = std::mem::take(&mut self.votes.batch);
+        let mut batch = std::mem::take(&mut self.vote_batch.deferred);
         for batched in batch.drain(..) {
             let BatchedVote { vote, ref pin, .. } = batched;
             if self.gossip_bans.blocked_in_batch(&vote) {
@@ -428,7 +428,7 @@ impl BeaconStateTile {
                 _ => continue,
             };
             match prepared {
-                Ok(p) => self.votes.prepared.push((batched, p)),
+                Ok(p) => self.vote_batch.prepared.push((batched, p)),
                 Err(Feedback::Reject { reason, .. }) => {
                     self.reject_gossip(&vote, data, reason, producers)
                 }
@@ -445,11 +445,11 @@ impl BeaconStateTile {
                 Err(feedback) => Self::local_verdict(&vote, feedback, producers),
             }
         }
-        self.votes.batch = batch;
+        self.vote_batch.deferred = batch;
 
-        let mut prepared = std::mem::take(&mut self.votes.prepared);
-        let mut checked = std::mem::take(&mut self.votes.checked);
-        self.votes
+        let mut prepared = std::mem::take(&mut self.vote_batch.prepared);
+        let mut checked = std::mem::take(&mut self.vote_batch.checked);
+        self.vote_batch
             .checker
             .check_all(prepared.iter().map(|(_, p)| &p.signature), |s| checked.push(s));
         for ((batched, p), sig) in prepared.drain(..).zip(checked.drain(..)) {
@@ -471,7 +471,7 @@ impl BeaconStateTile {
             // signature, paired once.
             let key = p.vote.dedup_key();
             let paired = self
-                .votes
+                .vote_batch
                 .pending
                 .iter()
                 .any(|(m, q, _)| !m.vote.is_api_verified() && q.vote.dedup_key() == key) ||
@@ -480,10 +480,10 @@ impl BeaconStateTile {
             if !paired && !vote.is_api_verified() {
                 self.sig_batch.push_parsed(&p.pubkey, sig, p.signing_root);
             }
-            self.votes.pending.push((batched, p, sig));
+            self.vote_batch.pending.push((batched, p, sig));
         }
-        self.votes.prepared = prepared;
-        self.votes.checked = checked;
+        self.vote_batch.prepared = prepared;
+        self.vote_batch.checked = checked;
     }
 
     pub(super) fn prepare_sync_message(
@@ -804,14 +804,14 @@ impl BeaconStateTile {
     }
 
     fn batch_aggregate(&mut self, aggregate: BatchedVote, producers: &mut Producers) {
-        self.aggregates.batch.push(aggregate);
-        if self.aggregates.batch.len() >= AGGREGATE_BATCH_CAP {
+        self.aggregate_batch.deferred.push(aggregate);
+        if self.aggregate_batch.deferred.len() >= AGGREGATE_BATCH_CAP {
             self.flush_aggregates(producers);
         }
     }
 
     pub(super) fn flush_aggregates(&mut self, producers: &mut Producers) {
-        if !self.aggregates.batch.is_empty() {
+        if !self.aggregate_batch.deferred.is_empty() {
             self.verify_and_commit_aggregates(producers);
         }
     }
@@ -823,8 +823,8 @@ impl BeaconStateTile {
     /// one in the batch can still make it a duplicate, as without the batch.
     #[timed]
     fn verify_and_commit_aggregates(&mut self, producers: &mut Producers) {
-        let mut batch = mem::take(&mut self.aggregates.batch);
-        let mut pending = mem::take(&mut self.aggregates.pending);
+        let mut batch = mem::take(&mut self.aggregate_batch.deferred);
+        let mut pending = mem::take(&mut self.aggregate_batch.pending);
         self.push_batched_aggregates(&batch, &mut pending, producers);
 
         let batch_ok = self.sig_batch.verify_all();
@@ -852,8 +852,8 @@ impl BeaconStateTile {
         }
 
         batch.clear();
-        self.aggregates.batch = batch;
-        self.aggregates.pending = pending;
+        self.aggregate_batch.deferred = batch;
+        self.aggregate_batch.pending = pending;
     }
 
     /// Settles every aggregate that fails a gossip rule, and pushes the
