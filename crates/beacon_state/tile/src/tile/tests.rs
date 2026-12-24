@@ -8423,7 +8423,7 @@ fn a_proposal_waits_on_its_builders_and_falls_back_to_the_pool() {
         ssz_view::{BeaconBlockBodyGloasView, SignedExecutionPayloadBidView},
     };
 
-    use super::seen_proposer_preferences::ProposerPreferences;
+    use crate::seen_proposer_preferences::ProposerPreferences;
 
     let (pre_ssz, block_ssz, _) = sanity_fixture_of("gloas", "empty_block_transition");
     let spec = SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
@@ -8511,8 +8511,9 @@ fn concurrent_builder_configs_report_their_winning_bids_total_payment() {
         ssz_view::BeaconBlockBodyGloasView,
     };
 
-    use super::seen_proposer_preferences::ProposerPreferences;
-    use crate::ssz_hash_gloas::hash_execution_payload_bid;
+    use crate::{
+        seen_proposer_preferences::ProposerPreferences, ssz_hash_gloas::hash_execution_payload_bid,
+    };
 
     let (pre_ssz, block_ssz, _) = sanity_fixture_of("gloas", "builder_payment_after_missed_epochs");
     let spec = SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };

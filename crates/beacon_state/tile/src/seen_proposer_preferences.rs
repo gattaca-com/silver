@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct ProposerPreferences {
+pub struct ProposerPreferences {
     pub fee_recipient: [u8; 20],
     pub target_gas_limit: u64,
 }
@@ -16,7 +16,7 @@ struct SeenPreferences {
 
 /// First valid preferences per `(proposal_slot, dependent_root)`.
 #[derive(Default)]
-pub(super) struct SeenProposerPreferences(FxHashMap<(Slot, B256), SeenPreferences>);
+pub struct SeenProposerPreferences(FxHashMap<(Slot, B256), SeenPreferences>);
 
 impl SeenProposerPreferences {
     pub fn contains(&self, proposal_slot: Slot, dependent_root: &B256) -> bool {

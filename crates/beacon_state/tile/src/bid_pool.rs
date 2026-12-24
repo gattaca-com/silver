@@ -6,7 +6,7 @@ use silver_beacon_state_data::{B256, ExecutionPayloadBid, Slot};
 /// The branch a bid extends: a parent beacon block and, through its full or
 /// empty payload, a parent execution payload. Bids compete within a branch.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-pub(super) struct BidBranch {
+pub struct BidBranch {
     pub slot: Slot,
     pub parent_root: B256,
     pub parent_hash: B256,
@@ -36,7 +36,7 @@ struct BidPoolEntry {
 /// Highest-payout verified bid per branch, and how many bids each builder
 /// has had verified on each branch.
 #[derive(Default)]
-pub(super) struct BidPool {
+pub struct BidPool {
     slot: Slot,
     best: FxHashMap<BidBranch, BidPoolEntry>,
     counts: FxHashMap<(BidBranch, u64), u64>,

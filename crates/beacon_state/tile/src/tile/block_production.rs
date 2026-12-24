@@ -31,12 +31,14 @@ use silver_ssz::block_body::{BeaconBlockBodyFulu, BeaconBlockBodyGloas, EMPTY_SY
 
 use super::{
     BeaconStateTile, Feedback, Producers,
-    bid_pool::BidBranch,
     block::AppliedBlock,
     payload_attributes::{PayloadBasis, PayloadContext},
-    payload_execution_requests::requests_layout_at,
 };
-use crate::stf::{self, decode_bid, get_expected_withdrawals};
+use crate::{
+    bid_pool::BidBranch,
+    payload_execution_requests::requests_layout_at,
+    stf::{self, decode_bid, get_expected_withdrawals},
+};
 
 mod attestation_rewards;
 mod bid_weight;

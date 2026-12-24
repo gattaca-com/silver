@@ -8,9 +8,10 @@ use silver_common::{
     TProducer, ssz_hash_gloas::ExecutionRequestsView, ssz_view::WITHDRAWAL_SIZE,
 };
 
-use super::{BeaconStateTile, Producers, payload_execution_requests::requests_layout_at};
+use super::{BeaconStateTile, Producers};
 use crate::{
     fork_choice::FcuExecutionHashes,
+    payload_execution_requests::requests_layout_at,
     stf::{self, get_expected_withdrawals},
 };
 

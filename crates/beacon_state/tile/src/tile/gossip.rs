@@ -42,7 +42,6 @@ use super::{
     block::lookahead_proposer,
     pending_blocks::{BlockArrival, BlockBlocker},
     pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
-    seen_proposer_preferences::ProposerPreferences,
     state_store::Committees,
 };
 use crate::{
@@ -55,6 +54,7 @@ use crate::{
     merkle,
     payload_attestation_pool::PtcVote,
     seen_aggregates::Coverage,
+    seen_proposer_preferences::ProposerPreferences,
     ssz_hash,
     stf::{
         self, decode_bid, is_gas_limit_target_compatible, max_gas_limit_after,

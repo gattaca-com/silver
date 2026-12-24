@@ -5,7 +5,7 @@ use silver_common::{
     ssz_view::BUILDER_EXIT_REQUEST_SIZE,
 };
 
-pub(super) fn requests_layout_at(spec: &SpecConfig, slot: Slot) -> RequestsLayout {
+pub fn requests_layout_at(spec: &SpecConfig, slot: Slot) -> RequestsLayout {
     RequestsLayout::for_fork(spec.fork_at_slot(slot).since_heze())
 }
 
@@ -14,7 +14,7 @@ pub(super) fn requests_layout_at(spec: &SpecConfig, slot: Slot) -> RequestsLayou
 /// applies them; its block's post-state never does. Payloads without requests
 /// have no entry.
 #[derive(Default)]
-pub(super) struct PayloadExecutionRequests(FxHashMap<B256, Box<[u8]>>);
+pub struct PayloadExecutionRequests(FxHashMap<B256, Box<[u8]>>);
 
 impl PayloadExecutionRequests {
     /// `requests` passed `verify_execution_payload_envelope`, which bounds
