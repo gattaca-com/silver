@@ -31,7 +31,11 @@ use silver_slashing::{SlashingDetection, SlashingPool};
 use crate::{
     error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
+    payload_attestation_pool::PayloadAttestationPool,
+    seen_aggregates::SeenAggregates,
+    seen_validators::{SeenIndices, SeenValidators},
     ssz_hash,
+    sync_contribution_pool::SyncContributionPool,
     tile::{
         attestation_pool::{AttestationPool, UnknownRootVotes},
         attestation_root_memo::AttestationRootMemo,
@@ -41,18 +45,14 @@ use crate::{
         envelope_arrivals::EnvelopeArrivals,
         exit_pool::ExitPool,
         gossip::BatchedVote,
-        payload_attestation_pool::PayloadAttestationPool,
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
         pending_aggregates::PendingAggregates,
         pending_blocks::{PendingBlocks, StagedVerdict},
         pending_envelopes::{BLOCK_WAIT_SLOTS, PendingEnvelopes},
         proposer_preparations::ProposerPreparations,
-        seen_aggregates::SeenAggregates,
         seen_proposer_preferences::SeenProposerPreferences,
-        seen_validators::{SeenIndices, SeenValidators},
         state_store::StateStore,
-        sync_contribution_pool::SyncContributionPool,
     },
 };
 
@@ -72,7 +72,6 @@ mod fork_choice;
 mod fork_data_roots;
 mod gossip;
 mod orphan_pool;
-mod payload_attestation_pool;
 mod payload_attributes;
 mod payload_execution_requests;
 mod payload_publication;
@@ -80,13 +79,10 @@ mod pending_aggregates;
 mod pending_blocks;
 mod pending_envelopes;
 mod proposer_preparations;
-mod seen_aggregates;
 mod seen_proposer_preferences;
-mod seen_validators;
 mod shuffling_cache;
 mod slashing_detection;
 mod state_store;
-mod sync_contribution_pool;
 mod validator_custody;
 
 pub use validator_custody::ValidatorCustody;

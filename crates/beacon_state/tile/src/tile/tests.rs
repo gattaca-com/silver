@@ -5120,7 +5120,7 @@ fn sync_aggregator_slot(imm: &Immutable, qualify: bool) -> (u64, u64) {
     for slot in 31..4096 {
         for sub in 0..4u64 {
             let proof = test_signing::sync_selection_proof(0, slot, sub, imm);
-            if super::sync_contribution_pool::is_sync_aggregator(&proof) == qualify {
+            if crate::sync_contribution_pool::is_sync_aggregator(&proof) == qualify {
                 return (slot, sub);
             }
         }
@@ -5133,7 +5133,7 @@ fn sync_aggregator_slot_for_two_subcommittees(imm: &Immutable) -> (u64, u64, u64
         let mut first = None;
         for sub in 0..4u64 {
             let proof = test_signing::sync_selection_proof(0, slot, sub, imm);
-            if super::sync_contribution_pool::is_sync_aggregator(&proof) {
+            if crate::sync_contribution_pool::is_sync_aggregator(&proof) {
                 if let Some(other) = first {
                     return (slot, other, sub);
                 }

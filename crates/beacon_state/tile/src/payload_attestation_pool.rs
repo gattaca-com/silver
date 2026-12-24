@@ -9,8 +9,7 @@ use silver_common::{
 };
 
 pub(super) use self::message::{PreparedPtc, PtcMessage, PtcVotes};
-use super::seen_validators::SeenValidators;
-use crate::{feedback::Feedback, fork_choice::PTC_MASK_WORDS};
+use crate::{feedback::Feedback, fork_choice::PTC_MASK_WORDS, seen_validators::SeenValidators};
 
 mod message;
 

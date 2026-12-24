@@ -9,8 +9,8 @@ use silver_common::{
 };
 use silver_slashing::{Offence, SignedHeader};
 
-use super::{BeaconStateTile, Producers, block::ParsedBlock, seen_validators::SeenIndices};
-use crate::error::PrecheckError;
+use super::{BeaconStateTile, Producers, block::ParsedBlock};
+use crate::{error::PrecheckError, seen_validators::SeenIndices};
 
 impl BeaconStateTile {
     /// Closed gossip keys cannot add evidence, so they skip hashing and BLS.

@@ -17,12 +17,12 @@ use silver_ssz::block_body::EMPTY_SYNC_AGGREGATE;
 #[cfg(test)]
 pub(super) use self::messages::is_sync_aggregator;
 pub(super) use self::messages::{PreparedSyncMessage, SyncContribution, SyncMessage};
-use super::{
-    attestation_pool::InsertOutcome,
+use crate::{
+    counters::BeaconStateCounters,
+    feedback::Feedback,
     seen_aggregates::{Coverage, SeenAggregates},
     seen_validators::SeenValidators,
 };
-use crate::{counters::BeaconStateCounters, feedback::Feedback};
 
 mod messages;
 
@@ -48,6 +48,15 @@ struct ContributionEntry {
 struct ReceivedContribution {
     aggregation_bits: [u64; SYNC_SUBCOMMITTEE_MASK_WORDS],
     signature: [u8; 96],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsertOutcome {
+    Inserted,
+    Duplicate,
+    Stale,
+    Full,
+    Invalid,
 }
 
 pub(super) struct SyncContributionPool {
@@ -405,7 +414,7 @@ mod tests {
     const LAST_POSITION: usize = SYNC_SUBCOMMITTEE_SIZE - 1;
 
     impl SyncContributionPool {
-        pub(in crate::tile) fn contribution_ssz(
+        pub(crate) fn contribution_ssz(
             &self,
             slot: Slot,
             subcommittee_index: u64,

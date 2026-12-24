@@ -14,11 +14,11 @@ use silver_common::{
     },
 };
 
-use super::{
-    BeaconStateTile, Feedback, Producers, SelectedHead,
+use super::{BeaconStateTile, Feedback, Producers, SelectedHead};
+use crate::{
     payload_attestation_pool::{PreparedPtc, PtcVotes},
+    stf,
 };
-use crate::stf;
 
 impl BeaconStateTile {
     #[timed]
