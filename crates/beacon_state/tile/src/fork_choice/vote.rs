@@ -59,7 +59,7 @@ impl VoteTarget {
 /// Each vote stores two small ids into `targets`, not the targets themselves.
 /// A vote is then 8 bytes, so a scan over all validators reads far less memory.
 #[derive(Default)]
-pub struct VoteTracker {
+pub(super) struct VoteTracker {
     pub(super) votes: Vec<Vote>,
     /// Validator indices whose vote moved since the last `recompute_head`.
     pub(super) dirty: Vec<u32>,
@@ -158,13 +158,13 @@ impl VoteTracker {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct Vote {
+pub(super) struct Vote {
     latest: u32,
     applied: u32,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct WeightDelta {
+pub(super) struct WeightDelta {
     pub pending: i64,
     pub empty: i64,
     pub full: i64,
@@ -264,15 +264,15 @@ impl ForkChoice {
         let Some(idx) = self.find_node_idx(&target.block_root) else {
             return VoteStatus::UnknownBlock;
         };
-        match self.checkpoint_block_of(idx, target.target_epoch * SLOTS_PER_EPOCH) {
-            Some(root) if root == vote.target_root => {}
+        match self.ancestor_at(idx, target.target_epoch * SLOTS_PER_EPOCH) {
+            Some(block) if block.block_root == vote.target_root => {}
             Some(_) => return VoteStatus::WrongTarget,
             None => return VoteStatus::Unverifiable,
         }
         if target.target_epoch != shuffling.epoch || !self.shares_shuffling(idx, shuffling) {
             return VoteStatus::Unverifiable;
         }
-        let node = self.node(idx);
+        let node = &self.nodes[idx];
         // Gossip can still pool a vote for a newer block, so its payload
         // checks apply even when the vote cannot carry weight.
         let newer = node.slot > target.attestation_slot;
@@ -299,7 +299,7 @@ impl ForkChoice {
         if newer { VoteStatus::NewerThanVote } else { VoteStatus::Eligible }
     }
 
-    pub(crate) fn record_block_vote(
+    pub(super) fn record_block_vote(
         &mut self,
         vote: BlockVote,
         shuffling: ShufflingId,

@@ -7,7 +7,7 @@ use silver_beacon_state_data::{
     StateView, bls::CheckedSignature,
 };
 use silver_common::{
-    BeaconStateEvent, PayloadValidationStatus, SYNC_FETCH_CEILING, hex32,
+    BeaconStateEvent, PayloadValidationStatus, hex32,
     ssz_view::{
         PAYLOAD_ATTESTATION_SIZE, PayloadAttestationDataView as PayloadAttestationData,
         PayloadAttestationMessageView as PayloadAttestationMessage,
@@ -15,29 +15,28 @@ use silver_common::{
     },
 };
 
-use super::{BeaconStateTile, Feedback, Producers, SelectedHead};
+use super::{BeaconStateTile, Feedback, Producers};
 use crate::{
-    payload_attestation_pool::PtcVote, payload_votes::PayloadVotes,
+    fork_choice::SelectedHead, payload_attestation_pool::PtcVote, payload_votes::PayloadVotes,
     shuffling_cache::ShufflingRequest, stf, unverified::Unverified,
 };
 
 impl BeaconStateTile {
     #[timed]
     pub(super) fn refresh_justified_balances(&mut self) {
-        let jc = self.fork_choice.justified_checkpoint;
-        if !self.fork_choice.justified.stale(jc) {
+        if !self.fork_choice.justified_balances_stale() {
             return;
         }
 
         let sid = self.justified_state();
         let validators = self.states.read_view(sid).validators;
-        self.fork_choice.justified.install(jc, validators);
+        self.fork_choice.install_justified_balances(validators);
     }
 
     /// Justified is lifted only to resident roots; fall back to the head if
     /// somehow absent (boot before the anchor node is wired).
     fn justified_state(&mut self) -> StateId {
-        self.checkpoint_state(self.fork_choice.justified_checkpoint).unwrap_or(self.last_applied)
+        self.checkpoint_state(self.fork_choice.justified_checkpoint()).unwrap_or(self.last_applied)
     }
 
     /// `false` when none is pending.
@@ -54,28 +53,20 @@ impl BeaconStateTile {
     #[timed]
     pub(super) fn precompute_justified_balances(&mut self) {
         let epoch = self.last_applied_block_slot() / SLOTS_PER_EPOCH;
-        let Some(idx) = self.fork_choice.find_node_idx(&self.head_block_root()) else {
+        let Some(cp) = self.fork_choice.next_justified(&self.head_block_root(), epoch) else {
             return;
         };
-        let Some(root) = self.fork_choice.checkpoint_block_of(idx, epoch * SLOTS_PER_EPOCH) else {
-            return;
-        };
-        let cp = Checkpoint { epoch, root };
-        if !self.fork_choice.justified.wants_candidate(cp) {
-            return;
-        }
         let Some(sid) = self.checkpoint_state(cp) else {
             return;
         };
         let validators = self.states.read_view(sid).validators;
-        self.fork_choice.justified.precompute(cp, validators);
+        self.fork_choice.precompute_justified_balances(cp, validators);
     }
 
     /// The spec's checkpoint state. With the boundary slot skipped, the root's
     /// post-state predates the epoch transition that sets effective balances.
     fn checkpoint_state(&mut self, cp: Checkpoint) -> Option<StateId> {
-        let idx = self.fork_choice.find_node_idx(&cp.root)?;
-        let block_state = self.fork_choice.node(idx).state_id;
+        let block_state = self.fork_choice.block(&cp.root)?.state_id;
         Some(self.epoch_start_state(block_state, cp.epoch * SLOTS_PER_EPOCH))
     }
 
@@ -98,10 +89,9 @@ impl BeaconStateTile {
     /// Runs on every recompute: a slashing can add equivocators mid-slot.
     fn weigh_boost_parent_equivocators(&mut self) {
         let Some(parent) = self.fork_choice.equivocated_boost_parent() else { return };
+        let (slot, state_id) = (parent.slot, parent.state_id);
         let justified = self.justified_state();
-        let node = self.fork_choice.node(parent);
-        let slot = node.slot;
-        let view = self.states.read_view(node.state_id);
+        let view = self.states.read_view(state_id);
         let request = ShufflingRequest::new(&view, slot / SLOTS_PER_EPOCH)
             .expect("shuffling decision is in the block's state history");
         let shuffling = self.shuffling_cache.get(request);
@@ -136,62 +126,26 @@ impl BeaconStateTile {
             return;
         }
 
-        let floor = if let Some(lca_slot) =
-            self.fork_choice.lca_slot(self.last_seen_head_root, head)
-        {
-            crate::BeaconStateCounters::Reorgs.inc();
-            silver_log::info!(
-                from = hex32(&self.last_seen_head_root),
-                to = hex32(&head),
-                lca_slot,
-                "fork-choice reorg"
-            );
-            producers.produce(BeaconStateEvent::Reorg { lca_slot });
-            lca_slot
-        } else {
-            let old = self.fork_choice.find_node_idx(&self.last_seen_head_root).expect("ancestor");
-            self.fork_choice.node(old).slot
-        };
+        let floor =
+            if let Some(lca_slot) = self.fork_choice.lca_slot(self.last_seen_head_root, head) {
+                crate::BeaconStateCounters::Reorgs.inc();
+                silver_log::info!(
+                    from = hex32(&self.last_seen_head_root),
+                    to = hex32(&head),
+                    lca_slot,
+                    "fork-choice reorg"
+                );
+                producers.produce(BeaconStateEvent::Reorg { lca_slot });
+                lca_slot
+            } else {
+                self.fork_choice.block(&self.last_seen_head_root).map_or(0, |old| old.slot)
+            };
 
         // Control's tail can still be near finality after a retarget.
         let floor = if replay { 0 } else { floor };
-        self.remaining_sync_gaps = self.publish_sync_gaps(selected.idx, floor, producers);
+        self.remaining_sync_gaps =
+            self.fork_choice.sync_gaps(&head, floor, |gap| producers.produce(gap));
         self.last_seen_head_root = head;
-    }
-
-    /// Bound the walk by parent links. One link can skip more than a whole
-    /// window.
-    pub(super) fn publish_sync_gaps(
-        &self,
-        mut idx: usize,
-        floor: Slot,
-        producers: &mut Producers,
-    ) -> Option<(usize, Slot)> {
-        let mut gaps = [0; SYNC_FETCH_CEILING as usize];
-        let mut count = 0;
-        for _ in 0..SYNC_FETCH_CEILING {
-            let child = self.fork_choice.node(idx);
-            if child.slot <= floor {
-                break;
-            }
-            let Some(parent) = self.fork_choice.parent(idx) else { break };
-            if child.slot.saturating_sub(parent.slot) > 1 {
-                gaps[count] = idx;
-                count += 1;
-            }
-            idx = child.parent_ix;
-        }
-
-        for &child_idx in gaps[..count].iter().rev() {
-            let child = self.fork_choice.node(child_idx);
-            producers.produce(BeaconStateEvent::SyncGap {
-                parent_slot: self.fork_choice.node(child.parent_ix).slot,
-                child_slot: child.slot,
-                child_root: child.block_root,
-            });
-        }
-        (self.fork_choice.node(idx).slot > floor && self.fork_choice.parent(idx).is_some())
-            .then_some((idx, floor))
     }
 
     /// Monotonically lift fork-choice justified/finalized from the head post-
@@ -214,12 +168,7 @@ impl BeaconStateTile {
     /// Index bundle of fork-choice's canonical tip. For gossip-object
     /// validation per spec ("the head state").
     pub(super) fn canonical_state_id(&self) -> StateId {
-        let head_root = self.fork_choice.find_head();
-        let idx = self
-            .fork_choice
-            .find_node_idx(&head_root)
-            .expect("find_head returns a node-resident root");
-        self.fork_choice.node(idx).state_id
+        self.fork_choice.head().state_id
     }
 
     /// EL payload verdict, from either newPayload or an FCU response.
@@ -247,12 +196,8 @@ impl BeaconStateTile {
     }
 
     fn payload_committee(&self, root: &B256, slot: Slot) -> Option<(StateView<'_>, &PtcCommittee)> {
-        let idx = self.fork_choice.find_node_idx(root)?;
-        let node = self.fork_choice.node(idx);
-        if node.slot != slot {
-            return None;
-        }
-        let view = self.states.read_view(node.state_id);
+        let block = self.fork_choice.block(root).filter(|block| block.slot == slot)?;
+        let view = self.states.read_view(block.state_id);
         let committee =
             stf::get_ptc(&view.epoch, self.spec.gloas_fork_epoch, view.slot.current_epoch(), slot)?;
         Some((view, committee))

@@ -10,7 +10,6 @@ use silver_common::{
 };
 
 use super::{BeaconStateTile, Producers, gossip::EnvelopeCheck};
-use crate::fork_choice::ExecutionStatus;
 
 impl BeaconStateTile {
     pub(super) fn publish_payload_envelope(
@@ -83,9 +82,7 @@ impl BeaconStateTile {
         };
         let view = self.states.read_view(state_id);
         let state = view.slot.state();
-        if self.fork_choice.nodes.iter().any(|node| {
-            node.block_root == block_root && node.execution_status == ExecutionStatus::Invalid
-        }) {
+        if self.fork_choice.is_payload_invalid(&block_root) {
             return Err(LocalGossipFailure::Invalid);
         }
         let proposer_index = state.latest_block_header.proposer_index;

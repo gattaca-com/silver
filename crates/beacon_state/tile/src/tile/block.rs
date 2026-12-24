@@ -1,8 +1,8 @@
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BeaconBlockHeader, BodyFork, BodyOffsets, Epoch, SLOTS_PER_EPOCH, ShufflingId, Slot,
-    StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
+    B256, BeaconBlockHeader, BodyFork, BodyOffsets, Epoch, SLOTS_PER_EPOCH, Slot, StateId,
+    StateReadView, StateView, bls, hash_tree_root_block_header,
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
@@ -19,7 +19,7 @@ use super::{
 use crate::{
     block::{AppliedBlock, ParsedBlock, StagedBlock},
     error::{PrecheckError, RejectReason},
-    fork_choice::{BlockImport, ExecutionStatus, ForkChoiceNode, PayloadStatus},
+    fork_choice::{ExecutionStatus, ForkChoiceNode, PayloadStatus},
     pending_blocks::BlockBlocker,
     pending_envelopes::EnvelopeArrival,
 };
@@ -187,31 +187,17 @@ impl BeaconStateTile {
     }
 
     fn send_fcu(&mut self, producers: &mut Producers) {
-        let fcu = self.fork_choice_update();
+        let fcu = self.fork_choice.fcu_request();
         self.sent_fcu = Some(forkchoice_hashes(&fcu));
         producers.produce(EngineReq::Fcu(fcu));
     }
 
     pub(super) fn send_fcu_on_change(&mut self, producers: &mut Producers) {
-        let fcu = self.fork_choice_update();
+        let fcu = self.fork_choice.fcu_request();
         let hashes = Some(forkchoice_hashes(&fcu));
         if self.sent_fcu != hashes {
             self.sent_fcu = hashes;
             producers.produce(EngineReq::Fcu(fcu));
-        }
-    }
-
-    pub(super) fn fork_choice_update(&self) -> EngineFcuReq {
-        let hashes = self.fork_choice.fcu_execution_hashes();
-        EngineFcuReq {
-            block_root: hashes.head_payload_root,
-            head_block_hash: hashes.head_block_hash,
-            safe_block_hash: hashes.safe_block_hash,
-            finalized_block_hash: hashes.finalized_block_hash,
-            is_gloas: self
-                .fork_choice
-                .find_node_idx(&hashes.head_root)
-                .is_some_and(|idx| self.fork_choice.node(idx).payload.is_gloas),
         }
     }
 
@@ -459,8 +445,7 @@ impl BeaconStateTile {
         let body = SignedBeaconBlockView::body(data);
         let offsets = BodyOffsets::new(body, parsed.fork.body_fork()).ok()?;
         let parent_hash = ssz_view::ExecutionPayloadView::parent_hash(offsets.payload().bytes());
-        let parent =
-            self.fork_choice.node(self.fork_choice.find_node_idx(&parsed.header.parent_root)?);
+        let parent = self.fork_choice.block(&parsed.header.parent_root)?;
         (*parent_hash == parent.payload.bid_block_hash).then_some(parent.block_root)
     }
 
@@ -525,82 +510,10 @@ impl BeaconStateTile {
         block_data: &[u8],
         mut emit: impl FnMut(BeaconStateEvent),
     ) {
-        let AppliedBlock {
-            id: new_id,
-            justified,
-            unrealized,
-            execution_block_hash,
-            bid_block_hash,
-            votes,
-        } = applied;
-
-        let is_gloas = parsed.fork.since_gloas();
-        let (parent_payload_status, bid_block_hash, payload_verified) = if is_gloas {
-            (parsed.parent_payload_status, bid_block_hash, false)
-        } else {
-            (PayloadStatus::Full, execution_block_hash, true)
-        };
-
-        let current_slot = self.ticker.current_slot();
-        self.fork_choice.on_tick(current_slot);
-        let is_current_slot = parsed.header.slot == current_slot;
-        let timely = is_current_slot && self.ticker.is_before_attesting_interval(is_gloas);
-        let ptc_timely =
-            is_current_slot && self.ticker.is_before_payload_attestation_due(current_slot);
-
+        let new_id = applied.id;
         let view = self.states.read_view(new_id);
-        for (vote, validators) in votes.votes.iter() {
-            if let Some(shuffling) = ShufflingId::from_state(&view, vote.target.target_epoch) {
-                self.fork_choice.record_block_vote(
-                    *vote,
-                    shuffling,
-                    validators,
-                    view.validators.count(),
-                );
-            }
-        }
-
-        // Spec `on_block` takes the head before the new block joins the store.
-        let head_before = self.fork_choice.find_head();
-        self.fork_choice.on_block(BlockImport {
-            slot: parsed.header.slot,
-            block_root: parsed.block_root,
-            state_root: parsed.header.state_root,
-            parent_root: parsed.header.parent_root,
-            execution_block_hash,
-            justified,
-            unrealized_justified: unrealized.0,
-            unrealized_finalized: unrealized.1,
-            state_id: new_id,
-            bid_block_hash,
-            parent_payload_status,
-            payload_verified,
-            is_gloas,
-            timely,
-            ptc_timely,
-            proposer_index: parsed.header.proposer_index,
-        });
-
-        for &idx in &votes.equivocators {
-            self.fork_choice.mark_equivocating(idx as usize);
-        }
-        self.states.recycle(votes);
-
-        // Spec `update_proposer_boost_root`: the FIRST current-slot block that
-        // arrived before the attesting deadline gets a transient weight bonus,
-        // expired at the next slot boundary by the fork-choice tick, and only
-        // when it shares the head's shuffling dependent root, so a block whose
-        // proposer was chosen on another branch cannot pull the head over. Set
-        // before `recompute_head` so `apply_score_changes` folds it in.
-        let same_dependent_root = || {
-            let epoch = current_slot / SLOTS_PER_EPOCH;
-            self.fork_choice.shuffling_dependent_root(&head_before, epoch) ==
-                self.fork_choice.shuffling_dependent_root(&parsed.block_root, epoch)
-        };
-
-        if timely && self.fork_choice.proposer_boost_root == [0u8; 32] && same_dependent_root() {
-            self.fork_choice.set_proposer_boost(parsed.block_root);
-        }
+        self.fork_choice.import_block(&parsed, &applied, &view, &self.ticker);
+        self.states.recycle(applied.votes);
 
         // Adopt the new block before recompute so `lift_checkpoints` reads ITS
         // post-state checkpoints — an epoch-boundary block's justified advance
@@ -608,7 +521,7 @@ impl BeaconStateTile {
         // `last_applied` back to the head if this block lost.
         self.last_applied = new_id;
 
-        if is_gloas {
+        if parsed.fork.since_gloas() {
             self.notify_ptc_from_block(block_data, parsed.fork.body_fork());
         }
 
@@ -667,7 +580,7 @@ impl BeaconStateTile {
         };
 
         let block_root = hash_tree_root_block_header(&block_header);
-        if self.fork_choice.find_node_idx(&block_root).is_some() {
+        if self.fork_choice.contains(&block_root) {
             return Err(PrecheckError::BlockKnown { block_root });
         }
         self.pending_blocks.check_block(block_root)?;
@@ -692,7 +605,7 @@ impl BeaconStateTile {
         }
 
         self.pending_blocks.check_parent(parent_root, block_root)?;
-        let Some(parent_idx) = self.fork_choice.find_node_idx(&parent_root) else {
+        let Some(parent_node) = self.fork_choice.block(&parent_root) else {
             let last_applied_slot = self.head_state_slot();
             return Err(PrecheckError::ParentMissing {
                 parent_root,
@@ -703,7 +616,6 @@ impl BeaconStateTile {
             });
         };
 
-        let parent_node = self.fork_choice.node(parent_idx);
         let parent_state_id = parent_node.state_id;
 
         let rv = self.states.read_view(parent_state_id);
@@ -831,10 +743,7 @@ impl BeaconStateTile {
             return err;
         };
         let parent_root = SignedBeaconBlockView::parent_root(data);
-        let parent_state_id = self
-            .fork_choice
-            .find_node_idx(parent_root)
-            .map(|idx| self.fork_choice.node(idx).state_id);
+        let parent_state_id = self.fork_choice.block(parent_root).map(|parent| parent.state_id);
         let state_id = parent_state_id.unwrap_or(self.last_applied);
         let rv = self.states.read_view(state_id);
 

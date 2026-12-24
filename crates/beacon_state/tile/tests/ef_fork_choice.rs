@@ -117,7 +117,7 @@ fn run_checks(name: &str, si: usize, tile: &BeaconStateTile, checks: &Mapping) {
     let fc = tile.ef_fork_choice();
     if let Some(h) = checks.get("head").and_then(Value::as_mapping) {
         let root = fc.find_head();
-        let slot = fc.find_node_idx(&root).map(|i| fc.node(i).slot).unwrap_or(0);
+        let slot = fc.block(&root).map(|block| block.slot).unwrap_or(0);
         assert_eq!(
             slot,
             h.get("slot").and_then(Value::as_u64).unwrap(),
@@ -138,7 +138,7 @@ fn run_checks(name: &str, si: usize, tile: &BeaconStateTile, checks: &Mapping) {
         }
     }
     if let Some(c) = checks.get("justified_checkpoint").and_then(Value::as_mapping) {
-        let cp = fc.justified_checkpoint;
+        let cp = fc.justified_checkpoint();
         assert_eq!((cp.epoch, cp.root), epoch_root(c), "{name} step {si}: justified_checkpoint");
     }
     if let Some(c) = checks.get("finalized_checkpoint").and_then(Value::as_mapping) {
@@ -147,7 +147,7 @@ fn run_checks(name: &str, si: usize, tile: &BeaconStateTile, checks: &Mapping) {
     }
     if let Some(pbr) = checks.get("proposer_boost_root").and_then(Value::as_str) {
         assert_eq!(
-            fc.proposer_boost_root,
+            fc.proposer_boost_root(),
             parse_root(pbr),
             "{name} step {si}: proposer_boost_root"
         );

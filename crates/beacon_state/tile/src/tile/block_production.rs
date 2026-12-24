@@ -689,11 +689,11 @@ impl BeaconStateTile {
         let from = if self.head_block_root() == proposal.parent_root {
             self.last_applied
         } else {
-            let node = self.fork_choice.find_node_idx(&proposal.parent_root).ok_or_else(|| {
+            let parent = self.fork_choice.block(&proposal.parent_root).ok_or_else(|| {
                 silver_log::warn!(slot = proposal.slot, "proposal parent left fork choice");
                 ProduceBlockFailure::Internal
             })?;
-            self.fork_choice.node(node).state_id
+            parent.state_id
         };
         let parent = self.epoch_start_state(from, proposal.slot);
         let proposer = self
@@ -1162,16 +1162,15 @@ impl BeaconStateTile {
         slot: Slot,
         parent_root: B256,
     ) -> Result<(B256, bool), ProduceBlockFailure> {
-        let node = self.fork_choice.find_node_idx(&parent_root).ok_or_else(|| {
+        let parent = self.fork_choice.block(&parent_root).ok_or_else(|| {
             silver_log::warn!(slot, "proposal parent left fork choice");
             ProduceBlockFailure::Internal
         })?;
-        let full = self.fork_choice.should_build_on_full(node, slot);
-        let node = self.fork_choice.node(node);
+        let full = self.fork_choice.should_build_on_full(parent, slot);
         let parent_hash = if full {
-            node.payload.bid_block_hash
+            parent.payload.bid_block_hash
         } else {
-            self.states.read_view(node.state_id).slot.state().latest_block_hash
+            self.states.read_view(parent.state_id).slot.state().latest_block_hash
         };
         Ok((parent_hash, full))
     }

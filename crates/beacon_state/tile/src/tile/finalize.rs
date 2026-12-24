@@ -1,5 +1,5 @@
 use flux_profiler::timed;
-use silver_beacon_state_data::{SLOTS_PER_EPOCH, StateId};
+use silver_beacon_state_data::{B256, SLOTS_PER_EPOCH, StateId};
 
 use super::BeaconStateTile;
 
@@ -17,16 +17,9 @@ impl BeaconStateTile {
         // to a block we actually hold).
         let hf = self.head_finalized_checkpoint();
         self.fork_choice.lift_finalized(hf);
-
-        let fin_root = self.fork_choice.finalized_checkpoint().root;
-        let Some(fin_idx) = self.fork_choice.find_node_idx(&fin_root) else {
-            return;
-        };
-        if fin_idx == 0 {
-            return; // already the base
+        if let Some(winner) = self.fork_choice.state_to_finalize() {
+            self.finalize(winner);
         }
-        let winner = self.fork_choice.node(fin_idx).state_id;
-        self.finalize(winner);
     }
 
     /// Promote the winner into the per-tier bases and re-anchor the survivors.
@@ -39,17 +32,14 @@ impl BeaconStateTile {
         // is now the finalized block) are exactly the deltas to re-base.
         self.fork_choice.prune();
         let fork_choice = &self.fork_choice;
+        let known = |root: &B256| fork_choice.contains(root);
         let finalized_epoch = fork_choice.finalized_checkpoint().epoch;
         let finalized_slot = finalized_epoch * SLOTS_PER_EPOCH;
-        self.pending_blocks
-            .drop_outdated(finalized_slot, |parent| fork_choice.find_node_idx(parent).is_some());
-        self.states
-            .drop_outdated(finalized_epoch, |root| fork_choice.find_node_idx(root).is_some());
-        self.block_production.drop_outdated(|parent| fork_choice.find_node_idx(parent).is_some());
-        self.payload_execution_requests
-            .drop_outdated(|root| fork_choice.find_node_idx(root).is_some());
-        self.pending_envelopes
-            .drop_outdated(finalized_slot, |root| fork_choice.find_node_idx(root).is_some());
+        self.pending_blocks.drop_outdated(finalized_slot, known);
+        self.states.drop_outdated(finalized_epoch, known);
+        self.block_production.drop_outdated(known);
+        self.payload_execution_requests.drop_outdated(known);
+        self.pending_envelopes.drop_outdated(finalized_slot, known);
 
         // `on_slot_start` may have rolled the head past the last node, and
         // staged blocks hold committed ids of their own: neither is a
@@ -65,7 +55,7 @@ impl BeaconStateTile {
 
         self.detection.proposals.prune_finalized(finalized_slot);
 
-        let finalized = self.states.read_view(self.fork_choice.node(0).state_id);
+        let finalized = self.states.read_view(self.fork_choice.base().state_id);
         self.operations.prune(&finalized);
     }
 }

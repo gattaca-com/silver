@@ -4,13 +4,12 @@ use silver_beacon_state_data::{
     SpecConfig, SszRecord, Withdrawal,
 };
 use silver_common::{
-    BeaconStateEvent, PreparedPayloadAttributes, ProduceBlockFailure, TCacheProducer, TCacheRead,
-    TProducer, ssz_hash_gloas::ExecutionRequestsView, ssz_view::WITHDRAWAL_SIZE,
+    BeaconStateEvent, EngineFcuReq, PreparedPayloadAttributes, ProduceBlockFailure, TCacheProducer,
+    TCacheRead, TProducer, ssz_hash_gloas::ExecutionRequestsView, ssz_view::WITHDRAWAL_SIZE,
 };
 
 use super::{BeaconStateTile, Producers};
 use crate::{
-    fork_choice::FcuExecutionHashes,
     payload_execution_requests::requests_layout_at,
     stf::{self, get_expected_withdrawals},
 };
@@ -101,17 +100,13 @@ impl BeaconStateTile {
             .or(fallback_fee_recipient)
             .ok_or(ProduceBlockFailure::NoFeeRecipient)?;
 
-        let FcuExecutionHashes {
-            head_root,
-            head_block_hash,
-            safe_block_hash,
-            finalized_block_hash,
-            ..
-        } = self.fork_choice.fcu_execution_hashes();
+        let head_root = self.fork_choice.find_head();
         if head_root != self.head_block_root() {
             silver_log::warn!(slot, "head state does not follow fork choice; payload not prepared");
             return Err(ProduceBlockFailure::Internal);
         }
+        let EngineFcuReq { head_block_hash, safe_block_hash, finalized_block_hash, .. } =
+            self.fork_choice.fcu_request();
         let (head_block_hash, full_parent) = if is_gloas {
             self.execution_parent(slot, head_root)?
         } else {
