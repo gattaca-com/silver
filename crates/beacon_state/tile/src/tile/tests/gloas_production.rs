@@ -16,7 +16,6 @@ use silver_common::{
 };
 
 use super::*;
-use crate::tile::block_production::BlockProduction;
 
 mod publication;
 
@@ -262,7 +261,8 @@ fn self_build_commits_payload_fields_and_caches_its_unsigned_envelope() {
     let another = rig.one_block(3);
     assert_ne!(another.envelope_header, block.envelope_header);
     assert!(rig.tile.local_payload_envelope(rig.proposal.slot, &root).is_some());
-    rig.tile.block_production.prune_before(rig.proposal.slot + 1, &mut rig.adapter.producers);
+    rig.tile.block_production.prune_before(rig.proposal.slot + 1);
+    rig.tile.answer_complete(&mut rig.adapter.producers);
     assert!(rig.tile.local_payload_envelope(rig.proposal.slot, &root).is_none());
 }
 
@@ -343,7 +343,8 @@ fn slot_pruning_releases_requests_waiting_on_builders() {
     let mut rig = ProductionRig::new("empty_block_transition");
     rig.proposal.builder_config_hash = Some([1; 32]);
     let attrs = rig.start(1);
-    rig.tile.block_production.prune_before(rig.proposal.slot + 1, &mut rig.adapter.producers);
+    rig.tile.block_production.prune_before(rig.proposal.slot + 1);
+    rig.tile.answer_complete(&mut rig.adapter.producers);
     let answers = rig.answers();
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[0].1.err(), Some(ProduceBlockFailure::PayloadUnavailable));

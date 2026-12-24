@@ -4,6 +4,7 @@ mod attestation_pool;
 pub mod attestation_root_memo;
 mod bid_pool;
 mod block;
+mod block_production;
 pub mod counters;
 mod envelope_arrivals;
 pub mod error;
