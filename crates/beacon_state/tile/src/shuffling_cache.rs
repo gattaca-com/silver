@@ -1,10 +1,15 @@
 use blst::min_pk::PublicKey;
 use flux_profiler::timed;
-use silver_beacon_state_data::{B256, Epoch, SLOTS_PER_EPOCH, ShufflingId, StateReadView, bls};
+use silver_beacon_state_data::{
+    B256, Epoch, SLOTS_PER_EPOCH, ShufflingId, StateReadView, StateView, bls,
+};
 use silver_common::{BeaconStateEvent, TCacheProducer, TProducer};
 use silver_preset::SHUFFLE_ROUND_COUNT;
 
-use crate::{shuffling::Seed, stf};
+use crate::{
+    shuffling::{Committees, Seed},
+    stf,
+};
 
 // Steady state holds {E-1, E, E+1} plus reorg/precompute transients.
 const MAX_SHUFFLING_CACHE: usize = 8;
@@ -29,11 +34,6 @@ pub struct ShufflingRequest<'a, 'v> {
 impl<'a, 'v> ShufflingRequest<'a, 'v> {
     pub fn new(view: &'a StateReadView<'v>, epoch: Epoch) -> Option<Self> {
         Some(Self { view, id: ShufflingId::from_state(view, epoch)? })
-    }
-
-    pub fn of(view: &'a StateReadView<'v>, id: ShufflingId) -> Self {
-        debug_assert_eq!(ShufflingId::from_state(view, id.epoch), Some(id));
-        Self { view, id }
     }
 
     pub fn id(&self) -> ShufflingId {
@@ -192,6 +192,12 @@ impl ShufflingCache {
 
     pub fn find(&self, id: ShufflingId) -> Option<stf::EpochShuffling<'_>> {
         self.entries.iter().find(|entry| entry.id == Some(id)).map(ShufflingEntry::shuffling)
+    }
+
+    /// Shuffles unless `id`, which `view` must decide, is cached.
+    pub fn committees<'a>(&'a mut self, view: StateView<'a>, id: ShufflingId) -> Committees<'a> {
+        let shuffling = self.get(ShufflingRequest { view: &view, id });
+        Committees { view, shuffling, shuffling_id: id }
     }
 
     /// `None` unless the state is in the block's epoch and holds both decision

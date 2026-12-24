@@ -28,13 +28,17 @@ use silver_common::{
 use silver_config::{PendingBounds, SyncingConfig};
 use silver_slashing::{SlashingDetection, SlashingPool};
 
+// `pub` for the crate's `attestation_root_memo` criterion bench.
+pub use crate::attestation_root_memo;
 use crate::{
     attestation_pool::AttestationPool,
     error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
     payload_attestation_pool::PayloadAttestationPool,
     seen_validators::SeenIndices,
+    shuffling_cache::ShufflingCache,
     ssz_hash,
+    state_store::StateStore,
     sync_contribution_pool::SyncContributionPool,
     tile::{
         bid_pool::BidPool,
@@ -50,24 +54,17 @@ use crate::{
         pending_envelopes::{BLOCK_WAIT_SLOTS, PendingEnvelopes},
         proposer_preparations::ProposerPreparations,
         seen_proposer_preferences::SeenProposerPreferences,
-        state_store::StateStore,
     },
     unverified::Unverified,
 };
-
-mod precomputed_epochs;
-// `pub` for the crate's `attestation_root_memo` criterion bench.
-pub use crate::attestation_root_memo;
 mod bid_pool;
 mod block;
 mod block_production;
 mod bls_change_pool;
 mod envelope_arrivals;
-mod epoch_boundary_precompute;
 mod exit_pool;
 mod finalize;
 mod fork_choice;
-mod fork_data_roots;
 mod gossip;
 mod orphan_pool;
 mod payload_attributes;
@@ -78,9 +75,7 @@ mod pending_blocks;
 mod pending_envelopes;
 mod proposer_preparations;
 mod seen_proposer_preferences;
-mod shuffling_cache;
 mod slashing_detection;
-mod state_store;
 mod validator_custody;
 
 pub use validator_custody::ValidatorCustody;
@@ -147,6 +142,7 @@ pub struct BeaconStateTile {
     spec: Arc<SpecConfig>,
 
     fork_choice: ForkChoice,
+    shuffling_cache: Box<ShufflingCache>,
     events_producer: TProducer,
     gossip_bans: gossip::GossipBans,
     attestation_pool: AttestationPool,
@@ -278,6 +274,7 @@ impl BeaconStateTile {
             spec,
             states: StateStore::new(owner),
             fork_choice: ForkChoice::default(),
+            shuffling_cache: ShufflingCache::with_capacity(val_cap),
             events_producer,
             gossip_bans: gossip::GossipBans::default(),
             attestation_pool: AttestationPool::new(val_cap),
@@ -370,7 +367,7 @@ impl BeaconStateTile {
     }
 
     pub fn head_validator_count(&self) -> usize {
-        self.states.read_view(self.last_applied).validators.count()
+        self.states.validator_count(self.last_applied)
     }
 
     /// Fork-choice finalized epoch — advances only when `finalize` promotes a
@@ -390,8 +387,7 @@ impl BeaconStateTile {
     /// post-state. Reads the epoch delta if the head fork owns one; otherwise
     /// falls back to the finalized base epoch state.
     fn head_checkpoints(&self) -> (Checkpoint, Checkpoint) {
-        let view = self.states.read_view(self.last_applied);
-        let es = view.epoch.state();
+        let es = self.states.epoch_state(self.last_applied);
         (es.current_justified_checkpoint, es.finalized_checkpoint)
     }
 
@@ -485,10 +481,11 @@ impl BeaconStateTile {
         // Warm {E-1, E, E+1} shufflings and aggregates before the first
         // message, so no block or attestation pays a shuffle inline.
         let anchor_epoch = slot / SLOTS_PER_EPOCH;
-        self.states.protect_shufflings(anchor);
-        self.states.precompute_shufflings(anchor, anchor_epoch + 1);
-        self.states.precompute_shufflings(anchor, anchor_epoch);
-        self.fork_choice.justified.precompute(trusted, self.states.read_view(anchor).validators);
+        let view = self.states.read_view(anchor);
+        self.shuffling_cache.protect_head(&view);
+        self.shuffling_cache.precompute(&view, anchor_epoch + 1);
+        self.shuffling_cache.precompute(&view, anchor_epoch);
+        self.fork_choice.justified.precompute(trusted, view.validators);
     }
 
     fn fork_digest(&mut self) -> [u8; 4] {
@@ -719,7 +716,8 @@ impl BeaconStateTile {
     }
 
     fn post_shufflings(&mut self, emit: impl FnMut(BeaconStateEvent)) {
-        self.states.post_shufflings(self.last_applied, &mut self.events_producer, emit);
+        let view = self.states.read_view(self.last_applied);
+        self.shuffling_cache.post_fresh(&view, &mut self.events_producer, emit);
     }
 
     /// Duties are served off the published state, so its shufflings go first.
@@ -749,7 +747,7 @@ impl BeaconStateTile {
         }
 
         self.last_applied = self.states.state_at(&self.spec, self.last_applied, target_slot);
-        self.states.protect_shufflings(self.last_applied);
+        self.shuffling_cache.protect_head(&self.states.read_view(self.last_applied));
         self.publish_head_state(emit);
         // Empty-slot epoch transitions can advance justified/finalized in the
         // head post-state; reflect that in fork choice before finalizing.
@@ -766,7 +764,8 @@ impl BeaconStateTile {
     fn boundary_precompute_step(&mut self) -> bool {
         // A sync batch imports in one turn.
         let at_once = self.sync_target.is_syncing();
-        self.states.boundary_precompute_step(&self.spec, self.last_applied, at_once)
+        let shufflings = &mut self.shuffling_cache;
+        self.states.boundary_precompute_step(&self.spec, shufflings, self.last_applied, at_once)
     }
 
     fn run_boundary_precompute(&mut self) {

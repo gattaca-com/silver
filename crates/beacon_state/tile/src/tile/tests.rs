@@ -43,7 +43,7 @@ use silver_ssz::ssz_view::{
 #[cfg(feature = "ef_tests")]
 use super::block_production::Operations;
 use super::{
-    block::{ParsedBlock, StagedBlock, lookahead_proposer},
+    block::{StagedBlock, lookahead_proposer},
     block_production::Proposal,
     pending_blocks::{BlockArrival, BlockBlocker, ORPHAN_TIMEOUT_SLOTS, ProposerSlot},
     pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
@@ -51,6 +51,7 @@ use super::{
 };
 use crate::{
     attestation_pool::is_aggregator,
+    block::ParsedBlock,
     counters::BeaconStateCounters,
     error::{PrecheckError, RejectReason},
     fork_choice::{
@@ -58,7 +59,7 @@ use crate::{
     },
     merkle,
     payload_votes::{PTC_MASK_WORDS, PayloadVotes},
-    shuffling::Committees,
+    shuffling_cache::ShufflingRequest,
     ssz_hash,
     stf::{self, BlockVote, BlockVotes, VoteTarget},
     test_signing,
@@ -386,6 +387,7 @@ fn arm_tile_state(
     owner.publish_state_id(anchor);
 
     tile.states = StateStore::new(owner);
+    tile.shuffling_cache = ShufflingCache::with_capacity(seeds.len());
     tile.last_applied = anchor;
     tile.sync_target = SyncUpdate::Following;
 
@@ -402,7 +404,8 @@ fn arm_tile_state(
         tile.spec.gloas_fork_epoch,
     );
 
-    tile.states.block_shuffling(anchor, start_slot / SLOTS_PER_EPOCH).unwrap();
+    let view = tile.states.read_view(anchor);
+    tile.shuffling_cache.for_block(&view, start_slot / SLOTS_PER_EPOCH).unwrap();
 }
 
 fn seed_tile(tile: &mut BeaconStateTile, n: usize, start_slot: Slot) {
@@ -502,23 +505,23 @@ fn state_advance_on_an_epoch_s_last_slot_precomputes_the_boundary() {
     assert!(transition_pieces > 1, "transitioned in one step");
     let start = tile.epoch_start_state(tile.last_applied, 32);
     let next = ShufflingId::from_state(&tile.states.read_view(start), 2).unwrap();
-    assert!(tile.states.cached_shuffling(next).is_none(), "shuffled with the transition");
+    assert!(tile.shuffling_cache.find(next).is_none(), "shuffled with the transition");
 
     let mut shuffle_steps = 0;
-    while tile.states.cached_shuffling(next).is_none() {
+    while tile.shuffling_cache.find(next).is_none() {
         assert!(tile.boundary_precompute_step(), "epoch 2 shuffling not warmed");
         shuffle_steps += 1;
     }
     assert!(shuffle_steps > 1, "shuffled in one step");
-    let shuffling = tile.states.cached_shuffling(next).unwrap();
+    let shuffling = tile.shuffling_cache.find(next).unwrap();
     assert!(shuffling.committee_aggs.is_none(), "aggregated with the shuffle");
 
     assert!(tile.boundary_precompute_step());
-    let shuffling = tile.states.cached_shuffling(next).unwrap();
+    let shuffling = tile.shuffling_cache.find(next).unwrap();
     assert!(shuffling.committee_aggs.is_none(), "exposed before every slot's aggregates");
 
     tile.run_boundary_precompute();
-    let shuffling = tile.states.cached_shuffling(next).unwrap();
+    let shuffling = tile.shuffling_cache.find(next).unwrap();
     assert!(shuffling.committee_aggs.is_some(), "epoch 2 aggregates not warmed");
 
     tile.on_slot_start(32, |_| {});
@@ -560,7 +563,7 @@ fn syncing_precomputes_the_boundary_at_once() {
 
     let start = tile.epoch_start_state(tile.last_applied, 32);
     let next = ShufflingId::from_state(&tile.states.read_view(start), 2).unwrap();
-    assert!(tile.states.cached_shuffling(next).is_some_and(|s| s.committee_aggs.is_some()));
+    assert!(tile.shuffling_cache.find(next).is_some_and(|s| s.committee_aggs.is_some()));
     assert!(!tile.boundary_precompute_step());
 }
 
@@ -7502,7 +7505,8 @@ fn shufflings_follow_head_selection_across_reorgs() {
 
     for branch in 10..20 {
         let fork = rig.post_state(rig.anchor, [branch; 32], 70, [branch; 32], [branch; 32]);
-        rig.tile.states.block_shuffling(fork, 2).unwrap();
+        let view = rig.tile.states.read_view(fork);
+        rig.tile.shuffling_cache.for_block(&view, 2).unwrap();
     }
     rig.tile.post_shufflings(|event| rig.adapter.producers.produce(event));
     assert!(posted(rig.drain()).is_empty(), "eviction does not change the published selection");
@@ -7514,8 +7518,8 @@ fn shufflings_follow_head_selection_across_reorgs() {
         fork.view.randao_mixes.mix_in_reveal(1, &[0xCC; 32]);
         fork.commit()
     };
-    let epoch = rig.tile.states.slot_state(fork).slot / SLOTS_PER_EPOCH;
-    rig.tile.states.precompute_shufflings(fork, epoch + 1);
+    let view = rig.tile.states.read_view(fork);
+    rig.tile.shuffling_cache.precompute(&view, view.slot.current_epoch() + 1);
     rig.tile.post_shufflings(|event| rig.adapter.producers.produce(event));
     assert!(posted(rig.drain()).is_empty(), "computing a losing branch cannot replace API duties");
 
@@ -7540,18 +7544,26 @@ fn selected_head_shufflings_survive_side_branch_cache_pressure() {
         rig.import(root, 71, root, root);
         assert_eq!(rig.tile.head_block_root(), root);
         let head = rig.tile.last_applied;
-        rig.tile.states.precompute_shufflings(head, 2);
-        rig.tile.states.precompute_shufflings(head, 3);
+        {
+            let view = rig.tile.states.read_view(head);
+            rig.tile.shuffling_cache.precompute(&view, 2);
+            rig.tile.shuffling_cache.precompute(&view, 3);
+        }
         for other in 10..20 {
             let root = [other; 32];
             let fork = rig.post_state(rig.anchor, root, 71, root, root);
-            rig.tile.states.precompute_shufflings(fork, 2);
-            rig.tile.states.block_shuffling(fork, 2).unwrap();
+            let view = rig.tile.states.read_view(fork);
+            rig.tile.shuffling_cache.precompute(&view, 2);
+            rig.tile.shuffling_cache.for_block(&view, 2).unwrap();
         }
+        let view = rig.tile.states.read_view(head);
         for epoch in 1..=3 {
-            let id = ShufflingId::from_state(&rig.tile.states.read_view(head), epoch).unwrap();
             assert!(
-                rig.tile.states.committees(head, id).shuffling.committee_aggs.is_some(),
+                rig.tile
+                    .shuffling_cache
+                    .get(ShufflingRequest::new(&view, epoch).unwrap())
+                    .committee_aggs
+                    .is_some(),
                 "selected head's shuffling must remain cached after competing branch requests",
             );
         }
@@ -9108,9 +9120,8 @@ fn pooled_attestations_land_in_the_produced_block() {
         *view.validators.pubkey(0),
         "fixture premise: spec test keys"
     );
-    let id = ShufflingId::from_state(&view, epoch).unwrap();
-    let Committees { view, shuffling, .. } = tile.states.committees(parent, id);
-    let committee = shuffling.committee(att_slot, 0).to_vec();
+    let request = ShufflingRequest::new(&view, epoch).unwrap();
+    let committee = tile.shuffling_cache.get(request).committee(att_slot, 0).to_vec();
     assert!(committee.len() > 1, "fixture premise: a committee to leave one out of");
 
     let mut data = [0u8; ATTESTATION_DATA_SIZE];
@@ -9168,7 +9179,8 @@ fn pooled_attestations_land_in_the_produced_block() {
     assert_eq!(AttestationView::data(attestation).as_bytes(), &data, "not the wrong source");
     assert_eq!(bitvector_word(AttestationView::committee_bits(attestation)), 1);
 
-    let (view, shuffling) = tile.states.block_shuffling(parent, epoch).unwrap();
+    let view = tile.states.read_view(parent);
+    let shuffling = tile.shuffling_cache.for_block(&view, epoch).unwrap();
     let mut sigs = bls::SigBatch::new();
     stf::collect_sigs_attestations(
         view.imm,
