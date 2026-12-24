@@ -7,8 +7,8 @@ use std::{
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::{
     B256, BidBuilderError, Builder, BuilderRegistry, Epoch, ExecutionPayloadBid,
-    MIN_SEED_LOOKAHEAD, ParsedAggregateAndProof, SLOTS_PER_EPOCH, SYNC_SUBCOMMITTEE_MASK_WORDS,
-    SYNC_SUBCOMMITTEE_SIZE, ShufflingId, Slot, SlotStateView, StateId, SyncSubcommittee,
+    MIN_SEED_LOOKAHEAD, ParsedAggregateAndProof, SLOTS_PER_EPOCH, ShufflingId, Slot, SlotStateView,
+    StateId,
     bls::{self, CheckedSignature, PublicKey, Signature, VerifiedSingleAttestation},
 };
 use silver_common::{
@@ -24,12 +24,11 @@ use silver_common::{
         ExecutionPayloadEnvelopeView as Envelope, ExecutionPayloadView,
         PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_SLASHING_SIZE, PayloadAttestationDataView,
         PayloadAttestationMessageView, ProposerPreferencesView as Prefs, ProposerSlashingView,
-        SIGNED_BLS_CHANGE_SIZE, SIGNED_CONTRIBUTION_AND_PROOF_SIZE,
-        SIGNED_PROPOSER_PREFERENCES_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE, SINGLE_ATT_SIZE,
-        SYNC_COMMITTEE_MSG_SIZE, SignedAggregateAndProofView, SignedBeaconBlockView,
-        SignedBlsToExecutionChangeView, SignedExecutionPayloadEnvelopeView as SignedPayload,
-        SignedProposerPreferencesView, SignedSyncCommitteeProofView, SignedVoluntaryExitView,
-        SingleAttestationView, SyncCommitteeView,
+        SIGNED_BLS_CHANGE_SIZE, SIGNED_PROPOSER_PREFERENCES_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE,
+        SINGLE_ATT_SIZE, SYNC_COMMITTEE_MSG_SIZE, SignedAggregateAndProofView,
+        SignedBeaconBlockView, SignedBlsToExecutionChangeView,
+        SignedExecutionPayloadEnvelopeView as SignedPayload, SignedProposerPreferencesView,
+        SignedVoluntaryExitView, SingleAttestationView, SyncCommitteeView,
     },
     typed::Pin,
 };
@@ -40,17 +39,19 @@ use super::{
     BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers,
     attestation_pool::{InsertOutcome, Participants},
     block::lookahead_proposer,
+    payload_attestation_pool::PreparedPtc,
     pending_blocks::{BlockArrival, BlockBlocker},
     pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     seen_aggregates::Coverage,
     seen_proposer_preferences::ProposerPreferences,
     state_store::Committees,
+    sync_contribution_pool::PreparedSyncMessage,
 };
 use crate::{
     counters::BeaconStateCounters,
     error::{EnvelopeError, RejectReason, VoluntaryExitError},
     fork_choice::{
-        PTC_MASK_WORDS, PayloadAxis, VoteSource, VoteStatus, compute_shuffling_dependent_slot,
+        PayloadAxis, VoteSource, VoteStatus, compute_shuffling_dependent_slot,
         compute_shuffling_lookahead_start_slot,
     },
     merkle, ssz_hash,
@@ -133,29 +134,6 @@ impl PreparedAttestation {
     }
 }
 
-pub(super) struct PreparedSyncMessage {
-    slot: Slot,
-    subnet: u64,
-    validator: u64,
-    block_root: B256,
-    positions: [u64; SYNC_SUBCOMMITTEE_MASK_WORDS],
-    pubkey: PublicKey,
-    signing_root: B256,
-    signature: [u8; 96],
-}
-
-pub(crate) struct PreparedPtc {
-    pub block_root: B256,
-    pub slot: Slot,
-    pub validator: u64,
-    pub ptc_positions: [u64; PTC_MASK_WORDS],
-    pub present: bool,
-    pub da: bool,
-    pub pubkey: PublicKey,
-    pub signing_root: B256,
-    pub signature: [u8; 96],
-}
-
 #[allow(clippy::large_enum_variant)]
 pub(super) enum PreparedVote {
     Attestation(PreparedAttestation),
@@ -167,16 +145,16 @@ impl PreparedVote {
     fn pubkey_and_root(&self) -> (&PublicKey, &B256) {
         match self {
             Self::Attestation(p) => (&p.pubkey, &p.signing_root),
-            Self::SyncMessage(p) => (&p.pubkey, &p.signing_root),
-            Self::Ptc(p) => (&p.pubkey, &p.signing_root),
+            Self::SyncMessage(p) => (&p.member.pubkey, &p.signing_root),
+            Self::Ptc(p) => (&p.member.pubkey, &p.signing_root),
         }
     }
 
     fn signature(&self) -> &[u8; 96] {
         match self {
             Self::Attestation(p) => p.signature(),
-            Self::SyncMessage(p) => &p.signature,
-            Self::Ptc(p) => &p.signature,
+            Self::SyncMessage(p) => &p.message.signature,
+            Self::Ptc(p) => &p.message.signature,
         }
     }
 
@@ -202,17 +180,20 @@ impl PreparedVote {
                 tile.seen_attesters.contains(p.target.target_epoch, p.attester as usize)
             }
             Self::SyncMessage(p) => {
-                tile.seen_sync_msgs[p.subnet as usize].contains(p.slot, p.validator as usize)
+                let m = &p.message;
+                tile.sync_contribution_pool.has_seen_message(m.subnet, m.slot, m.validator)
             }
-            Self::Ptc(p) => tile.seen_ptc.contains(p.slot, p.validator as usize),
+            Self::Ptc(p) => {
+                tile.payload_attestation_pool.has_seen(p.message.slot, p.message.validator)
+            }
         }
     }
 
     fn dedup_key(&self) -> (u8, u64, u64, u64) {
         match self {
             Self::Attestation(p) => (0, p.attester as u64, p.target.target_epoch, 0),
-            Self::SyncMessage(p) => (1, p.validator, p.slot, p.subnet),
-            Self::Ptc(p) => (2, p.validator, p.slot, 0),
+            Self::SyncMessage(p) => (1, p.message.validator, p.message.slot, p.message.subnet),
+            Self::Ptc(p) => (2, p.message.validator, p.message.slot, 0),
         }
     }
 }
@@ -332,7 +313,7 @@ impl BeaconStateTile {
         let committee_index = SingleAttestationView::committee_index(buf) as usize;
 
         if !self.attestation_slot_is_open(att_slot) {
-            return Err(self.slot_window_miss(att_slot));
+            return Err(Feedback::outside_window(&self.ticker, att_slot));
         }
 
         self.seen_attesters.rotate_to(self.seen_window_epoch());
@@ -464,7 +445,7 @@ impl BeaconStateTile {
         match p {
             PreparedVote::Attestation(p) => self.commit_attestation(p, signature),
             PreparedVote::SyncMessage(p) => {
-                self.commit_sync_message(p, signature);
+                self.sync_contribution_pool.record_message(p, signature);
                 Feedback::Accept
             }
             PreparedVote::Ptc(p) => {
@@ -765,199 +746,30 @@ impl BeaconStateTile {
         data: &[u8],
         subnet: u64,
     ) -> Result<PreparedSyncMessage, Feedback> {
-        if data.len() != SYNC_COMMITTEE_MSG_SIZE {
-            return Err(Feedback::reject("sync message size"));
-        }
-        let buf: &[u8; SYNC_COMMITTEE_MSG_SIZE] =
-            data[..SYNC_COMMITTEE_MSG_SIZE].try_into().unwrap();
-        let slot = SyncCommitteeView::slot(buf);
-        let validator = SyncCommitteeView::validator_index(buf);
-
-        if subnet >= silver_common::SYNC_COMMITTEE_SUBNETS as u64 {
-            return Err(Feedback::reject("sync message subnet out of range"));
-        }
-        if !self.ticker.is_current_slot_with_disparity(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
-            return Err(self.slot_window_miss(slot));
-        }
-
-        let seen = &mut self.seen_sync_msgs[subnet as usize];
-        seen.rotate_to(self.ticker.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY));
-        if seen.contains(slot, validator as usize) {
-            return Err(Feedback::AlreadySeen);
-        }
-
-        let view = self.states.read_view(self.canonical_state_id());
-        if validator as usize >= view.validators.count() {
-            return Err(Feedback::reject("sync message validator out of range"));
-        }
-
-        let committee = SyncSubcommittee::of(&view, slot, subnet as usize);
-        let positions = committee.positions(validator as usize, &view.validators);
-        if positions.iter().all(|&word| word == 0) {
-            return Err(Feedback::reject("sync message validator not in subcommittee"));
-        }
-
-        let pubkey = *view.validators.pubkey_decompressed(validator as usize);
-        let block_root = *SyncCommitteeView::beacon_block_root(buf);
-        let fork_version = self.spec.fork_version_at(slot / SLOTS_PER_EPOCH);
-        let fork_data_root = self.states.fork_data_root(fork_version);
-        let domain = bls::domain_from_fork_data(bls::DOMAIN_SYNC_COMMITTEE, &fork_data_root);
-        let signing_root = bls::compute_signing_root(&block_root, &domain);
-        let signature = *SyncCommitteeView::signature(buf);
-
-        Ok(PreparedSyncMessage {
-            slot,
-            subnet,
-            validator,
-            block_root,
-            positions,
-            pubkey,
-            signing_root,
-            signature,
-        })
-    }
-
-    fn commit_sync_message(&mut self, p: &PreparedSyncMessage, signature: &CheckedSignature) {
-        let outcome = self.sync_contribution_pool.insert_verified(
-            p.slot,
-            p.subnet,
-            p.block_root,
-            &p.positions,
-            &signature.into_sig(),
-        );
-        debug_assert!(outcome != InsertOutcome::Invalid);
-        if outcome == InsertOutcome::Full {
-            BeaconStateCounters::SyncContributionPoolFull.inc();
-            silver_log::debug!(
-                slot = p.slot,
-                subcommittee = p.subnet,
-                block = hex32(&p.block_root),
-                "sync contribution pool full"
-            );
-        }
-        self.seen_sync_msgs[p.subnet as usize].mark(p.slot, p.validator as usize);
+        let message = self.sync_contribution_pool.admit_message(data, subnet, &self.ticker)?;
+        let member = message.member(&self.states.read_view(self.canonical_state_id()))?;
+        let fork_version = self.spec.fork_version_at(message.slot / SLOTS_PER_EPOCH);
+        let signing_root = message.signing_root(&self.states.fork_data_root(fork_version));
+        Ok(PreparedSyncMessage { message, member, signing_root })
     }
 
     #[timed]
     pub(super) fn handle_sync_contribution(&mut self, data: &[u8]) -> Feedback {
-        if data.len() != SIGNED_CONTRIBUTION_AND_PROOF_SIZE {
-            return Feedback::reject("contribution size");
-        }
-        let buf: &[u8; SIGNED_CONTRIBUTION_AND_PROOF_SIZE] =
-            data[..SIGNED_CONTRIBUTION_AND_PROOF_SIZE].try_into().unwrap();
-        let slot = SignedSyncCommitteeProofView::slot(buf);
-        let subcommittee = SignedSyncCommitteeProofView::subcommittee_index(buf);
-        let aggregator = SignedSyncCommitteeProofView::aggregator_index(buf);
-        let block_root = *SignedSyncCommitteeProofView::beacon_block_root(buf);
-        let bits = SignedSyncCommitteeProofView::aggregation_bits(buf);
+        self.apply_sync_contribution(data).err().unwrap_or(Feedback::Accept)
+    }
 
-        if subcommittee >= silver_common::SYNC_COMMITTEE_SUBNETS as u64 {
-            return Feedback::reject("contribution subcommittee out of range");
-        }
-        if !self.ticker.is_current_slot_with_disparity(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
-            return self.slot_window_miss(slot);
-        }
-
-        let seen = &mut self.seen_contribution_aggregators[subcommittee as usize];
-        seen.rotate_to(self.ticker.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY));
-        if seen.contains(slot, aggregator as usize) {
-            return Feedback::AlreadySeen;
-        }
-        let coverage = self.seen_aggregates.coverage(slot, subcommittee, block_root, bits);
-        if coverage == Coverage::BySuperset {
-            return Feedback::AlreadySeen;
-        }
-
-        if !is_sync_aggregator(SignedSyncCommitteeProofView::selection_proof(buf)) {
-            return Feedback::reject("contribution aggregator not selected");
-        }
-
-        let fork_version = self.spec.fork_version_at(slot / SLOTS_PER_EPOCH);
+    fn apply_sync_contribution(&mut self, data: &[u8]) -> Result<(), Feedback> {
+        let contribution = self.sync_contribution_pool.admit_contribution(data, &self.ticker)?;
+        let fork_version = self.spec.fork_version_at(contribution.slot / SLOTS_PER_EPOCH);
         let fork_data_root = self.states.fork_data_root(fork_version);
         let view = self.states.read_view(self.canonical_state_id());
-        let count = view.validators.count();
-        if aggregator as usize >= count {
-            return Feedback::reject("contribution aggregator out of range");
-        }
-        let committee = SyncSubcommittee::of(&view, slot, subcommittee as usize);
-        if !committee.contains(aggregator as usize, &view.validators) {
-            return Feedback::reject("contribution aggregator not in subcommittee");
-        }
-
-        let domain = |ty| bls::domain_from_fork_data(ty, &fork_data_root);
-
-        let sr_sp = bls::compute_signing_root(
-            &ssz_hash::hash_tree_root_sync_selection_data(slot, subcommittee),
-            &domain(bls::DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF),
-        );
-        let contribution_root = ssz_hash::hash_tree_root_sync_contribution(
-            slot,
-            &block_root,
-            subcommittee,
-            bits,
-            SignedSyncCommitteeProofView::contribution_signature(buf),
-        );
-        let cap_root = ssz_hash::hash_tree_root_contribution_and_proof(
-            aggregator,
-            &contribution_root,
-            SignedSyncCommitteeProofView::selection_proof(buf),
-        );
-        let sr_outer =
-            bls::compute_signing_root(&cap_root, &domain(bls::DOMAIN_CONTRIBUTION_AND_PROOF));
-        let sr_agg = bls::compute_signing_root(&block_root, &domain(bls::DOMAIN_SYNC_COMMITTEE));
-
-        let mut participants = 0usize;
-        let mut unknown = false;
         self.sig_batch.clear();
-        let aggregator_pk = view.validators.pubkey_decompressed(aggregator as usize);
-        self.sig_batch.push_one(
-            aggregator_pk,
-            SignedSyncCommitteeProofView::selection_proof(buf),
-            sr_sp,
-        );
-        self.sig_batch.push_one(
-            aggregator_pk,
-            SignedSyncCommitteeProofView::signature(buf),
-            sr_outer,
-        );
-        self.sig_batch.push_aggregate(
-            (0..SYNC_SUBCOMMITTEE_SIZE).filter_map(|i| {
-                if bits[i / 8] & (1 << (i % 8)) == 0 {
-                    return None;
-                }
-                participants += 1;
-                let Some(vi) = committee.validator_at(i, &view.validators) else {
-                    unknown = true;
-                    return None;
-                };
-                Some(view.validators.pubkey_decompressed(vi))
-            }),
-            SignedSyncCommitteeProofView::contribution_signature(buf),
-            sr_agg,
-        );
-        if unknown || participants == 0 || !self.sig_batch.verify_all() {
-            return Feedback::reject("contribution bad signature");
+        contribution.push_signatures(&view, &fork_data_root, &mut self.sig_batch)?;
+        if !self.sig_batch.verify_all() {
+            return Err(Feedback::reject("contribution bad signature"));
         }
-
-        self.seen_aggregates.record(slot, subcommittee, block_root, bits);
-        self.seen_contribution_aggregators[subcommittee as usize].mark(slot, aggregator as usize);
-        let outcome = self.sync_contribution_pool.insert_received(
-            slot,
-            subcommittee,
-            block_root,
-            bits,
-            SignedSyncCommitteeProofView::contribution_signature(buf),
-        );
-        if outcome == InsertOutcome::Full {
-            BeaconStateCounters::SyncContributionPoolFull.inc();
-            silver_log::debug!(
-                slot,
-                subcommittee,
-                block = hex32(&block_root),
-                "sync contribution pool full"
-            );
-        }
-        Feedback::Accept
+        self.sync_contribution_pool.record_contribution(&contribution);
+        Ok(())
     }
 
     #[timed]
@@ -1566,7 +1378,7 @@ impl BeaconStateTile {
             return Err(Feedback::reject("aggregate data index"));
         }
         if !self.attestation_slot_is_open(parsed.agg_slot) {
-            return Err(self.slot_window_miss(parsed.agg_slot));
+            return Err(Feedback::outside_window(&self.ticker, parsed.agg_slot));
         }
 
         self.seen_aggregators.rotate_to(self.seen_window_epoch());
@@ -2239,14 +2051,6 @@ impl BeaconStateTile {
     /// Spec `is_future_slot` and Deneb's `is_current_or_previous_epoch`
     /// (EIP-7045 widened the window from 32 slots to the whole previous
     /// epoch), both with clock disparity.
-    pub(super) fn slot_window_miss(&self, slot: Slot) -> Feedback {
-        if self.ticker.is_future_slot(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
-            Feedback::Future
-        } else {
-            Feedback::TooOld
-        }
-    }
-
     fn attestation_slot_is_open(&self, slot: Slot) -> bool {
         let epoch_open = |epoch: Epoch| {
             self.ticker.is_within_slot_range(
@@ -2777,13 +2581,6 @@ impl BeaconStateTile {
 pub(super) fn is_aggregator(committee_len: usize, selection_proof: &[u8; 96]) -> bool {
     const TARGET_AGGREGATORS_PER_COMMITTEE: u64 = 16;
     let modulo = (committee_len as u64 / TARGET_AGGREGATORS_PER_COMMITTEE).max(1);
-    let h = merkle::sha256(selection_proof);
-    u64::from_le_bytes(h[0..8].try_into().unwrap()) % modulo == 0
-}
-
-pub(super) fn is_sync_aggregator(selection_proof: &[u8; 96]) -> bool {
-    const TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE: u64 = 16;
-    let modulo = (SYNC_SUBCOMMITTEE_SIZE as u64 / TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE).max(1);
     let h = merkle::sha256(selection_proof);
     u64::from_le_bytes(h[0..8].try_into().unwrap()) % modulo == 0
 }

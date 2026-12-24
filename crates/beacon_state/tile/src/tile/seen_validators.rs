@@ -1,4 +1,7 @@
-use silver_beacon_state_data::Epoch;
+use silver_beacon_state_data::{Epoch, Slot};
+use silver_common::ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker};
+
+use super::Feedback;
 
 /// Around an epoch boundary, clock disparity keeps the previous epoch open
 /// while the next one is already open.
@@ -25,6 +28,24 @@ impl SeenValidators {
                 self.bits[index].fill(0);
             }
         }
+    }
+
+    /// For a set kept per slot instead of per epoch: admits a validator's first
+    /// message for the current slot.
+    pub(super) fn admit_at_slot(
+        &mut self,
+        clock: &SlotTicker,
+        slot: Slot,
+        validator: u64,
+    ) -> Result<(), Feedback> {
+        if !clock.is_current_slot_with_disparity(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
+            return Err(Feedback::outside_window(clock, slot));
+        }
+        self.rotate_to(clock.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY));
+        if self.contains(slot, validator as usize) {
+            return Err(Feedback::AlreadySeen);
+        }
+        Ok(())
     }
 
     pub(super) fn contains(&self, target_epoch: Epoch, validator: usize) -> bool {

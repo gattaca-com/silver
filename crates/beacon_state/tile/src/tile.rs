@@ -168,6 +168,14 @@ impl Feedback {
     pub(crate) const fn reject_block(block_root: B256, reason: &'static str) -> Self {
         Self::Reject { block_root: Some(block_root), reason }
     }
+
+    fn outside_window(clock: &SlotTicker, slot: Slot) -> Self {
+        if clock.is_future_slot(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
+            Self::Future
+        } else {
+            Self::TooOld
+        }
+    }
 }
 
 /// Resolved once so each Status uses one fork's head metadata.
@@ -241,15 +249,12 @@ pub struct BeaconStateTile {
     attestation_root_memo: AttestationRootMemo,
     votes: Votes,
     aggregates: AggregateBatch,
-    seen_sync_msgs: [SeenValidators; silver_common::SYNC_COMMITTEE_SUBNETS],
     sync_contribution_pool: SyncContributionPool,
     proposer_preparations: ProposerPreparations,
     validator_custody: ValidatorCustody,
     default_fee_recipient: Option<ExecutionAddress>,
     payload_attributes: PayloadAttributes,
     block_production: BlockProduction,
-    seen_contribution_aggregators: [SeenValidators; silver_common::SYNC_COMMITTEE_SUBNETS],
-    seen_ptc: SeenValidators,
     seen_exits: SeenIndices,
     seen_bls_changes: SeenIndices,
     seen_proposer_slashings: SeenIndices,
@@ -379,15 +384,12 @@ impl BeaconStateTile {
             unknown_root_votes: UnknownRootVotes::new(),
             votes: Votes::new(),
             aggregates: AggregateBatch::new(),
-            seen_sync_msgs: std::array::from_fn(|_| SeenValidators::new(val_cap)),
-            sync_contribution_pool: SyncContributionPool::new(),
+            sync_contribution_pool: SyncContributionPool::new(val_cap),
             proposer_preparations: ProposerPreparations::default(),
             validator_custody,
             default_fee_recipient,
             payload_attributes: PayloadAttributes::default(),
             block_production: BlockProduction::new(payload_timeout),
-            seen_contribution_aggregators: std::array::from_fn(|_| SeenValidators::new(val_cap)),
-            seen_ptc: SeenValidators::new(val_cap),
             seen_exits: SeenIndices::new(val_cap),
             seen_bls_changes: SeenIndices::new(val_cap),
             seen_proposer_slashings: SeenIndices::new(val_cap),
@@ -417,7 +419,7 @@ impl BeaconStateTile {
             envelope_arrivals: EnvelopeArrivals::default(),
             payload_bids_pool: BidPool::default(),
             payload_execution_requests: PayloadExecutionRequests::default(),
-            payload_attestation_pool: PayloadAttestationPool::default(),
+            payload_attestation_pool: PayloadAttestationPool::new(val_cap),
             seen_proposer_preferences: SeenProposerPreferences::default(),
             pending_bounds: syncing.pending,
             verify_weak_subjectivity,
@@ -1317,7 +1319,7 @@ impl BeaconStateTile {
     pub fn ef_apply_payload_attestation(&mut self, ssz: &[u8]) -> bool {
         match self.prepare_ptc(ssz) {
             Ok(p) => {
-                let Some(signature) = CheckedSignature::parse(&p.signature) else {
+                let Some(signature) = CheckedSignature::parse(&p.message.signature) else {
                     return false;
                 };
                 self.commit_ptc(&p, &signature);

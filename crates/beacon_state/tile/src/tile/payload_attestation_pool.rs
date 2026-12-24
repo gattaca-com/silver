@@ -1,17 +1,25 @@
 use blst::min_pk::{AggregateSignature, Signature};
-use silver_beacon_state_data::{B256, Slot, bls::verifiable_signature_bytes};
-use silver_common::ssz_view::{
-    MAX_PAYLOAD_ATTESTATIONS, PAYLOAD_ATTESTATION_DATA_SIZE, PAYLOAD_ATTESTATION_SIZE,
+use silver_beacon_state_data::{
+    B256, Slot,
+    bls::{CheckedSignature, verifiable_signature_bytes},
+};
+use silver_common::{
+    ssz_view::{MAX_PAYLOAD_ATTESTATIONS, PAYLOAD_ATTESTATION_DATA_SIZE, PAYLOAD_ATTESTATION_SIZE},
+    ticker::SlotTicker,
 };
 
+pub(super) use self::message::{PayloadCommittee, PreparedPtc, PtcMessage};
+use super::{Feedback, seen_validators::SeenValidators};
 use crate::fork_choice::PTC_MASK_WORDS;
+
+mod message;
 
 /// Verified payload attestation messages, aggregated per
 /// `PayloadAttestationData`. A slot's PTC splits over at most four data
 /// variants per block root, so the aggregates stay few.
-#[derive(Default)]
 pub(super) struct PayloadAttestationPool {
     aggregates: Vec<Aggregate>,
+    seen: SeenValidators,
 }
 
 struct Aggregate {
@@ -21,6 +29,27 @@ struct Aggregate {
 }
 
 impl PayloadAttestationPool {
+    pub fn new(validator_capacity: usize) -> Self {
+        Self { aggregates: Vec::new(), seen: SeenValidators::new(validator_capacity) }
+    }
+
+    pub fn admit(&mut self, ssz: &[u8], clock: &SlotTicker) -> Result<PtcMessage, Feedback> {
+        let message = PtcMessage::parse(ssz)?;
+        self.seen.admit_at_slot(clock, message.slot, message.validator)?;
+        Ok(message)
+    }
+
+    pub fn has_seen(&self, slot: Slot, validator: u64) -> bool {
+        self.seen.contains(slot, validator as usize)
+    }
+
+    pub fn record(&mut self, p: &PreparedPtc, signature: &CheckedSignature) {
+        let PtcMessage { block_root, slot, validator, present, da, .. } = &p.message;
+        self.seen.mark(*slot, *validator as usize);
+        let positions = &p.member.positions;
+        self.insert(block_root, *slot, *present, *da, positions, &signature.into_sig());
+    }
+
     /// `signature` is one PTC member's, verified, over `data`; `positions`
     /// are every PTC position the member holds.
     pub fn insert(
@@ -142,7 +171,7 @@ mod tests {
     /// aggregate verifies only with its pubkey repeated as often.
     #[test]
     fn a_member_signs_once_per_position_it_holds() {
-        let mut pool = PayloadAttestationPool::default();
+        let mut pool = PayloadAttestationPool::new(0);
         pool.insert(&ROOT, 10, true, true, &mask(&[3, 70]), &signed(0));
         pool.insert(&ROOT, 10, true, true, &mask(&[5]), &signed(1));
 
@@ -164,7 +193,7 @@ mod tests {
 
     #[test]
     fn an_aggregate_of_inverse_keys_is_not_selected() {
-        let mut pool = PayloadAttestationPool::default();
+        let mut pool = PayloadAttestationPool::new(0);
         pool.insert(&ROOT, 10, true, false, &mask(&[3]), &signed(0));
         pool.insert(&ROOT, 10, true, false, &mask(&[5]), &negated(&signed(0)));
         pool.insert(&ROOT, 10, true, true, &mask(&[7]), &signed(1));
@@ -177,7 +206,7 @@ mod tests {
 
     #[test]
     fn a_counted_position_is_not_added_twice() {
-        let mut pool = PayloadAttestationPool::default();
+        let mut pool = PayloadAttestationPool::new(0);
         pool.insert(&ROOT, 10, true, true, &mask(&[3]), &signed(0));
         pool.insert(&ROOT, 10, true, true, &mask(&[3]), &signed(1));
         let [attestation] = &selected(&pool, &ROOT, 11)[..] else { panic!("one aggregate") };
@@ -195,7 +224,7 @@ mod tests {
     /// one aggregate per data variant.
     #[test]
     fn selection_takes_the_parent_slot_variants_until_pruned() {
-        let mut pool = PayloadAttestationPool::default();
+        let mut pool = PayloadAttestationPool::new(0);
         for (n, (present, da)) in
             [(false, false), (false, true), (true, false), (true, true)].into_iter().enumerate()
         {
