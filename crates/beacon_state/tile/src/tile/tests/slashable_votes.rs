@@ -506,7 +506,8 @@ fn vote_flush_timing() {
             rig.tile.publish_slashings(&mut rig.adapter.producers);
             totals[setting] += start.elapsed();
 
-            let accepted = (0..VALIDATORS).filter(|&v| rig.tile.seen_attesters.contains(0, v));
+            let accepted =
+                (0..VALIDATORS).filter(|&v| rig.tile.attestation_pool.has_seen_attester(0, v));
             assert_eq!(accepted.count(), VALIDATORS, "every vote verifies");
         }
     }

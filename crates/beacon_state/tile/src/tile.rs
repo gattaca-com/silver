@@ -28,19 +28,19 @@ use silver_common::{
 use silver_config::{PendingBounds, SyncingConfig};
 use silver_slashing::{SlashingDetection, SlashingPool};
 
+// `pub` for the crate's `attestation_root_memo` criterion bench.
+pub use crate::attestation_root_memo;
 use crate::{
+    attestation_pool::AttestationPool,
     error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
     payload_attestation_pool::PayloadAttestationPool,
-    seen_aggregates::SeenAggregates,
-    seen_validators::{SeenIndices, SeenValidators},
+    seen_validators::SeenIndices,
     shuffling_cache::ShufflingCache,
     ssz_hash,
     state_store::StateStore,
     sync_contribution_pool::SyncContributionPool,
     tile::{
-        attestation_pool::{AttestationPool, UnknownRootVotes},
-        attestation_root_memo::AttestationRootMemo,
         bid_pool::BidPool,
         block_production::{BlockProduction, Proposal},
         bls_change_pool::BlsChangePool,
@@ -57,10 +57,6 @@ use crate::{
     },
     unverified::Unverified,
 };
-
-mod attestation_pool;
-// `pub` for the crate's `attestation_root_memo` criterion bench.
-pub mod attestation_root_memo;
 mod bid_pool;
 mod block;
 mod block_production;
@@ -149,13 +145,8 @@ pub struct BeaconStateTile {
     shuffling_cache: Box<ShufflingCache>,
     events_producer: TProducer,
     gossip_bans: gossip::GossipBans,
-    seen_attesters: SeenValidators,
-    seen_aggregators: SeenValidators,
-    seen_aggregates: SeenAggregates,
     attestation_pool: AttestationPool,
     pending_aggregates: PendingAggregates,
-    unknown_root_votes: UnknownRootVotes,
-    attestation_root_memo: AttestationRootMemo,
     votes: Votes,
     aggregates: AggregateBatch,
     sync_contribution_pool: SyncContributionPool,
@@ -168,7 +159,7 @@ pub struct BeaconStateTile {
     seen_bls_changes: SeenIndices,
     seen_proposer_slashings: SeenIndices,
     seen_attester_slashed: SeenIndices,
-    /// The attesters or offenders of the message under check.
+    /// The offenders of the slashing under check.
     attesters: Vec<u32>,
     attester_slashing_sort_buf: Vec<u64>,
     slashing_pool: SlashingPool,
@@ -286,12 +277,8 @@ impl BeaconStateTile {
             shuffling_cache: ShufflingCache::with_capacity(val_cap),
             events_producer,
             gossip_bans: gossip::GossipBans::default(),
-            seen_attesters: SeenValidators::new(val_cap),
-            seen_aggregators: SeenValidators::new(val_cap),
-            seen_aggregates: SeenAggregates::new(),
-            attestation_pool: AttestationPool::new(),
+            attestation_pool: AttestationPool::new(val_cap),
             pending_aggregates: PendingAggregates::new(),
-            unknown_root_votes: UnknownRootVotes::new(),
             votes: Votes::new(),
             aggregates: AggregateBatch::new(),
             sync_contribution_pool: SyncContributionPool::new(val_cap),
@@ -311,7 +298,6 @@ impl BeaconStateTile {
             proof_handoff_stalled: false,
             exit_pool: ExitPool::default(),
             bls_change_pool: BlsChangePool::default(),
-            attestation_root_memo: AttestationRootMemo::default(),
             last_applied: anchor,
             justified_balances_pending: false,
             bootstrap_root: [0; 32],
@@ -837,17 +823,10 @@ impl BeaconStateTile {
         }
         self.fork_choice_tick(|event| producers.produce(event));
         let floor = slot.saturating_sub(1);
-        let inclusion_floor = (slot / SLOTS_PER_EPOCH).saturating_sub(1) * SLOTS_PER_EPOCH;
-        self.attestation_pool.prune_before(inclusion_floor);
-        // Block `slot` packs slot `slot - 1` member by member; older singles
-        // only as their committee's sum.
-        self.attestation_pool.collapse_before(floor);
+        self.attestation_pool.on_slot(slot);
         self.pending_aggregates.on_slot(slot);
-        self.unknown_root_votes.on_slot(slot);
         self.sync_contribution_pool.prune_before(floor);
         self.payload_attestation_pool.prune_before(floor);
-        self.seen_aggregates.prune_before(floor);
-        self.attestation_root_memo.prune_before(floor);
         self.payload_bids_pool.on_slot(slot);
         self.seen_proposer_preferences.on_slot(slot);
         self.envelope_arrivals.on_slot(slot);

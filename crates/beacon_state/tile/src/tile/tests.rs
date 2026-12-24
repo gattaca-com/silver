@@ -50,6 +50,7 @@ use super::{
     *,
 };
 use crate::{
+    attestation_pool::is_aggregator,
     block::ParsedBlock,
     counters::BeaconStateCounters,
     error::{PrecheckError, RejectReason},
@@ -4592,7 +4593,7 @@ fn boundary_vote_for_previous_epoch_is_deduplicated() {
     tile.defer_vote(other, &mut adapter.producers);
 
     tile.flush_votes(&mut adapter.producers);
-    assert!(tile.seen_attesters.contains(target_epoch, 0));
+    assert!(tile.attestation_pool.has_seen_attester(target_epoch, 0));
     assert_eq!(voted_weight(&mut tile, bbr), MAX_EFFECTIVE_BALANCE);
     assert_eq!(non_block_relays(&mut adapter), [GossipTopic::BeaconAttestation(subnet)]);
     assert!(!tile.gossip_bans.contains(&other), "a duplicate is ignored, not rejected");
@@ -4729,11 +4730,11 @@ fn column_release_promotes_votes_on_the_payload() {
     payload_present[144..240]
         .copy_from_slice(&test_signing::sign(0, &bls::compute_signing_root(&data_root, &domain)));
     let slot = SingleAttestationView::slot(&payload_present);
-    tile.unknown_root_votes.on_slot(slot);
+    tile.attestation_pool.on_slot(slot);
     tile.defer_vote(gossip_att_msg(&mut gp, &payload_present, subnet), &mut adapter.producers);
     tile.flush_votes(&mut adapter.producers);
     let buffered = |tile: &BeaconStateTile| {
-        tile.unknown_root_votes.next_with_known_block(0, |root| *root == unseen).is_some()
+        tile.attestation_pool.next_buffered(0, |root| *root == unseen).is_some()
     };
 
     let read = tile.reader.acquire_in::<routes::EnvelopeCaches>(rpc_envelope(&mut rp, unseen));
@@ -5405,7 +5406,7 @@ fn unknown_block_requested_once_per_vote_data() {
     let mut tile = make_tile_at_wall_slot(31);
     seed_tile_with_keys(&mut tile, 128, 0);
     let (slot, ci, _, _) = find_committee_for_vi0(&tile);
-    tile.unknown_root_votes.on_slot(slot);
+    tile.attestation_pool.on_slot(slot);
     let peer = (1..128)
         .find(|&vi| {
             let (peer_slot, peer_ci, _, _) = find_committee_for(&tile, vi);
@@ -5842,7 +5843,7 @@ fn unknown_root_vote_reaches_pool_and_fork_choice_once_its_block_imports() {
     let mut tile = make_tile_at_wall_slot(31);
     seed_tile_with_keys(&mut tile, 128, 0);
     let (slot, ci, _, _) = find_committee_for_vi0(&tile);
-    tile.unknown_root_votes.on_slot(slot);
+    tile.attestation_pool.on_slot(slot);
     let subnet = expected_subnet(&tile, slot, ci);
     let late = [0x42; 32];
     let vote = test_signing::sign_single_attestation(
@@ -5869,7 +5870,7 @@ fn unknown_root_vote_reaches_pool_and_fork_choice_once_its_block_imports() {
 
     assert!(tile.attestation_pool.aggregate_ssz(slot, ci as u64, data_root).is_some());
     assert_eq!(voted_weight(&mut tile, late), MAX_EFFECTIVE_BALANCE);
-    assert_eq!(tile.unknown_root_votes.next_with_known_block(0, |_| true), None, "promoted once");
+    assert!(tile.attestation_pool.next_buffered(0, |_| true).is_none(), "promoted once");
 }
 
 #[test]
@@ -5974,11 +5975,11 @@ fn att_root_memo_dedups_across_single_and_aggregate_paths() {
         &imm,
     );
     assert_eq!(tile.handle_attestation(&single, subnet), Feedback::Accept);
-    assert_eq!(tile.attestation_root_memo.len(), 1);
+    assert_eq!(tile.attestation_pool.root_memo().len(), 1);
 
     let agg = build_agg_for_vi0(&tile);
     assert_eq!(tile.handle_aggregate_and_proof(&agg, false), Feedback::Accept);
-    assert_eq!(tile.attestation_root_memo.len(), 1);
+    assert_eq!(tile.attestation_pool.root_memo().len(), 1);
 }
 
 /// The slot tick prunes the memo through the same floor as the pool.
@@ -5992,12 +5993,12 @@ fn att_root_memo_pruned_on_slot_tick() {
     let mut kept = [0u8; ATTESTATION_DATA_SIZE];
     kept[..8].copy_from_slice(&33u64.to_le_bytes());
     kept[16] = 1;
-    tile.attestation_root_memo.roots(&expired, &domain);
-    tile.attestation_root_memo.roots(&kept, &domain);
-    assert_eq!(tile.attestation_root_memo.len(), 2);
+    tile.attestation_pool.root_memo().roots(&expired, &domain);
+    tile.attestation_pool.root_memo().roots(&kept, &domain);
+    assert_eq!(tile.attestation_pool.root_memo().len(), 2);
 
     tile.slot_tick(34, &mut adapter.producers);
-    assert_eq!(tile.attestation_root_memo.len(), 1);
+    assert_eq!(tile.attestation_pool.root_memo().len(), 1);
 }
 
 #[test]
@@ -6109,7 +6110,7 @@ fn agg_is_aggregator_false_rejected() {
     let mut b: u16 = 0;
     loop {
         sig_arr[0] = b as u8;
-        if !gossip::is_aggregator(csize, &sig_arr) {
+        if !is_aggregator(csize, &sig_arr) {
             break;
         }
         b += 1;
@@ -7395,7 +7396,7 @@ impl AggBatchRig {
     }
 
     fn seen(&self, vi: u32) -> bool {
-        self.tile.seen_aggregators.contains(self.epoch, vi as usize)
+        self.tile.attestation_pool.has_seen_aggregator(self.epoch, vi as usize)
     }
 }
 
@@ -9152,7 +9153,7 @@ fn pooled_attestations_land_in_the_produced_block() {
         single[16..144].copy_from_slice(&data);
         single[144..].copy_from_slice(&signature.to_bytes());
         let verified = bls::VerifiedSingleAttestation { data_root, signature };
-        tile.attestation_pool.insert_verified(&single, position, committee.len(), &verified);
+        tile.attestation_pool.pool_single(&single, position, committee.len(), &verified);
     }
 
     let mut wrong_source = data;
@@ -9163,7 +9164,7 @@ fn pooled_attestations_land_in_the_produced_block() {
         single[16..144].copy_from_slice(&wrong_source);
         let signature = fixture_secret_key(0).sign(&signing_root, bls::DST, &[]);
         let verified = bls::VerifiedSingleAttestation { data_root, signature };
-        tile.attestation_pool.insert_verified(&single, position, committee.len(), &verified);
+        tile.attestation_pool.pool_single(&single, position, committee.len(), &verified);
     }
 
     let (block, _) =

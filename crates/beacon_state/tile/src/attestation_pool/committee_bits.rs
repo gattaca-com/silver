@@ -11,14 +11,14 @@ const WORDS: usize = MAX_COMMITTEE_MEMBERS / 64;
 
 /// A committee's votes in one attestation.
 #[derive(Clone, Copy)]
-pub(crate) enum Participants<'a> {
+pub(super) enum Participants<'a> {
     Single(usize),
     /// An SSZ bitlist over the committee.
     Aggregate(&'a [u8]),
 }
 
 impl Participants<'_> {
-    pub(crate) fn count(&self) -> u64 {
+    pub(super) fn count(&self) -> u64 {
         match self {
             Self::Single(_) => 1,
             Self::Aggregate(bits) => {

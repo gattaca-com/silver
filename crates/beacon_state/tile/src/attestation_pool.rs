@@ -1,19 +1,34 @@
+use std::slice;
+
 use silver_beacon_state_data::{
-    B256, Slot,
+    B256, Epoch, ParsedAggregateAndProof, SLOTS_PER_EPOCH, ShufflingId, Slot, SpecConfig,
     bls::{
-        AggregateSignature, Signature, SignatureSum, VerifiedSingleAttestation,
+        self, CheckedSignature, Signature, SignatureSum, VerifiedSingleAttestation,
         verifiable_signature_bytes,
     },
 };
 use silver_common::{
+    compute_subnet_for_attestation,
     metrics::timed,
     ssz_view::{
         ATTESTATION_FIXED, AttestationDataView, COMMITTEE_BITS_SIZE, MAX_ATTESTATIONS_ELECTRA,
-        MAX_COMMITTEES_PER_SLOT, SINGLE_ATT_SIZE, SingleAttestationView,
+        MAX_ATTESTING_INDICES, MAX_COMMITTEES_PER_SLOT, SINGLE_ATT_SIZE, SingleAttestationView,
     },
+    ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
 };
 
-use crate::counters::BeaconStateCounters;
+use crate::{
+    attestation_root_memo::AttestationRootMemo,
+    counters::BeaconStateCounters,
+    feedback::Feedback,
+    merkle,
+    seen_aggregates::{Coverage, SeenAggregates},
+    seen_validators::SeenValidators,
+    shuffling::Committees,
+    stf::{AttestedCommittees, BlockVote, EpochShuffling, VoteTarget},
+    unverified::Unverified,
+    validate,
+};
 
 mod committee_attestations;
 mod committee_bits;
@@ -22,11 +37,10 @@ mod selection;
 mod unknown_root_votes;
 mod vote_candidates;
 
-pub(super) use committee_bits::Participants;
-use committee_bits::{CommitteeBits, MAX_COMMITTEE_MEMBERS};
+use committee_bits::{CommitteeBits, MAX_COMMITTEE_MEMBERS, Participants};
 use committee_store::{CommitteeId, CommitteeStore};
 use selection::{CommitteeAttestation, Selection};
-pub(super) use unknown_root_votes::UnknownRootVotes;
+use unknown_root_votes::UnknownRootVotes;
 use vote_candidates::{MAX_CANDIDATES, RETAINED_SLOTS, VoteCandidate, VoteCandidates};
 
 const MAX_COMMITTEE_CANDIDATES: usize = MAX_CANDIDATES * MAX_COMMITTEES_PER_SLOT;
@@ -45,7 +59,7 @@ const MAX_PACKED_LEN: usize = MAX_ATTESTATIONS_ELECTRA *
         1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum InsertOutcome {
+enum InsertOutcome {
     Inserted,
     Duplicate,
     Stale,
@@ -53,7 +67,74 @@ pub(super) enum InsertOutcome {
     Invalid,
 }
 
-pub(super) struct AttestationPool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AttestedBlock {
+    Ready,
+    /// Gossiped & pooled but kept out of fork choice.
+    NewerThanVote,
+    /// Imported, but the payload the vote names is not yet valid.
+    AwaitingPayload,
+    Unknown,
+}
+
+impl AttestedBlock {
+    pub fn is_ready(self) -> bool {
+        matches!(self, Self::Ready | Self::NewerThanVote)
+    }
+
+    /// A failed committee check. Committees come from the head's shuffling,
+    /// which an unknown block may not share.
+    fn committee_reject(self, reason: &'static str) -> Feedback {
+        if self == Self::Unknown { Feedback::Ignore } else { Feedback::reject(reason) }
+    }
+}
+
+pub struct PreparedAttestation {
+    pub buf: [u8; SINGLE_ATT_SIZE],
+    committee_position: usize,
+    committee_len: usize,
+    data_root: B256,
+    attester: u32,
+    pub target: VoteTarget,
+    pub attested: AttestedBlock,
+    /// The head shuffling the committee position was read from.
+    shuffling: ShufflingId,
+}
+
+impl PreparedAttestation {
+    /// `(attester, target epoch)`.
+    pub fn dedup_key(&self) -> (u64, Epoch) {
+        (self.attester as u64, self.target.target_epoch)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct AdmittedAggregate {
+    pub committee_index: usize,
+    pub data_root: B256,
+    coverage: Coverage,
+}
+
+pub enum Recorded<'a> {
+    /// The attesters whose votes fork choice counts.
+    Counted(VoteTarget, &'a [u32]),
+    Uncounted,
+    /// Held until its block or payload arrives.
+    Buffered {
+        new_data: bool,
+    },
+}
+
+/// Checks, pools and packs attestations. Those whose block or payload is not
+/// here yet are held until it is.
+pub struct AttestationPool {
+    seen_attesters: SeenValidators,
+    seen_aggregators: SeenValidators,
+    seen_aggregates: SeenAggregates,
+    root_memo: AttestationRootMemo,
+    unknown_root_votes: UnknownRootVotes,
+    /// Those of the last aggregate or buffered candidate.
+    attesters: Vec<u32>,
     candidates: VoteCandidates<RETAINED_SLOTS>,
     store: CommitteeStore,
     selection: Selection,
@@ -62,8 +143,14 @@ pub(super) struct AttestationPool {
 }
 
 impl AttestationPool {
-    pub(super) fn new() -> Self {
+    pub fn new(validator_capacity: usize) -> Self {
         Self {
+            seen_attesters: SeenValidators::new(validator_capacity),
+            seen_aggregators: SeenValidators::new(validator_capacity),
+            seen_aggregates: SeenAggregates::new(),
+            root_memo: AttestationRootMemo::default(),
+            unknown_root_votes: UnknownRootVotes::new(),
+            attesters: Vec::with_capacity(MAX_ATTESTING_INDICES),
             candidates: VoteCandidates::new(),
             store: CommitteeStore::new(
                 MAX_COMMITTEE_CANDIDATES,
@@ -79,8 +166,293 @@ impl AttestationPool {
         }
     }
 
+    /// Spec `is_future_slot` and Deneb's `is_current_or_previous_epoch`
+    /// (EIP-7045 widened the window from 32 slots to the whole previous
+    /// epoch), both with clock disparity.
+    pub fn slot_is_open(clock: &SlotTicker, slot: Slot) -> bool {
+        let epoch_open = |epoch: Epoch| {
+            clock.is_within_slot_range(
+                epoch * SLOTS_PER_EPOCH,
+                SLOTS_PER_EPOCH - 1,
+                MAXIMUM_GOSSIP_CLOCK_DISPARITY,
+            )
+        };
+        let epoch = slot / SLOTS_PER_EPOCH;
+        !clock.is_future_slot(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY) &&
+            (epoch_open(epoch) || epoch_open(epoch + 1))
+    }
+
+    pub fn admit(
+        &mut self,
+        buf: &[u8; SINGLE_ATT_SIZE],
+        clock: &SlotTicker,
+        spec: &SpecConfig,
+    ) -> Result<(), Feedback> {
+        let data = SingleAttestationView::data(buf);
+        if !Self::slot_is_open(clock, data.slot()) {
+            return Err(Feedback::outside_window(clock, data.slot()));
+        }
+        let attester_index = SingleAttestationView::attester_index(buf);
+        self.seen_attesters.admit_at_epoch(clock, data.target_epoch(), attester_index)?;
+
+        // Pre-Gloas single attestations encode the committee in
+        // `committee_index`, so `AttestationData.index` must be 0. Gloas widens
+        // it to a payload-status bit (`index == 1` ⇒ payload present).
+        let is_gloas = spec.gloas_active_at(data.target_epoch());
+        if !validate::attestation_index_ok(is_gloas, data.index()) {
+            return Err(Feedback::reject("attestation data index"));
+        }
+        Ok(())
+    }
+
+    pub fn prepare(
+        &mut self,
+        buf: &[u8; SINGLE_ATT_SIZE],
+        subnet: u64,
+        attested: AttestedBlock,
+        committees: &Committees<'_>,
+        fork_data_root: &B256,
+    ) -> Result<Unverified<PreparedAttestation>, Feedback> {
+        let Committees { view, shuffling, shuffling_id } = committees;
+        let data = SingleAttestationView::data(buf);
+        let attester_index = SingleAttestationView::attester_index(buf) as usize;
+        let committee_index = SingleAttestationView::committee_index(buf);
+        let committees_per_slot = shuffling.committees_per_slot as u64;
+        if committee_index >= committees_per_slot {
+            return Err(attested.committee_reject("attestation committee index out of range"));
+        }
+        if subnet !=
+            compute_subnet_for_attestation(committees_per_slot, data.slot(), committee_index)
+        {
+            return Err(attested.committee_reject("attestation wrong subnet"));
+        }
+        let committee = shuffling.committee(data.slot(), committee_index as usize);
+        let Some(committee_position) = committee.iter().position(|&v| v == attester_index as u32)
+        else {
+            return Err(attested.committee_reject("attester not in committee"));
+        };
+        if attester_index >= view.validators.count() {
+            return Err(Feedback::reject("attester index out of range"));
+        }
+        let domain = bls::domain_from_fork_data(bls::DOMAIN_BEACON_ATTESTER, fork_data_root);
+        let (data_root, signing_root) = self.root_memo.roots(data.as_bytes(), &domain);
+
+        Ok(Unverified {
+            vote: PreparedAttestation {
+                buf: *buf,
+                committee_position,
+                committee_len: committee.len(),
+                data_root,
+                attester: attester_index as u32,
+                target: BlockVote::from(data).target,
+                attested,
+                shuffling: *shuffling_id,
+            },
+            pubkey: *view.validators.pubkey_decompressed(attester_index),
+            signing_root,
+            signature: *SingleAttestationView::signature(buf),
+        })
+    }
+
+    pub fn has_seen(&self, p: &PreparedAttestation) -> bool {
+        self.seen_attesters.contains(p.target.target_epoch, p.attester as usize)
+    }
+
+    pub fn record<'a>(
+        &mut self,
+        p: &'a PreparedAttestation,
+        signature: &CheckedSignature,
+    ) -> Recorded<'a> {
+        let committee_index = SingleAttestationView::committee_index(&p.buf);
+        self.seen_attesters.mark(p.target.target_epoch, p.attester as usize);
+        if !p.attested.is_ready() {
+            let new_data = self.unknown_root_votes.insert(
+                SingleAttestationView::data(&p.buf),
+                committee_index,
+                p.data_root,
+                p.committee_len,
+                Participants::Single(p.committee_position),
+                p.shuffling,
+                &signature.into_sig(),
+            );
+            return Recorded::Buffered { new_data };
+        }
+
+        let verified =
+            VerifiedSingleAttestation { data_root: p.data_root, signature: signature.into_sig() };
+        let outcome =
+            self.insert_verified(&p.buf, p.committee_position, p.committee_len, &verified);
+        debug_assert!(outcome != InsertOutcome::Invalid);
+        outcome.report_full(p.target.attestation_slot, committee_index);
+        if p.attested == AttestedBlock::NewerThanVote {
+            return Recorded::Uncounted;
+        }
+        Recorded::Counted(p.target, slice::from_ref(&p.attester))
+    }
+
+    pub fn admit_aggregate(
+        &mut self,
+        parsed: &ParsedAggregateAndProof<'_>,
+        clock: &SlotTicker,
+        spec: &SpecConfig,
+    ) -> Result<AdmittedAggregate, Feedback> {
+        // Pre-Gloas requires index 0; Gloas widens it to the payload-status bit
+        // (`index < 2`).
+        let is_gloas = spec.gloas_active_at(parsed.att_epoch);
+        let index_ok = validate::attestation_index_ok(is_gloas, parsed.agg_data_index);
+        if !index_ok || parsed.agg_data.target_epoch() != parsed.att_epoch {
+            return Err(Feedback::reject("aggregate data index"));
+        }
+        if !Self::slot_is_open(clock, parsed.agg_slot) {
+            return Err(Feedback::outside_window(clock, parsed.agg_slot));
+        }
+        let aggregator_index = parsed.aggregator_index as u64;
+        self.seen_aggregators.admit_at_epoch(clock, parsed.att_epoch, aggregator_index)?;
+
+        if parsed.committee_bits.count_ones() != 1 {
+            return Err(Feedback::reject("aggregate committee bits"));
+        }
+        let committee_index = parsed.committee_bits.trailing_zeros() as usize;
+
+        let data_root = self.root_memo.data_root(parsed.agg_data.as_bytes());
+        let coverage = self.seen_aggregates.coverage(
+            parsed.agg_slot,
+            committee_index as u64,
+            data_root,
+            parsed.aggregation_bits,
+        );
+        if coverage == Coverage::BySuperset {
+            return Err(Feedback::AlreadySeen);
+        }
+        Ok(AdmittedAggregate { committee_index, data_root, coverage })
+    }
+
+    /// The aggregate's block is known, so a failed committee check rejects.
+    pub fn check_aggregate<'a>(
+        &mut self,
+        parsed: &ParsedAggregateAndProof<'a>,
+        admitted: AdmittedAggregate,
+        committees: &'a Committees<'a>,
+    ) -> Result<AttestedCommittees<'a>, Feedback> {
+        let Committees { view, shuffling, .. } = committees;
+        if admitted.committee_index >= shuffling.committees_per_slot {
+            return Err(Feedback::reject("aggregate committee index out of range"));
+        }
+        let committee = shuffling.committee(parsed.agg_slot, admitted.committee_index);
+        if !committee.contains(&(parsed.aggregator_index as u32)) {
+            return Err(Feedback::reject("aggregator not in committee"));
+        }
+        if merkle::bitlist_len(parsed.aggregation_bits) != committee.len() {
+            return Err(Feedback::reject("aggregation bits length is not committee size"));
+        }
+
+        let Ok(attested) = AttestedCommittees::new(parsed.aggregate_bytes, shuffling) else {
+            return Err(Feedback::reject("aggregate committees invalid"));
+        };
+        if attested.attesters_into(view.validators.count(), &mut self.attesters).is_err() ||
+            self.attesters.is_empty()
+        {
+            return Err(Feedback::reject("aggregate has no attesters"));
+        }
+
+        if !is_aggregator(committee.len(), parsed.selection_proof) {
+            return Err(Feedback::reject("aggregator not selected"));
+        }
+        Ok(attested)
+    }
+
+    pub fn record_aggregate(
+        &mut self,
+        parsed: &ParsedAggregateAndProof<'_>,
+        admitted: AdmittedAggregate,
+        attested: AttestedBlock,
+        committees: &Committees<'_>,
+        signature: &Signature,
+    ) -> Result<Recorded<'_>, Feedback> {
+        self.check_aggregate(parsed, admitted, committees)?;
+        let AdmittedAggregate { committee_index, data_root, coverage } = admitted;
+        let committee_len = committees.shuffling.committee(parsed.agg_slot, committee_index).len();
+        let committee_index = committee_index as u64;
+        let (data, bits) = (parsed.agg_data, parsed.aggregation_bits);
+
+        self.seen_aggregates.record(parsed.agg_slot, committee_index, data_root, bits);
+        self.seen_aggregators.mark(parsed.att_epoch, parsed.aggregator_index);
+        if !attested.is_ready() {
+            let new_data = self.unknown_root_votes.insert(
+                data,
+                committee_index,
+                data_root,
+                committee_len,
+                Participants::Aggregate(bits),
+                committees.shuffling_id,
+                signature,
+            );
+            return Ok(Recorded::Buffered { new_data });
+        }
+        self.insert_verified_aggregate(
+            data,
+            committee_index,
+            data_root,
+            committee_len,
+            bits,
+            signature,
+        )
+        .report_full(parsed.agg_slot, committee_index);
+
+        // A union-covered aggregate's votes are all already folded; it still
+        // relays — union coverage must never gate forwarding.
+        if coverage == Coverage::ByUnion || attested == AttestedBlock::NewerThanVote {
+            return Ok(Recorded::Uncounted);
+        }
+        Ok(Recorded::Counted(BlockVote::from(data).target, &self.attesters))
+    }
+
+    /// The first buffered candidate from id `from` whose block `is_known`
+    /// accepts, with the shuffling its attesters were found in.
+    pub fn next_buffered(
+        &self,
+        from: usize,
+        is_known: impl Fn(&B256) -> bool,
+    ) -> Option<(usize, AttestationDataView<'_>, ShufflingId)> {
+        self.unknown_root_votes.next_with_known_block(from, is_known)
+    }
+
+    /// Records candidate `id`'s votes as if they had just arrived, or drops
+    /// them without a `ready` block.
+    pub fn settle_buffered(
+        &mut self,
+        id: usize,
+        ready: Option<(AttestedBlock, EpochShuffling<'_>)>,
+    ) -> Recorded<'_> {
+        let Self { candidates, store, unknown_root_votes, attesters, .. } = self;
+        let Some((attested, shuffling)) = ready else {
+            BeaconStateCounters::UnknownRootVotesDropped.add(unknown_root_votes.close(id));
+            return Recorded::Uncounted;
+        };
+        if !unknown_root_votes.promote_into(id, candidates, store, self.collapse_floor) {
+            BeaconStateCounters::AttestationPoolFull.inc();
+        }
+        let target = unknown_root_votes.attesters_into(id, &shuffling, attesters);
+        BeaconStateCounters::UnknownRootVotesPromoted.add(unknown_root_votes.close(id));
+        if attested == AttestedBlock::NewerThanVote {
+            return Recorded::Uncounted;
+        }
+        Recorded::Counted(target, attesters)
+    }
+
+    pub fn on_slot(&mut self, slot: Slot) {
+        let floor = slot.saturating_sub(1);
+        self.prune_before((slot / SLOTS_PER_EPOCH).saturating_sub(1) * SLOTS_PER_EPOCH);
+        // Block `slot` packs slot `slot - 1` member by member; older singles
+        // only as their committee's sum.
+        self.collapse_before(floor);
+        self.unknown_root_votes.on_slot(slot);
+        self.seen_aggregates.prune_before(floor);
+        self.root_memo.prune_before(floor);
+    }
+
     #[timed]
-    pub(super) fn insert_verified(
+    fn insert_verified(
         &mut self,
         att: &[u8; SINGLE_ATT_SIZE],
         committee_position: usize,
@@ -103,7 +475,7 @@ impl AttestationPool {
     }
 
     #[timed]
-    pub(super) fn insert_verified_aggregate(
+    fn insert_verified_aggregate(
         &mut self,
         data: AttestationDataView,
         committee_index: u64,
@@ -171,40 +543,13 @@ impl AttestationPool {
         }
     }
 
-    /// Singles known only as their signature sum; their committee collapses
-    /// to hold them.
-    fn insert_singles_sum(
-        &mut self,
-        data: AttestationDataView,
-        committee_index: usize,
-        data_root: B256,
-        committee_len: usize,
-        singles: &CommitteeBits,
-        sum: &AggregateSignature,
-    ) -> InsertOutcome {
-        match self.candidates.committee(
-            &mut self.store,
-            data,
-            data_root,
-            committee_index,
-            committee_len,
-            true,
-        ) {
-            Ok(committee) => {
-                self.store.collapse(committee);
-                self.store.add_singles_sum(committee, singles, sum)
-            }
-            Err(outcome) => outcome,
-        }
-    }
-
     /// Fills `out` with the SSZ list of up to `MAX_ATTESTATIONS_ELECTRA`
     /// attestations that pay the proposer most; `out` grows once, to
     /// [`MAX_PACKED_LEN`], and is reused after. `weigh` fills each committee
     /// member's reward for the flags its vote candidate still earns, zero
     /// where the block may not include it.
     #[timed]
-    pub(super) fn pack(
+    pub fn pack(
         &mut self,
         mut weigh: impl FnMut(AttestationDataView, u64, &mut [u64]),
         out: &mut Vec<u8>,
@@ -236,7 +581,7 @@ impl AttestationPool {
     }
 
     #[timed]
-    pub(super) fn aggregate(
+    pub fn aggregate(
         &self,
         slot: Slot,
         committee_index: u64,
@@ -259,7 +604,7 @@ impl AttestationPool {
     }
 
     #[cfg(test)]
-    pub(super) fn aggregate_ssz(
+    pub fn aggregate_ssz(
         &self,
         slot: Slot,
         committee_index: u64,
@@ -271,14 +616,14 @@ impl AttestationPool {
     }
 
     #[timed]
-    pub(super) fn prune_before(&mut self, floor: Slot) {
+    fn prune_before(&mut self, floor: Slot) {
         self.candidates.prune_before(floor, |committee| self.store.close(committee));
     }
 
     /// Collapses the singles of slots below `floor` into their committees'
     /// sums: blocks still include them, but no longer member by member.
     #[timed]
-    pub(super) fn collapse_before(&mut self, floor: Slot) {
+    fn collapse_before(&mut self, floor: Slot) {
         let Self { candidates, store, collapse_floor, .. } = self;
         let retained = floor.saturating_sub(RETAINED_SLOTS as Slot);
         for slot in (*collapse_floor).max(retained)..floor {
@@ -290,8 +635,24 @@ impl AttestationPool {
     }
 }
 
+impl InsertOutcome {
+    fn report_full(self, slot: Slot, committee: u64) {
+        if self == Self::Full {
+            BeaconStateCounters::AttestationPoolFull.inc();
+            silver_log::debug!(slot, committee, "attestation pool full");
+        }
+    }
+}
+
+pub fn is_aggregator(committee_len: usize, selection_proof: &[u8; 96]) -> bool {
+    const TARGET_AGGREGATORS_PER_COMMITTEE: u64 = 16;
+    let modulo = (committee_len as u64 / TARGET_AGGREGATORS_PER_COMMITTEE).max(1);
+    let h = merkle::sha256(selection_proof);
+    u64::from_le_bytes(h[0..8].try_into().unwrap()) % modulo == 0
+}
+
 /// One on-chain `Attestation` over committees of one vote candidate.
-pub(super) struct PooledAggregate<'a, P> {
+pub struct PooledAggregate<'a, P> {
     id: usize,
     candidate: &'a VoteCandidate,
     store: &'a CommitteeStore,
@@ -304,7 +665,7 @@ impl<P: AsRef<[CommitteeAttestation]>> PooledAggregate<'_, P> {
         CommitteeId::new(self.id, committee.committee as usize)
     }
 
-    pub(super) fn ssz_len(&self) -> usize {
+    pub fn ssz_len(&self) -> usize {
         let committee_members: usize = self
             .committees
             .as_ref()
@@ -319,7 +680,7 @@ impl<P: AsRef<[CommitteeAttestation]>> PooledAggregate<'_, P> {
     /// signature is not verifiable.
     #[timed]
     #[must_use]
-    pub(super) fn write_ssz(&self, out: &mut [u8]) -> bool {
+    pub fn write_ssz(&self, out: &mut [u8]) -> bool {
         debug_assert_eq!(out.len(), self.ssz_len());
         let (fixed, bits) = out.split_at_mut(ATTESTATION_FIXED);
         bits.fill(0);
@@ -394,6 +755,30 @@ mod tests {
     };
     use crate::{merkle, ssz_hash, test_signing};
 
+    impl AttestationPool {
+        pub fn pool_single(
+            &mut self,
+            buf: &[u8; SINGLE_ATT_SIZE],
+            committee_position: usize,
+            committee_len: usize,
+            verified: &VerifiedSingleAttestation,
+        ) {
+            self.insert_verified(buf, committee_position, committee_len, verified);
+        }
+
+        pub fn has_seen_attester(&self, target_epoch: Epoch, validator: usize) -> bool {
+            self.seen_attesters.contains(target_epoch, validator)
+        }
+
+        pub fn has_seen_aggregator(&self, target_epoch: Epoch, validator: usize) -> bool {
+            self.seen_aggregators.contains(target_epoch, validator)
+        }
+
+        pub fn root_memo(&mut self) -> &mut AttestationRootMemo {
+            &mut self.root_memo
+        }
+    }
+
     const SLOT: u64 = 3;
 
     fn verified_single(sk_idx: usize) -> ([u8; SINGLE_ATT_SIZE], VerifiedSingleAttestation) {
@@ -437,7 +822,7 @@ mod tests {
 
     #[test]
     fn two_singles_aggregate_to_two_bits_and_verifying_signature() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         let (a, va) = verified_single(0);
         let (b, vb) = verified_single(1);
         assert_eq!(pool.insert_verified(&a, 1, 4, &va), InsertOutcome::Inserted);
@@ -470,11 +855,11 @@ mod tests {
         let (a, va) = verified_single(0);
         let (b, vb) = verified_single(1);
 
-        let mut fwd = AttestationPool::new();
+        let mut fwd = AttestationPool::new(0);
         assert_eq!(fwd.insert_verified(&a, 0, 5, &va), InsertOutcome::Inserted);
         assert_eq!(fwd.insert_verified(&b, 4, 5, &vb), InsertOutcome::Inserted);
 
-        let mut rev = AttestationPool::new();
+        let mut rev = AttestationPool::new(0);
         assert_eq!(rev.insert_verified(&b, 4, 5, &vb), InsertOutcome::Inserted);
         assert_eq!(rev.insert_verified(&a, 0, 5, &va), InsertOutcome::Inserted);
 
@@ -486,7 +871,7 @@ mod tests {
 
     #[test]
     fn same_member_twice_is_duplicate_and_leaves_signature_unchanged() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         let (a, va) = verified_single(0);
         let (b, vb) = verified_single(1);
         assert_eq!(pool.insert_verified(&a, 1, 4, &va), InsertOutcome::Inserted);
@@ -499,7 +884,7 @@ mod tests {
 
     #[test]
     fn equal_data_different_committee_index_stays_separate() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         let (a, va) = verified_single(0);
         // committee_index lives outside AttestationData → same data_root.
         let (b, vb) = single_with(1, |buf| buf[0..8].copy_from_slice(&1u64.to_le_bytes()));
@@ -524,7 +909,7 @@ mod tests {
             |buf| buf[24] = 1,   // Gloas payload-status index
         ];
         for mutate in mutators {
-            let mut pool = AttestationPool::new();
+            let mut pool = AttestationPool::new(0);
             let (a, va) = verified_single(0);
             let (b, vb) = single_with(1, mutate);
             assert_ne!(va.data_root, vb.data_root);
@@ -541,7 +926,7 @@ mod tests {
 
     #[test]
     fn out_of_range_position_and_len_mismatch_error_without_mutation() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         let (a, va) = verified_single(0);
         let (b, vb) = verified_single(1);
         assert_eq!(pool.insert_verified(&a, 0, 4, &va), InsertOutcome::Inserted);
@@ -551,7 +936,7 @@ mod tests {
         assert_eq!(pool.insert_verified(&b, 1, 5, &vb), InsertOutcome::Invalid);
         assert_eq!(pool.aggregate_ssz(SLOT, 0, va.data_root).unwrap(), before);
 
-        let mut fresh = AttestationPool::new();
+        let mut fresh = AttestationPool::new(0);
         assert_eq!(fresh.insert_verified(&b, 9, 4, &vb), InsertOutcome::Invalid);
         assert_eq!(fresh.aggregate_ssz(SLOT, 0, vb.data_root), None);
     }
@@ -567,7 +952,7 @@ mod tests {
             (9, 0, &[0b0000_0001, 0b0000_0010]),
         ];
         for (len, pos, expect) in cases {
-            let mut pool = AttestationPool::new();
+            let mut pool = AttestationPool::new(0);
             let (a, va) = verified_single(0);
             assert_eq!(pool.insert_verified(&a, pos, len, &va), InsertOutcome::Inserted);
 
@@ -630,7 +1015,7 @@ mod tests {
 
     #[test]
     fn aggregates_overlapping_the_singles_pack_in_later_attestations() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         assert_eq!(insert_aggregate(&mut pool, &[(1, 1)], 5), InsertOutcome::Inserted);
         for aggregate in [[(0, 0), (1, 1)], [(1, 1), (2, 2)], [(1, 1), (3, 3)]] {
             assert_eq!(insert_aggregate(&mut pool, &aggregate, 5), InsertOutcome::Inserted);
@@ -650,7 +1035,7 @@ mod tests {
 
     #[test]
     fn singles_and_a_disjoint_aggregate_share_one_attestation() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         let data_root = verified_single(0).1.data_root;
         for sk_idx in 0..6 {
             assert_eq!(
@@ -668,7 +1053,7 @@ mod tests {
 
     #[test]
     fn covered_aggregates_are_duplicates_and_a_covering_one_replaces_them() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         let data_root = verified_single(0).1.data_root;
         assert_eq!(insert_aggregate(&mut pool, &[(0, 0)], 4), InsertOutcome::Inserted);
         assert_eq!(insert_aggregate(&mut pool, &[(0, 0), (1, 1)], 4), InsertOutcome::Inserted);
@@ -689,7 +1074,7 @@ mod tests {
     /// Singles `singles` beside the aggregate of committee members 0 to 3,
     /// in a committee of 8.
     fn singles_beside_an_aggregate(singles: &[usize]) -> Vec<u8> {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         let data_root = verified_single(0).1.data_root;
         for &member in singles {
             assert_eq!(
@@ -720,7 +1105,7 @@ mod tests {
 
     /// Singles at `members` of a committee of 8, collapsed.
     fn collapsed_singles(members: &[usize]) -> (AttestationPool, B256) {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         for &member in members {
             assert_eq!(
                 insert_aggregate(&mut pool, &[(member, member)], 8),
@@ -781,7 +1166,7 @@ mod tests {
 
     #[test]
     fn aggregates_are_compared_with_the_singles_held() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         let data_root = verified_single(0).1.data_root;
         let bits = |members: &[usize]| CommitteeBits::from_participants(&bitlist(members, 8), 8);
         assert_eq!(pool.against_singles(SLOT, 0, data_root, &bits(&[0, 1])), None, "no committee");
@@ -800,7 +1185,7 @@ mod tests {
 
     #[test]
     fn aggregate_bits_not_sized_to_the_committee_are_invalid() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         let (single, verified) = verified_single(0);
         let mut insert = |bits: &[u8], committee_len| {
             pool.insert_verified_aggregate(
@@ -849,7 +1234,7 @@ mod tests {
 
     #[test]
     fn pack_joins_the_committees_of_one_data() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         let (a, va) = verified_single(0);
         let (b, vb) = single_with(1, |buf| buf[0..8].copy_from_slice(&1u64.to_le_bytes()));
         assert_eq!(pool.insert_verified(&a, 4, 5, &va), InsertOutcome::Inserted);
@@ -871,7 +1256,7 @@ mod tests {
 
     #[test]
     fn singles_of_inverse_keys_never_pack_as_an_infinite_signature() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         let (a, va) = verified_single(0);
         let inverse = VerifiedSingleAttestation {
             data_root: va.data_root,
@@ -889,7 +1274,7 @@ mod tests {
 
     #[test]
     fn pack_leaves_out_only_the_attestation_of_inverse_keys() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         let (a, va) = verified_single(0);
         let inverse = VerifiedSingleAttestation {
             data_root: va.data_root,
@@ -925,7 +1310,7 @@ mod tests {
 
     #[test]
     fn pack_chooses_by_reward_then_newest_and_skips_what_pays_nothing() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         let slots = SLOT..SLOT + MAX_ATTESTATIONS_ELECTRA as u64 + 3;
         for slot in slots.clone() {
             let (att, verified) = at_slot(slot, 0);
@@ -949,7 +1334,7 @@ mod tests {
 
     #[test]
     fn conflicting_aggregates_pack_as_separate_attestations_of_one_data() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         assert_eq!(insert_aggregate(&mut pool, &[(0, 0), (1, 1)], 4), InsertOutcome::Inserted);
         assert_eq!(
             insert_aggregate(&mut pool, &[(1, 1), (2, 2), (3, 3)], 4),
@@ -968,7 +1353,7 @@ mod tests {
 
     #[test]
     fn full_slot_admits_votes_again_once_pruned() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         let vote = |slot: Slot, head: u8| {
             single_with(0, |buf| {
                 buf[16..24].copy_from_slice(&slot.to_le_bytes());
@@ -996,7 +1381,7 @@ mod tests {
 
     #[test]
     fn prune_before_removes_expired_slots() {
-        let mut pool = AttestationPool::new();
+        let mut pool = AttestationPool::new(0);
         let (a, va) = verified_single(0);
         let (b, vb) = single_with(1, |buf| buf[16..24].copy_from_slice(&4u64.to_le_bytes()));
         assert_eq!(pool.insert_verified(&a, 0, 4, &va), InsertOutcome::Inserted);
