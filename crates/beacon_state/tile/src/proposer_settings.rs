@@ -194,14 +194,16 @@ impl ProposerSettings {
         &self,
         bid: &ExecutionPayloadBid,
         dependent_root: &B256,
-        parent_gas_limit: u64,
+        parent_gas_limit: impl FnOnce() -> Option<u64>,
     ) -> bool {
         let Some(seen) = self.preferences.get(&(bid.slot, *dependent_root)) else {
             return false;
         };
         let ProposerPreferences { fee_recipient, target_gas_limit } = seen.preferences;
         bid.fee_recipient == fee_recipient &&
-            is_gas_limit_target_compatible(parent_gas_limit, bid.gas_limit, target_gas_limit)
+            parent_gas_limit().is_some_and(|parent| {
+                is_gas_limit_target_compatible(parent, bid.gas_limit, target_gas_limit)
+            })
     }
 
     /// Who `proposer`'s payload pays and the gas limit its preferences name, or

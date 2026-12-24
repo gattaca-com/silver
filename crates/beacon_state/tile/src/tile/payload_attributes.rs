@@ -79,9 +79,13 @@ impl BeaconStateTile {
         }
         let proposer = self.proposer_on_head(slot).ok_or(ProduceBlockFailure::Internal)?;
         let is_gloas = self.spec.gloas_active_at_slot(slot);
-        let dependent_root = self
-            .fork_choice
-            .shuffling_dependent_root(&self.head_block_root(), slot / SLOTS_PER_EPOCH);
+        // Before Gloas there are no proposer preferences.
+        let dependent_root = is_gloas
+            .then(|| {
+                self.fork_choice
+                    .shuffling_dependent_root(&self.head_block_root(), slot / SLOTS_PER_EPOCH)
+            })
+            .flatten();
         let (fee_recipient, named_gas_limit) = self
             .proposer_settings
             .for_payload(purpose, slot, proposer, dependent_root)

@@ -597,7 +597,8 @@ impl BeaconStateTile {
         let at_bid = self.epoch_start_state(parent_state, bid.slot);
         let view = self.states.read_view(at_bid);
         let requests = &self.payload_execution_requests;
-        let exits = requests.builder_exits(&bid.parent_block_root).filter(|_| full);
+        let full_parent = full.then_some(&bid.parent_block_root);
+        let exits = full_parent.into_iter().flat_map(|root| requests.builder_exits(root));
         self.builder_bids.check_builder(bid, signature, &view, exits, accepts_builder)
     }
 
@@ -607,15 +608,13 @@ impl BeaconStateTile {
         let dependent_root = self
             .fork_choice
             .shuffling_dependent_root(&bid.parent_block_root, bid.slot / SLOTS_PER_EPOCH);
-        let owner_idx = self
-            .fork_choice
-            .payload_owner(idx, &bid.parent_block_hash)
-            .filter(|&owner_idx| self.fork_choice.node(owner_idx).payload.verified);
-        let (Some(dependent_root), Some(owner_idx)) = (dependent_root, owner_idx) else {
-            return false;
+        let parent_gas_limit = || {
+            let owner_idx = self.fork_choice.payload_owner(idx, &bid.parent_block_hash)?;
+            let verified = self.fork_choice.node(owner_idx).payload.verified;
+            verified.then(|| self.payload_gas_limit(owner_idx))
         };
-        let parent_gas_limit = self.payload_gas_limit(owner_idx);
-        self.proposer_settings.accepts_bid(bid, &dependent_root, parent_gas_limit) &&
+        dependent_root
+            .is_some_and(|root| self.proposer_settings.accepts_bid(bid, &root, parent_gas_limit)) &&
             self.is_bid_compatible_with_head(bid)
     }
 
