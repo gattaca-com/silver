@@ -1,5 +1,6 @@
 use silver_beacon_state_data::{
-    B256, SYNC_SUBCOMMITTEE_MASK_WORDS, SYNC_SUBCOMMITTEE_SIZE, Slot, StateView, SyncSubcommittee,
+    B256, Epoch, SLOTS_PER_EPOCH, SYNC_SUBCOMMITTEE_MASK_WORDS, SYNC_SUBCOMMITTEE_SIZE, Slot,
+    StateView, SyncSubcommittee,
     bls::{self, PublicKey, SigBatch},
 };
 use silver_common::{
@@ -10,26 +11,24 @@ use silver_common::{
     },
 };
 
-use crate::{merkle, ssz_hash, tile::Feedback};
+use crate::{feedback::Feedback, merkle, ssz_hash};
 
-pub(in crate::tile) struct SyncMessage {
-    pub(in crate::tile) slot: Slot,
-    pub(in crate::tile) subnet: u64,
-    pub(in crate::tile) validator: u64,
-    pub(in crate::tile) block_root: B256,
-    pub(in crate::tile) signature: [u8; 96],
+/// Admitted by the pool, not yet checked against a state.
+pub struct SyncMessage {
+    pub(super) slot: Slot,
+    pub(super) subnet: u64,
+    pub(super) validator: u64,
+    pub(super) block_root: B256,
+    signature: [u8; 96],
 }
 
-pub(in crate::tile) struct SyncMember {
+/// Valid but for its signature.
+pub struct PreparedSyncMessage {
+    pub(super) message: SyncMessage,
     /// Every seat the validator holds in the subcommittee.
-    pub(in crate::tile) positions: [u64; SYNC_SUBCOMMITTEE_MASK_WORDS],
-    pub(in crate::tile) pubkey: PublicKey,
-}
-
-pub(in crate::tile) struct PreparedSyncMessage {
-    pub(in crate::tile) message: SyncMessage,
-    pub(in crate::tile) member: SyncMember,
-    pub(in crate::tile) signing_root: B256,
+    pub(super) positions: [u64; SYNC_SUBCOMMITTEE_MASK_WORDS],
+    pubkey: PublicKey,
+    signing_root: B256,
 }
 
 impl SyncMessage {
@@ -48,7 +47,15 @@ impl SyncMessage {
         })
     }
 
-    pub(in crate::tile) fn member(&self, view: &StateView<'_>) -> Result<SyncMember, Feedback> {
+    pub fn epoch(&self) -> Epoch {
+        self.slot / SLOTS_PER_EPOCH
+    }
+
+    pub fn prepare(
+        self,
+        view: &StateView<'_>,
+        fork_data_root: &B256,
+    ) -> Result<PreparedSyncMessage, Feedback> {
         let validator = self.validator as usize;
         if validator >= view.validators.count() {
             return Err(Feedback::reject("sync message validator out of range"));
@@ -58,19 +65,35 @@ impl SyncMessage {
         if positions.iter().all(|&word| word == 0) {
             return Err(Feedback::reject("sync message validator not in subcommittee"));
         }
-        Ok(SyncMember { positions, pubkey: *view.validators.pubkey_decompressed(validator) })
+        let domain = bls::domain_from_fork_data(bls::DOMAIN_SYNC_COMMITTEE, fork_data_root);
+        Ok(PreparedSyncMessage {
+            positions,
+            pubkey: *view.validators.pubkey_decompressed(validator),
+            signing_root: bls::compute_signing_root(&self.block_root, &domain),
+            message: self,
+        })
+    }
+}
+
+impl PreparedSyncMessage {
+    pub fn pubkey_and_root(&self) -> (&PublicKey, &B256) {
+        (&self.pubkey, &self.signing_root)
     }
 
-    pub(in crate::tile) fn signing_root(&self, fork_data_root: &B256) -> B256 {
-        let domain = bls::domain_from_fork_data(bls::DOMAIN_SYNC_COMMITTEE, fork_data_root);
-        bls::compute_signing_root(&self.block_root, &domain)
+    pub fn signature(&self) -> &[u8; 96] {
+        &self.message.signature
+    }
+
+    /// `(validator, slot, subnet)`.
+    pub fn dedup_key(&self) -> (u64, Slot, u64) {
+        (self.message.validator, self.message.slot, self.message.subnet)
     }
 }
 
 /// A `SignedContributionAndProof`.
-pub(in crate::tile) struct SyncContribution<'a> {
+pub struct SyncContribution<'a> {
     buf: &'a [u8; SIGNED_CONTRIBUTION_AND_PROOF_SIZE],
-    pub(in crate::tile) slot: Slot,
+    pub(super) slot: Slot,
     pub(super) subcommittee: u64,
     pub(super) aggregator: u64,
     pub(super) block_root: B256,
@@ -92,6 +115,10 @@ impl<'a> SyncContribution<'a> {
         })
     }
 
+    pub fn epoch(&self) -> Epoch {
+        self.slot / SLOTS_PER_EPOCH
+    }
+
     pub(super) fn bits(&self) -> &'a [u8; SYNC_SUBCOMMITTEE_BITS_SIZE] {
         SignedSyncCommitteeProofView::aggregation_bits(self.buf)
     }
@@ -110,7 +137,7 @@ impl<'a> SyncContribution<'a> {
 
     /// Pushes the selection proof, the outer signature and the contribution's
     /// own. A contribution must name someone, and only committee members.
-    pub(in crate::tile) fn push_signatures(
+    pub fn push_signatures(
         &self,
         view: &StateView<'_>,
         fork_data_root: &B256,
@@ -179,7 +206,7 @@ impl<'a> SyncContribution<'a> {
     }
 }
 
-pub(in crate::tile) fn is_sync_aggregator(selection_proof: &[u8; 96]) -> bool {
+pub fn is_sync_aggregator(selection_proof: &[u8; 96]) -> bool {
     const TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE: u64 = 16;
     let modulo = (SYNC_SUBCOMMITTEE_SIZE as u64 / TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE).max(1);
     let h = merkle::sha256(selection_proof);

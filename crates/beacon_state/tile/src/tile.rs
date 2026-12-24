@@ -1,5 +1,4 @@
 use std::{
-    fmt::Debug,
     os::fd::RawFd,
     sync::Arc,
     time::{Duration, Instant},
@@ -20,14 +19,14 @@ use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
     DataColumnsEvent, DataKind, EngineResp, GossipKind, GossipTopic, HeadChange, HeadRoots,
     NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus, PtcObservation, ReplayBlock,
-    RequestId, RpcInbound, RpcResponse, SidecarBidResponse, SilverSpine, SyncAncestor, SyncNeed,
-    SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer, hex32, routes,
+    RequestId, RpcInbound, RpcResponse, SidecarBidResponse, SilverSpine, SyncAncestor, SyncUpdate,
+    TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer, hex32, routes,
     ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
     typed,
 };
 use silver_config::{PendingBounds, SyncingConfig};
-use silver_slashing::{Offence, SlashingDetection, SlashingPool};
+use silver_slashing::{SlashingDetection, SlashingPool};
 
 use crate::{
     error::RejectReason,
@@ -92,91 +91,7 @@ mod validator_custody;
 
 pub use validator_custody::ValidatorCustody;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Feedback {
-    Accept,
-    /// `block_root` is set (only) when the reject came from a
-    /// post-`body_root`/STF path in block validation, so PM can blacklist
-    /// the chain.
-    Reject {
-        block_root: Option<B256>,
-        reason: &'static str,
-    },
-    /// The block was added to fork choice and its status is published.
-    BlockImported(B256),
-    BlockKnown(B256),
-    RequestParent {
-        parent_root: B256,
-        block_root: B256,
-        scheduled: bool,
-    },
-    AwaitData(B256),
-    AwaitParentPayload {
-        parent_root: B256,
-        block_root: B256,
-        scheduled: bool,
-    },
-    Request(SyncNeed),
-    Ignore,
-    /// Ignored: a local message slashable against one seen on public gossip.
-    Slashable(Offence),
-    AlreadySeen,
-    TooOld,
-    Future,
-}
-
-// Manual Debug to hex-encode the `B256` roots (`B256 = [u8; 32]`, whose
-// derived Debug prints a raw byte array).
-impl Debug for Feedback {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Accept => f.write_str("Accept"),
-            Self::BlockImported(r) => write!(f, "BlockImported(0x{})", hex32(r)),
-            Self::Ignore => f.write_str("Ignore"),
-            Self::Slashable(offence) => write!(f, "Slashable({offence:?})"),
-            Self::AlreadySeen => f.write_str("AlreadySeen"),
-            Self::TooOld => f.write_str("TooOld"),
-            Self::Future => f.write_str("Future"),
-            Self::Reject { block_root: Some(r), reason } => {
-                write!(f, "Reject(0x{}, {reason})", hex32(r))
-            }
-            Self::Reject { block_root: None, reason } => write!(f, "Reject({reason})"),
-            Self::RequestParent { parent_root, block_root, .. } => write!(
-                f,
-                "RequestParent(parent=0x{}, block=0x{})",
-                hex32(parent_root),
-                hex32(block_root)
-            ),
-            Self::AwaitData(r) => write!(f, "AwaitData(0x{})", hex32(r)),
-            Self::AwaitParentPayload { parent_root, block_root, .. } => write!(
-                f,
-                "AwaitPayload(parent=0x{}, block=0x{})",
-                hex32(parent_root),
-                hex32(block_root)
-            ),
-            Self::Request(need) => write!(f, "Request({need:?})"),
-            Self::BlockKnown(r) => write!(f, "BlockKnown(0x{})", hex32(r)),
-        }
-    }
-}
-
-impl Feedback {
-    pub(crate) const fn reject(reason: &'static str) -> Self {
-        Self::Reject { block_root: None, reason }
-    }
-
-    pub(crate) const fn reject_block(block_root: B256, reason: &'static str) -> Self {
-        Self::Reject { block_root: Some(block_root), reason }
-    }
-
-    fn outside_window(clock: &SlotTicker, slot: Slot) -> Self {
-        if clock.is_future_slot(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
-            Self::Future
-        } else {
-            Self::TooOld
-        }
-    }
-}
+pub use crate::feedback::Feedback;
 
 /// Resolved once so each Status uses one fork's head metadata.
 #[derive(Clone, Copy)]
@@ -1319,7 +1234,7 @@ impl BeaconStateTile {
     pub fn ef_apply_payload_attestation(&mut self, ssz: &[u8]) -> bool {
         match self.prepare_ptc(ssz) {
             Ok(p) => {
-                let Some(signature) = CheckedSignature::parse(&p.message.signature) else {
+                let Some(signature) = CheckedSignature::parse(p.signature()) else {
                     return false;
                 };
                 self.commit_ptc(&p, &signature);

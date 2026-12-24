@@ -3,8 +3,8 @@ use std::mem;
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BodyFork, BodyOffsets, Checkpoint, SLOTS_PER_EPOCH, ShufflingId, Slot, StateId,
-    StateView, bls::CheckedSignature,
+    B256, BodyFork, BodyOffsets, Checkpoint, PtcCommittee, SLOTS_PER_EPOCH, ShufflingId, Slot,
+    StateId, StateView, bls::CheckedSignature,
 };
 use silver_common::{
     BeaconStateEvent, PayloadValidationStatus, SYNC_FETCH_CEILING, hex32,
@@ -16,7 +16,7 @@ use silver_common::{
 
 use super::{
     BeaconStateTile, Feedback, Producers, SelectedHead,
-    payload_attestation_pool::{PayloadCommittee, PreparedPtc, PtcMessage},
+    payload_attestation_pool::{PreparedPtc, PtcVotes},
 };
 use crate::stf;
 
@@ -246,11 +246,7 @@ impl BeaconStateTile {
         }
     }
 
-    fn payload_committee(
-        &self,
-        root: &B256,
-        slot: Slot,
-    ) -> Option<(StateView<'_>, PayloadCommittee<'_>)> {
+    fn payload_committee(&self, root: &B256, slot: Slot) -> Option<(StateView<'_>, &PtcCommittee)> {
         let idx = self.fork_choice.find_node_idx(root)?;
         let node = self.fork_choice.node(idx);
         if node.slot != slot {
@@ -259,28 +255,32 @@ impl BeaconStateTile {
         let view = self.states.read_view(node.state_id);
         let committee =
             stf::get_ptc(&view.epoch, self.spec.gloas_fork_epoch, view.slot.current_epoch(), slot)?;
-        Some((view, PayloadCommittee(committee)))
+        Some((view, committee))
     }
 
     pub(super) fn prepare_ptc(&mut self, ssz: &[u8]) -> Result<PreparedPtc, Feedback> {
         let message = self.payload_attestation_pool.admit(ssz, &self.ticker)?;
-        let Some((view, committee)) = self.payload_committee(&message.block_root, message.slot)
-        else {
-            if self.pending_blocks.failed_transition(&message.block_root) {
+        let Some((view, _)) = self.payload_committee(message.block_root(), message.slot()) else {
+            if self.pending_blocks.failed_transition(message.block_root()) {
                 return Err(Feedback::reject("ptc block failed validation"));
             }
             return Err(Feedback::Ignore);
         };
-        let member = message.member(&view, &committee)?;
-        let fork_version = view.epoch.fork_version_at(message.slot / SLOTS_PER_EPOCH);
-        let signing_root = message.signing_root(&self.states.fork_data_root(fork_version));
-        Ok(PreparedPtc { message, member, signing_root })
+        let fork_version = view.epoch.fork_version_at(message.epoch());
+        let fork_data_root = self.states.fork_data_root(fork_version);
+        let (view, committee) =
+            self.payload_committee(message.block_root(), message.slot()).expect("found above");
+        message.prepare(&view, committee, &fork_data_root)
     }
 
     pub(super) fn commit_ptc(&mut self, p: &PreparedPtc, signature: &CheckedSignature) {
-        let PtcMessage { block_root, present, da, .. } = &p.message;
-        self.fork_choice.record_ptc_votes(block_root, &p.member.positions, *present, *da);
+        self.record_ptc_votes(p.votes());
         self.payload_attestation_pool.record(p, signature);
+    }
+
+    fn record_ptc_votes(&mut self, votes: &PtcVotes) {
+        let PtcVotes { block_root, positions, present, da } = votes;
+        self.fork_choice.record_ptc_votes(block_root, positions, *present, *da);
     }
 
     pub(super) fn notify_ptc_from_block(&mut self, block_data: &[u8], body_fork: BodyFork) {
@@ -298,13 +298,8 @@ impl BeaconStateTile {
             let Some((_, committee)) = self.payload_committee(root, slot) else {
                 continue;
             };
-            let positions = committee.aggregate_positions(PayloadAttestation::aggregation_bits(pa));
-            self.fork_choice.record_ptc_votes(
-                root,
-                &positions,
-                PayloadAttestationData::payload_present(data),
-                PayloadAttestationData::blob_data_available(data),
-            );
+            let votes = PtcVotes::from_aggregate(pa, committee);
+            self.record_ptc_votes(&votes);
         }
     }
 }

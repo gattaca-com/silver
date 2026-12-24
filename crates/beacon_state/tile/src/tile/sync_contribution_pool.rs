@@ -14,16 +14,17 @@ use silver_common::{
 };
 use silver_ssz::block_body::EMPTY_SYNC_AGGREGATE;
 
+#[cfg(test)]
+pub(super) use self::messages::is_sync_aggregator;
 pub(super) use self::messages::{PreparedSyncMessage, SyncContribution, SyncMessage};
 use super::{
-    Feedback,
     attestation_pool::InsertOutcome,
     seen_aggregates::{Coverage, SeenAggregates},
     seen_validators::SeenValidators,
 };
-use crate::counters::BeaconStateCounters;
+use crate::{counters::BeaconStateCounters, feedback::Feedback};
 
-pub(super) mod messages;
+mod messages;
 
 /// Retention is two slots (current + previous), with four subcommittees
 /// per slot. The x4 leaves room for competing beacon-block roots; each
@@ -85,15 +86,18 @@ impl SyncContributionPool {
         Ok(message)
     }
 
+    pub(super) fn has_seen(&self, p: &PreparedSyncMessage) -> bool {
+        self.has_seen_message(p.message.subnet, p.message.slot, p.message.validator)
+    }
+
     pub(super) fn has_seen_message(&self, subnet: u64, slot: Slot, validator: u64) -> bool {
         self.seen_messages[subnet as usize].contains(slot, validator as usize)
     }
 
     pub(super) fn record_message(&mut self, p: &PreparedSyncMessage, signature: &CheckedSignature) {
         let SyncMessage { slot, subnet, validator, block_root, .. } = p.message;
-        let positions = &p.member.positions;
         let outcome =
-            self.insert_verified(slot, subnet, block_root, positions, &signature.into_sig());
+            self.insert_verified(slot, subnet, block_root, &p.positions, &signature.into_sig());
         debug_assert!(outcome != InsertOutcome::Invalid);
         if outcome == InsertOutcome::Full {
             report_full(slot, subnet, &block_root);

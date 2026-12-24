@@ -145,16 +145,16 @@ impl PreparedVote {
     fn pubkey_and_root(&self) -> (&PublicKey, &B256) {
         match self {
             Self::Attestation(p) => (&p.pubkey, &p.signing_root),
-            Self::SyncMessage(p) => (&p.member.pubkey, &p.signing_root),
-            Self::Ptc(p) => (&p.member.pubkey, &p.signing_root),
+            Self::SyncMessage(p) => p.pubkey_and_root(),
+            Self::Ptc(p) => p.pubkey_and_root(),
         }
     }
 
     fn signature(&self) -> &[u8; 96] {
         match self {
             Self::Attestation(p) => p.signature(),
-            Self::SyncMessage(p) => &p.message.signature,
-            Self::Ptc(p) => &p.message.signature,
+            Self::SyncMessage(p) => p.signature(),
+            Self::Ptc(p) => p.signature(),
         }
     }
 
@@ -179,21 +179,22 @@ impl PreparedVote {
             Self::Attestation(p) => {
                 tile.seen_attesters.contains(p.target.target_epoch, p.attester as usize)
             }
-            Self::SyncMessage(p) => {
-                let m = &p.message;
-                tile.sync_contribution_pool.has_seen_message(m.subnet, m.slot, m.validator)
-            }
-            Self::Ptc(p) => {
-                tile.payload_attestation_pool.has_seen(p.message.slot, p.message.validator)
-            }
+            Self::SyncMessage(p) => tile.sync_contribution_pool.has_seen(p),
+            Self::Ptc(p) => tile.payload_attestation_pool.has_seen(p),
         }
     }
 
     fn dedup_key(&self) -> (u8, u64, u64, u64) {
         match self {
             Self::Attestation(p) => (0, p.attester as u64, p.target.target_epoch, 0),
-            Self::SyncMessage(p) => (1, p.message.validator, p.message.slot, p.message.subnet),
-            Self::Ptc(p) => (2, p.message.validator, p.message.slot, 0),
+            Self::SyncMessage(p) => {
+                let (validator, slot, subnet) = p.dedup_key();
+                (1, validator, slot, subnet)
+            }
+            Self::Ptc(p) => {
+                let (validator, slot) = p.dedup_key();
+                (2, validator, slot, 0)
+            }
         }
     }
 }
@@ -747,10 +748,9 @@ impl BeaconStateTile {
         subnet: u64,
     ) -> Result<PreparedSyncMessage, Feedback> {
         let message = self.sync_contribution_pool.admit_message(data, subnet, &self.ticker)?;
-        let member = message.member(&self.states.read_view(self.canonical_state_id()))?;
-        let fork_version = self.spec.fork_version_at(message.slot / SLOTS_PER_EPOCH);
-        let signing_root = message.signing_root(&self.states.fork_data_root(fork_version));
-        Ok(PreparedSyncMessage { message, member, signing_root })
+        let fork_version = self.spec.fork_version_at(message.epoch());
+        let fork_data_root = self.states.fork_data_root(fork_version);
+        message.prepare(&self.states.read_view(self.canonical_state_id()), &fork_data_root)
     }
 
     #[timed]
@@ -760,7 +760,7 @@ impl BeaconStateTile {
 
     fn apply_sync_contribution(&mut self, data: &[u8]) -> Result<(), Feedback> {
         let contribution = self.sync_contribution_pool.admit_contribution(data, &self.ticker)?;
-        let fork_version = self.spec.fork_version_at(contribution.slot / SLOTS_PER_EPOCH);
+        let fork_version = self.spec.fork_version_at(contribution.epoch());
         let fork_data_root = self.states.fork_data_root(fork_version);
         let view = self.states.read_view(self.canonical_state_id());
         self.sig_batch.clear();

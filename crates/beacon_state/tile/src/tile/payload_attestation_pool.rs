@@ -8,9 +8,9 @@ use silver_common::{
     ticker::SlotTicker,
 };
 
-pub(super) use self::message::{PayloadCommittee, PreparedPtc, PtcMessage};
-use super::{Feedback, seen_validators::SeenValidators};
-use crate::fork_choice::PTC_MASK_WORDS;
+pub(super) use self::message::{PreparedPtc, PtcMessage, PtcVotes};
+use super::seen_validators::SeenValidators;
+use crate::{feedback::Feedback, fork_choice::PTC_MASK_WORDS};
 
 mod message;
 
@@ -39,15 +39,18 @@ impl PayloadAttestationPool {
         Ok(message)
     }
 
-    pub fn has_seen(&self, slot: Slot, validator: u64) -> bool {
+    pub fn has_seen(&self, p: &PreparedPtc) -> bool {
+        self.has_seen_vote(p.slot, p.validator)
+    }
+
+    pub fn has_seen_vote(&self, slot: Slot, validator: u64) -> bool {
         self.seen.contains(slot, validator as usize)
     }
 
     pub fn record(&mut self, p: &PreparedPtc, signature: &CheckedSignature) {
-        let PtcMessage { block_root, slot, validator, present, da, .. } = &p.message;
-        self.seen.mark(*slot, *validator as usize);
-        let positions = &p.member.positions;
-        self.insert(block_root, *slot, *present, *da, positions, &signature.into_sig());
+        let PtcVotes { block_root, positions, present, da } = &p.votes;
+        self.seen.mark(p.slot, p.validator as usize);
+        self.insert(block_root, p.slot, *present, *da, positions, &signature.into_sig());
     }
 
     /// `signature` is one PTC member's, verified, over `data`; `positions`

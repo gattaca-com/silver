@@ -1,35 +1,34 @@
 use silver_beacon_state_data::{
-    B256, PTC_SIZE, PtcCommittee, Slot, StateView,
+    B256, Epoch, PTC_SIZE, PtcCommittee, SLOTS_PER_EPOCH, Slot, StateView,
     bls::{self, PublicKey},
 };
 use silver_common::ssz_view::{
-    PayloadAttestationDataView as PayloadAttestationData,
+    PAYLOAD_ATTESTATION_SIZE, PayloadAttestationDataView as PayloadAttestationData,
     PayloadAttestationMessageView as PayloadAttestationMessage,
+    PayloadAttestationView as PayloadAttestation,
 };
 use silver_ssz::ssz_view::PAYLOAD_ATTESTATION_MESSAGE_SIZE;
 
 use super::encode_data;
-use crate::{fork_choice::PTC_MASK_WORDS, stf, tile::Feedback};
+use crate::{feedback::Feedback, fork_choice::PTC_MASK_WORDS, stf};
 
-pub(in crate::tile) struct PayloadCommittee<'a>(pub(in crate::tile) &'a PtcCommittee);
+/// Payload timeliness votes for one block. The committee samples with
+/// replacement, and a signer votes in all their seats.
+pub struct PtcVotes {
+    pub block_root: B256,
+    pub positions: [u64; PTC_MASK_WORDS],
+    pub present: bool,
+    pub da: bool,
+}
 
-impl PayloadCommittee<'_> {
-    fn positions(&self, signed: impl Fn(u64) -> bool) -> [u64; PTC_MASK_WORDS] {
-        let mut positions = [0; PTC_MASK_WORDS];
-        for (position, &member) in self.0.iter().enumerate() {
-            if signed(member) {
-                positions[position / 64] |= 1 << (position % 64);
-            }
-        }
-        positions
-    }
-
-    // The PTC samples with replacement. Each signer votes in all their
-    // seats, even when the aggregate signature covered only one of them.
-    pub(in crate::tile) fn aggregate_positions(&self, bits: &[u8]) -> [u64; PTC_MASK_WORDS] {
+impl PtcVotes {
+    /// The votes of a block's aggregate, whose signature may cover only one of
+    /// a signer's seats.
+    pub fn from_aggregate(pa: &[u8; PAYLOAD_ATTESTATION_SIZE], committee: &PtcCommittee) -> Self {
+        let bits = PayloadAttestation::aggregation_bits(pa);
         let mut signers = [0; PTC_SIZE];
         let mut count = 0;
-        for (position, &member) in self.0.iter().enumerate() {
+        for (position, &member) in committee.iter().enumerate() {
             if bits[position / 8] & (1 << (position % 8)) != 0 {
                 signers[count] = member;
                 count += 1;
@@ -37,30 +36,45 @@ impl PayloadCommittee<'_> {
         }
         let signers = &mut signers[..count];
         signers.sort_unstable();
-        self.positions(|member| signers.binary_search(&member).is_ok())
+
+        let data = PayloadAttestation::data(pa);
+        Self {
+            block_root: *PayloadAttestationData::beacon_block_root(data),
+            positions: seats(committee, |member| signers.binary_search(&member).is_ok()),
+            present: PayloadAttestationData::payload_present(data),
+            da: PayloadAttestationData::blob_data_available(data),
+        }
     }
 }
 
-/// A `PayloadAttestationMessage`: one member's payload timeliness vote.
-pub(in crate::tile) struct PtcMessage {
-    pub(in crate::tile) block_root: B256,
-    pub(in crate::tile) slot: Slot,
-    pub(in crate::tile) validator: u64,
-    pub(in crate::tile) present: bool,
-    pub(in crate::tile) da: bool,
-    pub(in crate::tile) signature: [u8; 96],
+fn seats(committee: &PtcCommittee, signed: impl Fn(u64) -> bool) -> [u64; PTC_MASK_WORDS] {
+    let mut positions = [0; PTC_MASK_WORDS];
+    for (position, &member) in committee.iter().enumerate() {
+        if signed(member) {
+            positions[position / 64] |= 1 << (position % 64);
+        }
+    }
+    positions
 }
 
-pub(in crate::tile) struct PtcMember {
-    /// Every seat the validator holds in the committee.
-    pub(in crate::tile) positions: [u64; PTC_MASK_WORDS],
-    pub(in crate::tile) pubkey: PublicKey,
+/// Admitted by the pool, not yet checked against a state.
+pub struct PtcMessage {
+    block_root: B256,
+    pub(super) slot: Slot,
+    pub(super) validator: u64,
+    present: bool,
+    da: bool,
+    signature: [u8; 96],
 }
 
-pub(in crate::tile) struct PreparedPtc {
-    pub(in crate::tile) message: PtcMessage,
-    pub(in crate::tile) member: PtcMember,
-    pub(in crate::tile) signing_root: B256,
+/// Valid but for its signature.
+pub struct PreparedPtc {
+    pub(super) votes: PtcVotes,
+    pub(super) slot: Slot,
+    pub(super) validator: u64,
+    pubkey: PublicKey,
+    signing_root: B256,
+    signature: [u8; 96],
 }
 
 impl PtcMessage {
@@ -81,25 +95,63 @@ impl PtcMessage {
         })
     }
 
-    pub(in crate::tile) fn member(
-        &self,
+    pub fn block_root(&self) -> &B256 {
+        &self.block_root
+    }
+
+    pub fn slot(&self) -> Slot {
+        self.slot
+    }
+
+    pub fn epoch(&self) -> Epoch {
+        self.slot / SLOTS_PER_EPOCH
+    }
+
+    pub fn prepare(
+        self,
         view: &StateView<'_>,
-        committee: &PayloadCommittee<'_>,
-    ) -> Result<PtcMember, Feedback> {
-        let positions = committee.positions(|member| member == self.validator);
+        committee: &PtcCommittee,
+        fork_data_root: &B256,
+    ) -> Result<PreparedPtc, Feedback> {
+        let Self { block_root, slot, validator, present, da, signature } = self;
+        let positions = seats(committee, |member| member == validator);
         if positions.iter().all(|&word| word == 0) {
             return Err(Feedback::reject("ptc validator not in committee"));
         }
-        let validator = self.validator as usize;
-        if validator >= view.validators.count() {
+        if validator as usize >= view.validators.count() {
             return Err(Feedback::reject("ptc validator out of range"));
         }
-        Ok(PtcMember { positions, pubkey: *view.validators.pubkey_decompressed(validator) })
+        let domain = bls::domain_from_fork_data(bls::DOMAIN_PTC_ATTESTER, fork_data_root);
+        let data = encode_data(&block_root, slot, present, da);
+        Ok(PreparedPtc {
+            votes: PtcVotes { block_root, positions, present, da },
+            slot,
+            validator,
+            pubkey: *view.validators.pubkey_decompressed(validator as usize),
+            signing_root: bls::compute_signing_root(
+                &stf::hash_payload_attestation_data(&data),
+                &domain,
+            ),
+            signature,
+        })
+    }
+}
+
+impl PreparedPtc {
+    pub fn pubkey_and_root(&self) -> (&PublicKey, &B256) {
+        (&self.pubkey, &self.signing_root)
     }
 
-    pub(in crate::tile) fn signing_root(&self, fork_data_root: &B256) -> B256 {
-        let domain = bls::domain_from_fork_data(bls::DOMAIN_PTC_ATTESTER, fork_data_root);
-        let data = encode_data(&self.block_root, self.slot, self.present, self.da);
-        bls::compute_signing_root(&stf::hash_payload_attestation_data(&data), &domain)
+    pub fn signature(&self) -> &[u8; 96] {
+        &self.signature
+    }
+
+    /// `(validator, slot)`.
+    pub fn dedup_key(&self) -> (u64, Slot) {
+        (self.validator, self.slot)
+    }
+
+    pub fn votes(&self) -> &PtcVotes {
+        &self.votes
     }
 }

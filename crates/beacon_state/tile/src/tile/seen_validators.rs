@@ -1,7 +1,7 @@
 use silver_beacon_state_data::{Epoch, Slot};
 use silver_common::ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker};
 
-use super::Feedback;
+use crate::feedback::Feedback;
 
 /// Around an epoch boundary, clock disparity keeps the previous epoch open
 /// while the next one is already open.

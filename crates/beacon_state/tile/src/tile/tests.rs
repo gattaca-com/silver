@@ -5120,7 +5120,7 @@ fn sync_aggregator_slot(imm: &Immutable, qualify: bool) -> (u64, u64) {
     for slot in 31..4096 {
         for sub in 0..4u64 {
             let proof = test_signing::sync_selection_proof(0, slot, sub, imm);
-            if super::sync_contribution_pool::messages::is_sync_aggregator(&proof) == qualify {
+            if super::sync_contribution_pool::is_sync_aggregator(&proof) == qualify {
                 return (slot, sub);
             }
         }
@@ -5133,7 +5133,7 @@ fn sync_aggregator_slot_for_two_subcommittees(imm: &Immutable) -> (u64, u64, u64
         let mut first = None;
         for sub in 0..4u64 {
             let proof = test_signing::sync_selection_proof(0, slot, sub, imm);
-            if super::sync_contribution_pool::messages::is_sync_aggregator(&proof) {
+            if super::sync_contribution_pool::is_sync_aggregator(&proof) {
                 if let Some(other) = first {
                     return (slot, other, sub);
                 }
@@ -5278,7 +5278,7 @@ fn ptc_vote_records_every_matching_committee_position() {
 
     let prepared = tile.prepare_ptc(&msg).expect("valid PTC message");
     assert_eq!(
-        prepared.member.positions.iter().map(|word| word.count_ones()).sum::<u32>(),
+        prepared.votes().positions.iter().map(|word| word.count_ones()).sum::<u32>(),
         512,
         "the test PTC repeats validator 0 in every position",
     );
@@ -5287,7 +5287,7 @@ fn ptc_vote_records_every_matching_committee_position() {
     let gossip = gossip_msg(&mut gp, &msg, GossipTopic::PayloadAttestationMessage);
     tile.defer_vote(gossip, &mut adapter.producers);
     tile.flush_votes(&mut adapter.producers);
-    assert!(tile.payload_attestation_pool.has_seen(slot, 0));
+    assert!(tile.payload_attestation_pool.has_seen_vote(slot, 0));
     assert!(tile.fork_choice.ptc_timeliness_votes(&root).iter().all(|vote| *vote == Some(true)));
     assert!(
         tile.fork_choice.ptc_data_availability_votes(&root).iter().all(|vote| *vote == Some(true))
@@ -5369,7 +5369,7 @@ fn block_ptc_checks_the_parent_slot_and_expands_signers_in_body_order() {
         assert_eq!(present[i], expected);
         assert_eq!(da[i], expected.map(|v| !v));
     }
-    assert!(!tile.payload_attestation_pool.has_seen(slot, 1));
+    assert!(!tile.payload_attestation_pool.has_seen_vote(slot, 1));
 }
 
 /// The vote is buffered; the block it names is fetched by root.

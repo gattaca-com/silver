@@ -2,6 +2,7 @@
 
 pub mod counters;
 pub mod error;
+mod feedback;
 mod fork_choice;
 pub mod shuffling;
 pub mod ssz_hash;
@@ -18,9 +19,10 @@ pub(crate) mod test_state;
 
 pub use counters::BeaconStateCounters;
 pub use error::{Error, PrecheckError, Result};
+pub use feedback::Feedback;
 // Fork-choice store types, exposed only for the EF vector harnesses' read
 // access via `BeaconStateTile::ef_fork_choice`.
 #[cfg(feature = "ef_tests")]
 pub use fork_choice::{ExecutionStatus, ForkChoice, ForkChoiceNode};
 pub use silver_common::{merkle, ticker::SlotTicker};
-pub use tile::{BeaconStateTile, Feedback, ValidatorCustody};
+pub use tile::{BeaconStateTile, ValidatorCustody};
