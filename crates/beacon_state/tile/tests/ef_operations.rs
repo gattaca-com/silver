@@ -1,12 +1,12 @@
 #![cfg(feature = "ef_tests")]
 
-use std::{fs, path::Path};
+use std::path::Path;
 
 mod ef_common;
 
 use ef_common::{
-    LoadedState, compare_states, iter_test_cases, load_state, loader_for, preset_tests_dir,
-    snappy_decode,
+    LoadedState, compare_states, config_u64, iter_test_cases, load_state, loader_for,
+    preset_tests_dir, snappy_decode,
 };
 use silver_beacon_state::{
     error::ExecutionPayloadBidError,
@@ -29,15 +29,6 @@ fn operations_handler(
     run: impl Fn(&mut LoadedState, &[u8]) -> bool,
 ) {
     operations_handler_fork("fulu", handler_name, operation_file, detects_reject, run);
-}
-
-/// One integer key of the case's `config.yaml`. The whole file does not load:
-/// it writes values wider than any YAML number type.
-fn config_u64(dir: &Path, key: &str) -> Option<u64> {
-    let yaml = fs::read_to_string(dir.join("config.yaml")).ok()?;
-    yaml.lines()
-        .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
-        .and_then(|value| value.trim().parse().ok())
 }
 
 /// Mainnet with `fork` active from genesis.

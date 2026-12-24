@@ -936,7 +936,7 @@ impl BeaconStateTile {
             return packed.clear();
         };
         let pre_state = self.state.read_view(parent);
-        self.slashing_pool.select(&pre_state, &mut packed.slashings);
+        self.slashing_pool.select(&self.spec, &pre_state, &mut packed.slashings);
         let gloas = self.spec.gloas_active_at_slot(proposal.slot);
         let epoch = proposal.slot / SLOTS_PER_EPOCH;
         match self.shuffling_cache.for_block(&pre_state, epoch) {

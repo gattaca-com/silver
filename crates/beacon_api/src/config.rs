@@ -359,6 +359,7 @@ fn configured(spec: &SpecConfig) -> impl IntoIterator<Item = (&'static str, u64)
         ("PROPORTIONAL_SLASHING_MULTIPLIER_BELLATRIX", spec.proportional_slashing_multiplier),
         ("MIN_SLASHING_PENALTY_QUOTIENT_ELECTRA", spec.min_slashing_penalty_quotient),
         ("EJECTION_BALANCE", spec.ejection_balance),
+        ("ATTESTER_SLASHINGS_DISABLED_EPOCH", spec.attester_slashings_disabled_epoch),
         ("MAX_BLOBS_PER_BLOCK_ELECTRA", spec.max_blobs_per_block_electra),
         ("BLOB_SIDECAR_SUBNET_COUNT", spec.blob_sidecar_subnet_count),
         ("BLOB_SIDECAR_SUBNET_COUNT_ELECTRA", spec.blob_sidecar_subnet_count_electra),
@@ -622,6 +623,7 @@ mod tests {
         assert_eq!(hoodi["FULU_FORK_VERSION"], "0x70000910");
         assert_eq!(hoodi["FULU_FORK_EPOCH"], "50688");
         assert_eq!(hoodi["ELECTRA_FORK_EPOCH"], "2048");
+        assert_eq!(hoodi["ATTESTER_SLASHINGS_DISABLED_EPOCH"], "148672");
         assert_eq!(hoodi["DEPOSIT_CHAIN_ID"], "560048");
         assert_eq!(hoodi["DEPOSIT_NETWORK_ID"], "560048");
         assert_eq!(hoodi["MIN_GENESIS_TIME"], "1742212800");
@@ -640,6 +642,7 @@ mod tests {
             "0x00000000219ab540356cbb839cbe05303d7705fa"
         );
         assert_eq!(mainnet["GLOAS_FORK_EPOCH"], "18446744073709551615", "unscheduled");
+        assert_eq!(mainnet["ATTESTER_SLASHINGS_DISABLED_EPOCH"], "501248");
         assert_eq!(mainnet["MAX_BLOBS_PER_BLOCK_ELECTRA"], "9");
         assert_eq!(mainnet["MIN_GENESIS_TIME"], "1606824000");
         assert_eq!(mainnet["GENESIS_DELAY"], "604800");

@@ -276,6 +276,24 @@ fn failed_handoff_keeps_the_attester_proof_queued() {
     assert!(matches!(&rig.drain().originated[..], [(GossipTopic::AttesterSlashing, _)]));
 }
 
+#[test]
+fn attester_proofs_are_dropped_unpublished_from_the_disabled_epoch() {
+    let mut rig = Votes::started(0);
+    let [x, y, _] = peers(&mut rig);
+    for (source, aggregator) in [(0, x), (1, y)] {
+        let aggregate = rig.aggregate(&[0], source, aggregator);
+        assert_eq!(rig.tile.handle_aggregate_and_proof(&aggregate, false), Feedback::Accept);
+    }
+    let wall_slot = rig.tile.ticker.current_slot();
+    assert!(rig.tile.detection.has_proofs(wall_slot));
+    Arc::make_mut(&mut rig.tile.spec).attester_slashings_disabled_epoch = 1;
+
+    rig.tile.publish_slashings(&mut rig.adapter.producers);
+
+    assert!(rig.drain().originated.is_empty());
+    assert!(!rig.tile.detection.has_proofs(wall_slot));
+}
+
 /// The API verifies local vote signatures, so a conflicting local vote is
 /// refused without a signature check.
 #[test]

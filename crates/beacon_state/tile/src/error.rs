@@ -106,6 +106,8 @@ pub enum PrecheckError {
         b256_hex(block_root)
     )]
     BidNotOnExecutionHead { block_root: B256 },
+    #[error("block carries attester slashings: block_root=0x{}", b256_hex(block_root))]
+    AttesterSlashingsDisabled { block_root: B256 },
     #[error("another block holds the slot: slot={slot} proposer_index={proposer_index}")]
     SecondProposal { slot: Slot, proposer_index: u64 },
     #[error("local block conflicts with a public one: slot={slot} proposer_index={proposer_index}")]
@@ -145,6 +147,9 @@ impl PrecheckError {
             }
             Self::BidNotOnExecutionHead { block_root } => {
                 Feedback::reject_block(block_root, "bid not on execution head")
+            }
+            Self::AttesterSlashingsDisabled { block_root } => {
+                Feedback::reject_block(block_root, "block carries attester slashings")
             }
             Self::ProposerLookaheadMismatch { block_root, .. } => {
                 Feedback::reject_block(block_root, "proposer lookahead mismatch")

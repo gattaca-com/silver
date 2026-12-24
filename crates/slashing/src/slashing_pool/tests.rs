@@ -132,7 +132,7 @@ fn handoff() -> TProducer {
 
 fn selected(pool: &SlashingPool, pre_state: &StateReadView) -> Selection {
     let mut selection = Selection::default();
-    pool.select(pre_state, &mut selection);
+    pool.select(&SpecConfig::mainnet(), pre_state, &mut selection);
     selection
 }
 
@@ -209,6 +209,27 @@ fn attester_slashing_left_slashing_nobody_is_not_selected() {
 }
 
 #[test]
+fn attester_slashings_are_not_selected_from_the_disabled_epoch() {
+    let mut handoff = handoff();
+    let chain = Chain::new(&[32; 2]);
+    let head = chain.view(chain.base);
+    let mut pool = SlashingPool::default();
+    pool.insert_proposer_slashing(&proposer_proof(0), &head, &mut handoff);
+    pool.insert_attester_slashing(&double_vote(&[1]), &[1], &head, &mut handoff);
+
+    for (attester_slashings_disabled_epoch, offenders) in
+        [(EPOCH, &[0][..]), (EPOCH + 1, &[0, 1][..])]
+    {
+        let spec = SpecConfig { attester_slashings_disabled_epoch, ..SpecConfig::mainnet() };
+        let mut selection = Selection::default();
+        pool.select(&spec, &head, &mut selection);
+        assert_eq!(selection.proposer_offenders(), [0]);
+        assert_eq!(selection.offenders(), offenders);
+        assert_eq!(selection.attester_slashing().is_some(), offenders.contains(&1));
+    }
+}
+
+#[test]
 fn selection_lists_every_offender_and_resets_on_reuse() {
     let mut handoff = handoff();
     let chain = Chain::new(&[32; 3]);
@@ -218,12 +239,12 @@ fn selection_lists_every_offender_and_resets_on_reuse() {
     pool.insert_attester_slashing(&double_vote(&[1, 2]), &[1, 2], &head, &mut handoff);
 
     let mut selection = Selection::default();
-    pool.select(&head, &mut selection);
+    pool.select(&SpecConfig::mainnet(), &head, &mut selection);
     let mut offenders = selection.offenders().to_vec();
     offenders.sort_unstable();
     assert_eq!(offenders, [0, 1, 2]);
 
-    SlashingPool::default().select(&head, &mut selection);
+    SlashingPool::default().select(&SpecConfig::mainnet(), &head, &mut selection);
     assert!(selection.offenders().is_empty());
 }
 

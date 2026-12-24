@@ -53,7 +53,7 @@ fn run_case(name: &str, dir: &Path) {
     let state = BeaconState::decompose(&anchor, &SpecConfig::reference(), None)
         .unwrap_or_else(|e| panic!("{name}: decompose anchor_state: {e}"));
     let genesis_time = state.immutable.genesis_time;
-    let mut tile = ef_tile(state);
+    let mut tile = ef_tile(state, SpecConfig::reference());
 
     let yaml = std::fs::read_to_string(dir.join("steps.yaml")).unwrap();
     let steps: Vec<Value> = serde_yml::from_str(&yaml).unwrap();

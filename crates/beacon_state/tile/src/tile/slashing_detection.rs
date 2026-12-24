@@ -81,6 +81,7 @@ impl BeaconStateTile {
         if !self.detection.has_proofs(wall_slot) {
             return;
         }
+        let attester_slashings_disabled = self.attester_slashings_disabled();
         let head = self.state.read_view(self.canonical_state_id());
         let (proposers, attesters) = (&self.seen_proposer_slashings, &self.seen_attester_slashed);
         let (events, stalled) = (&mut self.events_producer, &mut self.proof_handoff_stalled);
@@ -105,11 +106,14 @@ impl BeaconStateTile {
             let (offence, validator_index) = (proof.offence, proof.offenders().next());
             let offenders = proof.offenders().count();
             let (len, write) = (proof.slashing_len(), |ssz: &mut [u8]| proof.write_slashing(ssz));
-            if publish_slashing(events, stalled, SlashingKind::Attester, len, write, producers) {
+            if attester_slashings_disabled ||
+                publish_slashing(events, stalled, SlashingKind::Attester, len, write, producers)
+            {
                 silver_log::info!(
                     ?offence,
                     validator_index,
                     offenders,
+                    published = !attester_slashings_disabled,
                     "detected an attester offence"
                 );
                 self.detection.pop_attester_proof(wall_slot);

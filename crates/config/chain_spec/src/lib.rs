@@ -217,6 +217,11 @@ pub struct SpecConfig {
     pub heze_fork_version: [u8; 4],
     #[serde(default = "unscheduled")]
     pub heze_fork_epoch: u64,
+    /// EIP-8560: from this epoch a block carrying attester slashings is
+    /// invalid, and those received outside a block are ignored. The rule ends
+    /// at Izar, which silver does not know yet.
+    #[serde(default = "unscheduled")]
+    pub attester_slashings_disabled_epoch: u64,
     /// Per-epoch override on `max_blobs_per_block` (EIP-7892). Sorted by
     /// `epoch`; the active entry is the highest-epoch entry whose epoch
     /// <= the queried epoch. Empty ⇒ always fall back to the Electra
@@ -565,6 +570,11 @@ impl SpecConfig {
         epoch == self.heze_fork_epoch
     }
 
+    #[inline]
+    pub fn attester_slashings_disabled_at(&self, epoch: u64) -> bool {
+        epoch >= self.attester_slashings_disabled_epoch
+    }
+
     /// First Gloas slot, or `u64::MAX` if Gloas isn't scheduled.
     #[inline]
     pub fn gloas_fork_slot(&self) -> u64 {
@@ -691,6 +701,7 @@ impl SpecConfig {
             gloas_fork_epoch: 143616,
             heze_fork_version: default_fork_version::<0x90000910>(),
             heze_fork_epoch: unscheduled(),
+            attester_slashings_disabled_epoch: 148_672,
             blob_schedule: vec![
                 BlobParameters { epoch: 52480, max_blobs_per_block: 15 },
                 BlobParameters { epoch: 54016, max_blobs_per_block: 21 },
@@ -765,6 +776,7 @@ impl SpecConfig {
             gloas_fork_epoch: 353024,
             heze_fork_version: default_fork_version::<0x90000077>(),
             heze_fork_epoch: unscheduled(),
+            attester_slashings_disabled_epoch: 373_880,
             blob_schedule: vec![
                 BlobParameters { epoch: 274176, max_blobs_per_block: 15 },
                 BlobParameters { epoch: 275712, max_blobs_per_block: 21 },
@@ -837,6 +849,7 @@ impl SpecConfig {
             gloas_fork_epoch: unscheduled(),
             heze_fork_version: default_fork_version::<0x08000000>(),
             heze_fork_epoch: unscheduled(),
+            attester_slashings_disabled_epoch: 501_248,
             blob_schedule: default_blob_schedule(),
             gas_limit_schedule: Vec::new(),
             max_blobs_per_block_electra: 9,
@@ -912,6 +925,7 @@ impl SpecConfig {
             gloas_fork_epoch: unscheduled(),
             heze_fork_version: fork_version(0x08),
             heze_fork_epoch: unscheduled(),
+            attester_slashings_disabled_epoch: unscheduled(),
             blob_schedule: Vec::new(),
             deposit_chain_id: 5,
             deposit_network_id: 5,
@@ -950,11 +964,15 @@ mod tests {
     /// `ethereum/consensus-specs` `configs/mainnet.yaml` (fork versions and
     /// epochs, `BLOB_SCHEDULE`, `DEPOSIT_CHAIN_ID` / `DEPOSIT_NETWORK_ID` /
     /// `DEPOSIT_CONTRACT_ADDRESS`), so a config file naming only its
-    /// network's diffs still describes mainnet everywhere else.
+    /// network's diffs still describes mainnet everywhere else. EIP-8560 is
+    /// the exception: a network that sets no epoch never activates it.
     #[test]
     fn toml_defaults_are_mainnet() {
         let spec: SpecConfig = toml::from_str("").unwrap();
-        assert_eq!(spec, SpecConfig::mainnet());
+        assert_eq!(spec, SpecConfig {
+            attester_slashings_disabled_epoch: u64::MAX,
+            ..SpecConfig::mainnet()
+        });
 
         assert_eq!(spec.altair_fork_epoch, 74240);
         assert_eq!(spec.bellatrix_fork_epoch, 144896);
