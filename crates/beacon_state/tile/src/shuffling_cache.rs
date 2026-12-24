@@ -31,11 +31,6 @@ impl<'a, 'v> ShufflingRequest<'a, 'v> {
         Some(Self { view, id: ShufflingId::from_state(view, epoch)? })
     }
 
-    pub fn of(view: &'a StateReadView<'v>, id: ShufflingId) -> Self {
-        debug_assert_eq!(ShufflingId::from_state(view, id.epoch), Some(id));
-        Self { view, id }
-    }
-
     pub fn id(&self) -> ShufflingId {
         self.id
     }
