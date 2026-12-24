@@ -115,8 +115,8 @@ fn networking_dir(fork: &str) -> PathBuf {
 }
 
 /// The reference config with the fork under test active from genesis, plus the
-/// case's own `BLOB_SCHEDULE` when it ships a `config.yaml`. Only that block is
-/// parsed: the EF file writes addresses and the terminal difficulty as bare
+/// EIP-8560 epoch and `BLOB_SCHEDULE` of the case's `config.yaml`. Only those
+/// are parsed: the EF file writes addresses and the terminal difficulty as bare
 /// integers wider than any YAML number type, so the whole file does not load.
 fn case_spec(dir: &Path, body_fork: BodyFork) -> SpecConfig {
     let mut spec = SpecConfig { fulu_fork_epoch: 0, ..case_reference_spec(dir) };
