@@ -1,3 +1,5 @@
+use std::iter;
+
 use flux_profiler::timed;
 use silver_beacon_state_data::{B256, Checkpoint, Epoch, SLOTS_PER_EPOCH, Slot, StateId};
 
@@ -341,6 +343,12 @@ impl ForkChoice {
     #[inline]
     pub fn parent(&self, idx: usize) -> Option<&ForkChoiceNode> {
         self.nodes.get(self.nodes[idx].parent_ix)
+    }
+
+    /// `root` and its ancestors, newest first.
+    pub fn ancestry(&self, root: B256) -> impl Iterator<Item = &ForkChoiceNode> {
+        let tip = self.find_node_idx(&root).map(|idx| &self.nodes[idx]);
+        iter::successors(tip, |node| self.nodes.get(node.parent_ix))
     }
 
     pub fn set_proposer_boost(&mut self, root: B256) {

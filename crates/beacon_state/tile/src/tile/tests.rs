@@ -5,10 +5,11 @@ use std::{fs, path::PathBuf};
 use flux::timing::Nanos;
 use silver_beacon_state_data::{
     BLSPubkey, BeaconBlockHeader, BeaconState, BodyFork, BodyOffsets,
-    EPOCHS_PER_SYNC_COMMITTEE_PERIOD, EpochState, EpochStateFinalized, Eth1Data, HistoricalSummary,
-    Id, Immutable, PROPOSER_LOOKAHEAD_SIZE, PendingDeposit, PendingPartialWithdrawal,
-    SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE, SYNC_SUBCOMMITTEE_SIZE, ShufflingId, StateView,
-    SyncCommittee, TreeGroup, TreeSpec, Validator, Withdrawals, hash_tree_root_block_header,
+    EPOCHS_PER_SYNC_COMMITTEE_PERIOD, Epoch, EpochState, EpochStateFinalized, Eth1Data,
+    HistoricalSummary, Id, Immutable, PROPOSER_LOOKAHEAD_SIZE, PendingDeposit,
+    PendingPartialWithdrawal, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE,
+    SYNC_SUBCOMMITTEE_SIZE, ShufflingId, StateView, SyncCommittee, TreeGroup, TreeSpec, Validator,
+    Withdrawals, hash_tree_root_block_header,
 };
 use silver_common::{
     BeaconApiResponse, BidPolicy, BlockStage, EngineFcuResp, EngineGetPayloadResp,
@@ -1047,7 +1048,7 @@ impl HeadRig {
             8,
             tile.spec.gloas_fork_epoch,
         );
-        tile.last_seen_head_root = ANCHOR_ROOT;
+        tile.last_announced = LastAnnounced::new(ANCHOR_SLOT, ANCHOR_ROOT);
         let mut rig = Self { sink, adapter, tile, anchor, gossip, _rpc: rpc, _spine: spine };
         let _ = rig.crank();
         rig
