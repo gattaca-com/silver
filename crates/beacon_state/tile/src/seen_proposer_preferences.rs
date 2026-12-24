@@ -78,7 +78,7 @@ impl SeenProposerPreferences {
             return Feedback::reject("proposer preferences bad signature");
         }
 
-        let seen = self.contains(proposal_slot, Prefs::dependent_root(prefs));
+        let seen = local && self.contains(proposal_slot, Prefs::dependent_root(prefs));
         let target_gas_limit = Prefs::target_gas_limit(prefs);
         let became_local = self.insert(
             proposal_slot,

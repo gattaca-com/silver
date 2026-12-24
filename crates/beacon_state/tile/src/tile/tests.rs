@@ -8403,7 +8403,7 @@ fn a_gloas_block_commits_to_the_pooled_bid() {
     tile.payload_bids_pool.record(
         bid.clone(),
         *SignedExecutionPayloadBidView::signature(signed_bid),
-        u64::MAX,
+        true,
     );
     let block = produce(&mut tile, proposal(0)).expect("built on the pooled bid");
     assert!(block.payload.is_none());
@@ -8455,7 +8455,7 @@ fn a_proposal_waits_on_its_builders_and_falls_back_to_the_pool() {
     tile.payload_bids_pool.record(
         bid.clone(),
         *SignedExecutionPayloadBidView::signature(signed_bid),
-        u64::MAX,
+        true,
     );
     let mut produce = |tile: &mut BeaconStateTile,
                        builder_config_hash,

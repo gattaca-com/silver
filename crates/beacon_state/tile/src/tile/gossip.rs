@@ -762,7 +762,7 @@ impl BeaconStateTile {
         // Our own proposal still weighs a higher bid past the limit, else a
         // builder could show us only its low bids.
         match self.check_bid_on_parent(&bid, signature, |_, has_room| has_room || proposing) {
-            Ok(limit) => self.payload_bids_pool.record(bid, *signature, limit),
+            Ok(has_room) => self.payload_bids_pool.record(bid, *signature, has_room),
             Err(feedback) => feedback,
         }
     }
@@ -775,7 +775,7 @@ impl BeaconStateTile {
         bid: &ExecutionPayloadBid,
         signature: &[u8; 96],
         accepts_builder: impl Fn(&Builder, bool) -> bool,
-    ) -> Result<u64, Feedback> {
+    ) -> Result<bool, Feedback> {
         if bid.block_hash == bid.parent_block_hash {
             return Err(Feedback::reject("bid block hash equals parent"));
         }
@@ -833,8 +833,8 @@ impl BeaconStateTile {
                 return Err(Feedback::Ignore);
             }
         }
-        let bid_limit = registry.bid_limit(bid.builder_index);
-        if !accepts_builder(builder, self.payload_bids_pool.has_room(bid, bid_limit)) {
+        let has_room = self.payload_bids_pool.has_room(bid, registry.bid_limit(bid.builder_index));
+        if !accepts_builder(builder, has_room) {
             return Err(Feedback::Ignore);
         }
 
@@ -850,7 +850,7 @@ impl BeaconStateTile {
             return Err(Feedback::reject("bid bad signature"));
         }
 
-        Ok(bid_limit)
+        Ok(has_room)
     }
 
     /// Retunrs whetehr the parent payload was full or not.

@@ -82,11 +82,10 @@ impl BidPool {
         &mut self,
         bid: ExecutionPayloadBid,
         signature: [u8; 96],
-        limit: u64,
+        has_room: bool,
     ) -> Feedback {
-        let relayed = self.has_room(&bid, limit);
         self.add(bid, signature);
-        if relayed { Feedback::Accept } else { Feedback::Ignore }
+        if has_room { Feedback::Accept } else { Feedback::Ignore }
     }
 
     fn add(&mut self, bid: ExecutionPayloadBid, signature: [u8; 96]) {
