@@ -10,15 +10,13 @@ use silver_common::{
     BeaconStateEvent, PayloadValidationStatus, SYNC_FETCH_CEILING, hex32,
     ssz_view::{
         PAYLOAD_ATTESTATION_SIZE, PayloadAttestationDataView as PayloadAttestationData,
+        PayloadAttestationMessageView as PayloadAttestationMessage,
         PayloadAttestationView as PayloadAttestation, SignedBeaconBlockView,
     },
 };
 
 use super::{BeaconStateTile, Feedback, Producers, SelectedHead};
-use crate::{
-    payload_attestation_pool::{PreparedPtc, PtcVotes},
-    stf,
-};
+use crate::{payload_attestation_pool::PtcVote, ptc_votes::PtcVotes, stf, unverified::Unverified};
 
 impl BeaconStateTile {
     #[timed]
@@ -246,36 +244,41 @@ impl BeaconStateTile {
         }
     }
 
-    fn payload_committee(&self, root: &B256, slot: Slot) -> Option<(StateView<'_>, &PtcCommittee)> {
+    fn payload_committee(
+        &mut self,
+        root: &B256,
+        slot: Slot,
+    ) -> Option<(StateView<'_>, &PtcCommittee, B256)> {
         let idx = self.fork_choice.find_node_idx(root)?;
         let node = self.fork_choice.node(idx);
         if node.slot != slot {
             return None;
         }
-        let view = self.states.read_view(node.state_id);
+        let (view, fork_data_root) =
+            self.states.view_with_fork_data_root(node.state_id, slot / SLOTS_PER_EPOCH);
         let committee =
             stf::get_ptc(&view.epoch, self.spec.gloas_fork_epoch, view.slot.current_epoch(), slot)?;
-        Some((view, committee))
+        Some((view, committee, fork_data_root))
     }
 
-    pub(super) fn prepare_ptc(&mut self, ssz: &[u8]) -> Result<PreparedPtc, Feedback> {
-        let message = self.payload_attestation_pool.admit(ssz, &self.ticker)?;
-        let Some((view, _)) = self.payload_committee(message.block_root(), message.slot()) else {
-            if self.pending_blocks.failed_transition(message.block_root()) {
+    pub(super) fn prepare_ptc(&mut self, ssz: &[u8]) -> Result<Unverified<PtcVote>, Feedback> {
+        let message = ssz.try_into().map_err(|_| Feedback::reject("ptc message size"))?;
+        self.payload_attestation_pool.admit(message, &self.ticker)?;
+        let data = PayloadAttestationMessage::data(message);
+        let root = PayloadAttestationData::beacon_block_root(data);
+        let slot = PayloadAttestationData::slot(data);
+        let Some((view, committee, fork_data_root)) = self.payload_committee(root, slot) else {
+            if self.pending_blocks.failed_transition(root) {
                 return Err(Feedback::reject("ptc block failed validation"));
             }
             return Err(Feedback::Ignore);
         };
-        let fork_version = view.epoch.fork_version_at(message.epoch());
-        let fork_data_root = self.states.fork_data_root(fork_version);
-        let (view, committee) =
-            self.payload_committee(message.block_root(), message.slot()).expect("found above");
-        message.prepare(&view, committee, &fork_data_root)
+        PtcVote::prepare(message, &view, committee, &fork_data_root)
     }
 
-    pub(super) fn commit_ptc(&mut self, p: &PreparedPtc, signature: &CheckedSignature) {
-        self.record_ptc_votes(p.votes());
-        self.payload_attestation_pool.record(p, signature);
+    pub(super) fn commit_ptc(&mut self, vote: &PtcVote, signature: &CheckedSignature) {
+        self.record_ptc_votes(vote.votes());
+        self.payload_attestation_pool.record(vote, signature);
     }
 
     fn record_ptc_votes(&mut self, votes: &PtcVotes) {
@@ -295,7 +298,7 @@ impl BeaconStateTile {
             let data = PayloadAttestation::data(pa);
             let root = PayloadAttestationData::beacon_block_root(data);
             let slot = PayloadAttestationData::slot(data);
-            let Some((_, committee)) = self.payload_committee(root, slot) else {
+            let Some((_, committee, _)) = self.payload_committee(root, slot) else {
                 continue;
             };
             let votes = PtcVotes::from_aggregate(pa, committee);

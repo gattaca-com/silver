@@ -4,19 +4,28 @@ use silver_beacon_state_data::{
     bls::{CheckedSignature, verifiable_signature_bytes},
 };
 use silver_common::{
-    ssz_view::{MAX_PAYLOAD_ATTESTATIONS, PAYLOAD_ATTESTATION_DATA_SIZE, PAYLOAD_ATTESTATION_SIZE},
+    ssz_view::{
+        MAX_PAYLOAD_ATTESTATIONS, PAYLOAD_ATTESTATION_DATA_SIZE, PAYLOAD_ATTESTATION_SIZE,
+        PayloadAttestationDataView as PayloadAttestationData,
+        PayloadAttestationMessageView as PayloadAttestationMessage,
+    },
     ticker::SlotTicker,
 };
+use silver_ssz::ssz_view::PAYLOAD_ATTESTATION_MESSAGE_SIZE;
 
-pub(super) use self::message::{PreparedPtc, PtcMessage, PtcVotes};
-use crate::{feedback::Feedback, fork_choice::PTC_MASK_WORDS, seen_validators::SeenValidators};
+pub use self::message::PtcVote;
+use crate::{
+    feedback::Feedback,
+    ptc_votes::{PTC_MASK_WORDS, PtcVotes},
+    seen_validators::SeenValidators,
+};
 
 mod message;
 
 /// Verified payload attestation messages, aggregated per
 /// `PayloadAttestationData`. A slot's PTC splits over at most four data
 /// variants per block root, so the aggregates stay few.
-pub(super) struct PayloadAttestationPool {
+pub struct PayloadAttestationPool {
     aggregates: Vec<Aggregate>,
     seen: SeenValidators,
 }
@@ -32,24 +41,27 @@ impl PayloadAttestationPool {
         Self { aggregates: Vec::new(), seen: SeenValidators::new(validator_capacity) }
     }
 
-    pub fn admit(&mut self, ssz: &[u8], clock: &SlotTicker) -> Result<PtcMessage, Feedback> {
-        let message = PtcMessage::parse(ssz)?;
-        self.seen.admit_at_slot(clock, message.slot, message.validator)?;
-        Ok(message)
+    pub fn admit(
+        &mut self,
+        message: &[u8; PAYLOAD_ATTESTATION_MESSAGE_SIZE],
+        clock: &SlotTicker,
+    ) -> Result<(), Feedback> {
+        let data = PayloadAttestationMessage::data(message);
+        if !PayloadAttestationData::check_canonical(data) {
+            return Err(Feedback::reject("ptc non-canonical bool"));
+        }
+        let validator = PayloadAttestationMessage::validator_index(message);
+        self.seen.admit_at_slot(clock, PayloadAttestationData::slot(data), validator)
     }
 
-    pub fn has_seen(&self, p: &PreparedPtc) -> bool {
-        self.has_seen_vote(p.slot, p.validator)
+    pub fn has_seen(&self, vote: &PtcVote) -> bool {
+        self.seen.contains(vote.slot, vote.validator as usize)
     }
 
-    pub fn has_seen_vote(&self, slot: Slot, validator: u64) -> bool {
-        self.seen.contains(slot, validator as usize)
-    }
-
-    pub fn record(&mut self, p: &PreparedPtc, signature: &CheckedSignature) {
-        let PtcVotes { block_root, positions, present, da } = &p.votes;
-        self.seen.mark(p.slot, p.validator as usize);
-        self.insert(block_root, p.slot, *present, *da, positions, &signature.into_sig());
+    pub fn record(&mut self, vote: &PtcVote, signature: &CheckedSignature) {
+        let PtcVotes { block_root, positions, present, da } = &vote.votes;
+        self.seen.mark(vote.slot, vote.validator as usize);
+        self.insert(block_root, vote.slot, *present, *da, positions, &signature.into_sig());
     }
 
     /// `signature` is one PTC member's, verified, over `data`; `positions`
@@ -147,6 +159,12 @@ mod tests {
 
     use super::*;
     use crate::test_signing::{negated, privkey};
+
+    impl PayloadAttestationPool {
+        pub fn has_seen_vote(&self, slot: Slot, validator: u64) -> bool {
+            self.seen.contains(slot, validator as usize)
+        }
+    }
 
     const ROOT: B256 = [3; 32];
     const MESSAGE: B256 = [9; 32];

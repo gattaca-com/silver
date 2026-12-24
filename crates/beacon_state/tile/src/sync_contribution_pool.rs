@@ -1,22 +1,23 @@
 use blst::min_pk::{AggregateSignature, Signature};
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{
-    B256, SYNC_COMMITTEE_SIZE, SYNC_SUBCOMMITTEE_MASK_WORDS, Slot,
-    bls::{CheckedSignature, verifiable_signature_bytes},
+    B256, SYNC_COMMITTEE_SIZE, SYNC_SUBCOMMITTEE_MASK_WORDS, Slot, StateView,
+    bls::{CheckedSignature, SigBatch, verifiable_signature_bytes},
 };
 use silver_common::{
     SYNC_COMMITTEE_SUBNETS, hex32,
     metrics::timed,
     ssz_view::{
-        SYNC_AGGREGATE_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE, SYNC_SUBCOMMITTEE_BITS_SIZE,
+        SIGNED_CONTRIBUTION_AND_PROOF_SIZE, SYNC_AGGREGATE_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE,
+        SYNC_COMMITTEE_MSG_SIZE, SYNC_SUBCOMMITTEE_BITS_SIZE,
+        SignedSyncCommitteeProofView as Contribution, SyncCommitteeView,
     },
     ticker::SlotTicker,
 };
 use silver_ssz::block_body::EMPTY_SYNC_AGGREGATE;
 
-#[cfg(test)]
-pub(super) use self::messages::is_sync_aggregator;
-pub(super) use self::messages::{PreparedSyncMessage, SyncContribution, SyncMessage};
+use self::messages::push_signatures;
+pub use self::messages::{SyncVote, is_sync_aggregator};
 use crate::{
     counters::BeaconStateCounters,
     feedback::Feedback,
@@ -59,7 +60,7 @@ pub enum InsertOutcome {
     Invalid,
 }
 
-pub(super) struct SyncContributionPool {
+pub struct SyncContributionPool {
     /// Aggregated from single messages.
     entries: FxHashMap<ContributionKey, ContributionEntry>,
     /// The widest contribution received per key.
@@ -71,7 +72,7 @@ pub(super) struct SyncContributionPool {
 }
 
 impl SyncContributionPool {
-    pub(super) fn new(validator_capacity: usize) -> Self {
+    pub fn new(validator_capacity: usize) -> Self {
         let seen = || std::array::from_fn(|_| SeenValidators::new(validator_capacity));
         Self {
             entries: FxHashMap::with_capacity_and_hasher(MAX_ENTRIES, Default::default()),
@@ -83,66 +84,89 @@ impl SyncContributionPool {
         }
     }
 
-    pub(super) fn admit_message(
+    pub fn admit_message(
         &mut self,
-        data: &[u8],
+        message: &[u8; SYNC_COMMITTEE_MSG_SIZE],
         subnet: u64,
         clock: &SlotTicker,
-    ) -> Result<SyncMessage, Feedback> {
-        let message = SyncMessage::parse(data, subnet)?;
-        let seen = &mut self.seen_messages[subnet as usize];
-        seen.admit_at_slot(clock, message.slot, message.validator)?;
-        Ok(message)
+    ) -> Result<(), Feedback> {
+        if subnet >= SYNC_COMMITTEE_SUBNETS as u64 {
+            return Err(Feedback::reject("sync message subnet out of range"));
+        }
+        let validator = SyncCommitteeView::validator_index(message);
+        let slot = SyncCommitteeView::slot(message);
+        self.seen_messages[subnet as usize].admit_at_slot(clock, slot, validator)
     }
 
-    pub(super) fn has_seen(&self, p: &PreparedSyncMessage) -> bool {
-        self.has_seen_message(p.message.subnet, p.message.slot, p.message.validator)
+    pub fn has_seen(&self, vote: &SyncVote) -> bool {
+        self.seen_messages[vote.subnet as usize].contains(vote.slot, vote.validator as usize)
     }
 
-    pub(super) fn has_seen_message(&self, subnet: u64, slot: Slot, validator: u64) -> bool {
-        self.seen_messages[subnet as usize].contains(slot, validator as usize)
-    }
-
-    pub(super) fn record_message(&mut self, p: &PreparedSyncMessage, signature: &CheckedSignature) {
-        let SyncMessage { slot, subnet, validator, block_root, .. } = p.message;
+    pub fn record_message(&mut self, vote: &SyncVote, signature: &CheckedSignature) {
+        let SyncVote { slot, subnet, validator, block_root, positions } = vote;
         let outcome =
-            self.insert_verified(slot, subnet, block_root, &p.positions, &signature.into_sig());
+            self.insert_verified(*slot, *subnet, *block_root, positions, &signature.into_sig());
         debug_assert!(outcome != InsertOutcome::Invalid);
         if outcome == InsertOutcome::Full {
-            report_full(slot, subnet, &block_root);
+            report_full(*slot, *subnet, block_root);
         }
-        self.seen_messages[subnet as usize].mark(slot, validator as usize);
+        self.seen_messages[*subnet as usize].mark(*slot, *validator as usize);
     }
 
-    pub(super) fn admit_contribution<'a>(
+    pub fn admit_contribution(
         &mut self,
-        data: &'a [u8],
+        contribution: &[u8; SIGNED_CONTRIBUTION_AND_PROOF_SIZE],
         clock: &SlotTicker,
-    ) -> Result<SyncContribution<'a>, Feedback> {
-        let contribution = SyncContribution::parse(data)?;
-        let SyncContribution { slot, subcommittee, aggregator, block_root, .. } = contribution;
+    ) -> Result<(), Feedback> {
+        let subcommittee = Contribution::subcommittee_index(contribution);
+        if subcommittee >= SYNC_COMMITTEE_SUBNETS as u64 {
+            return Err(Feedback::reject("contribution subcommittee out of range"));
+        }
+        let slot = Contribution::slot(contribution);
+        let aggregator = Contribution::aggregator_index(contribution);
         self.seen_aggregators[subcommittee as usize].admit_at_slot(clock, slot, aggregator)?;
-        let coverage =
-            self.seen_contributions.coverage(slot, subcommittee, block_root, contribution.bits());
+        let coverage = self.seen_contributions.coverage(
+            slot,
+            subcommittee,
+            *Contribution::beacon_block_root(contribution),
+            Contribution::aggregation_bits(contribution),
+        );
         if coverage == Coverage::BySuperset {
             return Err(Feedback::AlreadySeen);
         }
-        if !contribution.is_from_aggregator() {
+        if !is_sync_aggregator(Contribution::selection_proof(contribution)) {
             return Err(Feedback::reject("contribution aggregator not selected"));
         }
-        Ok(contribution)
+        Ok(())
     }
 
-    pub(super) fn record_contribution(&mut self, contribution: &SyncContribution<'_>) {
-        let SyncContribution { slot, subcommittee, aggregator, block_root, .. } = *contribution;
-        let bits = contribution.bits();
+    /// Keeps the contribution once its three signatures verify.
+    pub fn verify_contribution(
+        &mut self,
+        contribution: &[u8; SIGNED_CONTRIBUTION_AND_PROOF_SIZE],
+        view: &StateView<'_>,
+        fork_data_root: &B256,
+        sig_batch: &mut SigBatch,
+    ) -> Result<(), Feedback> {
+        sig_batch.clear();
+        push_signatures(contribution, view, fork_data_root, sig_batch)?;
+        if !sig_batch.verify_all() {
+            return Err(Feedback::reject("contribution bad signature"));
+        }
+
+        let slot = Contribution::slot(contribution);
+        let subcommittee = Contribution::subcommittee_index(contribution);
+        let aggregator = Contribution::aggregator_index(contribution);
+        let block_root = *Contribution::beacon_block_root(contribution);
+        let bits = Contribution::aggregation_bits(contribution);
         self.seen_contributions.record(slot, subcommittee, block_root, bits);
         self.seen_aggregators[subcommittee as usize].mark(slot, aggregator as usize);
-        let outcome =
-            self.insert_received(slot, subcommittee, block_root, bits, contribution.signature());
+        let signature = Contribution::contribution_signature(contribution);
+        let outcome = self.insert_received(slot, subcommittee, block_root, bits, signature);
         if outcome == InsertOutcome::Full {
             report_full(slot, subcommittee, &block_root);
         }
+        Ok(())
     }
 
     /// Adds an already-verified `SyncCommitteeMessage`. `positions` contains
@@ -150,7 +174,7 @@ impl SyncContributionPool {
     /// signature is deliberately aggregated once per new position, as
     /// required when a validator occurs more than once in a sync committee.
     #[timed]
-    pub(super) fn insert_verified(
+    pub fn insert_verified(
         &mut self,
         slot: Slot,
         subcommittee_index: u64,
@@ -182,7 +206,7 @@ impl SyncContributionPool {
     /// Keeps a verified gossip contribution when it covers more positions
     /// than the one held for its key.
     #[timed]
-    pub(super) fn insert_received(
+    pub fn insert_received(
         &mut self,
         slot: Slot,
         subcommittee_index: u64,
@@ -212,7 +236,7 @@ impl SyncContributionPool {
         InsertOutcome::Inserted
     }
 
-    pub(super) fn contribution(
+    pub fn contribution(
         &self,
         slot: Slot,
         subcommittee_index: u64,
@@ -229,7 +253,7 @@ impl SyncContributionPool {
     /// joined when disjoint; otherwise the wider is taken, as overlapping
     /// signatures cannot be separated.
     #[timed]
-    pub(super) fn write_sync_aggregate(
+    pub fn write_sync_aggregate(
         &self,
         slot: Slot,
         beacon_block_root: B256,
@@ -308,7 +332,7 @@ impl SyncContributionPool {
     }
 
     #[timed]
-    pub(super) fn prune_before(&mut self, floor: Slot) {
+    pub fn prune_before(&mut self, floor: Slot) {
         self.floor = floor;
         self.entries.retain(|key, _| key.slot >= floor);
         self.received.retain(|key, _| key.slot >= floor);
@@ -338,7 +362,7 @@ fn popcount(words: &[u64; SYNC_SUBCOMMITTEE_MASK_WORDS]) -> u32 {
     words.iter().map(|word| word.count_ones()).sum()
 }
 
-pub(super) struct PooledContribution<'a> {
+pub struct PooledContribution<'a> {
     key: ContributionKey,
     entry: &'a ContributionEntry,
     signature: [u8; 96],
@@ -346,7 +370,7 @@ pub(super) struct PooledContribution<'a> {
 
 impl PooledContribution<'_> {
     #[timed]
-    pub(super) fn write_ssz(&self, out: &mut [u8; SYNC_COMMITTEE_CONTRIBUTION_SIZE]) {
+    pub fn write_ssz(&self, out: &mut [u8; SYNC_COMMITTEE_CONTRIBUTION_SIZE]) {
         let ContributionKey { slot, subcommittee_index, beacon_block_root } = self.key;
         out[0..8].copy_from_slice(&slot.to_le_bytes());
         out[8..40].copy_from_slice(&beacon_block_root);
@@ -414,7 +438,7 @@ mod tests {
     const LAST_POSITION: usize = SYNC_SUBCOMMITTEE_SIZE - 1;
 
     impl SyncContributionPool {
-        pub(crate) fn contribution_ssz(
+        pub fn contribution_ssz(
             &self,
             slot: Slot,
             subcommittee_index: u64,
@@ -424,6 +448,10 @@ mod tests {
             let mut out = [0u8; SYNC_COMMITTEE_CONTRIBUTION_SIZE];
             contribution.write_ssz(&mut out);
             Some(out)
+        }
+
+        pub fn has_seen_message(&self, subnet: u64, slot: Slot, validator: u64) -> bool {
+            self.seen_messages[subnet as usize].contains(slot, validator as usize)
         }
     }
 

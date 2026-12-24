@@ -5,6 +5,7 @@ pub mod error;
 mod feedback;
 mod fork_choice;
 mod payload_attestation_pool;
+mod ptc_votes;
 mod seen_aggregates;
 mod seen_validators;
 pub mod shuffling;
@@ -13,6 +14,7 @@ pub mod ssz_hash_gloas;
 pub mod stf;
 mod sync_contribution_pool;
 pub mod tile;
+mod unverified;
 mod validate;
 mod weak_subjectivity;
 

@@ -5278,7 +5278,7 @@ fn ptc_vote_records_every_matching_committee_position() {
 
     let prepared = tile.prepare_ptc(&msg).expect("valid PTC message");
     assert_eq!(
-        prepared.votes().positions.iter().map(|word| word.count_ones()).sum::<u32>(),
+        prepared.vote.votes().positions.iter().map(|word| word.count_ones()).sum::<u32>(),
         512,
         "the test PTC repeats validator 0 in every position",
     );

@@ -9,7 +9,7 @@ use silver_beacon_state_data::{
     B256, BidBuilderError, Builder, BuilderRegistry, Epoch, ExecutionPayloadBid,
     MIN_SEED_LOOKAHEAD, ParsedAggregateAndProof, SLOTS_PER_EPOCH, ShufflingId, Slot, SlotStateView,
     StateId,
-    bls::{self, CheckedSignature, PublicKey, Signature, VerifiedSingleAttestation},
+    bls::{self, CheckedSignature, Signature, VerifiedSingleAttestation},
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, EngineNewPayloadEnvelopeReq,
@@ -28,7 +28,8 @@ use silver_common::{
         SINGLE_ATT_SIZE, SYNC_COMMITTEE_MSG_SIZE, SignedAggregateAndProofView,
         SignedBeaconBlockView, SignedBlsToExecutionChangeView,
         SignedExecutionPayloadEnvelopeView as SignedPayload, SignedProposerPreferencesView,
-        SignedVoluntaryExitView, SingleAttestationView, SyncCommitteeView,
+        SignedSyncCommitteeProofView, SignedVoluntaryExitView, SingleAttestationView,
+        SyncCommitteeView,
     },
     typed::Pin,
 };
@@ -52,14 +53,15 @@ use crate::{
         compute_shuffling_lookahead_start_slot,
     },
     merkle,
-    payload_attestation_pool::PreparedPtc,
+    payload_attestation_pool::PtcVote,
     seen_aggregates::Coverage,
     ssz_hash,
     stf::{
         self, decode_bid, is_gas_limit_target_compatible, max_gas_limit_after,
         verify_execution_payload_bid_signature,
     },
-    sync_contribution_pool::PreparedSyncMessage,
+    sync_contribution_pool::SyncVote,
+    unverified::Unverified,
     validate,
 };
 
@@ -119,8 +121,6 @@ pub(super) struct PreparedAttestation {
     buf: [u8; SINGLE_ATT_SIZE],
     committee_position: usize,
     committee_len: usize,
-    pubkey: PublicKey,
-    signing_root: B256,
     data_root: B256,
     attester: u32,
     target: stf::VoteTarget,
@@ -129,36 +129,14 @@ pub(super) struct PreparedAttestation {
     shuffling: ShufflingId,
 }
 
-impl PreparedAttestation {
-    fn signature(&self) -> &[u8; 96] {
-        SingleAttestationView::signature(&self.buf)
-    }
-}
-
 #[allow(clippy::large_enum_variant)]
-pub(super) enum PreparedVote {
+pub(super) enum Vote {
     Attestation(PreparedAttestation),
-    SyncMessage(PreparedSyncMessage),
-    Ptc(PreparedPtc),
+    SyncMessage(SyncVote),
+    Ptc(PtcVote),
 }
 
-impl PreparedVote {
-    fn pubkey_and_root(&self) -> (&PublicKey, &B256) {
-        match self {
-            Self::Attestation(p) => (&p.pubkey, &p.signing_root),
-            Self::SyncMessage(p) => p.pubkey_and_root(),
-            Self::Ptc(p) => p.pubkey_and_root(),
-        }
-    }
-
-    fn signature(&self) -> &[u8; 96] {
-        match self {
-            Self::Attestation(p) => p.signature(),
-            Self::SyncMessage(p) => p.signature(),
-            Self::Ptc(p) => p.signature(),
-        }
-    }
-
+impl Vote {
     fn signature_malformed(&self) -> &'static str {
         match self {
             Self::Attestation(_) => "attestation signature malformed",
@@ -167,33 +145,25 @@ impl PreparedVote {
         }
     }
 
-    /// Only attestations keep their bytes past preparation.
-    fn message(&self) -> &[u8] {
-        match self {
-            Self::Attestation(p) => &p.buf,
-            Self::SyncMessage(_) | Self::Ptc(_) => &[],
-        }
-    }
-
     fn is_seen(&self, tile: &BeaconStateTile) -> bool {
         match self {
             Self::Attestation(p) => {
                 tile.seen_attesters.contains(p.target.target_epoch, p.attester as usize)
             }
-            Self::SyncMessage(p) => tile.sync_contribution_pool.has_seen(p),
-            Self::Ptc(p) => tile.payload_attestation_pool.has_seen(p),
+            Self::SyncMessage(vote) => tile.sync_contribution_pool.has_seen(vote),
+            Self::Ptc(vote) => tile.payload_attestation_pool.has_seen(vote),
         }
     }
 
     fn dedup_key(&self) -> (u8, u64, u64, u64) {
         match self {
             Self::Attestation(p) => (0, p.attester as u64, p.target.target_epoch, 0),
-            Self::SyncMessage(p) => {
-                let (validator, slot, subnet) = p.dedup_key();
+            Self::SyncMessage(vote) => {
+                let (validator, slot, subnet) = vote.dedup_key();
                 (1, validator, slot, subnet)
             }
-            Self::Ptc(p) => {
-                let (validator, slot) = p.dedup_key();
+            Self::Ptc(vote) => {
+                let (validator, slot) = vote.dedup_key();
                 (2, validator, slot, 0)
             }
         }
@@ -283,13 +253,13 @@ impl BeaconStateTile {
             Ok(prepared) => prepared,
             Err(feedback) => return feedback,
         };
-        let Some(signature) = CheckedSignature::parse(prepared.signature()) else {
+        let Some(signature) = CheckedSignature::parse(&prepared.signature) else {
             return Feedback::reject("attestation signature malformed");
         };
         if !bls::verify_one_checked(&prepared.pubkey, &signature, &prepared.signing_root) {
             return Feedback::reject("attestation bad signature");
         }
-        self.commit_attestation(&prepared, &signature)
+        self.commit_attestation(&prepared.vote, &signature)
     }
 
     /// Everything up to (but excluding) the signature check and the pairing:
@@ -300,7 +270,7 @@ impl BeaconStateTile {
         &mut self,
         data: &[u8],
         subnet: u64,
-    ) -> Result<PreparedAttestation, Feedback> {
+    ) -> Result<Unverified<PreparedAttestation>, Feedback> {
         // Exact size: trailing bytes parse fine here (fixed-size prefix) but
         // strict-SSZ peers reject the relayed message — their P4 lands on us,
         // not the originator.
@@ -367,22 +337,25 @@ impl BeaconStateTile {
         let (data_root, signing_root) =
             self.attestation_root_memo.roots(SingleAttestationView::data(buf).as_bytes(), &domain);
 
-        Ok(PreparedAttestation {
-            buf: *buf,
-            committee_position,
-            committee_len,
+        Ok(Unverified {
+            vote: PreparedAttestation {
+                buf: *buf,
+                committee_position,
+                committee_len,
+                data_root,
+                attester: attester_index as u32,
+                target: stf::VoteTarget {
+                    block_root,
+                    target_epoch,
+                    attestation_slot: att_slot,
+                    payload_present: attested == AttestedBlock::Ready { payload_present: true },
+                },
+                attested,
+                shuffling: shuffling_id,
+            },
             pubkey: *view.validators.pubkey_decompressed(attester_index),
             signing_root,
-            data_root,
-            attester: attester_index as u32,
-            target: stf::VoteTarget {
-                block_root,
-                target_epoch,
-                attestation_slot: att_slot,
-                payload_present: attested == AttestedBlock::Ready { payload_present: true },
-            },
-            attested,
-            shuffling: shuffling_id,
+            signature: *SingleAttestationView::signature(buf),
         })
     }
 
@@ -443,15 +416,15 @@ impl BeaconStateTile {
         Feedback::Accept
     }
 
-    fn commit_vote(&mut self, p: &PreparedVote, signature: &CheckedSignature) -> Feedback {
-        match p {
-            PreparedVote::Attestation(p) => self.commit_attestation(p, signature),
-            PreparedVote::SyncMessage(p) => {
-                self.sync_contribution_pool.record_message(p, signature);
+    fn commit_vote(&mut self, vote: &Vote, signature: &CheckedSignature) -> Feedback {
+        match vote {
+            Vote::Attestation(p) => self.commit_attestation(p, signature),
+            Vote::SyncMessage(vote) => {
+                self.sync_contribution_pool.record_message(vote, signature);
                 Feedback::Accept
             }
-            PreparedVote::Ptc(p) => {
-                self.commit_ptc(p, signature);
+            Vote::Ptc(vote) => {
+                self.commit_ptc(vote, signature);
                 Feedback::Accept
             }
         }
@@ -598,7 +571,7 @@ impl BeaconStateTile {
             if self.gossip_bans.blocked_in_batch(&m) {
                 continue;
             }
-            if let PreparedVote::Attestation(p) = &p &&
+            if let Vote::Attestation(p) = &p.vote &&
                 let Some(offence) = self.local_conflict(&m, &p.buf)
             {
                 Self::local_verdict(&m, Feedback::Slashable(offence), producers);
@@ -607,20 +580,21 @@ impl BeaconStateTile {
             // Deduplicate only against votes whose signatures have already
             // verified and been committed. An invalid earlier arrival with
             // the same key must not suppress a later valid vote.
-            if p.is_seen(self) {
+            if p.vote.is_seen(self) {
                 Self::local_verdict(&m, Feedback::AlreadySeen, producers);
                 continue;
             }
-            let (pk, root) = p.pubkey_and_root();
-            let valid =
-                m.is_api_verified() || batch_ok || self.sig_batch.verify_one(pk, &sig, root);
+            let valid = m.is_api_verified() ||
+                batch_ok ||
+                self.sig_batch.verify_one(&p.pubkey, &sig, &p.signing_root);
             if !valid {
-                self.reject_gossip(&m, p.message(), "vote bad signature", producers);
+                let data = batched.pin.buffer().ok().map_or(&[][..], |(d, _)| d);
+                self.reject_gossip(&m, data, "vote bad signature", producers);
                 continue;
             }
-            committed_ptc |= matches!(p, PreparedVote::Ptc(_));
-            let feedback = self.commit_vote(&p, &sig);
-            if let PreparedVote::Attestation(p) = &p &&
+            committed_ptc |= matches!(p.vote, Vote::Ptc(_));
+            let feedback = self.commit_vote(&p.vote, &sig);
+            if let Vote::Attestation(p) = &p.vote &&
                 m.stream_id != LOCAL_GOSSIP_STREAM_ID
             {
                 self.detection.record_vote(&p.buf);
@@ -673,13 +647,13 @@ impl BeaconStateTile {
             };
             let prepared = match vote.topic {
                 GossipTopic::BeaconAttestation(subnet) => {
-                    self.prepare_attestation(data, subnet).map(PreparedVote::Attestation)
+                    self.prepare_attestation(data, subnet).map(|p| p.map(Vote::Attestation))
                 }
                 GossipTopic::SyncCommittee(subnet) => {
-                    self.prepare_sync_message(data, subnet).map(PreparedVote::SyncMessage)
+                    self.prepare_sync_message(data, subnet).map(|p| p.map(Vote::SyncMessage))
                 }
                 GossipTopic::PayloadAttestationMessage => {
-                    self.prepare_ptc(data).map(PreparedVote::Ptc)
+                    self.prepare_ptc(data).map(|p| p.map(Vote::Ptc))
                 }
                 _ => continue,
             };
@@ -707,7 +681,7 @@ impl BeaconStateTile {
         let mut checked = std::mem::take(&mut self.votes.checked);
         self.votes
             .checker
-            .check_all(prepared.iter().map(|(_, p)| p.signature()), |s| checked.push(s));
+            .check_all(prepared.iter().map(|(_, p)| &p.signature), |s| checked.push(s));
         for ((batched, p), sig) in prepared.drain(..).zip(checked.drain(..)) {
             let BatchedVote { vote, ref pin, .. } = batched;
             if self.gossip_bans.blocked_in_batch(&vote) {
@@ -715,7 +689,7 @@ impl BeaconStateTile {
             }
             let Some(sig) = sig else {
                 let data = pin.buffer().ok().map_or(&[][..], |(d, _)| d);
-                self.reject_gossip(&vote, data, p.signature_malformed(), producers);
+                self.reject_gossip(&vote, data, p.vote.signature_malformed(), producers);
                 continue;
             };
             // Pair only the first candidate for each dedup key, but retain
@@ -725,17 +699,16 @@ impl BeaconStateTile {
             // paired, and may be refused, so it vouches for no later
             // candidate. A sync message on several subnets carries one
             // signature, paired once.
-            let key = p.dedup_key();
-            let (pk, root) = p.pubkey_and_root();
+            let key = p.vote.dedup_key();
             let paired = self
                 .votes
                 .pending
                 .iter()
-                .any(|(m, q, _)| !m.vote.is_api_verified() && q.dedup_key() == key) ||
-                matches!(p, PreparedVote::SyncMessage(_)) &&
-                    self.sig_batch.contains(pk, sig, root);
+                .any(|(m, q, _)| !m.vote.is_api_verified() && q.vote.dedup_key() == key) ||
+                matches!(p.vote, Vote::SyncMessage(_)) &&
+                    self.sig_batch.contains(&p.pubkey, sig, &p.signing_root);
             if !paired && !vote.is_api_verified() {
-                self.sig_batch.push_parsed(pk, sig, *root);
+                self.sig_batch.push_parsed(&p.pubkey, sig, p.signing_root);
             }
             self.votes.pending.push((batched, p, sig));
         }
@@ -747,11 +720,13 @@ impl BeaconStateTile {
         &mut self,
         data: &[u8],
         subnet: u64,
-    ) -> Result<PreparedSyncMessage, Feedback> {
-        let message = self.sync_contribution_pool.admit_message(data, subnet, &self.ticker)?;
-        let fork_version = self.spec.fork_version_at(message.epoch());
-        let fork_data_root = self.states.fork_data_root(fork_version);
-        message.prepare(&self.states.read_view(self.canonical_state_id()), &fork_data_root)
+    ) -> Result<Unverified<SyncVote>, Feedback> {
+        let message = data.try_into().map_err(|_| Feedback::reject("sync message size"))?;
+        self.sync_contribution_pool.admit_message(message, subnet, &self.ticker)?;
+        let epoch = SyncCommitteeView::slot(message) / SLOTS_PER_EPOCH;
+        let fork_data_root = self.states.fork_data_root(self.spec.fork_version_at(epoch));
+        let view = self.states.read_view(self.canonical_state_id());
+        SyncVote::prepare(message, subnet, &view, &fork_data_root)
     }
 
     #[timed]
@@ -760,17 +735,17 @@ impl BeaconStateTile {
     }
 
     fn apply_sync_contribution(&mut self, data: &[u8]) -> Result<(), Feedback> {
-        let contribution = self.sync_contribution_pool.admit_contribution(data, &self.ticker)?;
-        let fork_version = self.spec.fork_version_at(contribution.epoch());
-        let fork_data_root = self.states.fork_data_root(fork_version);
+        let contribution = data.try_into().map_err(|_| Feedback::reject("contribution size"))?;
+        self.sync_contribution_pool.admit_contribution(contribution, &self.ticker)?;
+        let epoch = SignedSyncCommitteeProofView::slot(contribution) / SLOTS_PER_EPOCH;
+        let fork_data_root = self.states.fork_data_root(self.spec.fork_version_at(epoch));
         let view = self.states.read_view(self.canonical_state_id());
-        self.sig_batch.clear();
-        contribution.push_signatures(&view, &fork_data_root, &mut self.sig_batch)?;
-        if !self.sig_batch.verify_all() {
-            return Err(Feedback::reject("contribution bad signature"));
-        }
-        self.sync_contribution_pool.record_contribution(&contribution);
-        Ok(())
+        self.sync_contribution_pool.verify_contribution(
+            contribution,
+            &view,
+            &fork_data_root,
+            &mut self.sig_batch,
+        )
     }
 
     #[timed]
@@ -2600,30 +2575,27 @@ impl BeaconStateTile {
     }
 
     pub fn ef_gossip_sync_committee_message(&mut self, ssz: &[u8], subnet: u64) -> Feedback {
-        let prepared = match self.prepare_sync_message(ssz, subnet) {
-            Ok(p) => PreparedVote::SyncMessage(p),
-            Err(feedback) => return feedback,
-        };
-        self.ef_verify_and_commit(prepared)
+        match self.prepare_sync_message(ssz, subnet) {
+            Ok(p) => self.ef_verify_and_commit(p.map(Vote::SyncMessage)),
+            Err(feedback) => feedback,
+        }
     }
 
     pub fn ef_gossip_payload_attestation(&mut self, ssz: &[u8]) -> Feedback {
-        let prepared = match self.prepare_ptc(ssz) {
-            Ok(p) => PreparedVote::Ptc(p),
-            Err(feedback) => return feedback,
-        };
-        self.ef_verify_and_commit(prepared)
+        match self.prepare_ptc(ssz) {
+            Ok(p) => self.ef_verify_and_commit(p.map(Vote::Ptc)),
+            Err(feedback) => feedback,
+        }
     }
 
-    fn ef_verify_and_commit(&mut self, prepared: PreparedVote) -> Feedback {
-        let Some(sig) = CheckedSignature::parse(prepared.signature()) else {
-            return Feedback::reject(prepared.signature_malformed());
+    fn ef_verify_and_commit(&mut self, prepared: Unverified<Vote>) -> Feedback {
+        let Some(sig) = CheckedSignature::parse(&prepared.signature) else {
+            return Feedback::reject(prepared.vote.signature_malformed());
         };
-        let (pk, root) = prepared.pubkey_and_root();
-        if !bls::verify_one_checked(pk, &sig, root) {
+        if !bls::verify_one_checked(&prepared.pubkey, &sig, &prepared.signing_root) {
             return Feedback::reject("vote bad signature");
         }
-        let feedback = self.commit_vote(&prepared, &sig);
+        let feedback = self.commit_vote(&prepared.vote, &sig);
         self.recompute_head(|_| {});
         feedback
     }

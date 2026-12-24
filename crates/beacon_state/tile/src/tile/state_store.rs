@@ -406,6 +406,18 @@ impl StateStore {
         self.shuffling_cache.post_fresh(&self.owner.read_view(head), producer, emit);
     }
 
+    /// The state, and the fork data root its own fork gives `epoch`.
+    pub(super) fn view_with_fork_data_root(
+        &mut self,
+        id: StateId,
+        epoch: Epoch,
+    ) -> (StateView<'_>, B256) {
+        let view = self.owner.read_view(id);
+        let genesis_validators_root = &self.owner.state().immutable.genesis_validators_root;
+        let version = view.epoch.fork_version_at(epoch);
+        (view, self.fork_data_roots.root(version, genesis_validators_root))
+    }
+
     pub(super) fn fork_data_root(&mut self, version: Version) -> B256 {
         let genesis_validators_root = &self.owner.state().immutable.genesis_validators_root;
         self.fork_data_roots.root(version, genesis_validators_root)

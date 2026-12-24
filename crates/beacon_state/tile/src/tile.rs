@@ -44,7 +44,7 @@ use crate::{
         bls_change_pool::BlsChangePool,
         envelope_arrivals::EnvelopeArrivals,
         exit_pool::ExitPool,
-        gossip::BatchedVote,
+        gossip::{BatchedVote, Vote},
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
         pending_aggregates::PendingAggregates,
@@ -54,6 +54,7 @@ use crate::{
         seen_proposer_preferences::SeenProposerPreferences,
         state_store::StateStore,
     },
+    unverified::Unverified,
 };
 
 mod attestation_pool;
@@ -107,10 +108,10 @@ struct HeadObservation {
 struct Votes {
     // Pinned: the tail moves as later reads in the same pass arrive.
     batch: Vec<BatchedVote>,
-    prepared: Vec<(BatchedVote, gossip::PreparedVote)>,
+    prepared: Vec<(BatchedVote, Unverified<Vote>)>,
     checker: SignatureChecker,
     checked: Vec<Option<CheckedSignature>>,
-    pending: Vec<(BatchedVote, gossip::PreparedVote, CheckedSignature)>,
+    pending: Vec<(BatchedVote, Unverified<Vote>, CheckedSignature)>,
 }
 
 impl Votes {
@@ -1230,10 +1231,10 @@ impl BeaconStateTile {
     pub fn ef_apply_payload_attestation(&mut self, ssz: &[u8]) -> bool {
         match self.prepare_ptc(ssz) {
             Ok(p) => {
-                let Some(signature) = CheckedSignature::parse(p.signature()) else {
+                let Some(signature) = CheckedSignature::parse(&p.signature) else {
                     return false;
                 };
-                self.commit_ptc(&p, &signature);
+                self.commit_ptc(&p.vote, &signature);
                 self.recompute_head(|_| {});
                 true
             }

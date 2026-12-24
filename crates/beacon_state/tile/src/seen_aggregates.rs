@@ -34,7 +34,7 @@ struct CommitteeCoverage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Coverage {
+pub enum Coverage {
     /// ⊆ one recorded pattern — the spec's non-strict-superset IGNORE.
     BySuperset,
     /// ⊆ the union of recorded patterns but no single one: every vote it
@@ -54,20 +54,20 @@ pub(super) enum Coverage {
 /// The spec also counts aggregates seen within verified blocks toward its
 /// superset rule; block processing does not record here — missing that only
 /// costs an occasional redundant verify.
-pub(super) struct SeenAggregates {
+pub struct SeenAggregates {
     entries: FxHashMap<CoverageKey, CommitteeCoverage>,
     floor: Slot,
 }
 
 impl SeenAggregates {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             entries: FxHashMap::with_capacity_and_hasher(MAX_ENTRIES, Default::default()),
             floor: 0,
         }
     }
 
-    pub(super) fn coverage(
+    pub fn coverage(
         &self,
         slot: Slot,
         committee_index: u64,
@@ -91,13 +91,7 @@ impl SeenAggregates {
     }
 
     /// Record a fully verified aggregate's bits.
-    pub(super) fn record(
-        &mut self,
-        slot: Slot,
-        committee_index: u64,
-        data_root: B256,
-        bits: &[u8],
-    ) {
+    pub fn record(&mut self, slot: Slot, committee_index: u64, data_root: B256, bits: &[u8]) {
         if slot < self.floor {
             return;
         }
@@ -120,7 +114,7 @@ impl SeenAggregates {
     }
 
     #[timed]
-    pub(super) fn prune_before(&mut self, floor: Slot) {
+    pub fn prune_before(&mut self, floor: Slot) {
         self.floor = floor;
         self.entries.retain(|key, _| key.slot >= floor);
     }
