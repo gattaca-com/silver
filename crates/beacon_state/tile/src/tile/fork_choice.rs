@@ -3,8 +3,8 @@ use std::mem;
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BodyFork, BodyOffsets, Checkpoint, PTC_SIZE, PtcCommittee, SLOTS_PER_EPOCH, ShufflingId,
-    Slot, StateId, StateView,
+    B256, BodyFork, BodyOffsets, Checkpoint, PTC_SIZE, PtcCommittee, SLOTS_PER_EPOCH, Slot,
+    StateId, StateView,
     bls::{self, CheckedSignature},
 };
 use silver_common::{
@@ -20,6 +20,7 @@ use silver_ssz::ssz_view::PAYLOAD_ATTESTATION_MESSAGE_SIZE;
 use super::{BeaconStateTile, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, SelectedHead};
 use crate::{
     fork_choice::PTC_MASK_WORDS,
+    shuffling_cache::ShufflingRequest,
     stf,
     tile::{Feedback, gossip::PreparedPtc},
 };
@@ -125,7 +126,7 @@ impl BeaconStateTile {
         self.weigh_boost_parent_equivocators();
         self.fork_choice.recompute_head();
         self.follow_head(emit);
-        self.states.protect_shufflings(self.last_applied);
+        self.shuffling_cache.protect_head(&self.states.read_view(self.last_applied));
     }
 
     /// Runs on every recompute: a slashing can add equivocators mid-slot.
@@ -134,11 +135,10 @@ impl BeaconStateTile {
         let justified = self.justified_state();
         let node = self.fork_choice.node(parent);
         let slot = node.slot;
-        let shuffling_id =
-            ShufflingId::from_state(&self.states.read_view(node.state_id), slot / SLOTS_PER_EPOCH)
-                .expect("shuffling decision is in the block's state history");
-        self.states.committees(node.state_id, shuffling_id);
-        let shuffling = self.states.cached_shuffling(shuffling_id).expect("just shuffled");
+        let view = self.states.read_view(node.state_id);
+        let request = ShufflingRequest::new(&view, slot / SLOTS_PER_EPOCH)
+            .expect("shuffling decision is in the block's state history");
+        let shuffling = self.shuffling_cache.get(request);
         let committees = (0..shuffling.committees_per_slot)
             .flat_map(|index| shuffling.committee(slot, index).iter().copied());
         let validators = self.states.read_view(justified).validators;

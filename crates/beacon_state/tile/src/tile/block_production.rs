@@ -391,7 +391,7 @@ impl BlockProduction {
         self.built
             .iter_mut()
             .flat_map(|built| built.post_state.iter_mut())
-            .map(|post_state| post_state.state_id_mut())
+            .map(|post_state| &mut post_state.id)
     }
 }
 
@@ -940,8 +940,8 @@ impl BeaconStateTile {
         self.slashing_pool.select(&self.spec, &pre_state, &mut packed.slashings);
         let gloas = self.spec.gloas_active_at_slot(proposal.slot);
         let epoch = proposal.slot / SLOTS_PER_EPOCH;
-        match self.states.block_shuffling(parent, epoch) {
-            Some((pre_state, shuffling)) => {
+        match self.shuffling_cache.for_block(&pre_state, epoch) {
+            Some(shuffling) => {
                 let rewards = AttestationRewards::new(
                     &pre_state,
                     shuffling,
@@ -967,7 +967,6 @@ impl BeaconStateTile {
             proposal.parent_root,
             &mut packed.sync_aggregate,
         );
-        let pre_state = self.states.read_view(parent);
         packed.voluntary_exits.clear();
         let slashed = packed.slashings.offenders();
         self.exit_pool.select(&self.spec, &pre_state, slashed, &mut packed.voluntary_exits);
@@ -1470,8 +1469,9 @@ impl BeaconStateTile {
             state_root: [0; 32],
             body_root,
         };
+        let shufflings = &mut self.shuffling_cache;
         let (block_root, post_state) =
-            self.states.seal(&self.spec, &mut header, parent, offsets, block_fork)?;
+            self.states.seal(&self.spec, shufflings, &mut header, parent, offsets, block_fork)?;
         let (contents, payload_at) =
             self.write_contents(&header, &body, offsets.fixed(), frame.cell_proofs.len())?;
 
@@ -1484,7 +1484,7 @@ impl BeaconStateTile {
                 payload: Some(acquired.to_read().into_untyped()),
                 envelope_header: None,
                 execution_payload_value: frame.block_value,
-                consensus_block_value: wei_from_gwei(post_state.proposer_reward().into()),
+                consensus_block_value: wei_from_gwei(post_state.votes.proposer_reward.into()),
                 builder_entry: None,
                 body_root,
             },
@@ -1537,8 +1537,9 @@ impl BeaconStateTile {
             state_root: [0; 32],
             body_root,
         };
-        let (block_root, mut post_state) =
-            self.states.seal(&self.spec, &mut header, parent, offsets, block_fork)?;
+        let shufflings = &mut self.shuffling_cache;
+        let (block_root, post_state) =
+            self.states.seal(&self.spec, shufflings, &mut header, parent, offsets, block_fork)?;
         let execution_parent = self.execution_parent(slot, proposal.parent_root)?;
         let payload = commitment
             .local
@@ -1546,7 +1547,7 @@ impl BeaconStateTile {
         let envelope_header = if let Some(payload) = &payload {
             let (bytes, _) = payload.buffer().map_err(|_| ProduceBlockFailure::Internal)?;
             let frame = PayloadFrame::parse(bytes).ok_or(ProduceBlockFailure::Invalid)?;
-            let view = self.states.read_view(*post_state.state_id_mut());
+            let view = self.states.read_view(post_state.id);
             if !stf::payload_withdrawals_match_expected(&view, frame.execution_payload) {
                 silver_log::warn!(slot, "local payload withdrawals differ from the proposed state");
                 return Err(ProduceBlockFailure::Invalid);
@@ -1583,7 +1584,7 @@ impl BeaconStateTile {
                 payload: payload.as_ref().map(|pin| pin.to_read().into_untyped()),
                 envelope_header,
                 execution_payload_value: commitment.value,
-                consensus_block_value: wei_from_gwei(post_state.proposer_reward().into()),
+                consensus_block_value: wei_from_gwei(post_state.votes.proposer_reward.into()),
                 builder_entry: commitment.builder_entry,
                 body_root,
             },
@@ -1638,8 +1639,9 @@ impl BeaconStateTile {
             state_root: [0; 32],
             body_root,
         };
+        let shufflings = &mut self.shuffling_cache;
         let (block_root, post_state) =
-            self.states.seal(&self.spec, &mut header, parent, offsets, block_fork)?;
+            self.states.seal(&self.spec, shufflings, &mut header, parent, offsets, block_fork)?;
         let mut body_parts: [&[u8]; 10] = [&[]; 10];
         body_parts[0] = offsets.fixed();
         body_parts[1..].copy_from_slice(&body.variable_fields());
@@ -1654,7 +1656,7 @@ impl BeaconStateTile {
                 payload: None,
                 envelope_header: None,
                 execution_payload_value: *BuilderBidFuluView::value(bid),
-                consensus_block_value: wei_from_gwei(post_state.proposer_reward().into()),
+                consensus_block_value: wei_from_gwei(post_state.votes.proposer_reward.into()),
                 builder_entry: None,
                 body_root,
             },

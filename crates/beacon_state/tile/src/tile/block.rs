@@ -465,7 +465,8 @@ impl BeaconStateTile {
         if let Some(applied) = self.block_production.take_produced_state(&parsed.block_root) {
             return Ok(applied);
         }
-        match self.states.apply(&self.spec, parsed, data, &mut self.sig_batch) {
+        let shufflings = &mut self.shuffling_cache;
+        match self.states.apply(&self.spec, shufflings, parsed, data, &mut self.sig_batch) {
             Ok(applied) => Ok(applied),
             Err(e) => {
                 silver_log::error!(

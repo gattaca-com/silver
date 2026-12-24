@@ -1,4 +1,4 @@
-use std::iter;
+use std::{cell::RefCell, iter};
 
 use flux_profiler::timed;
 use silver_beacon_state_data::{
@@ -6,44 +6,27 @@ use silver_beacon_state_data::{
     SLOTS_PER_EPOCH, ShufflingId, Slot, SlotState, SpecConfig, StateId, StateView, Version, bls,
     hash_tree_root_block_header,
 };
-use silver_common::{
-    BeaconStateEvent, ProduceBlockFailure, TProducer, ssz_hash::BlockFork,
-    ssz_view::SignedBeaconBlockView,
-};
+use silver_common::{ProduceBlockFailure, ssz_hash::BlockFork, ssz_view::SignedBeaconBlockView};
 
-use self::{
-    epoch_boundary_precompute::{EpochBoundaryPrecompute, EpochTransitionJob},
-    fork_data_roots::ForkDataRoots,
-    precomputed_epochs::PrecomputedEpochs,
-};
 use crate::{
     Error,
     block::{AppliedBlock, ParsedBlock},
     error::BlockError,
     shuffling_cache::{ShufflingCache, ShufflingRequest},
-    stf::{self, BlockInput, BlockVotes, EpochShuffling, ShufflingRef, StfScratch},
+    ssz_hash::hash_tree_root_fork_data,
+    stf::{self, BlockInput, BlockVotes, EpochTransition, StfScratch},
     weak_subjectivity::{weak_subjectivity_period_fulu, weak_subjectivity_period_gloas},
 };
-
-mod epoch_boundary_precompute;
-mod fork_data_roots;
-mod precomputed_epochs;
 
 /// The block states in memory, and what it takes to compute another one.
 pub struct StateStore {
     /// Finalized base and per-fork rings.
     owner: BeaconStateOwner,
-    shuffling_cache: Box<ShufflingCache>,
     precomputed_epochs: PrecomputedEpochs,
     boundary_precompute: EpochBoundaryPrecompute,
     epoch_transition_job: Option<EpochTransitionJob>,
     stf_scratch: StfScratch,
-    fork_data_roots: ForkDataRoots,
-}
-
-pub struct Committees<'a> {
-    pub view: StateView<'a>,
-    pub shuffling: EpochShuffling<'a>,
+    fork_data_roots: RefCell<ForkDataRoots>,
 }
 
 impl StateStore {
@@ -51,12 +34,11 @@ impl StateStore {
         let validator_capacity = owner.state().validators.finalized().capacity();
         Self {
             owner,
-            shuffling_cache: ShufflingCache::with_capacity(validator_capacity),
             precomputed_epochs: PrecomputedEpochs::default(),
             boundary_precompute: EpochBoundaryPrecompute::Idle,
             epoch_transition_job: None,
             stf_scratch: StfScratch::new(validator_capacity),
-            fork_data_roots: ForkDataRoots::default(),
+            fork_data_roots: RefCell::default(),
         }
     }
 
@@ -128,6 +110,7 @@ impl StateStore {
     pub fn boundary_precompute_step(
         &mut self,
         spec: &SpecConfig,
+        shufflings: &mut ShufflingCache,
         head: StateId,
         at_once: bool,
     ) -> bool {
@@ -148,8 +131,7 @@ impl StateStore {
                     Some(requests) => {
                         let ids = requests.map(|request| request.id());
                         // `all` stops at the first shuffle not yet cached.
-                        let cache = &mut self.shuffling_cache;
-                        if requests.into_iter().all(|r| cache.precompute_shuffling(r, &ids)) {
+                        if requests.into_iter().all(|r| shufflings.precompute_shuffling(r, &ids)) {
                             let [next, current] = ids;
                             EpochBoundaryPrecompute::Aggregate { id: current, then: Some(next) }
                         } else {
@@ -160,7 +142,7 @@ impl StateStore {
             }
             EpochBoundaryPrecompute::Aggregate { id, then } => {
                 let view = self.owner.read_view(head);
-                match (self.shuffling_cache.precompute_committee_aggs(&view, id), then) {
+                match (shufflings.precompute_committee_aggs(&view, id), then) {
                     (false, _) => EpochBoundaryPrecompute::Aggregate { id, then },
                     (true, Some(id)) => EpochBoundaryPrecompute::Aggregate { id, then: None },
                     (true, None) => EpochBoundaryPrecompute::Idle,
@@ -198,7 +180,7 @@ impl StateStore {
         if job.run_piece(&mut self.owner, spec, &mut self.stf_scratch) {
             return true;
         }
-        let start = job.state_id();
+        let start = job.state;
         self.epoch_transition_job = None;
         self.precomputed_epochs.insert(root, epoch, start);
         false
@@ -210,6 +192,7 @@ impl StateStore {
     pub fn apply(
         &mut self,
         spec: &SpecConfig,
+        shufflings: &mut ShufflingCache,
         parsed: &ParsedBlock,
         data: &[u8],
         sig_batch: &mut bls::SigBatch,
@@ -227,7 +210,7 @@ impl StateStore {
         // O(rounds·n) shuffle.
         let sref = {
             let view = self.owner.read_view(parent);
-            self.shuffling_cache.for_block(&view, block_epoch).ok_or_else(|| {
+            shufflings.for_block(&view, block_epoch).ok_or_else(|| {
                 silver_log::error!(
                     block_epoch,
                     state_epoch = view.slot.current_epoch(),
@@ -259,7 +242,7 @@ impl StateStore {
             return Err(e);
         }
 
-        Ok(AppliedBlock::commit(fork, &parsed.header, parsed.fork, votes))
+        Ok(Self::commit(fork, &parsed.header, parsed.fork, votes))
     }
 
     /// Fills `state_root`, and commits the post-state.
@@ -267,6 +250,7 @@ impl StateStore {
     pub fn seal(
         &mut self,
         spec: &SpecConfig,
+        shufflings: &mut ShufflingCache,
         header: &mut BeaconBlockHeader,
         parent: StateId,
         body: BodyOffsets<'_>,
@@ -276,7 +260,7 @@ impl StateStore {
         let epoch = slot / SLOTS_PER_EPOCH;
         let shuffling = {
             let view = self.owner.read_view(parent);
-            self.shuffling_cache.for_block(&view, epoch).ok_or_else(|| {
+            shufflings.for_block(&view, epoch).ok_or_else(|| {
                 silver_log::error!(
                     epoch,
                     state_epoch = view.slot.current_epoch(),
@@ -313,7 +297,37 @@ impl StateStore {
         // The root commits to the state root, so the transition ran without it.
         let block_root = hash_tree_root_block_header(header);
         fork.view.slot.state_mut().latest_block_root = block_root;
-        Ok((block_root, AppliedBlock::commit(fork, header, block_fork, votes)))
+        Ok((block_root, Self::commit(fork, header, block_fork, votes)))
+    }
+
+    /// Snapshots what the import reads off the live fork, then commits it.
+    fn commit(
+        fork: ForkWriter<'_>,
+        header: &BeaconBlockHeader,
+        block_fork: BlockFork,
+        votes: BlockVotes,
+    ) -> AppliedBlock {
+        let es = fork.epoch_view().state();
+        let justified = es.current_justified_checkpoint;
+        // Spec `compute_pulled_up_tip`: the j/f this post-state would realize at
+        // its epoch boundary, read-only on the live view.
+        let unrealized = stf::unrealized_checkpoints(&fork.view, es, header.slot / SLOTS_PER_EPOCH);
+        let slot_state = fork.view.slot.state();
+        let execution_block_hash = if block_fork.since_gloas() {
+            slot_state.latest_block_hash
+        } else {
+            slot_state.latest_execution_payload_header.block_hash
+        };
+        let bid_block_hash = slot_state.latest_execution_payload_bid.block_hash;
+
+        AppliedBlock {
+            id: fork.commit(),
+            justified,
+            unrealized,
+            execution_block_hash,
+            bid_block_hash,
+            votes,
+        }
     }
 
     pub fn recycle(&mut self, votes: BlockVotes) {
@@ -338,7 +352,7 @@ impl StateStore {
     /// Drops the epoch starts of blocks that are gone, or that finality passed.
     pub fn drop_outdated(&mut self, finalized_epoch: Epoch, known: impl Fn(&B256) -> bool) {
         self.precomputed_epochs.drop_outdated(finalized_epoch, &known);
-        self.epoch_transition_job.take_if(|job| job.is_outdated(finalized_epoch, &known));
+        self.epoch_transition_job.take_if(|job| job.epoch <= finalized_epoch || !known(&job.root));
     }
 
     /// Makes `winner` the finalized base, and publishes `head`. Every other
@@ -358,57 +372,14 @@ impl StateStore {
             held.map(|id| &mut *id)
                 .chain(iter::once(&mut *head))
                 .chain(self.precomputed_epochs.state_ids_mut())
-                .chain(self.epoch_transition_job.as_mut().map(EpochTransitionJob::state_id_mut)),
+                .chain(self.epoch_transition_job.as_mut().map(|job| &mut job.state)),
         );
         guard.set_state_id(*head);
     }
 
-    /// Shuffles unless `shuffling`, which state `id` must decide, is cached.
-    pub fn committees(&mut self, id: StateId, shuffling: ShufflingId) -> Committees<'_> {
-        let view = self.owner.read_view(id);
-        let shuffling = self.shuffling_cache.get(ShufflingRequest::of(&view, shuffling));
-        Committees { view, shuffling }
-    }
-
-    pub fn cached_shuffling(&self, id: ShufflingId) -> Option<EpochShuffling<'_>> {
-        self.shuffling_cache.find(id)
-    }
-
-    /// `None` unless the state is in the block's epoch and holds both decision
-    /// roots.
-    pub fn block_shuffling(
-        &mut self,
-        id: StateId,
-        epoch: Epoch,
-    ) -> Option<(StateView<'_>, ShufflingRef<'_>)> {
-        let view = self.owner.read_view(id);
-        let shuffling = self.shuffling_cache.for_block(&view, epoch)?;
-        Some((view, shuffling))
-    }
-
-    /// Keeps the shufflings around `head`'s epoch in the cache.
-    pub fn protect_shufflings(&mut self, head: StateId) {
-        self.shuffling_cache.protect_head(&self.owner.read_view(head));
-    }
-
-    /// Warms an epoch and its predecessor, including their committee
-    /// aggregates.
-    pub fn precompute_shufflings(&mut self, id: StateId, epoch: Epoch) {
-        self.shuffling_cache.precompute(&self.owner.read_view(id), epoch);
-    }
-
-    pub fn post_shufflings(
-        &mut self,
-        head: StateId,
-        producer: &mut TProducer,
-        emit: impl FnMut(BeaconStateEvent),
-    ) {
-        self.shuffling_cache.post_fresh(&self.owner.read_view(head), producer, emit);
-    }
-
-    pub fn fork_data_root(&mut self, version: Version) -> B256 {
+    pub fn fork_data_root(&self, version: Version) -> B256 {
         let genesis_validators_root = &self.owner.state().immutable.genesis_validators_root;
-        self.fork_data_roots.root(version, genesis_validators_root)
+        self.fork_data_roots.borrow_mut().root(version, genesis_validators_root)
     }
 }
 
@@ -420,17 +391,219 @@ impl StateStore {
     }
 }
 
+// Steady state holds the head's next epoch plus reorg/precompute transients.
+const MAX_PRECOMPUTED_EPOCHS: usize = 8;
+
+struct Entry {
+    root: B256,
+    epoch: Epoch,
+    state: StateId,
+}
+
+/// A block's post-state at a later epoch's first slot, shared by the tick,
+/// the block path and the precompute. The spec's `store.checkpoint_states`.
+#[derive(Default)]
+struct PrecomputedEpochs([Option<Entry>; MAX_PRECOMPUTED_EPOCHS]);
+
+impl PrecomputedEpochs {
+    fn find(&self, root: B256, epoch: Epoch) -> Option<StateId> {
+        self.0.iter().flatten().find(|e| e.root == root && e.epoch == epoch).map(|e| e.state)
+    }
+
+    fn insert(&mut self, root: B256, epoch: Epoch, state: StateId) {
+        debug_assert!(self.find(root, epoch).is_none());
+        let slot = self.find_slot();
+        self.0[slot] = Some(Entry { root, epoch, state });
+    }
+
+    /// Empty slot first, otherwise the lowest-epoch entry.
+    fn find_slot(&self) -> usize {
+        if let Some(empty) = self.0.iter().position(Option::is_none) {
+            return empty;
+        }
+        self.0
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, e)| e.as_ref().map(|e| (slot, e.epoch)))
+            .min_by_key(|&(_, epoch)| epoch)
+            .map_or(0, |(slot, _)| slot)
+    }
+
+    /// Entries off pruned blocks, or at or before the finalized epoch, can no
+    /// longer be asked for.
+    fn drop_outdated(&mut self, finalized_epoch: Epoch, known: impl Fn(&B256) -> bool) {
+        for slot in &mut self.0 {
+            slot.take_if(|e| e.epoch <= finalized_epoch || !known(&e.root));
+        }
+    }
+
+    fn state_ids_mut(&mut self) -> impl Iterator<Item = &mut StateId> {
+        self.0.iter_mut().flatten().map(|e| &mut e.state)
+    }
+}
+
+/// Warms epoch `epoch + 1`'s shuffling and committee aggregates off the head
+/// advanced to `epoch`, one step per turn. On a mainnet state a transition
+/// piece takes up to ~14 ms, and a shuffle or aggregate step ~5 ms. A stack
+/// runs its other tiles between two steps.
+#[derive(Clone, Copy)]
+enum EpochBoundaryPrecompute {
+    Idle,
+    Transition { epoch: Epoch },
+    Shuffle { epoch: Epoch },
+    Aggregate { id: ShufflingId, then: Option<ShufflingId> },
+}
+
+impl EpochBoundaryPrecompute {
+    /// Unfinished work for a later epoch is needed first.
+    fn request(&mut self, epoch: Epoch) {
+        if !matches!(*self, Self::Transition { epoch: e } | Self::Shuffle { epoch: e } if e > epoch)
+        {
+            *self = Self::Transition { epoch };
+        }
+    }
+}
+
+/// ~2.2 M mainnet validators make five ranges of ~5 ms each.
+const VALIDATORS_PER_PIECE: usize = 1 << 19;
+
+/// An epoch transition under way, one piece per turn. `state` is the latest
+/// piece's commit: an ordinary fork that is no spec state until the last
+/// piece, so it stays here, unpublished and off `precomputed_epochs`.
+struct EpochTransitionJob {
+    root: B256,
+    epoch: Epoch,
+    state: StateId,
+    transition: EpochTransition,
+}
+
+impl EpochTransitionJob {
+    /// Advances `from`, a state of epoch `epoch - 1` whose latest block is
+    /// `root`.
+    fn new(root: B256, epoch: Epoch, from: StateId) -> Self {
+        Self { root, epoch, state: from, transition: EpochTransition::new(VALIDATORS_PER_PIECE) }
+    }
+
+    fn is_for(&self, root: B256, epoch: Epoch) -> bool {
+        self.root == root && self.epoch == epoch
+    }
+
+    /// `false` once `state` is the epoch start state.
+    fn run_piece(
+        &mut self,
+        state: &mut BeaconStateOwner,
+        spec: &SpecConfig,
+        scratch: &mut StfScratch,
+    ) -> bool {
+        let mut fork = state.apply_block_view(self.state);
+        let more = self.transition.run_piece(spec, &mut fork, scratch);
+        self.state = fork.commit();
+        more
+    }
+
+    /// The remaining pieces in one turn, for a consumer that cannot wait.
+    fn finish(
+        mut self,
+        state: &mut BeaconStateOwner,
+        spec: &SpecConfig,
+        scratch: &mut StfScratch,
+    ) -> StateId {
+        while self.run_piece(state, spec, scratch) {}
+        self.state
+    }
+}
+
+/// A chain sees a handful of fork versions over its whole life; past the cap
+/// the root is simply recomputed (one compression).
+const MAX_ENTRIES: usize = 8;
+
+/// Lazy (fork version -> fork-data root) table. Keyed by the version itself,
+/// so an entry can never go stale — no refresh choreography at fork
+/// transitions.
+struct ForkDataRoots {
+    genesis_validators_root: B256,
+    entries: Vec<(Version, B256)>,
+}
+
+impl Default for ForkDataRoots {
+    fn default() -> Self {
+        Self { genesis_validators_root: B256::default(), entries: Vec::with_capacity(MAX_ENTRIES) }
+    }
+}
+
+impl ForkDataRoots {
+    fn root(&mut self, version: Version, genesis_validators_root: &B256) -> B256 {
+        if self.genesis_validators_root != *genesis_validators_root {
+            self.entries.clear();
+            self.genesis_validators_root = *genesis_validators_root;
+        }
+        if let Some((_, root)) = self.entries.iter().find(|(v, _)| *v == version) {
+            return *root;
+        }
+
+        let root = hash_tree_root_fork_data(version, genesis_validators_root);
+        if self.entries.len() < MAX_ENTRIES {
+            self.entries.push((version, root));
+        }
+        root
+    }
+}
+
 #[cfg(test)]
-impl StateStore {
-    pub fn precomputed_epoch_count(&mut self) -> usize {
-        self.precomputed_epochs.state_ids_mut().count()
+mod tests {
+    use super::*;
+
+    impl StateStore {
+        pub fn precomputed_epoch_count(&mut self) -> usize {
+            self.precomputed_epochs.state_ids_mut().count()
+        }
+
+        pub fn is_mid_transition(&self) -> bool {
+            self.epoch_transition_job.is_some()
+        }
+
+        pub fn deposit_signatures(&mut self) -> &mut stf::DepositSignatures {
+            &mut self.stf_scratch.deposit_signatures
+        }
     }
 
-    pub fn is_mid_transition(&self) -> bool {
-        self.epoch_transition_job.is_some()
+    const GVR: B256 = [0x11; 32];
+
+    #[test]
+    fn miss_then_hit_agree_with_direct() {
+        let mut roots = ForkDataRoots::default();
+        let version = [1, 2, 3, 4];
+        let expected = hash_tree_root_fork_data(version, &GVR);
+        assert_eq!(roots.root(version, &GVR), expected);
+        assert_eq!(roots.entries.len(), 1);
+        assert_eq!(roots.root(version, &GVR), expected);
+        assert_eq!(roots.entries.len(), 1);
     }
 
-    pub fn deposit_signatures(&mut self) -> &mut stf::DepositSignatures {
-        &mut self.stf_scratch.deposit_signatures
+    #[test]
+    fn genesis_validators_root_change_resets() {
+        let mut roots = ForkDataRoots::default();
+        let version = [1, 2, 3, 4];
+        let stale = roots.root(version, &GVR);
+
+        let other_gvr = [0x22; 32];
+        let fresh = roots.root(version, &other_gvr);
+        assert_ne!(fresh, stale);
+        assert_eq!(fresh, hash_tree_root_fork_data(version, &other_gvr));
+        assert_eq!(roots.entries.len(), 1);
+    }
+
+    #[test]
+    fn cap_overflow_still_computes() {
+        let mut roots = ForkDataRoots::default();
+        for i in 0..MAX_ENTRIES as u8 {
+            roots.root([i, 0, 0, 0], &GVR);
+        }
+        assert_eq!(roots.entries.len(), MAX_ENTRIES);
+
+        let overflow = [9, 9, 9, 9];
+        assert_eq!(roots.root(overflow, &GVR), hash_tree_root_fork_data(overflow, &GVR));
+        assert_eq!(roots.entries.len(), MAX_ENTRIES);
+        assert_eq!(roots.root(overflow, &GVR), hash_tree_root_fork_data(overflow, &GVR));
     }
 }
