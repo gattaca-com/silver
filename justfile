@@ -61,7 +61,7 @@ log-check:
 
 # What the beacon state tile owns. Each is a module at the root of its crate, and
 # only the tile uses two of them together.
-tile_components := "attestation_pool bid_pool envelope_arrivals fork_choice gossip_bans last_announced operations payload_attestation_pool payload_execution_requests pending_blocks pending_envelopes proposer_settings state_store sync_contribution_pool"
+tile_components := "attestation_pool bid_pool envelope_arrivals fork_choice gossip_bans last_announced operations payload_attestation_pool payload_execution_requests pending_aggregates pending_blocks pending_envelopes proposer_settings state_store sync_contribution_pool"
 
 component-check:
 	#!/usr/bin/env perl

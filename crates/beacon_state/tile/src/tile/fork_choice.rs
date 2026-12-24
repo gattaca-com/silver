@@ -162,7 +162,7 @@ impl BeaconStateTile {
 
     pub(super) fn prepare_ptc(&mut self, ssz: &[u8]) -> Result<Unverified<PtcVote>, Feedback> {
         let message = ssz.try_into().map_err(|_| Feedback::reject("ptc message size"))?;
-        self.payload_attestation_pool.admit(message, &self.ticker)?;
+        self.vote_pools.payload_attestations.admit(message, &self.ticker)?;
         let data = PayloadAttestationMessage::data(message);
         let root = PayloadAttestationData::beacon_block_root(data);
         let slot = PayloadAttestationData::slot(data);
@@ -179,7 +179,7 @@ impl BeaconStateTile {
 
     pub(super) fn commit_ptc(&mut self, vote: &PtcVote, signature: &CheckedSignature) {
         self.fork_choice.record_ptc_votes(&vote.votes);
-        self.payload_attestation_pool.record(vote, signature);
+        self.vote_pools.payload_attestations.record(vote, signature);
     }
 
     pub(super) fn notify_ptc_from_block(&mut self, block_data: &[u8], body_fork: BodyFork) {
