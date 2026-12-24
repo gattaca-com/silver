@@ -1,4 +1,7 @@
-use silver_beacon_state_data::Epoch;
+use silver_beacon_state_data::{Epoch, Slot};
+use silver_common::ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker};
+
+use crate::feedback::Feedback;
 
 /// Around an epoch boundary, clock disparity keeps the previous epoch open
 /// while the next one is already open.
@@ -6,18 +9,18 @@ const WINDOW_EPOCHS: usize = 3;
 
 /// Bitsets are indexed by epoch modulo `WINDOW_EPOCHS`, so each epoch in the
 /// window keeps the same bitset, and rotation clears only the expired one.
-pub(super) struct SeenValidators {
+pub struct SeenValidators {
     epochs: [Epoch; WINDOW_EPOCHS],
     bits: [Vec<u64>; WINDOW_EPOCHS],
 }
 
 impl SeenValidators {
-    pub(super) fn new(validator_capacity: usize) -> Self {
+    pub fn new(validator_capacity: usize) -> Self {
         let words = validator_capacity.div_ceil(64);
         Self { epochs: [Epoch::MAX; WINDOW_EPOCHS], bits: std::array::from_fn(|_| vec![0; words]) }
     }
 
-    pub(super) fn rotate_to(&mut self, wall_epoch: Epoch) {
+    pub fn rotate_to(&mut self, wall_epoch: Epoch) {
         for epoch in wall_epoch.saturating_sub(WINDOW_EPOCHS as u64 - 1)..=wall_epoch {
             let index = (epoch % WINDOW_EPOCHS as u64) as usize;
             if self.epochs[index] != epoch {
@@ -27,7 +30,25 @@ impl SeenValidators {
         }
     }
 
-    pub(super) fn contains(&self, target_epoch: Epoch, validator: usize) -> bool {
+    /// For a set kept per slot instead of per epoch: admits a validator's first
+    /// message for the current slot.
+    pub fn admit_at_slot(
+        &mut self,
+        clock: &SlotTicker,
+        slot: Slot,
+        validator: u64,
+    ) -> Result<(), Feedback> {
+        if !clock.is_current_slot_with_disparity(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
+            return Err(Feedback::outside_window(clock, slot));
+        }
+        self.rotate_to(clock.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY));
+        if self.contains(slot, validator as usize) {
+            return Err(Feedback::AlreadySeen);
+        }
+        Ok(())
+    }
+
+    pub fn contains(&self, target_epoch: Epoch, validator: usize) -> bool {
         let index = (target_epoch % WINDOW_EPOCHS as u64) as usize;
         self.epochs[index] == target_epoch &&
             self.bits[index]
@@ -35,7 +56,7 @@ impl SeenValidators {
                 .is_some_and(|w| w & (1 << (validator % 64)) != 0)
     }
 
-    pub(super) fn mark(&mut self, target_epoch: Epoch, validator: usize) {
+    pub fn mark(&mut self, target_epoch: Epoch, validator: usize) {
         let index = (target_epoch % WINDOW_EPOCHS as u64) as usize;
         if self.epochs[index] != target_epoch {
             return;
@@ -48,20 +69,20 @@ impl SeenValidators {
     }
 }
 
-pub(super) struct SeenIndices {
+pub struct SeenIndices {
     bits: Vec<u64>,
 }
 
 impl SeenIndices {
-    pub(super) fn new(validator_capacity: usize) -> Self {
+    pub fn new(validator_capacity: usize) -> Self {
         Self { bits: vec![0; validator_capacity.div_ceil(64)] }
     }
 
-    pub(super) fn contains(&self, validator: usize) -> bool {
+    pub fn contains(&self, validator: usize) -> bool {
         self.bits.get(validator / 64).is_some_and(|w| w & (1 << (validator % 64)) != 0)
     }
 
-    pub(super) fn mark(&mut self, validator: usize) {
+    pub fn mark(&mut self, validator: usize) {
         if validator / 64 >= self.bits.len() {
             self.bits.resize(validator / 64 + 1, 0);
         }

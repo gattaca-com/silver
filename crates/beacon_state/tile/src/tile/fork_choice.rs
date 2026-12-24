@@ -3,9 +3,8 @@ use std::mem;
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BodyFork, BodyOffsets, Checkpoint, PTC_SIZE, PtcCommittee, SLOTS_PER_EPOCH, Slot,
-    StateId, StateView,
-    bls::{self, CheckedSignature},
+    B256, BodyFork, BodyOffsets, Checkpoint, PtcCommittee, SLOTS_PER_EPOCH, Slot, StateId,
+    StateView, bls::CheckedSignature,
 };
 use silver_common::{
     BeaconStateEvent, PayloadValidationStatus, SYNC_FETCH_CEILING, hex32,
@@ -15,45 +14,12 @@ use silver_common::{
         PayloadAttestationView as PayloadAttestation, SignedBeaconBlockView,
     },
 };
-use silver_ssz::ssz_view::PAYLOAD_ATTESTATION_MESSAGE_SIZE;
 
-use super::{BeaconStateTile, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, SelectedHead};
+use super::{BeaconStateTile, Feedback, Producers, SelectedHead};
 use crate::{
-    fork_choice::PTC_MASK_WORDS,
-    shuffling_cache::ShufflingRequest,
-    stf,
-    tile::{Feedback, gossip::PreparedPtc},
+    payload_attestation_pool::PtcVote, payload_votes::PayloadVotes,
+    shuffling_cache::ShufflingRequest, stf, unverified::Unverified,
 };
-
-struct PayloadCommittee<'a>(&'a PtcCommittee);
-
-impl PayloadCommittee<'_> {
-    fn positions(&self, signed: impl Fn(u64) -> bool) -> [u64; PTC_MASK_WORDS] {
-        let mut positions = [0; PTC_MASK_WORDS];
-        for (position, &member) in self.0.iter().enumerate() {
-            if signed(member) {
-                positions[position / 64] |= 1 << (position % 64);
-            }
-        }
-        positions
-    }
-
-    // The PTC samples with replacement. Each signer votes in all their
-    // seats, even when the aggregate signature covered only one of them.
-    fn aggregate_positions(&self, bits: &[u8]) -> [u64; PTC_MASK_WORDS] {
-        let mut signers = [0; PTC_SIZE];
-        let mut count = 0;
-        for (position, &member) in self.0.iter().enumerate() {
-            if bits[position / 8] & (1 << (position % 8)) != 0 {
-                signers[count] = member;
-                count += 1;
-            }
-        }
-        let signers = &mut signers[..count];
-        signers.sort_unstable();
-        self.positions(|member| signers.binary_search(&member).is_ok())
-    }
-}
 
 impl BeaconStateTile {
     #[timed]
@@ -280,11 +246,7 @@ impl BeaconStateTile {
         }
     }
 
-    fn payload_committee(
-        &self,
-        root: &B256,
-        slot: Slot,
-    ) -> Option<(StateView<'_>, PayloadCommittee<'_>)> {
+    fn payload_committee(&self, root: &B256, slot: Slot) -> Option<(StateView<'_>, &PtcCommittee)> {
         let idx = self.fork_choice.find_node_idx(root)?;
         let node = self.fork_choice.node(idx);
         if node.slot != slot {
@@ -293,83 +255,29 @@ impl BeaconStateTile {
         let view = self.states.read_view(node.state_id);
         let committee =
             stf::get_ptc(&view.epoch, self.spec.gloas_fork_epoch, view.slot.current_epoch(), slot)?;
-        Some((view, PayloadCommittee(committee)))
+        Some((view, committee))
     }
 
-    pub(super) fn prepare_ptc(&mut self, ssz: &[u8]) -> Result<PreparedPtc, Feedback> {
-        if ssz.len() != PAYLOAD_ATTESTATION_MESSAGE_SIZE {
-            return Err(Feedback::reject("ptc message size"));
-        }
-        let buf: &[u8; PAYLOAD_ATTESTATION_MESSAGE_SIZE] =
-            ssz[..PAYLOAD_ATTESTATION_MESSAGE_SIZE].try_into().unwrap();
-
-        let validator_index = PayloadAttestationMessage::validator_index(buf);
-        let data = PayloadAttestationMessage::data(buf);
-        if !PayloadAttestationData::check_canonical(data) {
-            return Err(Feedback::reject("ptc non-canonical bool"));
-        }
-        let block_root = *PayloadAttestationData::beacon_block_root(data);
+    pub(super) fn prepare_ptc(&mut self, ssz: &[u8]) -> Result<Unverified<PtcVote>, Feedback> {
+        let message = ssz.try_into().map_err(|_| Feedback::reject("ptc message size"))?;
+        self.payload_attestation_pool.admit(message, &self.ticker)?;
+        let data = PayloadAttestationMessage::data(message);
+        let root = PayloadAttestationData::beacon_block_root(data);
         let slot = PayloadAttestationData::slot(data);
-        let present = PayloadAttestationData::payload_present(data);
-        let da = PayloadAttestationData::blob_data_available(data);
-
-        if !self.ticker.is_current_slot_with_disparity(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
-            return Err(self.slot_window_miss(slot));
-        }
-        self.seen_ptc
-            .rotate_to(self.ticker.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY));
-        if self.seen_ptc.contains(slot, validator_index as usize) {
-            return Err(Feedback::AlreadySeen);
-        }
-
-        let Some((rv, committee)) = self.payload_committee(&block_root, slot) else {
-            if self.pending_blocks.failed_transition(&block_root) {
+        let Some((view, committee)) = self.payload_committee(root, slot) else {
+            if self.pending_blocks.failed_transition(root) {
                 return Err(Feedback::reject("ptc block failed validation"));
             }
             return Err(Feedback::Ignore);
         };
-        let ptc_positions = committee.positions(|member| member == validator_index);
-        if ptc_positions.iter().all(|&word| word == 0) {
-            return Err(Feedback::reject("ptc validator not in committee"));
-        };
-        if validator_index as usize >= rv.validators.count() {
-            return Err(Feedback::reject("ptc validator out of range"));
-        }
-
-        let pubkey = *rv.validators.pubkey_decompressed(validator_index as usize);
-        let fork_version = rv.epoch.fork_version_at(slot / SLOTS_PER_EPOCH);
-        let domain = bls::domain_from_fork_data(
-            bls::DOMAIN_PTC_ATTESTER,
-            &self.states.fork_data_root(fork_version),
-        );
-        let signing_root =
-            bls::compute_signing_root(&stf::hash_payload_attestation_data(data), &domain);
-        let signature = *PayloadAttestationMessage::signature(buf);
-
-        Ok(PreparedPtc {
-            block_root,
-            slot,
-            validator: validator_index,
-            ptc_positions,
-            present,
-            da,
-            pubkey,
-            signing_root,
-            signature,
-        })
+        let fork_version = view.epoch.fork_version_at(slot / SLOTS_PER_EPOCH);
+        let fork_data_root = self.states.fork_data_root(fork_version);
+        PtcVote::prepare(message, &view, committee, &fork_data_root)
     }
 
-    pub(super) fn commit_ptc(&mut self, p: &PreparedPtc, signature: &CheckedSignature) {
-        self.fork_choice.record_ptc_votes(&p.block_root, &p.ptc_positions, p.present, p.da);
-        self.seen_ptc.mark(p.slot, p.validator as usize);
-        self.payload_attestation_pool.insert(
-            &p.block_root,
-            p.slot,
-            p.present,
-            p.da,
-            &p.ptc_positions,
-            &signature.into_sig(),
-        );
+    pub(super) fn commit_ptc(&mut self, vote: &PtcVote, signature: &CheckedSignature) {
+        self.fork_choice.record_ptc_votes(&vote.votes);
+        self.payload_attestation_pool.record(vote, signature);
     }
 
     pub(super) fn notify_ptc_from_block(&mut self, block_data: &[u8], body_fork: BodyFork) {
@@ -387,13 +295,8 @@ impl BeaconStateTile {
             let Some((_, committee)) = self.payload_committee(root, slot) else {
                 continue;
             };
-            let positions = committee.aggregate_positions(PayloadAttestation::aggregation_bits(pa));
-            self.fork_choice.record_ptc_votes(
-                root,
-                &positions,
-                PayloadAttestationData::payload_present(data),
-                PayloadAttestationData::blob_data_available(data),
-            );
+            let votes = PayloadVotes::from_aggregate(pa, committee);
+            self.fork_choice.record_ptc_votes(&votes);
         }
     }
 }

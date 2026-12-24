@@ -1,5 +1,4 @@
 use std::{
-    fmt::Debug,
     os::fd::RawFd,
     sync::Arc,
     time::{Duration, Instant},
@@ -20,21 +19,25 @@ use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
     DataColumnsEvent, DataKind, EngineResp, GossipKind, GossipTopic, HeadChange, HeadRoots,
     NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus, PtcObservation, ReplayBlock,
-    RequestId, RpcInbound, RpcResponse, SidecarBidResponse, SilverSpine, SyncAncestor, SyncNeed,
-    SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer, hex32, routes,
+    RequestId, RpcInbound, RpcResponse, SidecarBidResponse, SilverSpine, SyncAncestor, SyncUpdate,
+    TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer, hex32, routes,
     ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
     typed,
 };
 use silver_config::{PendingBounds, SyncingConfig};
-use silver_slashing::{Offence, SlashingDetection, SlashingPool};
+use silver_slashing::{SlashingDetection, SlashingPool};
 
 use crate::{
     error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
+    payload_attestation_pool::PayloadAttestationPool,
+    seen_aggregates::SeenAggregates,
+    seen_validators::{SeenIndices, SeenValidators},
     shuffling_cache::ShufflingCache,
     ssz_hash,
     state_store::StateStore,
+    sync_contribution_pool::SyncContributionPool,
     tile::{
         attestation_pool::{AttestationPool, UnknownRootVotes},
         attestation_root_memo::AttestationRootMemo,
@@ -43,19 +46,16 @@ use crate::{
         bls_change_pool::BlsChangePool,
         envelope_arrivals::EnvelopeArrivals,
         exit_pool::ExitPool,
-        gossip::BatchedVote,
-        payload_attestation_pool::PayloadAttestationPool,
+        gossip::{BatchedVote, Vote},
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
         pending_aggregates::PendingAggregates,
         pending_blocks::{PendingBlocks, StagedVerdict},
         pending_envelopes::{BLOCK_WAIT_SLOTS, PendingEnvelopes},
         proposer_preparations::ProposerPreparations,
-        seen_aggregates::SeenAggregates,
         seen_proposer_preferences::SeenProposerPreferences,
-        seen_validators::{SeenIndices, SeenValidators},
-        sync_contribution_pool::SyncContributionPool,
     },
+    unverified::Unverified,
 };
 
 mod attestation_pool;
@@ -71,7 +71,6 @@ mod finalize;
 mod fork_choice;
 mod gossip;
 mod orphan_pool;
-mod payload_attestation_pool;
 mod payload_attributes;
 mod payload_execution_requests;
 mod payload_publication;
@@ -79,92 +78,13 @@ mod pending_aggregates;
 mod pending_blocks;
 mod pending_envelopes;
 mod proposer_preparations;
-mod seen_aggregates;
 mod seen_proposer_preferences;
-mod seen_validators;
 mod slashing_detection;
-mod sync_contribution_pool;
 mod validator_custody;
 
 pub use validator_custody::ValidatorCustody;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Feedback {
-    Accept,
-    /// `block_root` is set (only) when the reject came from a
-    /// post-`body_root`/STF path in block validation, so PM can blacklist
-    /// the chain.
-    Reject {
-        block_root: Option<B256>,
-        reason: &'static str,
-    },
-    /// The block was added to fork choice and its status is published.
-    BlockImported(B256),
-    BlockKnown(B256),
-    RequestParent {
-        parent_root: B256,
-        block_root: B256,
-        scheduled: bool,
-    },
-    AwaitData(B256),
-    AwaitParentPayload {
-        parent_root: B256,
-        block_root: B256,
-        scheduled: bool,
-    },
-    Request(SyncNeed),
-    Ignore,
-    /// Ignored: a local message slashable against one seen on public gossip.
-    Slashable(Offence),
-    AlreadySeen,
-    TooOld,
-    Future,
-}
-
-// Manual Debug to hex-encode the `B256` roots (`B256 = [u8; 32]`, whose
-// derived Debug prints a raw byte array).
-impl Debug for Feedback {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Accept => f.write_str("Accept"),
-            Self::BlockImported(r) => write!(f, "BlockImported(0x{})", hex32(r)),
-            Self::Ignore => f.write_str("Ignore"),
-            Self::Slashable(offence) => write!(f, "Slashable({offence:?})"),
-            Self::AlreadySeen => f.write_str("AlreadySeen"),
-            Self::TooOld => f.write_str("TooOld"),
-            Self::Future => f.write_str("Future"),
-            Self::Reject { block_root: Some(r), reason } => {
-                write!(f, "Reject(0x{}, {reason})", hex32(r))
-            }
-            Self::Reject { block_root: None, reason } => write!(f, "Reject({reason})"),
-            Self::RequestParent { parent_root, block_root, .. } => write!(
-                f,
-                "RequestParent(parent=0x{}, block=0x{})",
-                hex32(parent_root),
-                hex32(block_root)
-            ),
-            Self::AwaitData(r) => write!(f, "AwaitData(0x{})", hex32(r)),
-            Self::AwaitParentPayload { parent_root, block_root, .. } => write!(
-                f,
-                "AwaitPayload(parent=0x{}, block=0x{})",
-                hex32(parent_root),
-                hex32(block_root)
-            ),
-            Self::Request(need) => write!(f, "Request({need:?})"),
-            Self::BlockKnown(r) => write!(f, "BlockKnown(0x{})", hex32(r)),
-        }
-    }
-}
-
-impl Feedback {
-    pub(crate) const fn reject(reason: &'static str) -> Self {
-        Self::Reject { block_root: None, reason }
-    }
-
-    pub(crate) const fn reject_block(block_root: B256, reason: &'static str) -> Self {
-        Self::Reject { block_root: Some(block_root), reason }
-    }
-}
+pub use crate::feedback::Feedback;
 
 /// Resolved once so each Status uses one fork's head metadata.
 #[derive(Clone, Copy)]
@@ -184,10 +104,10 @@ struct HeadObservation {
 struct Votes {
     // Pinned: the tail moves as later reads in the same pass arrive.
     batch: Vec<BatchedVote>,
-    prepared: Vec<(BatchedVote, gossip::PreparedVote)>,
+    prepared: Vec<(BatchedVote, Unverified<Vote>)>,
     checker: SignatureChecker,
     checked: Vec<Option<CheckedSignature>>,
-    pending: Vec<(BatchedVote, gossip::PreparedVote, CheckedSignature)>,
+    pending: Vec<(BatchedVote, Unverified<Vote>, CheckedSignature)>,
 }
 
 impl Votes {
@@ -238,15 +158,12 @@ pub struct BeaconStateTile {
     attestation_root_memo: AttestationRootMemo,
     votes: Votes,
     aggregates: AggregateBatch,
-    seen_sync_msgs: [SeenValidators; silver_common::SYNC_COMMITTEE_SUBNETS],
     sync_contribution_pool: SyncContributionPool,
     proposer_preparations: ProposerPreparations,
     validator_custody: ValidatorCustody,
     default_fee_recipient: Option<ExecutionAddress>,
     payload_attributes: PayloadAttributes,
     block_production: BlockProduction,
-    seen_contribution_aggregators: [SeenValidators; silver_common::SYNC_COMMITTEE_SUBNETS],
-    seen_ptc: SeenValidators,
     seen_exits: SeenIndices,
     seen_bls_changes: SeenIndices,
     seen_proposer_slashings: SeenIndices,
@@ -377,15 +294,12 @@ impl BeaconStateTile {
             unknown_root_votes: UnknownRootVotes::new(),
             votes: Votes::new(),
             aggregates: AggregateBatch::new(),
-            seen_sync_msgs: std::array::from_fn(|_| SeenValidators::new(val_cap)),
-            sync_contribution_pool: SyncContributionPool::new(),
+            sync_contribution_pool: SyncContributionPool::new(val_cap),
             proposer_preparations: ProposerPreparations::default(),
             validator_custody,
             default_fee_recipient,
             payload_attributes: PayloadAttributes::default(),
             block_production: BlockProduction::new(payload_timeout),
-            seen_contribution_aggregators: std::array::from_fn(|_| SeenValidators::new(val_cap)),
-            seen_ptc: SeenValidators::new(val_cap),
             seen_exits: SeenIndices::new(val_cap),
             seen_bls_changes: SeenIndices::new(val_cap),
             seen_proposer_slashings: SeenIndices::new(val_cap),
@@ -415,7 +329,7 @@ impl BeaconStateTile {
             envelope_arrivals: EnvelopeArrivals::default(),
             payload_bids_pool: BidPool::default(),
             payload_execution_requests: PayloadExecutionRequests::default(),
-            payload_attestation_pool: PayloadAttestationPool::default(),
+            payload_attestation_pool: PayloadAttestationPool::new(val_cap),
             seen_proposer_preferences: SeenProposerPreferences::default(),
             pending_bounds: syncing.pending,
             verify_weak_subjectivity,
@@ -1320,7 +1234,7 @@ impl BeaconStateTile {
                 let Some(signature) = CheckedSignature::parse(&p.signature) else {
                     return false;
                 };
-                self.commit_ptc(&p, &signature);
+                self.commit_ptc(&p.vote, &signature);
                 self.recompute_head(|_| {});
                 true
             }

@@ -3,7 +3,7 @@ use silver_common::ssz_hash_gloas::RequestCountOutOfBounds;
 use silver_slashing::Offence;
 use thiserror::Error;
 
-use crate::tile::Feedback;
+use crate::feedback::Feedback;
 
 /// Why a root is remembered as rejected. The gossip verdict on a re-delivery
 /// depends on which: a failed transition is REJECTed; an EL-invalid payload

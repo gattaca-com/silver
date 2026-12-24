@@ -1,17 +1,32 @@
 use blst::min_pk::{AggregateSignature, Signature};
-use silver_beacon_state_data::{B256, Slot, bls::verifiable_signature_bytes};
-use silver_common::ssz_view::{
-    MAX_PAYLOAD_ATTESTATIONS, PAYLOAD_ATTESTATION_DATA_SIZE, PAYLOAD_ATTESTATION_SIZE,
+use silver_beacon_state_data::{
+    B256, PtcCommittee, Slot, StateView,
+    bls::{self, CheckedSignature, verifiable_signature_bytes},
 };
+use silver_common::{
+    ssz_view::{
+        MAX_PAYLOAD_ATTESTATIONS, PAYLOAD_ATTESTATION_DATA_SIZE, PAYLOAD_ATTESTATION_SIZE,
+        PayloadAttestationDataView as PayloadAttestationData,
+        PayloadAttestationMessageView as PayloadAttestationMessage,
+    },
+    ticker::SlotTicker,
+};
+use silver_ssz::ssz_view::PAYLOAD_ATTESTATION_MESSAGE_SIZE;
 
-use crate::fork_choice::PTC_MASK_WORDS;
+use crate::{
+    feedback::Feedback,
+    payload_votes::{PTC_MASK_WORDS, PayloadVotes, seats},
+    seen_validators::SeenValidators,
+    stf,
+    unverified::Unverified,
+};
 
 /// Verified payload attestation messages, aggregated per
 /// `PayloadAttestationData`. A slot's PTC splits over at most four data
 /// variants per block root, so the aggregates stay few.
-#[derive(Default)]
-pub(super) struct PayloadAttestationPool {
+pub struct PayloadAttestationPool {
     aggregates: Vec<Aggregate>,
+    seen: SeenValidators,
 }
 
 struct Aggregate {
@@ -20,10 +35,86 @@ struct Aggregate {
     signature: AggregateSignature,
 }
 
+pub struct PtcVote {
+    pub votes: PayloadVotes,
+    slot: Slot,
+    validator: u64,
+}
+
+impl PtcVote {
+    pub fn prepare(
+        message: &[u8; PAYLOAD_ATTESTATION_MESSAGE_SIZE],
+        view: &StateView<'_>,
+        committee: &PtcCommittee,
+        fork_data_root: &B256,
+    ) -> Result<Unverified<Self>, Feedback> {
+        let validator = PayloadAttestationMessage::validator_index(message);
+        let positions = seats(committee, |member| member == validator);
+        if positions.iter().all(|&word| word == 0) {
+            return Err(Feedback::reject("ptc validator not in committee"));
+        }
+        if validator as usize >= view.validators.count() {
+            return Err(Feedback::reject("ptc validator out of range"));
+        }
+        let data = PayloadAttestationMessage::data(message);
+        let domain = bls::domain_from_fork_data(bls::DOMAIN_PTC_ATTESTER, fork_data_root);
+        Ok(Unverified {
+            vote: Self {
+                votes: PayloadVotes {
+                    block_root: *PayloadAttestationData::beacon_block_root(data),
+                    positions,
+                    present: PayloadAttestationData::payload_present(data),
+                    da: PayloadAttestationData::blob_data_available(data),
+                },
+                slot: PayloadAttestationData::slot(data),
+                validator,
+            },
+            pubkey: *view.validators.pubkey_decompressed(validator as usize),
+            signing_root: bls::compute_signing_root(
+                &stf::hash_payload_attestation_data(data),
+                &domain,
+            ),
+            signature: *PayloadAttestationMessage::signature(message),
+        })
+    }
+
+    /// `(validator, slot)`.
+    pub fn dedup_key(&self) -> (u64, Slot) {
+        (self.validator, self.slot)
+    }
+}
+
 impl PayloadAttestationPool {
+    pub fn new(validator_capacity: usize) -> Self {
+        Self { aggregates: Vec::new(), seen: SeenValidators::new(validator_capacity) }
+    }
+
+    pub fn admit(
+        &mut self,
+        message: &[u8; PAYLOAD_ATTESTATION_MESSAGE_SIZE],
+        clock: &SlotTicker,
+    ) -> Result<(), Feedback> {
+        let data = PayloadAttestationMessage::data(message);
+        if !PayloadAttestationData::check_canonical(data) {
+            return Err(Feedback::reject("ptc non-canonical bool"));
+        }
+        let validator = PayloadAttestationMessage::validator_index(message);
+        self.seen.admit_at_slot(clock, PayloadAttestationData::slot(data), validator)
+    }
+
+    pub fn has_seen(&self, vote: &PtcVote) -> bool {
+        self.seen.contains(vote.slot, vote.validator as usize)
+    }
+
+    pub fn record(&mut self, vote: &PtcVote, signature: &CheckedSignature) {
+        let PayloadVotes { block_root, positions, present, da } = &vote.votes;
+        self.seen.mark(vote.slot, vote.validator as usize);
+        self.insert(block_root, vote.slot, *present, *da, positions, &signature.into_sig());
+    }
+
     /// `signature` is one PTC member's, verified, over `data`; `positions`
     /// are every PTC position the member holds.
-    pub fn insert(
+    fn insert(
         &mut self,
         block_root: &B256,
         slot: Slot,
@@ -117,6 +208,12 @@ mod tests {
     use super::*;
     use crate::test_signing::{negated, privkey};
 
+    impl PayloadAttestationPool {
+        pub fn has_seen_vote(&self, slot: Slot, validator: u64) -> bool {
+            self.seen.contains(slot, validator as usize)
+        }
+    }
+
     const ROOT: B256 = [3; 32];
     const MESSAGE: B256 = [9; 32];
 
@@ -142,7 +239,7 @@ mod tests {
     /// aggregate verifies only with its pubkey repeated as often.
     #[test]
     fn a_member_signs_once_per_position_it_holds() {
-        let mut pool = PayloadAttestationPool::default();
+        let mut pool = PayloadAttestationPool::new(0);
         pool.insert(&ROOT, 10, true, true, &mask(&[3, 70]), &signed(0));
         pool.insert(&ROOT, 10, true, true, &mask(&[5]), &signed(1));
 
@@ -164,7 +261,7 @@ mod tests {
 
     #[test]
     fn an_aggregate_of_inverse_keys_is_not_selected() {
-        let mut pool = PayloadAttestationPool::default();
+        let mut pool = PayloadAttestationPool::new(0);
         pool.insert(&ROOT, 10, true, false, &mask(&[3]), &signed(0));
         pool.insert(&ROOT, 10, true, false, &mask(&[5]), &negated(&signed(0)));
         pool.insert(&ROOT, 10, true, true, &mask(&[7]), &signed(1));
@@ -177,7 +274,7 @@ mod tests {
 
     #[test]
     fn a_counted_position_is_not_added_twice() {
-        let mut pool = PayloadAttestationPool::default();
+        let mut pool = PayloadAttestationPool::new(0);
         pool.insert(&ROOT, 10, true, true, &mask(&[3]), &signed(0));
         pool.insert(&ROOT, 10, true, true, &mask(&[3]), &signed(1));
         let [attestation] = &selected(&pool, &ROOT, 11)[..] else { panic!("one aggregate") };
@@ -195,7 +292,7 @@ mod tests {
     /// one aggregate per data variant.
     #[test]
     fn selection_takes_the_parent_slot_variants_until_pruned() {
-        let mut pool = PayloadAttestationPool::default();
+        let mut pool = PayloadAttestationPool::new(0);
         for (n, (present, da)) in
             [(false, false), (false, true), (true, false), (true, true)].into_iter().enumerate()
         {

@@ -3,14 +3,21 @@
 mod block;
 pub mod counters;
 pub mod error;
+mod feedback;
 mod fork_choice;
+mod payload_attestation_pool;
+mod payload_votes;
+mod seen_aggregates;
+mod seen_validators;
 pub mod shuffling;
 mod shuffling_cache;
 pub mod ssz_hash;
 pub mod ssz_hash_gloas;
 mod state_store;
 pub mod stf;
+mod sync_contribution_pool;
 pub mod tile;
+mod unverified;
 mod validate;
 mod weak_subjectivity;
 
@@ -21,9 +28,10 @@ pub(crate) mod test_state;
 
 pub use counters::BeaconStateCounters;
 pub use error::{Error, PrecheckError, Result};
+pub use feedback::Feedback;
 // Fork-choice store types, exposed only for the EF vector harnesses' read
 // access via `BeaconStateTile::ef_fork_choice`.
 #[cfg(feature = "ef_tests")]
 pub use fork_choice::{ExecutionStatus, ForkChoice, ForkChoiceNode};
 pub use silver_common::{merkle, ticker::SlotTicker};
-pub use tile::{BeaconStateTile, Feedback, ValidatorCustody};
+pub use tile::{BeaconStateTile, ValidatorCustody};

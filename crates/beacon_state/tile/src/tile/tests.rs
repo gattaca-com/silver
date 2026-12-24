@@ -54,10 +54,10 @@ use crate::{
     counters::BeaconStateCounters,
     error::{PrecheckError, RejectReason},
     fork_choice::{
-        AnchorPayload, BlockImport, PROPOSER_SCORE_BOOST_PERCENT, PTC_MASK_WORDS, PayloadAxis,
-        PayloadStatus,
+        AnchorPayload, BlockImport, PROPOSER_SCORE_BOOST_PERCENT, PayloadAxis, PayloadStatus,
     },
     merkle,
+    payload_votes::{PTC_MASK_WORDS, PayloadVotes},
     shuffling_cache::ShufflingRequest,
     ssz_hash,
     stf::{self, BlockVote, BlockVotes, VoteTarget},
@@ -1235,12 +1235,9 @@ impl HeadRig {
     /// Bypasses gossip validation and supplies the recomputation normally
     /// performed after committing PTC votes.
     fn ptc_majority(&mut self, block_root: B256) {
-        self.tile.fork_choice.record_ptc_votes(
-            &block_root,
-            &[u64::MAX; PTC_MASK_WORDS],
-            true,
-            true,
-        );
+        let positions = [u64::MAX; PTC_MASK_WORDS];
+        let votes = PayloadVotes { block_root, positions, present: true, da: true };
+        self.tile.fork_choice.record_ptc_votes(&votes);
         self.tile.recompute_head(|_| {});
     }
 
@@ -4911,7 +4908,10 @@ fn sync_message_at_fork_boundary_verifies_against_the_scheduled_fork() {
     tile.defer_vote(m, &mut adapter.producers);
     tile.flush_votes(&mut adapter.producers);
 
-    assert!(tile.seen_sync_msgs[1].contains(fork_slot, 0), "accepted under the new fork");
+    assert!(
+        tile.sync_contribution_pool.has_seen_message(1, fork_slot, 0),
+        "accepted under the new fork"
+    );
     assert_eq!(non_block_relays(&mut adapter), [GossipTopic::SyncCommittee(1)]);
 }
 
@@ -4927,11 +4927,11 @@ fn sync_message_batch_applies_and_marks_seen() {
     let msg = test_signing::sign_sync_committee_message(0, 0, wall, bbr, &imm);
     let m = gossip_msg(&mut gp, &msg, GossipTopic::SyncCommittee(1));
     tile.defer_vote(m, &mut adapter.producers);
-    assert!(!tile.seen_sync_msgs[1].contains(wall, 0), "not applied before flush");
+    assert!(!tile.sync_contribution_pool.has_seen_message(1, wall, 0), "not applied before flush");
     assert_eq!(tile.sync_contribution_pool.contribution_ssz(wall, 1, bbr), None);
 
     tile.flush_votes(&mut adapter.producers);
-    assert!(tile.seen_sync_msgs[1].contains(wall, 0));
+    assert!(tile.sync_contribution_pool.has_seen_message(1, wall, 0));
     let contribution =
         tile.sync_contribution_pool.contribution_ssz(wall, 1, bbr).expect("pooled contribution");
     // The test state's default current committee repeats validator 0 in every
@@ -5051,7 +5051,7 @@ fn sync_message_from_non_member_is_rejected() {
     let m = gossip_msg(&mut gp, &msg, GossipTopic::SyncCommittee(0));
     tile.defer_vote(m, &mut adapter.producers);
     tile.flush_votes(&mut adapter.producers);
-    assert!(!tile.seen_sync_msgs[0].contains(wall, 5));
+    assert!(!tile.sync_contribution_pool.has_seen_message(0, wall, 5));
 }
 
 #[test]
@@ -5070,8 +5070,8 @@ fn sync_message_forged_signature_rejected_by_fallback() {
     tile.defer_vote(m, &mut adapter.producers);
 
     tile.flush_votes(&mut adapter.producers);
-    assert!(tile.seen_sync_msgs[0].contains(wall, 0), "honest message applied");
-    assert!(!tile.seen_sync_msgs[2].contains(wall, 0), "forgery rejected");
+    assert!(tile.sync_contribution_pool.has_seen_message(0, wall, 0), "honest message applied");
+    assert!(!tile.sync_contribution_pool.has_seen_message(2, wall, 0), "forgery rejected");
     assert!(tile.sync_contribution_pool.contribution_ssz(wall, 0, bbr).is_some());
     assert_eq!(tile.sync_contribution_pool.contribution_ssz(wall, 2, bbr), None);
 }
@@ -5092,7 +5092,7 @@ fn sync_message_on_several_subnets_applies_on_each() {
 
     tile.flush_votes(&mut adapter.producers);
     for subnet in [0, 2] {
-        assert!(tile.seen_sync_msgs[subnet].contains(wall, 0), "{subnet}");
+        assert!(tile.sync_contribution_pool.has_seen_message(subnet, wall, 0), "{subnet}");
         assert!(tile.sync_contribution_pool.contribution_ssz(wall, subnet as u64, bbr).is_some());
     }
 }
@@ -5114,14 +5114,14 @@ fn mixed_vote_batch_applies_all_kinds() {
 
     tile.flush_votes(&mut adapter.producers);
     assert_eq!(voted_weight(&mut tile, bbr), MAX_EFFECTIVE_BALANCE);
-    assert!(tile.seen_sync_msgs[3].contains(wall, 0));
+    assert!(tile.sync_contribution_pool.has_seen_message(3, wall, 0));
 }
 
 fn sync_aggregator_slot(imm: &Immutable, qualify: bool) -> (u64, u64) {
     for slot in 31..4096 {
         for sub in 0..4u64 {
             let proof = test_signing::sync_selection_proof(0, slot, sub, imm);
-            if super::gossip::is_sync_aggregator(&proof) == qualify {
+            if crate::sync_contribution_pool::is_sync_aggregator(&proof) == qualify {
                 return (slot, sub);
             }
         }
@@ -5134,7 +5134,7 @@ fn sync_aggregator_slot_for_two_subcommittees(imm: &Immutable) -> (u64, u64, u64
         let mut first = None;
         for sub in 0..4u64 {
             let proof = test_signing::sync_selection_proof(0, slot, sub, imm);
-            if super::gossip::is_sync_aggregator(&proof) {
+            if crate::sync_contribution_pool::is_sync_aggregator(&proof) {
                 if let Some(other) = first {
                     return (slot, other, sub);
                 }
@@ -5279,7 +5279,7 @@ fn ptc_vote_records_every_matching_committee_position() {
 
     let prepared = tile.prepare_ptc(&msg).expect("valid PTC message");
     assert_eq!(
-        prepared.ptc_positions.iter().map(|word| word.count_ones()).sum::<u32>(),
+        prepared.vote.votes.positions.iter().map(|word| word.count_ones()).sum::<u32>(),
         512,
         "the test PTC repeats validator 0 in every position",
     );
@@ -5288,7 +5288,7 @@ fn ptc_vote_records_every_matching_committee_position() {
     let gossip = gossip_msg(&mut gp, &msg, GossipTopic::PayloadAttestationMessage);
     tile.defer_vote(gossip, &mut adapter.producers);
     tile.flush_votes(&mut adapter.producers);
-    assert!(tile.seen_ptc.contains(slot, 0));
+    assert!(tile.payload_attestation_pool.has_seen_vote(slot, 0));
     assert!(tile.fork_choice.ptc_timeliness_votes(&root).iter().all(|vote| *vote == Some(true)));
     assert!(
         tile.fork_choice.ptc_data_availability_votes(&root).iter().all(|vote| *vote == Some(true))
@@ -5370,7 +5370,7 @@ fn block_ptc_checks_the_parent_slot_and_expands_signers_in_body_order() {
         assert_eq!(present[i], expected);
         assert_eq!(da[i], expected.map(|v| !v));
     }
-    assert!(!tile.seen_ptc.contains(slot, 1));
+    assert!(!tile.payload_attestation_pool.has_seen_vote(slot, 1));
 }
 
 /// The vote is buffered; the block it names is fetched by root.
