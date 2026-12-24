@@ -8418,7 +8418,11 @@ fn a_gloas_block_commits_to_the_pooled_bid() {
     let empty = produce(&mut tile, unpooled).expect("built empty");
     assert!(is_empty_self_build(&produced_bid(&tile, empty)));
 
-    tile.payload_bids_pool.add(bid.clone(), *SignedExecutionPayloadBidView::signature(signed_bid));
+    tile.payload_bids_pool.record(
+        bid.clone(),
+        *SignedExecutionPayloadBidView::signature(signed_bid),
+        true,
+    );
     let block = produce(&mut tile, proposal(0)).expect("built on the pooled bid");
     assert!(block.payload.is_none());
     assert_eq!(produced_bid(&tile, block), signed_bid);
@@ -8441,7 +8445,7 @@ fn a_proposal_waits_on_its_builders_and_falls_back_to_the_pool() {
         ssz_view::{BeaconBlockBodyGloasView, SignedExecutionPayloadBidView},
     };
 
-    use super::seen_proposer_preferences::ProposerPreferences;
+    use crate::seen_proposer_preferences::ProposerPreferences;
 
     let (pre_ssz, block_ssz, _) = sanity_fixture_of("gloas", "empty_block_transition");
     let spec = SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
@@ -8460,13 +8464,17 @@ fn a_proposal_waits_on_its_builders_and_falls_back_to_the_pool() {
     let parent_root = tile.head_block_root();
     let dependent_root =
         tile.fork_choice.shuffling_dependent_root(&parent_root, slot / SLOTS_PER_EPOCH).unwrap();
-    tile.seen_proposer_preferences.insert(
+    tile.seen_proposer_preferences.seed(
         slot,
         dependent_root,
         ProposerPreferences { fee_recipient: bid.fee_recipient, target_gas_limit: bid.gas_limit },
         false,
     );
-    tile.payload_bids_pool.add(bid.clone(), *SignedExecutionPayloadBidView::signature(signed_bid));
+    tile.payload_bids_pool.record(
+        bid.clone(),
+        *SignedExecutionPayloadBidView::signature(signed_bid),
+        true,
+    );
     let mut produce = |tile: &mut BeaconStateTile,
                        builder_config_hash,
                        builder_bid: Option<&[u8]>| {
@@ -8529,8 +8537,9 @@ fn concurrent_builder_configs_report_their_winning_bids_total_payment() {
         ssz_view::BeaconBlockBodyGloasView,
     };
 
-    use super::seen_proposer_preferences::ProposerPreferences;
-    use crate::ssz_hash_gloas::hash_execution_payload_bid;
+    use crate::{
+        seen_proposer_preferences::ProposerPreferences, ssz_hash_gloas::hash_execution_payload_bid,
+    };
 
     let (pre_ssz, block_ssz, _) = sanity_fixture_of("gloas", "builder_payment_after_missed_epochs");
     let spec = SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
@@ -8573,7 +8582,7 @@ fn concurrent_builder_configs_report_their_winning_bids_total_payment() {
     bid.value = 10;
     let dependent_root =
         tile.fork_choice.shuffling_dependent_root(&parent_root, slot / SLOTS_PER_EPOCH).unwrap();
-    tile.seen_proposer_preferences.insert(
+    tile.seen_proposer_preferences.seed(
         slot,
         dependent_root,
         ProposerPreferences { fee_recipient: bid.fee_recipient, target_gas_limit: bid.gas_limit },

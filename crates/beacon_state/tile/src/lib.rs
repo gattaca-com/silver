@@ -2,6 +2,7 @@
 
 mod attestation_pool;
 pub mod attestation_root_memo;
+mod bid_pool;
 mod block;
 pub mod counters;
 mod envelope_arrivals;
@@ -10,10 +11,13 @@ mod feedback;
 mod fork_choice;
 mod operations;
 mod payload_attestation_pool;
+mod payload_execution_requests;
 mod payload_votes;
 mod pending_blocks;
 mod pending_envelopes;
+mod proposer_preparations;
 mod seen_aggregates;
+mod seen_proposer_preferences;
 mod seen_validators;
 pub mod shuffling;
 mod shuffling_cache;
@@ -25,6 +29,7 @@ mod sync_contribution_pool;
 pub mod tile;
 mod unverified;
 mod validate;
+mod validator_custody;
 mod weak_subjectivity;
 
 #[cfg(test)]

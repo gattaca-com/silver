@@ -31,31 +31,30 @@ use silver_slashing::SlashingDetection;
 pub use crate::attestation_root_memo;
 use crate::{
     attestation_pool::AttestationPool,
+    bid_pool::BidPool,
     envelope_arrivals::EnvelopeArrivals,
     error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
     operations::Operations,
     payload_attestation_pool::PayloadAttestationPool,
+    payload_execution_requests::PayloadExecutionRequests,
     pending_blocks::{PendingBlocks, StagedVerdict},
     pending_envelopes::PendingEnvelopes,
+    proposer_preparations::ProposerPreparations,
+    seen_proposer_preferences::SeenProposerPreferences,
     shuffling_cache::ShufflingCache,
     ssz_hash,
     state_store::StateStore,
     sync_contribution_pool::SyncContributionPool,
     tile::{
-        bid_pool::BidPool,
         block_production::{BlockProduction, Proposal},
         gossip::{BatchedVote, Vote},
         payload_attributes::PayloadAttributes,
-        payload_execution_requests::PayloadExecutionRequests,
         pending_aggregates::PendingAggregates,
-        proposer_preparations::ProposerPreparations,
-        seen_proposer_preferences::SeenProposerPreferences,
     },
     unverified::Unverified,
     validate,
 };
-mod bid_pool;
 mod block;
 mod block_production;
 mod finalize;
@@ -63,17 +62,10 @@ mod fork_choice;
 mod gossip;
 mod orphan_pool;
 mod payload_attributes;
-mod payload_execution_requests;
 mod payload_publication;
 mod pending_aggregates;
-mod proposer_preparations;
-mod seen_proposer_preferences;
 mod slashing_detection;
-mod validator_custody;
-
-pub use validator_custody::ValidatorCustody;
-
-pub use crate::feedback::Feedback;
+pub use crate::{feedback::Feedback, validator_custody::ValidatorCustody};
 
 /// Resolved once so each Status uses one fork's head metadata.
 #[derive(Clone, Copy)]
