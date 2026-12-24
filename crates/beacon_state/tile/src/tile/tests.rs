@@ -1047,7 +1047,7 @@ impl HeadRig {
             8,
             tile.spec.gloas_fork_epoch,
         );
-        tile.last_seen_head_root = ANCHOR_ROOT;
+        tile.last_announced = LastAnnounced::new(ANCHOR_SLOT, ANCHOR_ROOT);
         let mut rig = Self { sink, adapter, tile, anchor, gossip, _rpc: rpc, _spine: spine };
         let _ = rig.crank();
         rig

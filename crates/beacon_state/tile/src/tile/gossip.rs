@@ -12,8 +12,8 @@ use silver_beacon_state_data::{
 use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, EngineNewPayloadEnvelopeReq,
     EngineNewPayloadResp, EngineReq, GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure,
-    MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus, PeerConnectionId, PeerEvent,
-    Pending, SyncNeed, TCacheRead, hex32,
+    MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus, PeerEvent, Pending, SyncNeed,
+    TCacheRead, hex32,
     metrics::timed,
     routes::{BeaconState, BlockPin, ControlGossip, EnvelopePin, PayloadCaches, PersistCaches},
     ssz_view::{
@@ -27,7 +27,6 @@ use silver_common::{
     },
     typed::Pin,
 };
-use silver_slashing::Offence;
 use silver_ssz::ssz_view::SignedExecutionPayloadBidView;
 
 use super::{BeaconStateTile, Feedback, Producers, block::lookahead_proposer};
@@ -54,49 +53,6 @@ use crate::{
     unverified::Unverified,
     validate,
 };
-
-/// Network messages on a topic arrive in ControlProcessing sequence order.
-/// Keep the first rejected sequence so a cheap failure late in a batch
-/// cannot retroactively disqualify an earlier signature awaiting verification.
-#[derive(Default)]
-pub(super) struct GossipBans {
-    slot: u64,
-    rejected: rustc_hash::FxHashMap<(GossipTopic, PeerConnectionId), u64>,
-}
-
-impl GossipBans {
-    pub(super) fn advance(&mut self, slot: u64) {
-        if self.slot != slot {
-            self.slot = slot;
-            self.rejected.clear();
-        }
-    }
-
-    pub(super) fn contains(&self, msg: &NewGossipMsg) -> bool {
-        msg.stream_id != LOCAL_GOSSIP_STREAM_ID &&
-            self.rejected.contains_key(&(msg.topic, msg.gossip_peer))
-    }
-
-    fn blocked_in_batch(&self, msg: &NewGossipMsg) -> bool {
-        msg.stream_id != LOCAL_GOSSIP_STREAM_ID &&
-            self.rejected
-                .get(&(msg.topic, msg.gossip_peer))
-                .is_some_and(|&first| msg.ssz.seq() >= first)
-    }
-
-    fn reject(&mut self, msg: &NewGossipMsg) -> bool {
-        match self.rejected.entry((msg.topic, msg.gossip_peer)) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(msg.ssz.seq());
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                *entry.get_mut() = (*entry.get()).min(msg.ssz.seq());
-                false
-            }
-        }
-    }
-}
 
 pub(super) const VOTE_BATCH_CAP: usize = 1024;
 /// Three signatures each, so a full batch stays within `SigBatch`'s
@@ -172,6 +128,22 @@ pub(super) type RelayPin = Pin<ControlGossip, BeaconState>;
 pub(super) struct Relay<'a> {
     ssz: &'a BlockPin,
     protobuf: &'a RelayPin,
+}
+
+impl Relay<'_> {
+    /// `None` once a ring has lapped either copy.
+    fn event(&self, m: &NewGossipMsg) -> Option<PeerEvent> {
+        (self.ssz.is_live() && self.protobuf.is_live()).then(|| PeerEvent::SendGossip {
+            originator_stream_id: m.stream_id,
+            topic: m.topic,
+            domain: m.domain,
+            ssz_cache: m.ssz_cache,
+            msg_hash: m.msg_hash,
+            recv_ts: m.recv_ts,
+            protobuf: self.protobuf.to_read().into_untyped(),
+            ssz: self.ssz.to_read().into_untyped(),
+        })
+    }
 }
 
 pub(super) struct BatchedVote {
@@ -1779,20 +1751,8 @@ impl BeaconStateTile {
         block_root: Option<B256>,
         producers: &mut Producers,
     ) {
-        if let Some(Relay { ssz, protobuf }) = relay &&
-            ssz.is_live() &&
-            protobuf.is_live()
-        {
-            producers.produce(PeerEvent::SendGossip {
-                originator_stream_id: m.stream_id,
-                topic: m.topic,
-                domain: m.domain,
-                ssz_cache: m.ssz_cache,
-                msg_hash: m.msg_hash,
-                recv_ts: m.recv_ts,
-                protobuf: protobuf.to_read().into_untyped(),
-                ssz: ssz.to_read().into_untyped(),
-            });
+        if let Some(event) = relay.and_then(|relay| relay.event(m)) {
+            producers.produce(event);
         }
         if m.stream_id == LOCAL_GOSSIP_STREAM_ID {
             let hash = m.msg_hash;
@@ -1830,8 +1790,7 @@ impl BeaconStateTile {
             return Self::local_verdict(m, Feedback::reject(reason), producers);
         }
         let slot = self.ticker.current_slot();
-        self.gossip_bans.advance(slot);
-        if !self.gossip_bans.reject(m) {
+        if !self.gossip_bans.reject(m, slot) {
             return;
         }
         silver_log::warn!(
@@ -1867,30 +1826,7 @@ impl BeaconStateTile {
             }
             return;
         }
-        let result = match feedback {
-            Feedback::Accept => Ok(()),
-            Feedback::Reject { .. } => Err(LocalGossipFailure::Invalid),
-            // Already on the network is published, as fallback validator
-            // clients that submit to several nodes rely on.
-            Feedback::AlreadySeen | Feedback::BlockKnown(_) => Ok(()),
-            Feedback::Slashable(offence) => Err(match offence {
-                Offence::DoubleProposal => LocalGossipFailure::ConflictingProposal,
-                Offence::DoubleVote => LocalGossipFailure::ConflictingAttestation,
-                Offence::SurroundVote => LocalGossipFailure::SurroundVote,
-            }),
-            Feedback::TooOld => Err(LocalGossipFailure::TooOld),
-            Feedback::Future => Err(LocalGossipFailure::Future),
-            _ => Err(LocalGossipFailure::Unverifiable),
-        };
-        let block_root = match feedback {
-            Feedback::BlockKnown(block_root) => Some(block_root),
-            _ => None,
-        };
-        producers.produce(BeaconStateEvent::LocalGossipVerdict {
-            hash: m.msg_hash,
-            result,
-            block_root,
-        });
+        producers.produce(feedback.local_verdict(m.msg_hash));
     }
 }
 

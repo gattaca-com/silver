@@ -1,5 +1,6 @@
 use flux_profiler::timed;
 use silver_beacon_state_data::{B256, Checkpoint, Epoch, SLOTS_PER_EPOCH, Slot, StateId};
+use silver_common::{BeaconStateEvent, SYNC_FETCH_CEILING};
 
 use crate::{BeaconStateCounters, stf::VoteBatch};
 
@@ -331,6 +332,36 @@ impl ForkChoice {
 
         // Met at `old` itself: `new` extends it.
         (a != old_idx).then(|| self.nodes[a].slot)
+    }
+
+    /// The gaps in the chain from `from` down to `floor`, oldest first, and
+    /// where to go on. The walk is bounded by parent links: one link can skip
+    /// more than a whole window.
+    pub fn sync_gaps(
+        &self,
+        from: &B256,
+        floor: Slot,
+        mut emit: impl FnMut(BeaconStateEvent),
+    ) -> Option<(B256, Slot)> {
+        let mut child = &self.nodes[self.find_node_idx(from)?];
+        let mut gaps = [None; SYNC_FETCH_CEILING as usize];
+        for gap in &mut gaps {
+            if child.slot <= floor {
+                break;
+            }
+            let Some(parent) = self.nodes.get(child.parent_ix) else { break };
+            *gap = (child.slot.saturating_sub(parent.slot) > 1).then_some((parent, child));
+            child = parent;
+        }
+
+        for (parent, child) in gaps.into_iter().rev().flatten() {
+            emit(BeaconStateEvent::SyncGap {
+                parent_slot: parent.slot,
+                child_slot: child.slot,
+                child_root: child.block_root,
+            });
+        }
+        (child.slot > floor && child.parent_ix != NULL).then_some((child.block_root, floor))
     }
 
     #[inline]

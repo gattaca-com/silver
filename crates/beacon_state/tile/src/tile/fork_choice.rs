@@ -7,7 +7,7 @@ use silver_beacon_state_data::{
     StateView, bls::CheckedSignature,
 };
 use silver_common::{
-    BeaconStateEvent, PayloadValidationStatus, SYNC_FETCH_CEILING, hex32,
+    BeaconStateEvent, PayloadValidationStatus,
     ssz_view::{
         PAYLOAD_ATTESTATION_SIZE, PayloadAttestationDataView as PayloadAttestationData,
         PayloadAttestationMessageView as PayloadAttestationMessage,
@@ -15,7 +15,7 @@ use silver_common::{
     },
 };
 
-use super::{BeaconStateTile, Feedback, Producers, SelectedHead};
+use super::{BeaconStateTile, Feedback, Producers};
 use crate::{
     payload_attestation_pool::PtcVote, payload_votes::PayloadVotes,
     shuffling_cache::ShufflingRequest, stf, unverified::Unverified,
@@ -125,73 +125,10 @@ impl BeaconStateTile {
         self.publish_head_state(emit);
     }
 
-    pub(super) fn publish_chain_change(
-        &mut self,
-        selected: SelectedHead,
-        producers: &mut Producers,
-    ) {
-        let head = selected.observation.root;
-        let replay = std::mem::take(&mut self.replay_sync_gaps);
-        if head == self.last_seen_head_root && !replay {
-            return;
-        }
-
-        let floor = if let Some(lca_slot) =
-            self.fork_choice.lca_slot(self.last_seen_head_root, head)
-        {
-            crate::BeaconStateCounters::Reorgs.inc();
-            silver_log::info!(
-                from = hex32(&self.last_seen_head_root),
-                to = hex32(&head),
-                lca_slot,
-                "fork-choice reorg"
-            );
-            producers.produce(BeaconStateEvent::Reorg { lca_slot });
-            lca_slot
-        } else {
-            let old = self.fork_choice.find_node_idx(&self.last_seen_head_root).expect("ancestor");
-            self.fork_choice.node(old).slot
-        };
-
-        // Control's tail can still be near finality after a retarget.
-        let floor = if replay { 0 } else { floor };
-        self.remaining_sync_gaps = self.publish_sync_gaps(selected.idx, floor, producers);
-        self.last_seen_head_root = head;
-    }
-
-    /// Bound the walk by parent links. One link can skip more than a whole
-    /// window.
-    pub(super) fn publish_sync_gaps(
-        &self,
-        mut idx: usize,
-        floor: Slot,
-        producers: &mut Producers,
-    ) -> Option<(usize, Slot)> {
-        let mut gaps = [0; SYNC_FETCH_CEILING as usize];
-        let mut count = 0;
-        for _ in 0..SYNC_FETCH_CEILING {
-            let child = self.fork_choice.node(idx);
-            if child.slot <= floor {
-                break;
-            }
-            let Some(parent) = self.fork_choice.parent(idx) else { break };
-            if child.slot.saturating_sub(parent.slot) > 1 {
-                gaps[count] = idx;
-                count += 1;
-            }
-            idx = child.parent_ix;
-        }
-
-        for &child_idx in gaps[..count].iter().rev() {
-            let child = self.fork_choice.node(child_idx);
-            producers.produce(BeaconStateEvent::SyncGap {
-                parent_slot: self.fork_choice.node(child.parent_ix).slot,
-                child_slot: child.slot,
-                child_root: child.block_root,
-            });
-        }
-        (self.fork_choice.node(idx).slot > floor && self.fork_choice.parent(idx).is_some())
-            .then_some((idx, floor))
+    pub(super) fn publish_sync_gaps(&mut self, producers: &mut Producers) {
+        self.last_announced.resume_sync_gaps(|from, floor| {
+            self.fork_choice.sync_gaps(from, floor, |gap| producers.produce(gap))
+        });
     }
 
     /// Monotonically lift fork-choice justified/finalized from the head post-

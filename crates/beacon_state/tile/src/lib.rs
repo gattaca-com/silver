@@ -9,6 +9,8 @@ mod envelope_arrivals;
 pub mod error;
 mod feedback;
 mod fork_choice;
+mod gossip_bans;
+mod last_announced;
 mod operations;
 mod payload_attestation_pool;
 mod payload_execution_requests;

@@ -173,7 +173,7 @@ impl BeaconStateTile {
         self.emit_block_received(data, block_root, BlockStage::Applied, source, producers);
         producers.produce(BeaconStateEvent::PersistBlock { ssz, source, slot, block_root });
 
-        self.send_fcu(producers);
+        self.send_fcu(true, producers);
 
         self.promote_unknown_root_votes(producers);
         self.drain_pending_envelope(block_root, producers);
@@ -186,17 +186,9 @@ impl BeaconStateTile {
         self.precompute_for_next_block();
     }
 
-    fn send_fcu(&mut self, producers: &mut Producers) {
+    pub(super) fn send_fcu(&mut self, imported: bool, producers: &mut Producers) {
         let fcu = self.fork_choice_update();
-        self.sent_fcu = Some(forkchoice_hashes(&fcu));
-        producers.produce(EngineReq::Fcu(fcu));
-    }
-
-    pub(super) fn send_fcu_on_change(&mut self, producers: &mut Producers) {
-        let fcu = self.fork_choice_update();
-        let hashes = Some(forkchoice_hashes(&fcu));
-        if self.sent_fcu != hashes {
-            self.sent_fcu = hashes;
+        if self.last_announced.record_fcu(&fcu, imported) {
             producers.produce(EngineReq::Fcu(fcu));
         }
     }
@@ -898,8 +890,4 @@ impl BeaconStateTile {
         }
         if full { Ok(PayloadStatus::Full) } else { Ok(PayloadStatus::Empty) }
     }
-}
-
-fn forkchoice_hashes(fcu: &EngineFcuReq) -> [B256; 3] {
-    [fcu.head_block_hash, fcu.safe_block_hash, fcu.finalized_block_hash]
 }
