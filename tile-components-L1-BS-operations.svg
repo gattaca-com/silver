@@ -51,12 +51,12 @@ svg.design-drafter { width: 100%; height: auto; display: block; font-family: var
   <text class="name" x="622" y="259">Operations</text>
   <text class="role" x="622" y="274">checks and pools exits, slashings</text>
   <text class="lbl onCard" x="553.0" y="254" text-anchor="middle">slashed validators</text>
-  <text class="name" x="622" y="317">BlockIntake</text>
-  <text class="role" x="622" y="332">checks and parks blocks, payloads</text>
+  <text class="name" x="622" y="317">PendingBlocks</text>
+  <text class="role" x="622" y="332">beside it: PendingEnvelopes</text>
   <text class="lbl onCard" x="553.0" y="312" text-anchor="middle">blocks to import</text>
-  <text class="name" x="622" y="375">Proposals</text>
-  <text class="role" x="622" y="390">builds our own blocks</text>
-  <text class="lbl onCard" x="553.0" y="370" text-anchor="middle">our block</text>
+  <text class="name" x="622" y="375">BidPool</text>
+  <text class="role" x="622" y="390">and four small parts for proposals</text>
+  <text class="lbl onCard" x="553.0" y="370" text-anchor="middle">best bid</text>
   <text class="name" x="42" y="85">StateStore</text>
   <text class="role" x="42" y="100">computes and keeps block states</text>
   <text class="note" x="42" y="126">state loading is added here later</text>
@@ -64,7 +64,7 @@ svg.design-drafter { width: 100%; height: auto; display: block; font-family: var
   <text class="kind" x="206" y="316" text-anchor="end">STORE</text>
   <text class="name" x="42" y="317">ForkChoice</text>
   <text class="role" x="42" y="332">weighs votes, picks the head</text>
-  <text class="lbl onCard" x="276.0" y="96" text-anchor="middle">states, committees</text>
+  <text class="lbl onCard" x="276.0" y="96" text-anchor="middle">states</text>
   <text class="lbl onCard" x="276.0" y="312" text-anchor="middle">known blocks, head</text>
   <text class="kind" x="346" y="388">CHANGED INSIDE</text>
   <text class="name" x="346" y="85">Tile code</text>
