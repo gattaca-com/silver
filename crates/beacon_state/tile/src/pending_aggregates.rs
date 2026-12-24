@@ -3,9 +3,9 @@ use std::collections::VecDeque;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{NewGossipMsg, PeerConnectionId, ssz_view::MAX_COMMITTEES_PER_SLOT};
 
-pub(super) const MAX_BLOCKS: usize = 16;
+pub const MAX_BLOCKS: usize = 16;
 /// Room for twice the target number of aggregators voting for the same block.
-pub(super) const MAX_PER_BLOCK: usize = 2 * 16 * MAX_COMMITTEES_PER_SLOT;
+pub const MAX_PER_BLOCK: usize = 2 * 16 * MAX_COMMITTEES_PER_SLOT;
 
 enum Reports {
     One(PeerConnectionId),
@@ -50,18 +50,18 @@ impl PendingBlock {
     }
 }
 
-pub(super) struct PendingAggregates {
+pub struct PendingAggregates {
     blocks: Box<[Option<PendingBlock>; MAX_BLOCKS]>,
     next_order: u64,
 }
 
 impl PendingAggregates {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self { blocks: Box::default(), next_order: 0 }
     }
 
     /// True once, on the third distinct P2P sender for this resident root.
-    pub(super) fn insert(&mut self, root: B256, slot: Slot, message: NewGossipMsg) -> bool {
+    pub fn insert(&mut self, root: B256, slot: Slot, message: NewGossipMsg) -> bool {
         if let Some(block) = self.blocks.iter_mut().flatten().find(|block| block.root == root) {
             return block.push(message);
         }
@@ -87,7 +87,7 @@ impl PendingAggregates {
         false
     }
 
-    pub(super) fn take(&mut self, root: &B256) -> Option<VecDeque<NewGossipMsg>> {
+    pub fn take(&mut self, root: &B256) -> Option<VecDeque<NewGossipMsg>> {
         self.blocks
             .iter_mut()
             .find_map(|entry| entry.take_if(|block| block.root == *root))
@@ -96,7 +96,7 @@ impl PendingAggregates {
 
     /// Age by arrival, never by a slot claimed in an unverified message. A
     /// report just before a boundary still gets one whole slot to resolve.
-    pub(super) fn on_slot(&mut self, slot: Slot) {
+    pub fn on_slot(&mut self, slot: Slot) {
         for entry in self.blocks.iter_mut() {
             if entry.as_ref().is_some_and(|block| block.first_seen < slot.saturating_sub(1)) {
                 *entry = None;

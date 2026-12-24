@@ -950,7 +950,7 @@ impl BeaconStateTile {
                     proposal.slot,
                     builds_on_full_parent,
                 );
-                self.attestation_pool.pack(
+                self.vote_pools.attestations.pack(
                     |data, committee_index, weights| rewards.weigh(data, committee_index, weights),
                     &mut packed.attestations,
                 );
@@ -963,14 +963,14 @@ impl BeaconStateTile {
                 packed.attestations.clear();
             }
         }
-        self.sync_contribution_pool.write_sync_aggregate(
+        self.vote_pools.sync_contributions.write_sync_aggregate(
             proposal.slot - 1,
             proposal.parent_root,
             &mut packed.sync_aggregate,
         );
         packed.payload_attestations.clear();
         if gloas {
-            self.payload_attestation_pool.select(
+            self.vote_pools.payload_attestations.select(
                 &proposal.parent_root,
                 proposal.slot,
                 &mut packed.payload_attestations,

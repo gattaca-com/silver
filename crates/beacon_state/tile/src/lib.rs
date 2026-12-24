@@ -15,6 +15,7 @@ mod operations;
 mod payload_attestation_pool;
 mod payload_execution_requests;
 mod payload_votes;
+mod pending_aggregates;
 mod pending_blocks;
 mod pending_envelopes;
 mod proposer_settings;
@@ -29,6 +30,7 @@ mod sync_contribution_pool;
 pub mod tile;
 mod unverified;
 mod validate;
+mod vote_pools;
 mod weak_subjectivity;
 
 #[cfg(test)]

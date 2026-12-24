@@ -42,7 +42,6 @@ use crate::{
         compute_shuffling_lookahead_start_slot,
     },
     merkle,
-    payload_attestation_pool::PtcVote,
     pending_blocks::{BlockArrival, BlockBlocker},
     pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta, EnvelopeVerdict},
     ssz_hash,
@@ -50,6 +49,7 @@ use crate::{
     sync_contribution_pool::SyncVote,
     unverified::Unverified,
     validate,
+    vote_pools::Vote,
 };
 
 pub(super) const VOTE_BATCH_CAP: usize = 1024;
@@ -60,40 +60,6 @@ pub(super) const AGGREGATE_BATCH_CAP: usize = 256;
 /// Spec config: a lower bound on any transaction's gas, so a gas limit
 /// bounds a payload's transaction count.
 pub(super) const MIN_TRANSACTION_GAS: u64 = 4096;
-
-#[allow(clippy::large_enum_variant)]
-pub(super) enum Vote {
-    Attestation(PreparedAttestation),
-    SyncMessage(SyncVote),
-    Ptc(PtcVote),
-}
-
-impl Vote {
-    fn signature_malformed(&self) -> &'static str {
-        match self {
-            Self::Attestation(_) => "attestation signature malformed",
-            Self::SyncMessage(_) => "sync message signature malformed",
-            Self::Ptc(_) => "ptc signature malformed",
-        }
-    }
-
-    pub(super) fn dedup_key(&self) -> (u8, u64, u64, u64) {
-        match self {
-            Self::Attestation(p) => {
-                let (attester, target_epoch) = p.dedup_key();
-                (0, attester, target_epoch, 0)
-            }
-            Self::SyncMessage(vote) => {
-                let (validator, slot, subnet) = vote.dedup_key();
-                (1, validator, slot, subnet)
-            }
-            Self::Ptc(vote) => {
-                let (validator, slot) = vote.dedup_key();
-                (2, validator, slot, 0)
-            }
-        }
-    }
-}
 
 /// An aggregate for a known block, and where its committees are read.
 struct CheckedAggregate {
@@ -177,7 +143,7 @@ impl BeaconStateTile {
         // strict-SSZ peers reject the relayed message — their P4 lands on us,
         // not the originator.
         let buf = data.try_into().map_err(|_| Feedback::reject("attestation size"))?;
-        self.attestation_pool.admit(buf, &self.ticker, &self.spec)?;
+        self.vote_pools.attestations.admit(buf, &self.ticker, &self.spec)?;
 
         let data = SingleAttestationView::data(buf);
         let canon_id = self.epoch_start_state(self.canonical_state_id(), data.slot());
@@ -191,7 +157,7 @@ impl BeaconStateTile {
         let fork_version = self.spec.fork_version_at(data.target_epoch());
         let fork_data_root = self.states.fork_data_root(fork_version);
         let committees = self.states.committees(canon_id, shuffling_id);
-        self.attestation_pool.prepare(buf, subnet, attested, &committees, &fork_data_root)
+        self.vote_pools.attestations.prepare(buf, subnet, attested, &committees, &fork_data_root)
     }
 
     /// A vote waiting for its block or payload is buffered until it arrives.
@@ -200,7 +166,7 @@ impl BeaconStateTile {
         p: &PreparedAttestation,
         signature: &CheckedSignature,
     ) -> Feedback {
-        match self.attestation_pool.record(p, signature) {
+        match self.vote_pools.attestations.record(p, signature) {
             Recorded::Counted(target, attesters) => {
                 let n = self.head_validator_count();
                 let slot = self.ticker.current_slot();
@@ -220,26 +186,15 @@ impl BeaconStateTile {
         Feedback::Accept
     }
 
-    fn has_seen(&self, vote: &Vote) -> bool {
-        match vote {
-            Vote::Attestation(p) => self.attestation_pool.has_seen(p),
-            Vote::SyncMessage(vote) => self.sync_contribution_pool.has_seen(vote),
-            Vote::Ptc(vote) => self.payload_attestation_pool.has_seen(vote),
-        }
-    }
-
     fn commit_vote(&mut self, vote: &Vote, signature: &CheckedSignature) -> Feedback {
         match vote {
-            Vote::Attestation(p) => self.commit_attestation(p, signature),
+            Vote::Attestation(p) => return self.commit_attestation(p, signature),
             Vote::SyncMessage(vote) => {
-                self.sync_contribution_pool.record_message(vote, signature);
-                Feedback::Accept
+                self.vote_pools.sync_contributions.record_message(vote, signature)
             }
-            Vote::Ptc(vote) => {
-                self.commit_ptc(vote, signature);
-                Feedback::Accept
-            }
+            Vote::Ptc(vote) => self.commit_ptc(vote, signature),
         }
+        Feedback::Accept
     }
 
     /// Only the first vote buffered for its data asks for what it waits on.
@@ -280,7 +235,7 @@ impl BeaconStateTile {
     pub(super) fn promote_unknown_root_votes(&mut self, producers: &mut Producers) {
         let mut from = 0;
         while let Some((id, data, shuffling_id)) =
-            self.attestation_pool.next_buffered(from, |root| self.fork_choice.contains(root))
+            self.vote_pools.attestations.next_buffered(from, |root| self.fork_choice.contains(root))
         {
             from = id + 1;
             let attested = self.check_attested_block(data, shuffling_id).ok();
@@ -294,7 +249,7 @@ impl BeaconStateTile {
             let ready = attested.zip(self.states.cached_shuffling(shuffling_id));
             let n = self.head_validator_count();
             if let Recorded::Counted(target, attesters) =
-                self.attestation_pool.settle_buffered(id, ready)
+                self.vote_pools.attestations.settle_buffered(id, ready)
             {
                 let slot = self.ticker.current_slot();
                 self.fork_choice.record_or_defer_votes(target, attesters, n, slot);
@@ -349,7 +304,7 @@ impl BeaconStateTile {
             // Deduplicate only against votes whose signatures have already
             // verified and been committed. An invalid earlier arrival with
             // the same key must not suppress a later valid vote.
-            if self.has_seen(&p.vote) {
+            if self.vote_pools.has_seen(&p.vote) {
                 Self::local_verdict(&m, Feedback::AlreadySeen, producers);
                 continue;
             }
@@ -458,7 +413,7 @@ impl BeaconStateTile {
         subnet: u64,
     ) -> Result<Unverified<SyncVote>, Feedback> {
         let message = data.try_into().map_err(|_| Feedback::reject("sync message size"))?;
-        self.sync_contribution_pool.admit_message(message, subnet, &self.ticker)?;
+        self.vote_pools.sync_contributions.admit_message(message, subnet, &self.ticker)?;
         let epoch = SyncCommitteeView::slot(message) / SLOTS_PER_EPOCH;
         let fork_data_root = self.states.fork_data_root(self.spec.fork_version_at(epoch));
         let view = self.states.read_view(self.canonical_state_id());
@@ -472,11 +427,11 @@ impl BeaconStateTile {
 
     fn apply_sync_contribution(&mut self, data: &[u8]) -> Result<(), Feedback> {
         let contribution = data.try_into().map_err(|_| Feedback::reject("contribution size"))?;
-        self.sync_contribution_pool.admit_contribution(contribution, &self.ticker)?;
+        self.vote_pools.sync_contributions.admit_contribution(contribution, &self.ticker)?;
         let epoch = SignedSyncCommitteeProofView::slot(contribution) / SLOTS_PER_EPOCH;
         let fork_data_root = self.states.fork_data_root(self.spec.fork_version_at(epoch));
         let view = self.states.read_view(self.canonical_state_id());
-        self.sync_contribution_pool.verify_contribution(
+        self.vote_pools.sync_contributions.verify_contribution(
             contribution,
             &view,
             &fork_data_root,
@@ -712,7 +667,7 @@ impl BeaconStateTile {
         let fork_data_root = self.states.fork_data_root(fork_version);
         let committees = self.states.committees(checked.state_id, checked.shuffling_id);
         let attested =
-            self.attestation_pool.check_aggregate(parsed, checked.admitted, &committees)?;
+            self.vote_pools.attestations.check_aggregate(parsed, checked.admitted, &committees)?;
         let view = &committees.view;
         let data_root = checked.admitted.data_root;
         let domain = |ty| bls::domain_from_fork_data(ty, &fork_data_root);
@@ -750,7 +705,7 @@ impl BeaconStateTile {
     }
 
     pub(super) fn retry_pending_aggregates(&mut self, root: &B256, producers: &mut Producers) {
-        let Some(messages) = self.pending_aggregates.take(root) else { return };
+        let Some(messages) = self.vote_pools.pending_aggregates.take(root) else { return };
         for vote in messages {
             if self.gossip_bans.contains(&vote) {
                 continue;
@@ -897,7 +852,8 @@ impl BeaconStateTile {
         parsed: &ParsedAggregateAndProof<'_>,
         incoming: Option<&NewGossipMsg>,
     ) -> Result<CheckedAggregate, Feedback> {
-        let admitted = self.attestation_pool.admit_aggregate(parsed, &self.ticker, &self.spec)?;
+        let admitted =
+            self.vote_pools.attestations.admit_aggregate(parsed, &self.ticker, &self.spec)?;
 
         let state_id = self.epoch_start_state(self.canonical_state_id(), parsed.agg_slot);
         let view = self.states.read_view(state_id);
@@ -911,9 +867,10 @@ impl BeaconStateTile {
         let attested = self.check_attested_block(parsed.agg_data, shuffling_id)?;
         if attested == AttestedBlock::Unknown {
             let root = *parsed.agg_data.beacon_block_root();
+            let pending = &mut self.vote_pools.pending_aggregates;
             if let Some(message) = incoming &&
                 message.stream_id != LOCAL_GOSSIP_STREAM_ID &&
-                self.pending_aggregates.insert(root, self.ticker.current_slot(), *message) &&
+                pending.insert(root, self.ticker.current_slot(), *message) &&
                 !self.pending_blocks.holds(&root)
             {
                 return Err(Feedback::Request(SyncNeed::missing_block(root, parsed.agg_slot)));
@@ -932,7 +889,7 @@ impl BeaconStateTile {
     ) -> Feedback {
         let CheckedAggregate { admitted, attested, state_id, shuffling_id } = *checked;
         let committees = self.states.committees(state_id, shuffling_id);
-        let pool = &mut self.attestation_pool;
+        let pool = &mut self.vote_pools.attestations;
         let recorded =
             match pool.record_aggregate(parsed, admitted, attested, &committees, signature) {
                 Ok(recorded) => recorded,

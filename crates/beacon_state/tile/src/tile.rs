@@ -30,7 +30,6 @@ use silver_slashing::SlashingDetection;
 // `pub` for the crate's `attestation_root_memo` criterion bench.
 pub use crate::attestation_root_memo;
 use crate::{
-    attestation_pool::AttestationPool,
     bid_pool::BidPool,
     envelope_arrivals::EnvelopeArrivals,
     error::RejectReason,
@@ -38,22 +37,20 @@ use crate::{
     gossip_bans::GossipBans,
     last_announced::LastAnnounced,
     operations::Operations,
-    payload_attestation_pool::PayloadAttestationPool,
     payload_execution_requests::PayloadExecutionRequests,
     pending_blocks::{PendingBlocks, StagedVerdict},
     pending_envelopes::PendingEnvelopes,
     proposer_settings::ProposerSettings,
     ssz_hash,
     state_store::{StateStore, UnsentHead},
-    sync_contribution_pool::SyncContributionPool,
     tile::{
         block_production::{BlockProduction, Proposal},
-        gossip::{BatchedVote, Vote},
+        gossip::BatchedVote,
         payload_attributes::PayloadAttributes,
-        pending_aggregates::PendingAggregates,
     },
     unverified::Unverified,
     validate,
+    vote_pools::{Vote, VotePools},
 };
 mod block;
 mod block_production;
@@ -63,7 +60,6 @@ mod gossip;
 mod orphan_pool;
 mod payload_attributes;
 mod payload_publication;
-mod pending_aggregates;
 mod slashing_detection;
 pub use crate::{feedback::Feedback, proposer_settings::ValidatorCustody};
 
@@ -140,11 +136,9 @@ pub struct BeaconStateTile {
     fork_choice: ForkChoice,
     events_producer: TProducer,
     gossip_bans: GossipBans,
-    attestation_pool: AttestationPool,
-    pending_aggregates: PendingAggregates,
+    vote_pools: VotePools,
     vote_batch: SingleVoteBatch,
     aggregate_batch: AggregateBatch,
-    sync_contribution_pool: SyncContributionPool,
     proposer_settings: ProposerSettings,
     payload_attributes: PayloadAttributes,
     block_production: BlockProduction,
@@ -175,7 +169,6 @@ pub struct BeaconStateTile {
     /// Gload: payload bids for the current slot
     builder_bids: BidPool,
     payload_execution_requests: PayloadExecutionRequests,
-    payload_attestation_pool: PayloadAttestationPool,
 
     verify_weak_subjectivity: bool,
 
@@ -244,11 +237,9 @@ impl BeaconStateTile {
             fork_choice: ForkChoice::default(),
             events_producer,
             gossip_bans: GossipBans::default(),
-            attestation_pool: AttestationPool::new(val_cap),
-            pending_aggregates: PendingAggregates::new(),
+            vote_pools: VotePools::new(val_cap),
             vote_batch: SingleVoteBatch::new(),
             aggregate_batch: AggregateBatch::new(),
-            sync_contribution_pool: SyncContributionPool::new(val_cap),
             proposer_settings: ProposerSettings::new(default_fee_recipient, validator_custody),
             payload_attributes: PayloadAttributes::default(),
             block_production: BlockProduction::new(payload_timeout),
@@ -265,7 +256,6 @@ impl BeaconStateTile {
             envelope_arrivals: EnvelopeArrivals::default(),
             builder_bids: BidPool::default(),
             payload_execution_requests: PayloadExecutionRequests::default(),
-            payload_attestation_pool: PayloadAttestationPool::new(val_cap),
             verify_weak_subjectivity,
             reader: typed::Reader::new(tcaches),
         };
@@ -564,7 +554,7 @@ impl BeaconStateTile {
         data_root: B256,
         producers: &mut Producers,
     ) {
-        let aggregate = self.attestation_pool.aggregate(slot, committee_index, data_root);
+        let aggregate = self.vote_pools.attestations.aggregate(slot, committee_index, data_root);
         let ssz = aggregate.and_then(|aggregate| {
             let mut verifiable = false;
             let written = self
@@ -590,8 +580,8 @@ impl BeaconStateTile {
         beacon_block_root: B256,
         producers: &mut Producers,
     ) {
-        let contribution =
-            self.sync_contribution_pool.contribution(slot, subcommittee_index, beacon_block_root);
+        let pool = &self.vote_pools.sync_contributions;
+        let contribution = pool.contribution(slot, subcommittee_index, beacon_block_root);
         let ssz = contribution.and_then(|contribution| {
             let written =
                 self.events_producer.write_with(SYNC_COMMITTEE_CONTRIBUTION_SIZE, |buffer| {
@@ -724,10 +714,7 @@ impl BeaconStateTile {
             self.precompute_next_epoch_shuffling(state_epoch);
         }
         self.fork_choice_tick(|event| producers.produce(event));
-        self.attestation_pool.on_slot(slot);
-        self.pending_aggregates.on_slot(slot);
-        self.sync_contribution_pool.on_slot(slot);
-        self.payload_attestation_pool.on_slot(slot);
+        self.vote_pools.on_slot(slot);
         self.builder_bids.on_slot(slot);
         let head = self.states.read_view(self.states.last_applied());
         if let Some(custody_raised) = self.proposer_settings.on_slot(slot, &head) {
