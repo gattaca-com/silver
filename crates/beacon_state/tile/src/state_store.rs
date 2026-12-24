@@ -4,19 +4,28 @@ use flux_profiler::timed;
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BeaconStateOwner, BeaconStateReader, BodyOffsets, Epoch, EpochState,
     ForkWriter, SLOTS_PER_EPOCH, ShufflingId, Slot, SlotState, SpecConfig, StateId, StateView,
-    Version, bls, hash_tree_root_block_header,
+    ValidatorsView, Version, bls, hash_tree_root_block_header,
 };
-use silver_common::{ProduceBlockFailure, ssz_hash::BlockFork, ssz_view::SignedBeaconBlockView};
+use silver_common::{
+    BeaconStateEvent, ProduceBlockFailure, TProducer, ssz_hash::BlockFork,
+    ssz_view::SignedBeaconBlockView,
+};
 
 use crate::{
     Error,
     block::{AppliedBlock, ParsedBlock},
     error::BlockError,
-    shuffling_cache::{ShufflingCache, ShufflingRequest},
+    shuffling::Committees,
     ssz_hash::hash_tree_root_fork_data,
-    stf::{self, BlockInput, BlockVotes, EpochTransition, StfScratch},
+    stf::{
+        self, BlockInput, BlockVotes, EpochShuffling, EpochTransition, ShufflingRef, StfScratch,
+    },
     weak_subjectivity::{weak_subjectivity_period_fulu, weak_subjectivity_period_gloas},
 };
+
+mod shuffling_cache;
+
+use shuffling_cache::{ShufflingCache, ShufflingRequest};
 
 /// The block states in memory, and what it takes to compute another one.
 pub struct StateStore {
@@ -27,10 +36,17 @@ pub struct StateStore {
     epoch_transition_job: Option<EpochTransitionJob>,
     stf_scratch: StfScratch,
     fork_data_roots: RefCell<ForkDataRoots>,
+    shufflings: Box<ShufflingCache>,
+    /// The head block's post-state, rolled through the empty slots after it.
+    last_applied: StateId,
 }
 
+/// `last_applied` moved, and readers still see the state before it.
+#[must_use = "post its shufflings, then publish it"]
+pub struct UnsentHead(());
+
 impl StateStore {
-    pub fn new(owner: BeaconStateOwner) -> Self {
+    pub fn new(owner: BeaconStateOwner, last_applied: StateId) -> Self {
         let validator_capacity = owner.state().validators.finalized().capacity();
         Self {
             owner,
@@ -39,6 +55,8 @@ impl StateStore {
             epoch_transition_job: None,
             stf_scratch: StfScratch::new(validator_capacity),
             fork_data_roots: RefCell::default(),
+            shufflings: ShufflingCache::with_capacity(validator_capacity),
+            last_applied,
         }
     }
 
@@ -46,8 +64,93 @@ impl StateStore {
         self.owner.reader()
     }
 
-    pub fn publish(&mut self, id: StateId) {
-        self.owner.publish_state_id(id);
+    pub fn last_applied(&self) -> StateId {
+        self.last_applied
+    }
+
+    pub fn adopt(&mut self, id: StateId) -> UnsentHead {
+        self.last_applied = id;
+        UnsentHead(())
+    }
+
+    /// A block that lost fork choice, or a reorg by weight alone, leaves
+    /// `last_applied` off `head`; move it there, advanced as far as it was.
+    #[must_use]
+    pub fn follow(&mut self, spec: &SpecConfig, head: StateId) -> Option<UnsentHead> {
+        let (state, last) = (self.slot_state(head), self.slot_state(self.last_applied));
+        if state.latest_block_root == last.latest_block_root {
+            self.protect_head_shufflings();
+            return None;
+        }
+        let slot = state.slot.max(last.slot);
+        self.last_applied = self.state_at(spec, head, slot);
+        Some(UnsentHead(()))
+    }
+
+    #[must_use]
+    pub fn roll_to(&mut self, spec: &SpecConfig, slot: Slot) -> Option<UnsentHead> {
+        if slot <= self.slot_state(self.last_applied).slot {
+            return None;
+        }
+        self.last_applied = self.state_at(spec, self.last_applied, slot);
+        self.protect_head_shufflings();
+        Some(UnsentHead(()))
+    }
+
+    pub fn post_shufflings(
+        &mut self,
+        producer: &mut TProducer,
+        emit: impl FnMut(BeaconStateEvent),
+    ) {
+        self.shufflings.post_fresh(&self.owner.read_view(self.last_applied), producer, emit);
+    }
+
+    /// Duties are served off the published state, so its shufflings go first.
+    pub fn publish(&mut self, _posted: UnsentHead) {
+        self.owner.publish_state_id(self.last_applied);
+        self.protect_head_shufflings();
+    }
+
+    fn protect_head_shufflings(&mut self) {
+        self.shufflings.protect_head(&self.owner.read_view(self.last_applied));
+    }
+
+    pub fn precompute_shufflings(&mut self, epoch: Epoch) {
+        self.shufflings.precompute(&self.owner.read_view(self.last_applied), epoch);
+    }
+
+    /// Shuffles unless `shuffling`, which `state` must decide, is cached.
+    pub fn committees(&mut self, state: StateId, shuffling: ShufflingId) -> Committees<'_> {
+        self.shufflings.committees(self.owner.read_view(state), shuffling)
+    }
+
+    pub fn cached_shuffling(&self, id: ShufflingId) -> Option<EpochShuffling<'_>> {
+        self.shufflings.find(id)
+    }
+
+    /// `None` unless `state` is in `epoch` and holds both decision roots.
+    pub fn block_shuffling(
+        &mut self,
+        state: StateId,
+        epoch: Epoch,
+    ) -> (StateView<'_>, Option<ShufflingRef<'_>>) {
+        let view = self.owner.read_view(state);
+        let shuffling = self.shufflings.for_block(&view, epoch);
+        (view, shuffling)
+    }
+
+    /// `epoch`'s shuffling on `state`'s branch, which must decide it, beside
+    /// the validators of `weighed`.
+    pub fn shuffling_and_validators(
+        &mut self,
+        state: StateId,
+        epoch: Epoch,
+        weighed: StateId,
+    ) -> (EpochShuffling<'_>, ValidatorsView<'_>) {
+        let view = self.owner.read_view(state);
+        let request = ShufflingRequest::new(&view, epoch)
+            .expect("shuffling decision is in the block's state history");
+        (self.shufflings.get(request), self.owner.read_view(weighed).validators)
     }
 
     pub fn read_view(&self, id: StateId) -> StateView<'_> {
@@ -120,31 +223,28 @@ impl StateStore {
     }
 
     /// `false` when idle. `at_once` leaves no epoch transition half done.
-    pub fn boundary_precompute_step(
-        &mut self,
-        spec: &SpecConfig,
-        shufflings: &mut ShufflingCache,
-        head: StateId,
-        at_once: bool,
-    ) -> bool {
+    pub fn boundary_precompute_step(&mut self, spec: &SpecConfig, at_once: bool) -> bool {
         self.boundary_precompute = match self.boundary_precompute {
             EpochBoundaryPrecompute::Idle => return false,
             EpochBoundaryPrecompute::Transition { epoch } => {
-                if self.epoch_start_piece(spec, head, epoch, at_once) {
+                if self.epoch_start_piece(spec, self.last_applied, epoch, at_once) {
                     EpochBoundaryPrecompute::Transition { epoch }
                 } else {
                     EpochBoundaryPrecompute::Shuffle { epoch }
                 }
             }
             EpochBoundaryPrecompute::Shuffle { epoch } => {
-                let start = self.epoch_start(spec, head, epoch * SLOTS_PER_EPOCH);
+                let start = self.epoch_start(spec, self.last_applied, epoch * SLOTS_PER_EPOCH);
                 let view = self.owner.read_view(start);
                 match ShufflingRequest::pair(&view, epoch + 1) {
                     None => EpochBoundaryPrecompute::Idle,
                     Some(requests) => {
                         let ids = requests.map(|request| request.id());
                         // `all` stops at the first shuffle not yet cached.
-                        if requests.into_iter().all(|r| shufflings.precompute_shuffling(r, &ids)) {
+                        if requests
+                            .into_iter()
+                            .all(|r| self.shufflings.precompute_shuffling(r, &ids))
+                        {
                             let [next, current] = ids;
                             EpochBoundaryPrecompute::Aggregate { id: current, then: Some(next) }
                         } else {
@@ -154,8 +254,8 @@ impl StateStore {
                 }
             }
             EpochBoundaryPrecompute::Aggregate { id, then } => {
-                let view = self.owner.read_view(head);
-                match (shufflings.precompute_committee_aggs(&view, id), then) {
+                let view = self.owner.read_view(self.last_applied);
+                match (self.shufflings.precompute_committee_aggs(&view, id), then) {
                     (false, _) => EpochBoundaryPrecompute::Aggregate { id, then },
                     (true, Some(id)) => EpochBoundaryPrecompute::Aggregate { id, then: None },
                     (true, None) => EpochBoundaryPrecompute::Idle,
@@ -205,7 +305,6 @@ impl StateStore {
     pub fn apply(
         &mut self,
         spec: &SpecConfig,
-        shufflings: &mut ShufflingCache,
         parsed: &ParsedBlock,
         data: &[u8],
         sig_batch: &mut bls::SigBatch,
@@ -223,7 +322,7 @@ impl StateStore {
         // O(rounds·n) shuffle.
         let sref = {
             let view = self.owner.read_view(parent);
-            shufflings.for_block(&view, block_epoch).ok_or_else(|| {
+            self.shufflings.for_block(&view, block_epoch).ok_or_else(|| {
                 silver_log::error!(
                     block_epoch,
                     state_epoch = view.slot.current_epoch(),
@@ -263,7 +362,6 @@ impl StateStore {
     pub fn seal(
         &mut self,
         spec: &SpecConfig,
-        shufflings: &mut ShufflingCache,
         header: &mut BeaconBlockHeader,
         parent: StateId,
         body: BodyOffsets<'_>,
@@ -273,7 +371,7 @@ impl StateStore {
         let epoch = slot / SLOTS_PER_EPOCH;
         let shuffling = {
             let view = self.owner.read_view(parent);
-            shufflings.for_block(&view, epoch).ok_or_else(|| {
+            self.shufflings.for_block(&view, epoch).ok_or_else(|| {
                 silver_log::error!(
                     epoch,
                     state_epoch = view.slot.current_epoch(),
@@ -368,26 +466,21 @@ impl StateStore {
         self.epoch_transition_job.take_if(|job| job.epoch <= finalized_epoch || !known(&job.root));
     }
 
-    /// Makes `winner` the finalized base, and publishes `head`. Every other
-    /// state is freed, except those `head` and `held` name: their ids are
+    /// Makes `winner` the finalized base, and publishes `last_applied`. Every
+    /// other state is freed, except those it and `held` name: their ids are
     /// replaced.
-    pub fn rebase<'a>(
-        &mut self,
-        winner: StateId,
-        head: &mut StateId,
-        held: impl Iterator<Item = &'a mut StateId>,
-    ) {
+    pub fn rebase<'a>(&mut self, winner: StateId, held: impl Iterator<Item = &'a mut StateId>) {
         // The head's rebased bundle must publish in the same seqlock window as
         // the tier rewrites.
         let mut guard = self.owner.write();
         guard.finalize(
             winner,
             held.map(|id| &mut *id)
-                .chain(iter::once(&mut *head))
+                .chain(iter::once(&mut self.last_applied))
                 .chain(self.precomputed_epochs.state_ids_mut())
                 .chain(self.epoch_transition_job.as_mut().map(|job| &mut job.state)),
         );
-        guard.set_state_id(*head);
+        guard.set_state_id(self.last_applied);
     }
 
     pub fn fork_data_root(&self, version: Version) -> B256 {
@@ -553,6 +646,25 @@ mod tests {
 
         pub fn deposit_signatures(&mut self) -> &mut stf::DepositSignatures {
             &mut self.stf_scratch.deposit_signatures
+        }
+
+        pub fn last_applied_mut(&mut self) -> &mut StateId {
+            &mut self.last_applied
+        }
+
+        pub fn shufflings(&mut self, state: StateId) -> (StateView<'_>, &mut ShufflingCache) {
+            (self.owner.read_view(state), &mut self.shufflings)
+        }
+
+        pub fn shuffling(
+            &mut self,
+            state: StateId,
+            epoch: Epoch,
+        ) -> (StateView<'_>, EpochShuffling<'_>) {
+            let view = self.owner.read_view(state);
+            let request = ShufflingRequest::new(&view, epoch).expect("shuffling");
+            let shuffling = self.shufflings.get(request);
+            (view, shuffling)
         }
     }
 

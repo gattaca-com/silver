@@ -38,7 +38,7 @@ impl PreparationRig {
         let spec = SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
         let state = BeaconState::from_checkpoint(&pre, &spec, &[]).unwrap();
         let mut rig = Self::new(state, spec, 1);
-        let parent = rig.tile.last_applied;
+        let parent = rig.tile.states.last_applied();
         let id = {
             let mut fork = rig.tile.states.draft(parent);
             let slot = fork.view.slot.state_mut();
@@ -51,7 +51,7 @@ impl PreparationRig {
             change(&mut fork.view);
             fork.commit()
         };
-        rig.tile.last_applied = id;
+        *rig.tile.states.last_applied_mut() = id;
         let header = rig.tile.states.read_view(id).slot.state().latest_block_header;
         let capacity = rig.tile.head_validator_count();
         rig.tile.seed_anchor(id, header, capacity);
@@ -59,7 +59,7 @@ impl PreparationRig {
     }
 
     fn register(&mut self, slot: Slot) -> u64 {
-        let head = self.tile.states.read_view(self.tile.last_applied);
+        let head = self.tile.states.read_view(self.tile.states.last_applied());
         let epoch_start = head.slot.state().slot / SLOTS_PER_EPOCH * SLOTS_PER_EPOCH;
         let proposer = head.epoch.proposer_at((slot - epoch_start) as usize).unwrap();
         register_proposer(&mut self.tile, proposer, [7; 20]);
@@ -102,7 +102,7 @@ impl PreparationRig {
     }
 
     fn state_root(&self) -> B256 {
-        ssz_hash::hash_tree_root_state(&self.tile.states.read_view(self.tile.last_applied))
+        ssz_hash::hash_tree_root_state(&self.tile.states.read_view(self.tile.states.last_applied()))
     }
 }
 
@@ -122,7 +122,7 @@ fn empty_parent_reuses_withdrawals_and_fetches_v6() {
     assert_eq!(request.attrs_target_gas_limit, 40_000_000);
     assert_eq!(request.attrs_fee_recipient, [7; 20]);
     assert_eq!(request.attrs_parent_beacon_block_root, rig.tile.head_block_root());
-    let state = rig.tile.states.read_view(rig.tile.last_applied);
+    let state = rig.tile.states.read_view(rig.tile.states.last_applied());
     assert_eq!(request.attrs_timestamp, state.imm.genesis_time + 12);
     assert_eq!(request.attrs_prev_randao, state.randao_mixes.at_epoch(0));
     let [withdrawal] = request.attrs_withdrawals[..] else { panic!("one carried withdrawal") };
@@ -257,7 +257,7 @@ fn late_registration_announces_its_fee_recipient() {
     rig.tile.publish_status(&mut rig.adapter.producers);
     assert_eq!(rig.announced_parents(), [(1, EMPTY_HASH, [0; 20])]);
 
-    let head = rig.tile.states.read_view(rig.tile.last_applied);
+    let head = rig.tile.states.read_view(rig.tile.states.last_applied());
     let epoch_start = head.slot.state().slot / SLOTS_PER_EPOCH * SLOTS_PER_EPOCH;
     let validator_index = head.epoch.proposer_at((1 - epoch_start) as usize).unwrap();
     let mut encoded = [0; ProposerPreparation::SIZE];
@@ -298,7 +298,7 @@ fn full_parent_applies_deferred_requests_before_withdrawals() {
     );
     assert!(engine_requests(&mut rig.sink).is_empty());
     {
-        let fork = rig.tile.states.draft(rig.tile.last_applied);
+        let fork = rig.tile.states.draft(rig.tile.states.last_applied());
         let without_requests = stf::get_expected_withdrawals_gloas(&fork.view).withdrawals;
         assert!(without_requests.iter().any(|w| w.validator_index == 0));
     }
@@ -307,7 +307,7 @@ fn full_parent_applies_deferred_requests_before_withdrawals() {
     assert_eq!(request.head_block_hash, FULL_HASH);
     assert!(request.attrs_withdrawals.iter().all(|w| w.validator_index != 0));
     assert_eq!(rig.state_root(), before);
-    let unchanged = rig.tile.states.read_view(rig.tile.last_applied);
+    let unchanged = rig.tile.states.read_view(rig.tile.states.last_applied());
     assert!(unchanged.validators.credentials(0).has_eth1_credential());
     assert_eq!(unchanged.balances.get(0), MAX_EFFECTIVE_BALANCE + 3_000_000_000);
 }
@@ -419,7 +419,7 @@ fn local_duplicate_preferences_are_authenticated_before_registration() {
     bytes[32..40].copy_from_slice(&1u64.to_le_bytes());
     bytes[48..68].fill(7);
     bytes[68..76].copy_from_slice(&60_000_000u64.to_le_bytes());
-    let imm = tile.states.read_view(tile.last_applied).imm;
+    let imm = tile.states.read_view(tile.states.last_applied()).imm;
     let domain = bls::compute_domain(
         bls::DOMAIN_PROPOSER_PREFERENCES,
         imm.gloas_fork_version,
@@ -479,7 +479,7 @@ fn local_preferences_relay_only_after_successful_validation() {
         );
     });
 
-    let imm = tile.states.read_view(tile.last_applied).imm;
+    let imm = tile.states.read_view(tile.states.last_applied()).imm;
     let domain = bls::compute_domain(
         bls::DOMAIN_PROPOSER_PREFERENCES,
         imm.gloas_fork_version,
@@ -515,7 +515,7 @@ fn first_gloas_slot_prepares_on_the_last_fulu_payload() {
     let state = BeaconState::from_checkpoint(&pre, &spec, &[]).unwrap();
     let mut rig = PreparationRig::new(state, spec, slot);
     let before = rig.state_root();
-    let head = rig.tile.states.read_view(rig.tile.last_applied);
+    let head = rig.tile.states.read_view(rig.tile.states.last_applied());
     assert!(!head.since_gloas());
     let parent = head.slot.state().latest_execution_payload_header.clone();
     rig.register(slot);
@@ -529,7 +529,7 @@ fn first_gloas_slot_prepares_on_the_last_fulu_payload() {
     assert_eq!(attributes.parent_block_number, None, "keyed on the proposal's fork");
     assert!(request.attrs_withdrawals.is_empty());
     assert!(attributes.withdrawals.is_none());
-    let advanced = rig.tile.epoch_start_state(rig.tile.last_applied, slot);
+    let advanced = rig.tile.epoch_start_state(rig.tile.states.last_applied(), slot);
     assert!(rig.tile.states.read_view(advanced).since_gloas());
     assert_eq!(rig.state_root(), before);
 }
@@ -542,7 +542,7 @@ fn first_gloas_slot_targets_the_gas_limit_scheduled_for_its_epoch() {
     let spec = SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch, ..SpecConfig::mainnet() };
     let state = BeaconState::from_checkpoint(&pre, &spec, &[]).unwrap();
     let mut rig = PreparationRig::new(state, spec, slot - 1);
-    let head = rig.tile.states.read_view(rig.tile.last_applied);
+    let head = rig.tile.states.read_view(rig.tile.states.last_applied());
     let gas_limit = head.slot.state().latest_execution_payload_header.gas_limit + 1;
     rig.tile.spec = Arc::new(SpecConfig {
         gas_limit_schedule: vec![ScheduledGasLimit { epoch: gloas_fork_epoch, gas_limit }],

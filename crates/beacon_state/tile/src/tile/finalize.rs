@@ -46,7 +46,6 @@ impl BeaconStateTile {
         // fork-choice node, both go stale without a re-base.
         self.states.rebase(
             winner,
-            &mut self.last_applied,
             self.fork_choice
                 .live_state_ids_mut()
                 .chain(self.pending_blocks.state_ids_mut())

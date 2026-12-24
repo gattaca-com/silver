@@ -198,7 +198,7 @@ impl BeaconStateTile {
         let attested = self.check_attested_block(data, shuffling_id)?;
         let fork_version = self.spec.fork_version_at(data.target_epoch());
         let fork_data_root = self.states.fork_data_root(fork_version);
-        let committees = self.shuffling_cache.committees(view, shuffling_id);
+        let committees = self.states.committees(canon_id, shuffling_id);
         self.attestation_pool.prepare(buf, subnet, attested, &committees, &fork_data_root)
     }
 
@@ -291,7 +291,7 @@ impl BeaconStateTile {
                 }
                 continue;
             }
-            let ready = attested.zip(self.shuffling_cache.find(shuffling_id));
+            let ready = attested.zip(self.states.cached_shuffling(shuffling_id));
             let n = self.head_validator_count();
             if let Recorded::Counted(target, attesters) =
                 self.attestation_pool.settle_buffered(id, ready)
@@ -699,7 +699,7 @@ impl BeaconStateTile {
         {
             return Feedback::Ignore;
         }
-        let committees = self.shuffling_cache.committees(view, shuffling_id);
+        let committees = self.states.committees(canon_id, shuffling_id);
         let n = committees.view.validators.count();
         let mut attesters = Vec::new();
         if stf::AttestedCommittees::new(att, &committees.shuffling)
@@ -744,8 +744,7 @@ impl BeaconStateTile {
     ) -> Result<Signature, Feedback> {
         let fork_version = self.spec.fork_version_at(parsed.agg_data.target_epoch());
         let fork_data_root = self.states.fork_data_root(fork_version);
-        let view = self.states.read_view(checked.state_id);
-        let committees = self.shuffling_cache.committees(view, checked.shuffling_id);
+        let committees = self.states.committees(checked.state_id, checked.shuffling_id);
         let attested =
             self.attestation_pool.check_aggregate(parsed, checked.admitted, &committees)?;
         let view = &committees.view;
@@ -964,8 +963,7 @@ impl BeaconStateTile {
         local: bool,
     ) -> Feedback {
         let CheckedAggregate { admitted, attested, state_id, shuffling_id } = *checked;
-        let view = self.states.read_view(state_id);
-        let committees = self.shuffling_cache.committees(view, shuffling_id);
+        let committees = self.states.committees(state_id, shuffling_id);
         let pool = &mut self.attestation_pool;
         let recorded =
             match pool.record_aggregate(parsed, admitted, attested, &committees, signature) {

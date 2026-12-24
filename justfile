@@ -60,9 +60,8 @@ log-check:
 	! find crates -name '*.rs' -not -path 'crates/log/*' -exec perl -0777 -ne 'print "$ARGV\n" if /\btracing::(trace|debug|info|warn|error)!|\buse (::)?(flux::)?tracing::(\{[^;]*\b)?(trace|debug|info|warn|error)\b/' {} + | grep .
 
 # What the beacon state tile owns. Each is a module at the root of its crate, and
-# only the tile uses two of them together. `state_store` still takes
-# `shuffling_cache`.
-tile_components := "attestation_pool bid_pool envelope_arrivals fork_choice gossip_bans last_announced operations payload_attestation_pool payload_execution_requests pending_blocks pending_envelopes proposer_settings shuffling_cache state_store sync_contribution_pool"
+# only the tile uses two of them together.
+tile_components := "attestation_pool bid_pool envelope_arrivals fork_choice gossip_bans last_announced operations payload_attestation_pool payload_execution_requests pending_blocks pending_envelopes proposer_settings state_store sync_contribution_pool"
 
 component-check:
 	#!/usr/bin/env perl
@@ -74,7 +73,7 @@ component-check:
 		my $module = "crates/beacon_state/tile/src/$component";
 		my @files = grep { -f } split /\n/, qx(find $module.rs $module -name '*.rs' 2>&1);
 		die "no file for component $component\n" unless @files;
-		my @others = grep { $_ ne $component && "$component $_" ne 'state_store shuffling_cache' } @components;
+		my @others = grep { $_ ne $component } @components;
 		my $foreign = join '|', 'tile', @others;
 		for my $file (@files) {
 			open my $in, '<', $file or die "$file: $!\n";

@@ -43,9 +43,8 @@ use crate::{
     pending_blocks::{PendingBlocks, StagedVerdict},
     pending_envelopes::PendingEnvelopes,
     proposer_settings::ProposerSettings,
-    shuffling_cache::ShufflingCache,
     ssz_hash,
-    state_store::StateStore,
+    state_store::{StateStore, UnsentHead},
     sync_contribution_pool::SyncContributionPool,
     tile::{
         block_production::{BlockProduction, Proposal},
@@ -113,7 +112,6 @@ pub struct BeaconStateTile {
     spec: Arc<SpecConfig>,
 
     fork_choice: ForkChoice,
-    shuffling_cache: Box<ShufflingCache>,
     events_producer: TProducer,
     gossip_bans: GossipBans,
     attestation_pool: AttestationPool,
@@ -129,9 +127,6 @@ pub struct BeaconStateTile {
     proof_handoff_stalled: bool,
 
     states: StateStore,
-
-    /// Index bundle of the canonical head's post-state.
-    last_applied: StateId,
 
     justified_balances_pending: bool,
 
@@ -219,9 +214,8 @@ impl BeaconStateTile {
             sync_target: SyncUpdate::default(),
             ticker,
             spec,
-            states: StateStore::new(owner),
+            states: StateStore::new(owner, anchor),
             fork_choice: ForkChoice::default(),
-            shuffling_cache: ShufflingCache::with_capacity(val_cap),
             events_producer,
             gossip_bans: GossipBans::default(),
             attestation_pool: AttestationPool::new(val_cap),
@@ -235,7 +229,6 @@ impl BeaconStateTile {
             operations: Operations::new(val_cap),
             detection,
             proof_handoff_stalled: false,
-            last_applied: anchor,
             justified_balances_pending: false,
             bootstrap_root: [0; 32],
             last_announced: LastAnnounced::default(),
@@ -284,7 +277,7 @@ impl BeaconStateTile {
     }
 
     pub fn head_block_root(&self) -> B256 {
-        self.states.slot_state(self.last_applied).latest_block_root
+        self.states.slot_state(self.states.last_applied()).latest_block_root
     }
 
     pub fn fork_choice_head(&self) -> B256 {
@@ -292,11 +285,11 @@ impl BeaconStateTile {
     }
 
     pub fn head_state_slot(&self) -> Slot {
-        self.states.slot_state(self.last_applied).slot
+        self.states.slot_state(self.states.last_applied()).slot
     }
 
     pub fn head_validator_count(&self) -> usize {
-        self.states.validator_count(self.last_applied)
+        self.states.validator_count(self.states.last_applied())
     }
 
     /// Fork-choice finalized epoch — advances only when `finalize` promotes a
@@ -316,7 +309,7 @@ impl BeaconStateTile {
     /// post-state. Reads the epoch delta if the head fork owns one; otherwise
     /// falls back to the finalized base epoch state.
     fn head_checkpoints(&self) -> (Checkpoint, Checkpoint) {
-        let es = self.states.epoch_state(self.last_applied);
+        let es = self.states.epoch_state(self.states.last_applied());
         (es.current_justified_checkpoint, es.finalized_checkpoint)
     }
 
@@ -328,7 +321,7 @@ impl BeaconStateTile {
     /// BeaconState. Used by integration tests to cross-check tile-applied
     /// STF output against EF post-state vectors.
     pub fn head_state_root(&mut self) -> B256 {
-        let rv = self.states.read_view(self.last_applied);
+        let rv = self.states.read_view(self.states.last_applied());
         ssz_hash::hash_tree_root_state(&rv)
     }
 
@@ -403,25 +396,25 @@ impl BeaconStateTile {
             self.spec.gloas_fork_epoch,
         );
 
-        self.states.publish(anchor);
+        let unsent = self.states.adopt(anchor);
+        self.states.publish(unsent);
 
         self.assert_within_weak_subjectivity();
 
         // Warm {E-1, E, E+1} shufflings and aggregates before the first
         // message, so no block or attestation pays a shuffle inline.
         let anchor_epoch = slot / SLOTS_PER_EPOCH;
-        let view = self.states.read_view(anchor);
-        self.shuffling_cache.protect_head(&view);
-        self.shuffling_cache.precompute(&view, anchor_epoch + 1);
-        self.shuffling_cache.precompute(&view, anchor_epoch);
-        self.fork_choice.precompute_justified_balances(trusted, view.validators);
+        self.states.precompute_shufflings(anchor_epoch + 1);
+        self.states.precompute_shufflings(anchor_epoch);
+        let validators = self.states.read_view(anchor).validators;
+        self.fork_choice.precompute_justified_balances(trusted, validators);
     }
 
     fn fork_digest(&mut self, epoch: Epoch) -> [u8; 4] {
         if let Some((_, digest)) = self.cached_fork_digest.filter(|&(cached, _)| cached == epoch) {
             return digest;
         }
-        let gvr = self.states.read_view(self.last_applied).imm.genesis_validators_root;
+        let gvr = self.states.read_view(self.states.last_applied()).imm.genesis_validators_root;
         let digest = self.spec.fork_digest_at(epoch, &gvr);
         self.cached_fork_digest = Some((epoch, digest));
         digest
@@ -432,7 +425,8 @@ impl BeaconStateTile {
             return;
         }
 
-        let ws_period = self.states.weak_subjectivity_period(&self.spec, self.last_applied);
+        let ws_period =
+            self.states.weak_subjectivity_period(&self.spec, self.states.last_applied());
         let checkpoint_epoch = self.head_state_slot() / SLOTS_PER_EPOCH;
         let current_epoch = self.ticker.current_slot() / SLOTS_PER_EPOCH;
         assert!(
@@ -465,7 +459,7 @@ impl BeaconStateTile {
 
     /// Slot of the last applied block, which may differ from the selected head.
     fn last_applied_block_slot(&self) -> Slot {
-        self.states.slot_state(self.last_applied).latest_block_header.slot
+        self.states.slot_state(self.states.last_applied()).latest_block_header.slot
     }
 
     /// Overwritten checkpoint history makes the whole root bundle unavailable;
@@ -609,16 +603,14 @@ impl BeaconStateTile {
     }
 
     fn post_shufflings(&mut self, emit: impl FnMut(BeaconStateEvent)) {
-        let view = self.states.read_view(self.last_applied);
-        self.shuffling_cache.post_fresh(&view, &mut self.events_producer, emit);
+        self.states.post_shufflings(&mut self.events_producer, emit);
     }
 
-    /// Duties are served off the published state, so its shufflings go first.
-    fn publish_head_state(&mut self, emit: impl FnMut(BeaconStateEvent)) {
+    fn publish_head_state(&mut self, unsent: UnsentHead, emit: impl FnMut(BeaconStateEvent)) {
         if !self.sync_target.is_syncing() {
             self.post_shufflings(emit);
         }
-        self.states.publish(self.last_applied);
+        self.states.publish(unsent);
     }
 
     fn announce_head_change(&mut self, producers: &mut Producers) {
@@ -641,14 +633,10 @@ impl BeaconStateTile {
     /// definitely advanced, and finalized may have advanced via an epoch
     /// transition along the way).
     fn on_slot_start(&mut self, target_slot: Slot, emit: impl FnMut(BeaconStateEvent)) -> bool {
-        let curr_slot = self.states.slot_state(self.last_applied).slot;
-        if target_slot <= curr_slot {
+        let Some(unsent) = self.states.roll_to(&self.spec, target_slot) else {
             return false;
-        }
-
-        self.last_applied = self.states.state_at(&self.spec, self.last_applied, target_slot);
-        self.shuffling_cache.protect_head(&self.states.read_view(self.last_applied));
-        self.publish_head_state(emit);
+        };
+        self.publish_head_state(unsent, emit);
         // Empty-slot epoch transitions can advance justified/finalized in the
         // head post-state; reflect that in fork choice before finalizing.
         self.lift_checkpoints();
@@ -664,8 +652,7 @@ impl BeaconStateTile {
     fn boundary_precompute_step(&mut self) -> bool {
         // A sync batch imports in one turn.
         let at_once = self.sync_target.is_syncing();
-        let shufflings = &mut self.shuffling_cache;
-        self.states.boundary_precompute_step(&self.spec, shufflings, self.last_applied, at_once)
+        self.states.boundary_precompute_step(&self.spec, at_once)
     }
 
     fn run_boundary_precompute(&mut self) {
@@ -685,7 +672,7 @@ impl BeaconStateTile {
     /// and next-epoch duties asked for at the boundary meet the old state.
     fn precompute_epoch_start(&mut self, slot: Slot) {
         let epoch = slot / SLOTS_PER_EPOCH;
-        if epoch > self.states.slot_state(self.last_applied).slot / SLOTS_PER_EPOCH {
+        if epoch > self.states.slot_state(self.states.last_applied()).slot / SLOTS_PER_EPOCH {
             self.precompute_next_epoch_shuffling(epoch);
         }
     }
@@ -706,7 +693,8 @@ impl BeaconStateTile {
             // Head-derived epoch, never the wall clock (wall-clock epochs
             // diverge from the head during sync and poison the cache).
             // Covers epochs with no blocks, where no post-apply hook fired.
-            let state_epoch = self.states.slot_state(self.last_applied).slot / SLOTS_PER_EPOCH;
+            let state_epoch =
+                self.states.slot_state(self.states.last_applied()).slot / SLOTS_PER_EPOCH;
             self.precompute_next_epoch_shuffling(state_epoch);
         }
         self.fork_choice_tick(|event| producers.produce(event));
@@ -716,7 +704,7 @@ impl BeaconStateTile {
         self.sync_contribution_pool.prune_before(floor);
         self.payload_attestation_pool.prune_before(floor);
         self.builder_bids.on_slot(slot);
-        let head = self.states.read_view(self.last_applied);
+        let head = self.states.read_view(self.states.last_applied());
         if let Some(custody_raised) = self.proposer_settings.on_slot(slot, &head) {
             producers.produce(custody_raised);
         }
@@ -882,7 +870,7 @@ impl BeaconStateTile {
 
         self.post_shufflings(|event| adapter.producers.produce(event));
 
-        if self.states.verify_deposits_before_gloas(&self.spec, self.last_applied) {
+        if self.states.verify_deposits_before_gloas(&self.spec, self.states.last_applied()) {
             adapter.mark_work();
         }
     }
@@ -1174,8 +1162,8 @@ impl BeaconStateTile {
         let state_id = &mut self.fork_choice.block_mut(block_root).state_id;
         let old = *state_id;
         *state_id = new;
-        if self.last_applied == old {
-            self.last_applied = new;
+        if self.states.last_applied() == old {
+            let _ = self.states.adopt(new);
         }
     }
 

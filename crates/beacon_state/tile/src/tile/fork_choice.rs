@@ -17,8 +17,7 @@ use silver_common::{
 
 use super::{BeaconStateTile, Feedback, Producers};
 use crate::{
-    payload_attestation_pool::PtcVote, payload_votes::PayloadVotes,
-    shuffling_cache::ShufflingRequest, stf, unverified::Unverified,
+    payload_attestation_pool::PtcVote, payload_votes::PayloadVotes, stf, unverified::Unverified,
 };
 
 impl BeaconStateTile {
@@ -36,7 +35,8 @@ impl BeaconStateTile {
     /// Justified is lifted only to resident roots; fall back to the head if
     /// somehow absent (boot before the anchor node is wired).
     fn justified_state(&mut self) -> StateId {
-        self.checkpoint_state(self.fork_choice.justified_checkpoint()).unwrap_or(self.last_applied)
+        self.checkpoint_state(self.fork_choice.justified_checkpoint())
+            .unwrap_or(self.states.last_applied())
     }
 
     /// `false` when none is pending.
@@ -82,8 +82,9 @@ impl BeaconStateTile {
         self.refresh_justified_balances();
         self.weigh_boost_parent_equivocators();
         self.fork_choice.recompute_head();
-        self.follow_head(emit);
-        self.shuffling_cache.protect_head(&self.states.read_view(self.last_applied));
+        if let Some(unsent) = self.states.follow(&self.spec, self.canonical_state_id()) {
+            self.publish_head_state(unsent, emit);
+        }
     }
 
     /// Runs on every recompute: a slashing can add equivocators mid-slot.
@@ -91,28 +92,11 @@ impl BeaconStateTile {
         let Some(parent) = self.fork_choice.equivocated_boost_parent() else { return };
         let (slot, state_id) = (parent.slot, parent.state_id);
         let justified = self.justified_state();
-        let view = self.states.read_view(state_id);
-        let request = ShufflingRequest::new(&view, slot / SLOTS_PER_EPOCH)
-            .expect("shuffling decision is in the block's state history");
-        let shuffling = self.shuffling_cache.get(request);
+        let (shuffling, validators) =
+            self.states.shuffling_and_validators(state_id, slot / SLOTS_PER_EPOCH, justified);
         let committees = (0..shuffling.committees_per_slot)
             .flat_map(|index| shuffling.committee(slot, index).iter().copied());
-        let validators = self.states.read_view(justified).validators;
         self.fork_choice.weigh_boost_parent_equivocators(committees, validators);
-    }
-
-    /// A block that lost fork choice, or a reorg by weight alone, leaves
-    /// `last_applied` off the head; move it to the head's state, advanced as
-    /// far as `last_applied` was.
-    fn follow_head(&mut self, emit: impl FnMut(BeaconStateEvent)) {
-        let head = self.canonical_state_id();
-        let head_slot = self.states.slot_state(head).slot;
-        if self.states.slot_state(head).latest_block_root == self.head_block_root() {
-            return;
-        }
-        let slot = head_slot.max(self.head_state_slot());
-        self.last_applied = self.states.state_at(&self.spec, head, slot);
-        self.publish_head_state(emit);
     }
 
     pub(super) fn publish_sync_gaps(&mut self, producers: &mut Producers) {
