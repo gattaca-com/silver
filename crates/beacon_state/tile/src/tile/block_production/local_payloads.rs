@@ -1,7 +1,7 @@
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{ProducedEnvelope, ssz_view::EXECUTION_PAYLOAD_ENVELOPE_MIN};
 
-use super::super::bid_pool::BidBranch;
+use crate::bid_pool::BidBranch;
 
 const MAX_CACHED_ENVELOPES: usize = 64;
 

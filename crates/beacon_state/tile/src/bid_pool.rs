@@ -2,11 +2,14 @@ use std::collections::hash_map::Entry;
 
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, ExecutionPayloadBid, Slot};
+use silver_common::ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker};
+
+use crate::feedback::Feedback;
 
 /// The branch a bid extends: a parent beacon block and, through its full or
 /// empty payload, a parent execution payload. Bids compete within a branch.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-pub(super) struct BidBranch {
+pub struct BidBranch {
     pub slot: Slot,
     pub parent_root: B256,
     pub parent_hash: B256,
@@ -36,24 +39,56 @@ struct BidPoolEntry {
 /// Highest-payout verified bid per branch, and how many bids each builder
 /// has had verified on each branch.
 #[derive(Default)]
-pub(super) struct BidPool {
+pub struct BidPool {
     slot: Slot,
     best: FxHashMap<BidBranch, BidPoolEntry>,
     counts: FxHashMap<(BidBranch, u64), u64>,
 }
 
 impl BidPool {
-    pub fn is_candidate(&self, bid: &ExecutionPayloadBid) -> bool {
+    pub fn admit(&self, bid: &ExecutionPayloadBid, clock: &SlotTicker) -> Result<(), Feedback> {
+        let is_current =
+            |slot| clock.is_current_slot_with_disparity(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY);
+        if !self.is_candidate(bid) ||
+            !(is_current(bid.slot) || (bid.slot > 0 && is_current(bid.slot - 1))) ||
+            clock.is_before_payload_attestation_due(bid.slot.saturating_sub(1))
+        {
+            return Err(Feedback::Ignore);
+        }
+        // In-protocol bids pay only through `value`; the pool also ranks
+        // out-of-protocol bids, so gossip refuses them here.
+        if bid.execution_payment != 0 {
+            return Err(Feedback::reject("bid has execution payment"));
+        }
+        Ok(())
+    }
+
+    fn is_candidate(&self, bid: &ExecutionPayloadBid) -> bool {
         self.best.get(&BidBranch::from(bid)).is_none_or(|best| payout(bid) > payout(&best.bid))
     }
 
+    /// Whether `bid`'s builder, allowed `limit` bids a branch, has one left.
+    pub fn has_room(&self, bid: &ExecutionPayloadBid, limit: u64) -> bool {
+        self.count(bid) < limit
+    }
+
     /// Verified bids from `bid`'s builder on `bid`'s branch.
-    pub fn count(&self, bid: &ExecutionPayloadBid) -> u64 {
+    fn count(&self, bid: &ExecutionPayloadBid) -> u64 {
         self.counts.get(&(BidBranch::from(bid), bid.builder_index)).copied().unwrap_or(0)
     }
 
     /// `bid` passed validation and its signature verified.
-    pub fn add(&mut self, bid: ExecutionPayloadBid, signature: [u8; 96]) {
+    pub fn record(
+        &mut self,
+        bid: ExecutionPayloadBid,
+        signature: [u8; 96],
+        has_room: bool,
+    ) -> Feedback {
+        self.add(bid, signature);
+        if has_room { Feedback::Accept } else { Feedback::Ignore }
+    }
+
+    fn add(&mut self, bid: ExecutionPayloadBid, signature: [u8; 96]) {
         let branch = BidBranch::from(&bid);
         *self.counts.entry((branch, bid.builder_index)).or_default() += 1;
         match self.best.entry(branch) {

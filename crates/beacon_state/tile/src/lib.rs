@@ -1,13 +1,17 @@
 #![allow(clippy::result_large_err)]
 
+mod bid_pool;
 mod block;
 pub mod counters;
 pub mod error;
 mod feedback;
 mod fork_choice;
 mod payload_attestation_pool;
+mod payload_execution_requests;
 mod payload_votes;
+mod proposer_preparations;
 mod seen_aggregates;
+mod seen_proposer_preferences;
 mod seen_validators;
 pub mod shuffling;
 mod shuffling_cache;
@@ -19,6 +23,7 @@ mod sync_contribution_pool;
 pub mod tile;
 mod unverified;
 mod validate;
+mod validator_custody;
 mod weak_subjectivity;
 
 #[cfg(test)]

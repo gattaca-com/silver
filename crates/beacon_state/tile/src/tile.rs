@@ -29,10 +29,14 @@ use silver_config::{PendingBounds, SyncingConfig};
 use silver_slashing::{SlashingDetection, SlashingPool};
 
 use crate::{
+    bid_pool::BidPool,
     error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
     payload_attestation_pool::PayloadAttestationPool,
+    payload_execution_requests::PayloadExecutionRequests,
+    proposer_preparations::ProposerPreparations,
     seen_aggregates::SeenAggregates,
+    seen_proposer_preferences::SeenProposerPreferences,
     seen_validators::{SeenIndices, SeenValidators},
     shuffling_cache::ShufflingCache,
     ssz_hash,
@@ -41,19 +45,15 @@ use crate::{
     tile::{
         attestation_pool::{AttestationPool, UnknownRootVotes},
         attestation_root_memo::AttestationRootMemo,
-        bid_pool::BidPool,
         block_production::{BlockProduction, Proposal},
         bls_change_pool::BlsChangePool,
         envelope_arrivals::EnvelopeArrivals,
         exit_pool::ExitPool,
         gossip::{BatchedVote, Vote},
         payload_attributes::PayloadAttributes,
-        payload_execution_requests::PayloadExecutionRequests,
         pending_aggregates::PendingAggregates,
         pending_blocks::{PendingBlocks, StagedVerdict},
         pending_envelopes::{BLOCK_WAIT_SLOTS, PendingEnvelopes},
-        proposer_preparations::ProposerPreparations,
-        seen_proposer_preferences::SeenProposerPreferences,
     },
     unverified::Unverified,
 };
@@ -61,7 +61,6 @@ use crate::{
 mod attestation_pool;
 // `pub` for the crate's `attestation_root_memo` criterion bench.
 pub mod attestation_root_memo;
-mod bid_pool;
 mod block;
 mod block_production;
 mod bls_change_pool;
@@ -72,19 +71,12 @@ mod fork_choice;
 mod gossip;
 mod orphan_pool;
 mod payload_attributes;
-mod payload_execution_requests;
 mod payload_publication;
 mod pending_aggregates;
 mod pending_blocks;
 mod pending_envelopes;
-mod proposer_preparations;
-mod seen_proposer_preferences;
 mod slashing_detection;
-mod validator_custody;
-
-pub use validator_custody::ValidatorCustody;
-
-pub use crate::feedback::Feedback;
+pub use crate::{feedback::Feedback, validator_custody::ValidatorCustody};
 
 /// Resolved once so each Status uses one fork's head metadata.
 #[derive(Clone, Copy)]

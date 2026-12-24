@@ -1,5 +1,4 @@
 use std::{
-    cell::Cell,
     fmt::{self, Display},
     mem,
 };
@@ -42,7 +41,6 @@ use super::{
     block::lookahead_proposer,
     pending_blocks::{BlockArrival, BlockBlocker},
     pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
-    seen_proposer_preferences::ProposerPreferences,
 };
 use crate::{
     counters::BeaconStateCounters,
@@ -755,55 +753,30 @@ impl BeaconStateTile {
             return Feedback::reject("bid malformed");
         };
         let signature = SignedExecutionPayloadBidView::signature(signed_bid);
-
-        if !self.payload_bids_pool.is_candidate(&bid) {
-            return Feedback::Ignore;
-        }
-        let is_current =
-            |slot| self.ticker.is_current_slot_with_disparity(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY);
-        let current_or_next = is_current(bid.slot) || (bid.slot > 0 && is_current(bid.slot - 1));
-        if !current_or_next {
-            return Feedback::Ignore;
-        }
-        if self.ticker.is_before_payload_attestation_due(bid.slot.saturating_sub(1)) {
-            return Feedback::Ignore;
-        }
-        // In-protocol bids pay only through `value`; the pool also ranks
-        // out-of-protocol bids, so this belongs to gossip, not the pool.
-        if bid.execution_payment != 0 {
-            return Feedback::reject("bid has execution payment");
-        }
-        let count = self.payload_bids_pool.count(&bid);
-        let proposing = self.proposes_at(&bid);
-        let over_limit = Cell::new(false);
-        // Our own proposal still weighs a higher bid past the limit, else a
-        // builder could show us only its low bids.
-        let within_limit = |_: &Builder, bid_limit| {
-            over_limit.set(count >= bid_limit);
-            !over_limit.get() || proposing
-        };
-        if let Err(feedback) = self.check_bid_on_parent(&bid, signature, within_limit) {
+        if let Err(feedback) = self.payload_bids_pool.admit(&bid, &self.ticker) {
             return feedback;
         }
-        self.payload_bids_pool.add(bid, *signature);
-        if over_limit.get() { Feedback::Ignore } else { Feedback::Accept }
-    }
-
-    fn proposes_at(&self, bid: &ExecutionPayloadBid) -> bool {
-        self.fork_choice
+        let proposing = self
+            .fork_choice
             .shuffling_dependent_root(&bid.parent_block_root, bid.slot / SLOTS_PER_EPOCH)
-            .is_some_and(|root| self.seen_proposer_preferences.is_local(bid.slot, &root))
+            .is_some_and(|root| self.seen_proposer_preferences.is_local(bid.slot, &root));
+        // Our own proposal still weighs a higher bid past the limit, else a
+        // builder could show us only its low bids.
+        match self.check_bid_on_parent(&bid, signature, |_, has_room| has_room || proposing) {
+            Ok(has_room) => self.payload_bids_pool.record(bid, *signature, has_room),
+            Err(feedback) => feedback,
+        }
     }
 
     /// What a bid must pass however it arrived: its parent, its builder's
-    /// standing, then `accepts_builder` given the builder's bid limit, then its
-    /// signature.
+    /// standing, then `accepts_builder` given whether the builder is within its
+    /// bid limit, then its signature. Returns that limit.
     pub(super) fn check_bid_on_parent(
         &mut self,
         bid: &ExecutionPayloadBid,
         signature: &[u8; 96],
-        accepts_builder: impl Fn(&Builder, u64) -> bool,
-    ) -> Result<(), Feedback> {
+        accepts_builder: impl Fn(&Builder, bool) -> bool,
+    ) -> Result<bool, Feedback> {
         if bid.block_hash == bid.parent_block_hash {
             return Err(Feedback::reject("bid block hash equals parent"));
         }
@@ -861,7 +834,8 @@ impl BeaconStateTile {
                 return Err(Feedback::Ignore);
             }
         }
-        if !accepts_builder(builder, registry.bid_limit(bid.builder_index)) {
+        let has_room = self.payload_bids_pool.has_room(bid, registry.bid_limit(bid.builder_index));
+        if !accepts_builder(builder, has_room) {
             return Err(Feedback::Ignore);
         }
 
@@ -877,7 +851,7 @@ impl BeaconStateTile {
             return Err(Feedback::reject("bid bad signature"));
         }
 
-        Ok(())
+        Ok(has_room)
     }
 
     /// Retunrs whetehr the parent payload was full or not.
@@ -998,28 +972,19 @@ impl BeaconStateTile {
             return Feedback::reject("proposer preferences size");
         };
         let prefs = SignedProposerPreferencesView::message(signed);
-        let proposal_slot = Prefs::proposal_slot(prefs);
-        let dependent_root = *Prefs::dependent_root(prefs);
-
-        let seen = self.seen_proposer_preferences.contains(proposal_slot, &dependent_root);
-        // Local duplicates still need authentication before enabling payload
-        // preparation.
-        if seen && !local {
-            return Feedback::AlreadySeen;
-        }
-        let proposal_epoch = proposal_slot / SLOTS_PER_EPOCH;
-        if !self.spec.gloas_active_at(proposal_epoch) {
-            return Feedback::Ignore;
-        }
-        if self.ticker.is_past_slot(proposal_slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
-            return Feedback::Ignore;
-        }
+        let proposal_epoch = Prefs::proposal_slot(prefs) / SLOTS_PER_EPOCH;
         let lookahead_start = compute_shuffling_lookahead_start_slot(proposal_epoch);
-        if self.ticker.is_future_slot(lookahead_start, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
-            return Feedback::Ignore;
+        if let Err(feedback) = self.seen_proposer_preferences.admit(
+            signed,
+            local,
+            lookahead_start,
+            &self.ticker,
+            &self.spec,
+        ) {
+            return feedback;
         }
 
-        let Some(idx) = self.fork_choice.find_node_idx(&dependent_root) else {
+        let Some(idx) = self.fork_choice.find_node_idx(Prefs::dependent_root(prefs)) else {
             return Feedback::Ignore;
         };
         let dependent_slot = compute_shuffling_dependent_slot(proposal_epoch);
@@ -1033,44 +998,7 @@ impl BeaconStateTile {
         let at_lookahead =
             self.epoch_start_state(self.fork_choice.node(idx).state_id, lookahead_start);
         let view = self.states.read_view(at_lookahead);
-        let validator_index = Prefs::validator_index(prefs);
-        let lookahead_idx = (proposal_slot - lookahead_start) as usize;
-        if view.epoch.proposer_at(lookahead_idx) != Some(validator_index) {
-            return Feedback::reject("proposer preferences wrong proposer");
-        }
-
-        let domain = bls::compute_domain(
-            bls::DOMAIN_PROPOSER_PREFERENCES,
-            self.spec.fork_version_at(proposal_slot / SLOTS_PER_EPOCH),
-            &view.imm.genesis_validators_root,
-        );
-        let signing_root = bls::compute_signing_root(&Prefs::hash_tree_root(prefs), &domain);
-        let pubkey = view.validators.pubkey_decompressed(validator_index as usize);
-        if !bls::verify_one(pubkey, SignedProposerPreferencesView::signature(signed), &signing_root)
-        {
-            return Feedback::reject("proposer preferences bad signature");
-        }
-
-        let target_gas_limit = Prefs::target_gas_limit(prefs);
-        let became_local = self.seen_proposer_preferences.insert(
-            proposal_slot,
-            dependent_root,
-            ProposerPreferences { fee_recipient: *Prefs::fee_recipient(prefs), target_gas_limit },
-            local,
-        );
-        if became_local &&
-            let Some(recommended) = self.spec.scheduled_gas_limit(proposal_epoch) &&
-            target_gas_limit > recommended
-        {
-            silver_log::warn!(
-                slot = proposal_slot,
-                epoch = proposal_epoch,
-                configured = target_gas_limit,
-                recommended,
-                "honouring a gas limit preference above the recommended maximum"
-            );
-        }
-        if seen { Feedback::AlreadySeen } else { Feedback::Accept }
+        self.seen_proposer_preferences.record(signed, local, &view, lookahead_start, &self.spec)
     }
 
     /// EF `fork_choice` vector path only: production gossip reaches the same

@@ -14,7 +14,7 @@ impl ValidatorCustody {
         Self { node_id, custody_group_count }
     }
 
-    pub(super) fn raise(
+    pub(crate) fn raise(
         &mut self,
         attached_balances: impl Iterator<Item = u64>,
         from_slot: u64,
