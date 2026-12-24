@@ -2,12 +2,15 @@ use silver_beacon_state_data::{B256, ShufflingId, Slot, bls::Signature};
 use silver_common::ssz_view::{AttestationDataView, MAX_COMMITTEES_PER_SLOT};
 
 use super::{
-    AttestationPool, InsertOutcome,
+    InsertOutcome,
     committee_bits::{CommitteeBits, Participants},
     committee_store::{CommitteeId, CommitteeStore},
-    vote_candidates::{MAX_SLOT_CANDIDATES, VoteCandidates},
+    vote_candidates::{MAX_SLOT_CANDIDATES, RETAINED_SLOTS, VoteCandidates},
 };
-use crate::counters::BeaconStateCounters;
+use crate::{
+    counters::BeaconStateCounters,
+    stf::{BlockVote, EpochShuffling, VoteTarget},
+};
 
 const BUFFERED_SLOTS: usize = 3;
 const MAX_BUFFERED_CANDIDATES: usize = BUFFERED_SLOTS * MAX_SLOT_CANDIDATES;
@@ -17,7 +20,7 @@ const MAX_BUFFERED_AGGREGATES: usize = 2 * 16 * MAX_COMMITTEES_PER_SLOT;
 /// Signature-verified votes waiting for their block or its payload, buffered
 /// collapsed: a committee keeps its singles only as their sum. The checks that
 /// need the block run when it arrives, before the votes reach the pool.
-pub(crate) struct UnknownRootVotes {
+pub(super) struct UnknownRootVotes {
     candidates: VoteCandidates<BUFFERED_SLOTS>,
     store: CommitteeStore,
     /// The shuffling the committee positions were read from; one block may
@@ -26,7 +29,7 @@ pub(crate) struct UnknownRootVotes {
 }
 
 impl UnknownRootVotes {
-    pub(crate) fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             candidates: VoteCandidates::new(),
             store: CommitteeStore::new(
@@ -40,7 +43,7 @@ impl UnknownRootVotes {
 
     /// Returns whether no candidate held the vote's data before.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn insert(
+    pub(super) fn insert(
         &mut self,
         data: AttestationDataView,
         committee_index: u64,
@@ -51,17 +54,23 @@ impl UnknownRootVotes {
         signature: &Signature,
     ) -> bool {
         let existing = self.candidates.find(data.slot(), data_root);
-        let outcome = match existing {
-            Some(id) if self.shufflings[id] != shuffling => InsertOutcome::Invalid,
-            _ => self.try_insert(
+        let outcome = match (existing, CommitteeBits::new(participants, committee_len)) {
+            (Some(id), _) if self.shufflings[id] != shuffling => InsertOutcome::Invalid,
+            (_, Err(outcome)) => outcome,
+            (_, Ok(bits)) => match self.candidates.committee(
+                &mut self.store,
                 data,
-                committee_index,
                 data_root,
+                committee_index as usize,
                 committee_len,
-                participants,
-                shuffling,
-                signature,
-            ),
+                true,
+            ) {
+                Ok(committee) => {
+                    self.shufflings[committee.candidate()] = shuffling;
+                    self.store.insert(committee, bits, signature)
+                }
+                Err(outcome) => outcome,
+            },
         };
         if !matches!(outcome, InsertOutcome::Inserted | InsertOutcome::Duplicate) {
             BeaconStateCounters::UnknownRootVotesDropped.add(participants.count());
@@ -69,117 +78,89 @@ impl UnknownRootVotes {
         existing.is_none()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn try_insert(
-        &mut self,
-        data: AttestationDataView,
-        committee_index: u64,
-        data_root: B256,
-        committee_len: usize,
-        participants: Participants,
-        shuffling: ShufflingId,
-        signature: &Signature,
-    ) -> InsertOutcome {
-        let bits = match CommitteeBits::new(participants, committee_len) {
-            Ok(bits) => bits,
-            Err(outcome) => return outcome,
-        };
-        match self.candidates.committee(
-            &mut self.store,
-            data,
-            data_root,
-            committee_index as usize,
-            committee_len,
-            true,
-        ) {
-            Ok(committee) => {
-                self.shufflings[committee.candidate()] = shuffling;
-                self.store.insert(committee, bits, signature)
-            }
-            Err(outcome) => outcome,
-        }
-    }
-
     /// The first candidate from id `from` that holds votes for a block
-    /// `is_known` accepts.
-    pub(crate) fn next_with_known_block(
+    /// `is_known` accepts, with the shuffling its attesters were found in.
+    pub(super) fn next_with_known_block(
         &self,
         from: usize,
         is_known: impl Fn(&B256) -> bool,
-    ) -> Option<usize> {
-        (from..MAX_BUFFERED_CANDIDATES).find(|&id| {
+    ) -> Option<(usize, AttestationDataView<'_>, ShufflingId)> {
+        let id = (from..MAX_BUFFERED_CANDIDATES).find(|&id| {
             let candidate = &self.candidates[id];
             candidate.committees().next().is_some() &&
                 is_known(candidate.data().beacon_block_root())
-        })
+        })?;
+        Some((id, self.candidates[id].data(), self.shufflings[id]))
     }
 
-    pub(crate) fn data(&self, id: usize) -> AttestationDataView<'_> {
-        self.candidates[id].data()
-    }
-
-    pub(crate) fn shuffling(&self, id: usize) -> ShufflingId {
-        self.shufflings[id]
-    }
-
-    /// Candidate `id`'s committee indices with the positions that voted.
-    pub(crate) fn committees(
+    /// Fills `out` with candidate `id`'s attesters.
+    pub(super) fn attesters_into(
         &self,
         id: usize,
-    ) -> impl Iterator<Item = (usize, impl Iterator<Item = usize> + '_)> + '_ {
-        self.candidates[id]
-            .committees()
-            .map(move |index| (index, self.store.attesters(CommitteeId::new(id, index)).members()))
-    }
-
-    pub(crate) fn vote_count(&self, id: usize) -> u64 {
-        self.candidates[id]
-            .committees()
-            .map(|index| u64::from(self.store.attesters(CommitteeId::new(id, index)).count()))
-            .sum()
-    }
-
-    /// Hands candidate `id`'s committees to `pool`: the singles as their sum,
-    /// each aggregate as itself.
-    pub(crate) fn promote_into(&self, id: usize, pool: &mut AttestationPool) -> bool {
+        shuffling: &EpochShuffling<'_>,
+        out: &mut Vec<u32>,
+    ) -> VoteTarget {
         let candidate = &self.candidates[id];
+        let target = BlockVote::from(candidate.data()).target;
+        out.clear();
+        for index in candidate.committees() {
+            let members = shuffling.committee(target.attestation_slot, index);
+            let positions = self.store.attesters(CommitteeId::new(id, index)).members();
+            out.extend(positions.map(|position| members[position]));
+        }
+        target
+    }
+
+    /// Hands candidate `id`'s committees to the pool: the singles as their sum,
+    /// each aggregate as itself.
+    pub(super) fn promote_into(
+        &self,
+        id: usize,
+        pooled: &mut VoteCandidates<RETAINED_SLOTS>,
+        store: &mut CommitteeStore,
+        collapse_floor: Slot,
+    ) -> bool {
+        let candidate = &self.candidates[id];
+        let (data, data_root) = (candidate.data(), *candidate.data_root());
         let mut full = false;
         for index in candidate.committees() {
-            let committee = CommitteeId::new(id, index);
-            let committee_len = self.store.committee_len(committee);
-            let singles = self.store.singles(committee);
-            if !singles.is_empty() {
-                let outcome = pool.insert_singles_sum(
-                    candidate.data(),
-                    index,
-                    *candidate.data_root(),
-                    committee_len,
-                    singles,
-                    self.store.singles_sum(committee),
-                );
-                full |= outcome == InsertOutcome::Full;
+            let buffered = CommitteeId::new(id, index);
+            if self.store.attesters(buffered).is_empty() {
+                continue;
             }
-            for (bits, signature) in self.store.aggregate_entries(committee) {
-                let outcome = pool.insert(
-                    candidate.data(),
-                    index as u64,
-                    *candidate.data_root(),
-                    committee_len,
-                    *bits,
-                    signature,
-                );
-                full |= outcome == InsertOutcome::Full;
+            let singles = self.store.singles(buffered);
+            let collapsed = !singles.is_empty() || data.slot() < collapse_floor;
+            let committee_len = self.store.committee_len(buffered);
+            match pooled.committee(store, data, data_root, index, committee_len, collapsed) {
+                Ok(committee) => {
+                    if !singles.is_empty() {
+                        store.collapse(committee);
+                        let sum = self.store.singles_sum(buffered);
+                        full |=
+                            store.add_singles_sum(committee, singles, sum) == InsertOutcome::Full;
+                    }
+                    for (bits, signature) in self.store.aggregate_entries(buffered) {
+                        full |= store.insert(committee, *bits, signature) == InsertOutcome::Full;
+                    }
+                }
+                Err(outcome) => full |= outcome == InsertOutcome::Full,
             }
         }
         !full
     }
 
-    pub(crate) fn close(&mut self, id: usize) {
+    /// Returns how many votes candidate `id` held.
+    pub(super) fn close(&mut self, id: usize) -> u64 {
         let store = &mut self.store;
-        self.candidates.close(id, |committee| store.close(committee));
+        let mut votes = 0;
+        self.candidates.close(id, |committee| {
+            votes += u64::from(store.attesters(committee).count());
+            store.close(committee);
+        });
+        votes
     }
 
-    pub(crate) fn on_slot(&mut self, slot: Slot) {
+    pub(super) fn on_slot(&mut self, slot: Slot) {
         let store = &mut self.store;
         let mut expired = 0;
         self.candidates.prune_before(slot.saturating_sub(1), |committee| {

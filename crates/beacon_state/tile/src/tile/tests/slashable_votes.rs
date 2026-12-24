@@ -426,7 +426,7 @@ fn signed_epoch(
     let bbr = tile.head_block_root();
     let head = tile.canonical_state_id();
     let id = ShufflingId::from_state(&tile.states.read_view(head), 0).unwrap();
-    let Committees { view, shuffling } = tile.states.committees(head, id);
+    let Committees { view, shuffling, .. } = tile.states.committees(head, id);
     let domain = bls::compute_domain(
         bls::DOMAIN_BEACON_ATTESTER,
         view.epoch.fork_version_at(0),
@@ -506,7 +506,8 @@ fn vote_flush_timing() {
             rig.tile.publish_slashings(&mut rig.adapter.producers);
             totals[setting] += start.elapsed();
 
-            let accepted = (0..VALIDATORS).filter(|&v| rig.tile.seen_attesters.contains(0, v));
+            let accepted =
+                (0..VALIDATORS).filter(|&v| rig.tile.attestation_pool.has_seen_attester(0, v));
             assert_eq!(accepted.count(), VALIDATORS, "every vote verifies");
         }
     }

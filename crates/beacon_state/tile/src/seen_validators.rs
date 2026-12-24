@@ -1,4 +1,4 @@
-use silver_beacon_state_data::{Epoch, Slot};
+use silver_beacon_state_data::{Epoch, SLOTS_PER_EPOCH, Slot};
 use silver_common::ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker};
 
 use crate::feedback::Feedback;
@@ -43,6 +43,22 @@ impl SeenValidators {
         }
         self.rotate_to(clock.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY));
         if self.contains(slot, validator as usize) {
+            return Err(Feedback::AlreadySeen);
+        }
+        Ok(())
+    }
+
+    /// Rotates to the newest epoch a vote can legitimately carry right now, so
+    /// an early next-epoch vote has a bitset.
+    pub fn admit_at_epoch(
+        &mut self,
+        clock: &SlotTicker,
+        target_epoch: Epoch,
+        validator: u64,
+    ) -> Result<(), Feedback> {
+        let newest_slot = clock.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY);
+        self.rotate_to(newest_slot / SLOTS_PER_EPOCH);
+        if self.contains(target_epoch, validator as usize) {
             return Err(Feedback::AlreadySeen);
         }
         Ok(())

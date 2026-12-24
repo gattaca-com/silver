@@ -359,11 +359,11 @@ impl StateStore {
         guard.set_state_id(*head);
     }
 
-    /// Shuffles unless `shuffling`, which state `id` must decide, is cached.
-    pub(super) fn committees(&mut self, id: StateId, shuffling: ShufflingId) -> Committees<'_> {
+    /// Shuffles unless `shuffling_id`, which state `id` must decide, is cached.
+    pub(super) fn committees(&mut self, id: StateId, shuffling_id: ShufflingId) -> Committees<'_> {
         let view = self.owner.read_view(id);
-        let shuffling = self.shuffling_cache.get(ShufflingRequest::of(&view, shuffling));
-        Committees { view, shuffling }
+        let shuffling = self.shuffling_cache.get(ShufflingRequest::of(&view, shuffling_id));
+        Committees { view, shuffling, shuffling_id }
     }
 
     pub(super) fn cached_shuffling(&self, id: ShufflingId) -> Option<EpochShuffling<'_>> {

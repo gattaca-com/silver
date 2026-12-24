@@ -1,7 +1,7 @@
 use core::ops::Range;
 
 use flux_profiler::timed;
-use silver_beacon_state_data::{B256, Epoch, RandaoMixesView, StateView};
+use silver_beacon_state_data::{B256, Epoch, RandaoMixesView, ShufflingId, StateView};
 use silver_common::merkle::sha256;
 use silver_preset::SHUFFLE_ROUND_COUNT;
 
@@ -16,6 +16,7 @@ pub const DOMAIN_SYNC_COMMITTEE: u32 = 7;
 pub struct Committees<'a> {
     pub view: StateView<'a>,
     pub shuffling: EpochShuffling<'a>,
+    pub shuffling_id: ShufflingId,
 }
 
 #[derive(Clone, Copy)]
