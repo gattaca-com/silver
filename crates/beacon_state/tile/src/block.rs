@@ -1,5 +1,5 @@
 use silver_beacon_state_data::{B256, BeaconBlockHeader, Checkpoint, StateId};
-use silver_common::ssz_hash::BlockFork;
+use silver_common::{BlockSource, routes::BlockPin, ssz_hash::BlockFork};
 
 use crate::{fork_choice::PayloadStatus, stf::BlockVotes};
 
@@ -19,4 +19,35 @@ pub struct AppliedBlock {
     pub execution_block_hash: B256,
     pub bid_block_hash: B256,
     pub votes: BlockVotes,
+}
+
+/// A block whose post-state is committed but which waits for its data columns
+/// before entering fork choice. The pin keeps its bytes until import.
+pub struct StagedBlock {
+    pub parsed: ParsedBlock,
+    pub applied: AppliedBlock,
+    pub ssz: BlockPin,
+    pub source: BlockSource,
+    pub el_valid: bool,
+}
+
+impl StagedBlock {
+    #[cfg(test)]
+    pub fn with_state_id(
+        parsed: ParsedBlock,
+        id: StateId,
+        ssz: BlockPin,
+        source: BlockSource,
+        votes: BlockVotes,
+    ) -> Self {
+        let applied = AppliedBlock {
+            id,
+            justified: Checkpoint::default(),
+            unrealized: Default::default(),
+            execution_block_hash: [0u8; 32],
+            bid_block_hash: [0u8; 32],
+            votes,
+        };
+        Self { parsed, applied, ssz, source, el_valid: false }
+    }
 }

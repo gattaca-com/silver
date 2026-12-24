@@ -49,8 +49,7 @@ impl BeaconStateTile {
         self.payload_execution_requests
             .drop_outdated(|root| fork_choice.find_node_idx(root).is_some());
         self.pending_envelopes
-            .drop_checked_unless(|root| fork_choice.find_node_idx(root).is_some());
-        self.el_rejected_envelopes.retain(|_, root| fork_choice.find_node_idx(root).is_some());
+            .drop_outdated(finalized_slot, |root| fork_choice.find_node_idx(root).is_some());
 
         // `on_slot_start` may have rolled the head past the last node, and
         // staged blocks hold committed ids of their own: neither is a
@@ -64,7 +63,6 @@ impl BeaconStateTile {
                 .chain(self.block_production.state_ids_mut()),
         );
 
-        self.clear_finalized_held(finalized_slot);
         self.detection.proposals.prune_finalized(finalized_slot);
 
         let finalized = self.states.read_view(self.fork_choice.node(0).state_id);

@@ -2,11 +2,14 @@
 
 mod block;
 pub mod counters;
+mod envelope_arrivals;
 pub mod error;
 mod feedback;
 mod fork_choice;
 mod payload_attestation_pool;
 mod payload_votes;
+mod pending_blocks;
+mod pending_envelopes;
 mod seen_aggregates;
 mod seen_validators;
 pub mod shuffling;

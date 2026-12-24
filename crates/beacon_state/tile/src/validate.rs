@@ -1,9 +1,13 @@
 use silver_beacon_state_data::{
     Epoch, Payload, SLOTS_PER_EPOCH, Slot, SpecConfig, StateWriterView, ValidatorsView,
 };
-use silver_common::ssz_view::{
-    ATTESTATION_FIXED, AttestationDataView, AttestationView, ExecutionPayloadView,
-    PROPOSER_SLASHING_SIZE, ProposerSlashingView,
+use silver_common::{
+    ExecutionBlockHeader,
+    ssz_view::{
+        ATTESTATION_FIXED, AttestationDataView, AttestationView,
+        ExecutionPayloadEnvelopeView as Envelope, ExecutionPayloadView, PROPOSER_SLASHING_SIZE,
+        ProposerSlashingView, SignedExecutionPayloadEnvelopeView as SignedPayload,
+    },
 };
 
 use crate::{
@@ -20,6 +24,19 @@ use crate::{
 #[inline]
 pub fn attestation_index_ok(is_gloas: bool, index: u64) -> bool {
     if is_gloas { index < 2 } else { index == 0 }
+}
+
+/// Spec #5770: the payload's block hash, recomputed from its body. A builder
+/// cannot sign several bodies under one hash.
+pub fn envelope_block_hash_matches(signed: &[u8]) -> bool {
+    let envelope = SignedPayload::message(signed);
+    let payload = Envelope::payload(envelope);
+    ExecutionBlockHeader::gloas(
+        payload,
+        Envelope::parent_beacon_block_root(envelope),
+        Envelope::execution_requests(envelope),
+    )
+    .is_some_and(|header| header.hash() == *ExecutionPayloadView::block_hash(payload))
 }
 
 pub fn validate_attestation_data(
