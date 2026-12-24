@@ -29,6 +29,8 @@ use silver_config::{PendingBounds, SyncingConfig};
 use silver_slashing::{SlashingDetection, SlashingPool};
 
 use crate::{
+    attestation_pool::{AttestationPool, UnknownRootVotes},
+    attestation_root_memo::AttestationRootMemo,
     error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
     payload_attestation_pool::PayloadAttestationPool,
@@ -37,8 +39,6 @@ use crate::{
     ssz_hash,
     sync_contribution_pool::SyncContributionPool,
     tile::{
-        attestation_pool::{AttestationPool, UnknownRootVotes},
-        attestation_root_memo::AttestationRootMemo,
         bid_pool::BidPool,
         block_production::{BlockProduction, Proposal},
         bls_change_pool::BlsChangePool,
@@ -57,10 +57,9 @@ use crate::{
     unverified::Unverified,
 };
 
-mod attestation_pool;
 mod precomputed_epochs;
 // `pub` for the crate's `attestation_root_memo` criterion bench.
-pub mod attestation_root_memo;
+pub use crate::attestation_root_memo;
 mod bid_pool;
 mod block;
 mod block_production;

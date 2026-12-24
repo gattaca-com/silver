@@ -42,7 +42,7 @@ struct BlockAttestation {
 /// overlap, so their signatures simply add, and in the committee's first
 /// attestation the singles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::tile) struct CommitteeAttestation {
+pub struct CommitteeAttestation {
     pub(super) committee: u32,
     aggregates: u32,
     pub(super) with_singles: bool,
@@ -249,7 +249,7 @@ mod tests {
     use silver_beacon_state_data::bls::Signature;
 
     use super::*;
-    use crate::tile::attestation_pool::{MAX_POOLED_AGGREGATES, MAX_POOLED_SINGLES};
+    use crate::attestation_pool::{MAX_POOLED_AGGREGATES, MAX_POOLED_SINGLES};
 
     const BLANK_SIGNATURE: Signature = unsafe { std::mem::zeroed() };
 

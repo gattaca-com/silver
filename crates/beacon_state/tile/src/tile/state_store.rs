@@ -21,6 +21,7 @@ use super::{
 use crate::{
     Error,
     error::BlockError,
+    shuffling::Committees,
     stf::{self, BlockInput, BlockVotes, EpochShuffling, ShufflingRef, StfScratch},
     weak_subjectivity::{weak_subjectivity_period_fulu, weak_subjectivity_period_gloas},
 };
@@ -35,11 +36,6 @@ pub(super) struct StateStore {
     epoch_transition_job: Option<EpochTransitionJob>,
     stf_scratch: StfScratch,
     fork_data_roots: ForkDataRoots,
-}
-
-pub(super) struct Committees<'a> {
-    pub(super) view: StateView<'a>,
-    pub(super) shuffling: EpochShuffling<'a>,
 }
 
 impl StateStore {

@@ -38,14 +38,13 @@ use silver_ssz::ssz_view::SignedExecutionPayloadBidView;
 
 use super::{
     BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers,
-    attestation_pool::{InsertOutcome, Participants},
     block::lookahead_proposer,
     pending_blocks::{BlockArrival, BlockBlocker},
     pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     seen_proposer_preferences::ProposerPreferences,
-    state_store::Committees,
 };
 use crate::{
+    attestation_pool::{InsertOutcome, Participants},
     counters::BeaconStateCounters,
     error::{EnvelopeError, RejectReason, VoluntaryExitError},
     fork_choice::{
@@ -55,6 +54,7 @@ use crate::{
     merkle,
     payload_attestation_pool::PtcVote,
     seen_aggregates::Coverage,
+    shuffling::Committees,
     ssz_hash,
     stf::{
         self, decode_bid, is_gas_limit_target_compatible, max_gas_limit_after,
