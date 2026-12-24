@@ -92,7 +92,7 @@ impl ProductionRig {
     }
 
     fn pool_bid(&mut self) {
-        self.tile.payload_bids_pool.add(self.bid.clone(), self.signature);
+        self.tile.payload_bids_pool.record(self.bid.clone(), self.signature, u64::MAX);
     }
 
     fn start(&mut self, id: u64) -> EnginePreparePayloadReq {

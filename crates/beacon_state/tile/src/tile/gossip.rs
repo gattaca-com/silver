@@ -1,5 +1,4 @@
 use std::{
-    cell::Cell,
     fmt::{self, Display},
     mem,
 };
@@ -754,55 +753,30 @@ impl BeaconStateTile {
             return Feedback::reject("bid malformed");
         };
         let signature = SignedExecutionPayloadBidView::signature(signed_bid);
-
-        if !self.payload_bids_pool.is_candidate(&bid) {
-            return Feedback::Ignore;
-        }
-        let is_current =
-            |slot| self.ticker.is_current_slot_with_disparity(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY);
-        let current_or_next = is_current(bid.slot) || (bid.slot > 0 && is_current(bid.slot - 1));
-        if !current_or_next {
-            return Feedback::Ignore;
-        }
-        if self.ticker.is_before_payload_attestation_due(bid.slot.saturating_sub(1)) {
-            return Feedback::Ignore;
-        }
-        // In-protocol bids pay only through `value`; the pool also ranks
-        // out-of-protocol bids, so this belongs to gossip, not the pool.
-        if bid.execution_payment != 0 {
-            return Feedback::reject("bid has execution payment");
-        }
-        let count = self.payload_bids_pool.count(&bid);
-        let proposing = self.proposes_at(&bid);
-        let over_limit = Cell::new(false);
-        // Our own proposal still weighs a higher bid past the limit, else a
-        // builder could show us only its low bids.
-        let within_limit = |_: &Builder, bid_limit| {
-            over_limit.set(count >= bid_limit);
-            !over_limit.get() || proposing
-        };
-        if let Err(feedback) = self.check_bid_on_parent(&bid, signature, within_limit) {
+        if let Err(feedback) = self.payload_bids_pool.admit(&bid, &self.ticker) {
             return feedback;
         }
-        self.payload_bids_pool.add(bid, *signature);
-        if over_limit.get() { Feedback::Ignore } else { Feedback::Accept }
-    }
-
-    fn proposes_at(&self, bid: &ExecutionPayloadBid) -> bool {
-        self.fork_choice
+        let proposing = self
+            .fork_choice
             .shuffling_dependent_root(&bid.parent_block_root, bid.slot / SLOTS_PER_EPOCH)
-            .is_some_and(|root| self.seen_proposer_preferences.is_local(bid.slot, &root))
+            .is_some_and(|root| self.seen_proposer_preferences.is_local(bid.slot, &root));
+        // Our own proposal still weighs a higher bid past the limit, else a
+        // builder could show us only its low bids.
+        match self.check_bid_on_parent(&bid, signature, |_, has_room| has_room || proposing) {
+            Ok(limit) => self.payload_bids_pool.record(bid, *signature, limit),
+            Err(feedback) => feedback,
+        }
     }
 
     /// What a bid must pass however it arrived: its parent, its builder's
-    /// standing, then `accepts_builder` given the builder's bid limit, then its
-    /// signature.
+    /// standing, then `accepts_builder` given whether the builder is within its
+    /// bid limit, then its signature. Returns that limit.
     pub(super) fn check_bid_on_parent(
         &mut self,
         bid: &ExecutionPayloadBid,
         signature: &[u8; 96],
-        accepts_builder: impl Fn(&Builder, u64) -> bool,
-    ) -> Result<(), Feedback> {
+        accepts_builder: impl Fn(&Builder, bool) -> bool,
+    ) -> Result<u64, Feedback> {
         if bid.block_hash == bid.parent_block_hash {
             return Err(Feedback::reject("bid block hash equals parent"));
         }
@@ -860,7 +834,8 @@ impl BeaconStateTile {
                 return Err(Feedback::Ignore);
             }
         }
-        if !accepts_builder(builder, registry.bid_limit(bid.builder_index)) {
+        let bid_limit = registry.bid_limit(bid.builder_index);
+        if !accepts_builder(builder, self.payload_bids_pool.has_room(bid, bid_limit)) {
             return Err(Feedback::Ignore);
         }
 
@@ -876,7 +851,7 @@ impl BeaconStateTile {
             return Err(Feedback::reject("bid bad signature"));
         }
 
-        Ok(())
+        Ok(bid_limit)
     }
 
     /// Retunrs whetehr the parent payload was full or not.
