@@ -26,6 +26,7 @@ use silver_common::{
     typed,
 };
 use silver_config::{PendingBounds, SyncingConfig};
+use silver_slashing::SlashingDetection;
 
 use crate::{
     error::RejectReason,
@@ -78,6 +79,7 @@ mod pending_envelopes;
 mod proposer_preparations;
 mod seen_proposer_preferences;
 mod shuffling_cache;
+mod slashing_detection;
 mod state_store;
 mod validator_custody;
 
@@ -165,6 +167,8 @@ pub struct BeaconStateTile {
     operations: Operations,
     /// The attesters of the message under check.
     attesters: Vec<u32>,
+    detection: SlashingDetection,
+    proof_handoff_stalled: bool,
 
     states: StateStore,
 
@@ -256,7 +260,15 @@ impl BeaconStateTile {
         let mut owner = BeaconStateOwner::new(state);
         let val_cap = owner.state().validators.finalized().capacity();
         let validators = owner.state().validators.finalized().validator_count();
-        let operations = Operations::new(val_cap, validators, surround_epochs);
+        let detection = SlashingDetection::new(surround_epochs, validators);
+        if surround_epochs > 0 {
+            silver_log::info!(
+                surround_epochs,
+                validators,
+                reserved_mib = detection.reserved_bytes() >> 20,
+                "reserved surround vote history"
+            );
+        }
         let (anchor, anchor_header) = Self::roll_anchor(&mut owner, expected_root);
         let mut tile = Self {
             sync_target: SyncUpdate::default(),
@@ -280,8 +292,10 @@ impl BeaconStateTile {
             default_fee_recipient,
             payload_attributes: PayloadAttributes::default(),
             block_production: BlockProduction::new(payload_timeout),
-            operations,
+            operations: Operations::new(val_cap),
             attesters: Vec::with_capacity(MAX_ATTESTING_INDICES),
+            detection,
+            proof_handoff_stalled: false,
             attestation_root_memo: AttestationRootMemo::default(),
             last_applied: anchor,
             justified_balances_pending: false,
@@ -989,20 +1003,6 @@ impl BeaconStateTile {
         if self.states.verify_deposits_before_gloas(&self.spec, self.last_applied) {
             adapter.mark_work();
         }
-    }
-
-    fn publish_slashings(&mut self, producers: &mut Producers) {
-        if !self.operations.has_proofs(self.ticker.current_slot()) {
-            return;
-        }
-        let head = self.states.read_view(self.canonical_state_id());
-        self.operations.publish_proofs(
-            &head,
-            &self.spec,
-            &self.ticker,
-            &mut self.events_producer,
-            |event| producers.produce(event),
-        );
     }
 
     fn consume_gossip(

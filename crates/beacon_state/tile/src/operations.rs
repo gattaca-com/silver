@@ -1,56 +1,54 @@
+use std::collections::hash_map::Entry;
+
 use flux::spine::SpineProducer;
-use silver_beacon_state_data::{B256, SLOTS_PER_EPOCH, Slot, SpecConfig, StateView, bls};
+use rustc_hash::FxHashMap;
+use silver_beacon_state_data::{SLOTS_PER_EPOCH, SpecConfig, StateReadView, StateView, bls};
 use silver_common::{
-    BeaconStateEvent, BlockSource, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, SlashingKind,
-    TCacheProducer, TProducer,
+    BeaconStateEvent, PoolChange, SlashingKind, TProducer,
     ssz_view::{
-        AttesterSlashingView, MAX_ATTESTING_INDICES, PROPOSER_SLASHING_SIZE, ProposerSlashingView,
-        SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE, SINGLE_ATT_SIZE, SignedBeaconBlockView,
-        SignedBlsToExecutionChangeView, SignedVoluntaryExitView, SingleAttestationView,
+        AttesterSlashingView, MAX_ATTESTING_INDICES, MAX_BLS_TO_EXECUTION_CHANGES,
+        MAX_VOLUNTARY_EXITS, PROPOSER_SLASHING_SIZE, ProposerSlashingView, SIGNED_BLS_CHANGE_SIZE,
+        SIGNED_VOLUNTARY_EXIT_SIZE, SignedBlsToExecutionChangeView, SignedVoluntaryExitView,
     },
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
 };
-use silver_slashing::{Offence, Selection, SignedHeader, SlashingDetection, SlashingPool};
+use silver_slashing::{Selection, SlashingPool};
 
-use self::{bls_change_pool::BlsChangePool, exit_pool::ExitPool};
 use crate::{
-    error::{PrecheckError, VoluntaryExitError},
-    feedback::Feedback,
-    seen_validators::SeenIndices,
-    ssz_hash, stf, validate,
+    error::VoluntaryExitError, feedback::Feedback, seen_validators::SeenIndices, ssz_hash, stf,
+    validate,
 };
 
-mod bls_change_pool;
-mod exit_pool;
-
-/// The operations a block carries besides votes and deposits: voluntary exits,
-/// credential changes and slashings.
-pub(super) struct Operations {
+pub struct Operations {
     seen_exits: SeenIndices,
     seen_bls_changes: SeenIndices,
     seen_proposer_slashings: SeenIndices,
     seen_attester_slashed: SeenIndices,
-    /// Offenders of the attester slashing under check.
     offenders: Vec<u32>,
     attester_slashing_sort_buf: Vec<u64>,
-    exit_pool: ExitPool,
-    bls_change_pool: BlsChangePool,
     slashing_pool: SlashingPool,
-    detection: SlashingDetection,
-    proof_handoff_stalled: bool,
+    /// Gossip-verified voluntary exits, one per validator: the first valid exit
+    /// wins, as on gossip, and a block holds at most one exit per validator.
+    ///
+    /// The signature is checked once, at admission. Its domain is pinned to
+    /// Capella (EIP-7044) and the signer's index is finalized in practice
+    /// (active for `SHARD_COMMITTEE_PERIOD`), so it holds on every fork
+    /// built on.
+    exits: FxHashMap<u32, [u8; SIGNED_VOLUNTARY_EXIT_SIZE]>,
+    /// Gossip-verified BLS to execution changes, one per validator: the first
+    /// valid change wins, as on gossip, and a block holds at most one change
+    /// per validator.
+    ///
+    /// The signature is checked once, at admission: its domain is fork-agnostic
+    /// and its signer is the message's own `from_bls_pubkey`. Only the
+    /// credentials it must match can differ between forks, so `select`
+    /// re-checks those.
+    bls_changes: FxHashMap<u32, [u8; SIGNED_BLS_CHANGE_SIZE]>,
+    events: Option<SpineProducer<BeaconStateEvent>>,
 }
 
 impl Operations {
-    pub(super) fn new(validator_capacity: usize, validators: usize, surround_epochs: u8) -> Self {
-        let detection = SlashingDetection::new(surround_epochs, validators);
-        if surround_epochs > 0 {
-            silver_log::info!(
-                surround_epochs,
-                validators,
-                reserved_mib = detection.reserved_bytes() >> 20,
-                "reserved surround vote history"
-            );
-        }
+    pub fn new(validator_capacity: usize) -> Self {
         Self {
             seen_exits: SeenIndices::new(validator_capacity),
             seen_bls_changes: SeenIndices::new(validator_capacity),
@@ -58,30 +56,25 @@ impl Operations {
             seen_attester_slashed: SeenIndices::new(validator_capacity),
             offenders: Vec::with_capacity(MAX_ATTESTING_INDICES),
             attester_slashing_sort_buf: Vec::with_capacity(2 * MAX_ATTESTING_INDICES),
-            exit_pool: ExitPool::default(),
-            bls_change_pool: BlsChangePool::default(),
             slashing_pool: SlashingPool::default(),
-            detection,
-            proof_handoff_stalled: false,
+            exits: FxHashMap::default(),
+            bls_changes: FxHashMap::default(),
+            events: None,
         }
     }
 
-    pub(super) fn with_producer(&mut self, events: SpineProducer<BeaconStateEvent>) {
-        self.bls_change_pool.with_producer(events);
-        self.exit_pool.with_producer(events);
+    pub fn with_producer(&mut self, events: SpineProducer<BeaconStateEvent>) {
+        self.events = Some(events);
         self.slashing_pool.with_producer(events);
     }
 
-    pub(super) fn pool_voluntary_exit(
+    pub fn pool_exit(
         &mut self,
-        data: &[u8],
+        buf: &[u8; SIGNED_VOLUNTARY_EXIT_SIZE],
         head: &StateView<'_>,
         spec: &SpecConfig,
         clock: &SlotTicker,
     ) -> Feedback {
-        let Ok(buf) = <&[u8; SIGNED_VOLUNTARY_EXIT_SIZE]>::try_from(data) else {
-            return Feedback::reject("exit size");
-        };
         let exit_epoch = SignedVoluntaryExitView::epoch(buf);
         let vi = SignedVoluntaryExitView::validator_index(buf);
 
@@ -119,14 +112,20 @@ impl Operations {
             return Feedback::reject("exit bad signature");
         }
         self.seen_exits.mark(vi as usize);
-        self.exit_pool.insert(buf);
+        if let Entry::Vacant(slot) = self.exits.entry(vi as u32) {
+            slot.insert(*buf);
+            if let Some(events) = &mut self.events {
+                events.produce(&BeaconStateEvent::PoolChange(PoolChange::ExitAdded(*buf)).into());
+            }
+        }
         Feedback::Accept
     }
 
-    pub(super) fn pool_bls_change(&mut self, data: &[u8], head: &StateView<'_>) -> Feedback {
-        let Ok(buf) = <&[u8; SIGNED_BLS_CHANGE_SIZE]>::try_from(data) else {
-            return Feedback::reject("bls change size");
-        };
+    pub fn pool_bls_change(
+        &mut self,
+        buf: &[u8; SIGNED_BLS_CHANGE_SIZE],
+        head: &StateView<'_>,
+    ) -> Feedback {
         let vi_u = SignedBlsToExecutionChangeView::validator_index(buf);
         let vi = vi_u as usize;
         if self.seen_bls_changes.contains(vi) {
@@ -158,20 +157,24 @@ impl Operations {
             return Feedback::reject("bls change bad signature");
         }
         self.seen_bls_changes.mark(vi);
-        self.bls_change_pool.insert(buf);
+        if let Entry::Vacant(slot) = self.bls_changes.entry(vi as u32) {
+            slot.insert(*buf);
+            if let Some(events) = &mut self.events {
+                events.produce(
+                    &BeaconStateEvent::PoolChange(PoolChange::BlsChangeAdded(*buf)).into(),
+                );
+            }
+        }
         Feedback::Accept
     }
 
-    pub(super) fn pool_proposer_slashing(
+    pub fn pool_proposer_slashing(
         &mut self,
-        data: &[u8],
+        buf: &[u8; PROPOSER_SLASHING_SIZE],
         head: &StateView<'_>,
         sigs: &mut bls::SigBatch,
         handoff: &mut TProducer,
     ) -> Feedback {
-        let Ok(buf) = <&[u8; PROPOSER_SLASHING_SIZE]>::try_from(data) else {
-            return Feedback::reject("proposer slashing size");
-        };
         let proposer_index = ProposerSlashingView::h1_proposer_index(buf) as usize;
         if self.seen_proposer_slashings.contains(proposer_index) {
             return Feedback::AlreadySeen;
@@ -180,10 +183,11 @@ impl Operations {
             silver_log::debug!(error = %e, "proposer_slashing gossip rejected");
             return Feedback::reject("proposer slashing invalid");
         }
+        let current_epoch = head.slot.current_epoch();
         if proposer_index >= head.validators.count() {
             return Feedback::reject("proposer slashing index out of range");
         }
-        if !head.validators.is_slashable(proposer_index, head.slot.current_epoch()) {
+        if !head.validators.is_slashable(proposer_index, current_epoch) {
             return Feedback::reject("proposer not slashable");
         }
 
@@ -209,8 +213,14 @@ impl Operations {
         Feedback::Accept
     }
 
-    /// Returns the offenders of an accepted slashing.
-    pub(super) fn pool_attester_slashing(
+    /// EIP-8560, at the newest epoch the clock's disparity allows.
+    pub fn attester_slashings_disabled(spec: &SpecConfig, clock: &SlotTicker) -> bool {
+        let slot = clock.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY);
+        spec.attester_slashings_disabled_at(slot / SLOTS_PER_EPOCH)
+    }
+
+    /// The offenders of an accepted slashing.
+    pub fn pool_attester_slashing(
         &mut self,
         data: &[u8],
         head: &StateView<'_>,
@@ -219,7 +229,7 @@ impl Operations {
         sigs: &mut bls::SigBatch,
         handoff: &mut TProducer,
     ) -> Result<&[u32], Feedback> {
-        if attester_slashings_disabled(spec, clock) {
+        if Self::attester_slashings_disabled(spec, clock) {
             return Err(Feedback::Ignore);
         }
         if !AttesterSlashingView::check_size(data) {
@@ -237,7 +247,6 @@ impl Operations {
         if !stf::validate_attester_slashing_for_gossip(head, data, &mut self.offenders, sigs) {
             return Err(Feedback::reject("attester slashing bad signature"));
         }
-
         for &idx in &self.offenders {
             self.seen_attester_slashed.mark(idx as usize);
         }
@@ -247,128 +256,23 @@ impl Operations {
         Ok(&self.offenders)
     }
 
-    /// Before the block is hashed or verified. Refuses one whose slot is closed
-    /// to its proposer: it cannot add evidence.
-    pub(super) fn admit_proposal<'a>(
-        &self,
-        block: &[u8],
-        head: impl FnOnce() -> StateView<'a>,
-    ) -> Result<(), PrecheckError> {
-        let slot = SignedBeaconBlockView::slot(block);
-        let proposer_index = SignedBeaconBlockView::proposer_index(block);
-        let closed = self.detection.proposals.is_closed(slot, proposer_index, |index| {
-            slashable(&head(), &self.seen_proposer_slashings, index)
-        });
-        if closed { Err(PrecheckError::SecondProposal { slot, proposer_index }) } else { Ok(()) }
+    /// Spec `is_slashable_validator` at the head's epoch, for a validator no
+    /// seen slashing of `kind` covers yet.
+    pub fn slashable(&self, kind: SlashingKind, head: &StateView<'_>, index: u64) -> bool {
+        let seen = match kind {
+            SlashingKind::Proposer => &self.seen_proposer_slashings,
+            SlashingKind::Attester => &self.seen_attester_slashed,
+        };
+        let index = index as usize;
+        !seen.contains(index) &&
+            index < head.validators.count() &&
+            head.validators.is_slashable(index, head.slot.current_epoch())
     }
 
-    /// Takes a verified block. Refuses a proposer's second one for a slot,
-    /// unless it was pulled: sync may need either.
-    pub(super) fn record_proposal(
-        &mut self,
-        block: &[u8],
-        body_root: &B256,
-        source: BlockSource,
-    ) -> Result<(), PrecheckError> {
-        let header = SignedHeader::of_block(block, body_root);
-        if !self.detection.proposals.observe(header, source == BlockSource::LocalGossip) {
-            return Ok(());
-        }
-        let slot = SignedBeaconBlockView::slot(block);
-        let proposer_index = SignedBeaconBlockView::proposer_index(block);
-        match source {
-            BlockSource::Rpc => Ok(()),
-            BlockSource::LocalGossip => {
-                refuse_local(Offence::DoubleProposal, proposer_index, slot);
-                Err(PrecheckError::SlashableProposal { slot, proposer_index })
-            }
-            BlockSource::Gossip => Err(PrecheckError::SecondProposal { slot, proposer_index }),
-        }
-    }
-
-    /// The API verified a local vote's signature under the spec's fork
-    /// version, as gossip verified the public one. Refusal publishes nothing,
-    /// so the head's fork schedule does not matter.
-    pub(super) fn local_conflict(
-        &self,
-        m: &NewGossipMsg,
-        single: &[u8; SINGLE_ATT_SIZE],
-    ) -> Option<Offence> {
-        if m.stream_id != LOCAL_GOSSIP_STREAM_ID {
-            return None;
-        }
-        let offence = self.detection.conflicts_with_public(single)?;
-        let validator_index = SingleAttestationView::attester_index(single);
-        refuse_local(offence, validator_index, SingleAttestationView::slot(single));
-        Some(offence)
-    }
-
-    /// Takes a public vote whose signature verified.
-    pub(super) fn record_vote(&mut self, single: &[u8; SINGLE_ATT_SIZE]) {
-        self.detection.record_vote(single);
-    }
-
-    /// Takes a public `Attestation` whose signature verified against
-    /// `committee`.
-    pub(super) fn record_aggregate(&mut self, attestation: &[u8], committee: &[u32]) {
-        self.detection.record_aggregate(attestation, committee);
-    }
-
-    pub(super) fn has_proofs(&self, wall_slot: Slot) -> bool {
-        self.detection.has_proofs(wall_slot)
-    }
-
-    /// At most one proof of each kind per call, so the tile loop paces them.
-    pub(super) fn publish_proofs(
-        &mut self,
-        head: &StateView<'_>,
-        spec: &SpecConfig,
-        clock: &SlotTicker,
-        handoff: &mut TProducer,
-        mut emit: impl FnMut(BeaconStateEvent),
-    ) {
-        let wall_slot = clock.current_slot();
-        let Self { detection, proof_handoff_stalled: stalled, .. } = self;
-
-        let slashable_proposer = |index| slashable(head, &self.seen_proposer_slashings, index);
-        if let Some(proof) = detection.proposals.next_proof(slashable_proposer) {
-            let slot = ProposerSlashingView::h1_slot(proof);
-            let proposer_index = ProposerSlashingView::h1_proposer_index(proof);
-            let (len, write) = (proof.len(), |ssz: &mut [u8]| ssz.copy_from_slice(proof));
-            if publish_slashing(handoff, stalled, SlashingKind::Proposer, len, write, &mut emit) {
-                silver_log::info!(slot, proposer_index, "detected a double proposal");
-                detection.proposals.pop_proof();
-            }
-        }
-
-        let slashable_attester = |index| slashable(head, &self.seen_attester_slashed, index);
-        let verifiable = |epoch| spec.fork_version_at(epoch) == head.epoch.fork_version_at(epoch);
-        if let Some(proof) =
-            detection.next_attester_proof(wall_slot, slashable_attester, verifiable)
-        {
-            let (offence, validator_index) = (proof.offence, proof.offenders().next());
-            let offenders = proof.offenders().count();
-            let (len, write) = (proof.slashing_len(), |ssz: &mut [u8]| proof.write_slashing(ssz));
-            let disabled = attester_slashings_disabled(spec, clock);
-            if disabled ||
-                publish_slashing(handoff, stalled, SlashingKind::Attester, len, write, &mut emit)
-            {
-                silver_log::info!(
-                    ?offence,
-                    validator_index,
-                    offenders,
-                    published = !disabled,
-                    "detected an attester offence"
-                );
-                detection.pop_attester_proof(wall_slot);
-            }
-        }
-    }
-
-    /// Replaces the contents of `slashings`, `exits` and `bls_changes` with
-    /// what a block may carry on `pre_state`, its parent advanced into its
-    /// epoch.
-    pub(super) fn select(
+    /// Replaces `slashings`, `exits` and `bls_changes` with what a block may
+    /// carry on `pre_state`, the proposal's parent advanced into its epoch: in
+    /// validator order, up to the limit of each list.
+    pub fn select(
         &self,
         spec: &SpecConfig,
         pre_state: &StateView<'_>,
@@ -377,67 +281,103 @@ impl Operations {
         bls_changes: &mut Vec<u8>,
     ) {
         self.slashing_pool.select(spec, pre_state, slashings);
+
+        // Slashing initiates the exit of the validators slashed earlier in the
+        // same block, so their exits would fail the block.
+        let slashed = slashings.offenders();
+        let current_epoch = pre_state.slot.current_epoch();
+        let mut indices: Vec<_> = self.exits.keys().copied().collect();
+        indices.sort_unstable();
+        let includable = indices
+            .iter()
+            .map(|vi| (*vi, &self.exits[vi]))
+            .filter(|&(vi, ssz)| {
+                !slashed.contains(&(vi as usize)) &&
+                    validate::validate_voluntary_exit(
+                        spec,
+                        &pre_state.validators,
+                        vi.into(),
+                        SignedVoluntaryExitView::epoch(ssz),
+                        current_epoch,
+                    )
+                    .is_ok() &&
+                    // Electra: the exit waits until the validator's partial
+                    // withdrawals drain.
+                    stf::get_pending_balance_to_withdraw(&pre_state.pending, vi) == 0
+            })
+            .take(MAX_VOLUNTARY_EXITS);
         exits.clear();
-        self.exit_pool.select(spec, pre_state, slashings.offenders(), exits);
-        bls_changes.clear();
-        self.bls_change_pool.select(pre_state, bls_changes);
-    }
-
-    pub(super) fn prune(&mut self, finalized: &StateView<'_>, finalized_slot: Slot) {
-        self.detection.proposals.prune_finalized(finalized_slot);
-        self.slashing_pool.prune(finalized);
-        self.exit_pool.prune(finalized);
-        self.bls_change_pool.prune(finalized);
-    }
-
-    /// For proofs gossip would refuse: unsigned, or against unknown validators.
-    #[cfg(test)]
-    pub(super) fn slashing_pool(&mut self) -> &mut SlashingPool {
-        &mut self.slashing_pool
-    }
-}
-
-/// EIP-8560, at the newest epoch the clock's disparity allows.
-fn attester_slashings_disabled(spec: &SpecConfig, clock: &SlotTicker) -> bool {
-    let slot = clock.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY);
-    spec.attester_slashings_disabled_at(slot / SLOTS_PER_EPOCH)
-}
-
-fn refuse_local(offence: Offence, validator_index: u64, slot: Slot) {
-    silver_log::error!(
-        ?offence,
-        validator_index,
-        slot,
-        "refused a slashable message from our validator client"
-    );
-}
-
-/// False when the tcache has no room this loop; the caller keeps the message.
-/// A stall is logged once, not on every retry.
-fn publish_slashing(
-    handoff: &mut TProducer,
-    stalled: &mut bool,
-    kind: SlashingKind,
-    len: usize,
-    write: impl FnOnce(&mut [u8]),
-    emit: &mut impl FnMut(BeaconStateEvent),
-) -> bool {
-    let Some(ssz_read) = handoff.write_with(len, write) else {
-        if !std::mem::replace(stalled, true) {
-            silver_log::error!(?kind, "beacon_state tcache full; slashing publication deferred");
+        for (_, ssz) in includable {
+            exits.extend_from_slice(ssz);
         }
-        return false;
-    };
-    *stalled = false;
-    emit(BeaconStateEvent::PublishSlashing { kind, ssz: ssz_read });
-    true
+
+        // Checks lazily in index order, so a large pool costs one pubkey hash
+        // per candidate up to the limit, not one per entry.
+        indices.clear();
+        indices.extend(self.bls_changes.keys());
+        indices.sort_unstable();
+        let includable = indices
+            .iter()
+            .map(|vi| (*vi, &self.bls_changes[vi]))
+            .filter(|&(vi, ssz)| credentials_match(pre_state, vi, ssz))
+            .take(MAX_BLS_TO_EXECUTION_CHANGES);
+        bls_changes.clear();
+        for (_, ssz) in includable {
+            bls_changes.extend_from_slice(ssz);
+        }
+    }
+
+    pub fn prune(&mut self, finalized: &StateView<'_>) {
+        self.slashing_pool.prune(finalized);
+
+        // Drops exits that can never be included again: the validator's exit is
+        // initiated in `finalized`, by this exit, an earlier one or a slashing.
+        // Exits not yet includable stay.
+        let validators = &finalized.validators;
+        self.exits.retain(|&vi, _| {
+            let keep =
+                vi as usize >= validators.count() || validators.exit_epoch(vi as usize) == u64::MAX;
+            if !keep && let Some(events) = &mut self.events {
+                events.produce(
+                    &BeaconStateEvent::PoolChange(PoolChange::ExitRemoved { validator_index: vi })
+                        .into(),
+                );
+            }
+            keep
+        });
+
+        // Drops changes `finalized` rules out for good: the credentials already
+        // changed, or the finalized validator at the index is not the signer's.
+        // Changes for validators past the finalized registry stay.
+        self.bls_changes.retain(|&vi, ssz| {
+            let keep = vi as usize >= validators.count() || credentials_match(finalized, vi, ssz);
+            if !keep && let Some(events) = &mut self.events {
+                events.produce(
+                    &BeaconStateEvent::PoolChange(PoolChange::BlsChangeRemoved {
+                        validator_index: vi,
+                    })
+                    .into(),
+                );
+            }
+            keep
+        });
+    }
 }
 
-/// Spec `is_slashable_validator` at the head's epoch, for a validator no seen
-/// slashing covers yet.
-fn slashable(head: &StateView<'_>, seen: &SeenIndices, index: u64) -> bool {
-    let index = index as usize;
-    !seen.contains(index) &&
-        index < head.validators.count() &&
-        head.validators.is_slashable(index, head.slot.current_epoch())
+fn credentials_match(state: &StateReadView, vi: u32, ssz: &[u8; SIGNED_BLS_CHANGE_SIZE]) -> bool {
+    let from_pubkey = SignedBlsToExecutionChangeView::from_bls_pubkey(ssz);
+    validate::validate_bls_to_execution_change(&state.validators, vi.into(), from_pubkey).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl Operations {
+        /// For proofs gossip would refuse: unsigned, or against unknown
+        /// validators.
+        pub fn slashing_pool(&mut self) -> &mut SlashingPool {
+            &mut self.slashing_pool
+        }
+    }
 }

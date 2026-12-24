@@ -569,7 +569,7 @@ impl BeaconStateTile {
                 continue;
             }
             if let Vote::Attestation(p) = &p.vote &&
-                let Some(offence) = self.operations.local_conflict(&m, &p.buf)
+                let Some(offence) = self.local_conflict(&m, &p.buf)
             {
                 Self::local_verdict(&m, Feedback::Slashable(offence), producers);
                 continue;
@@ -594,7 +594,7 @@ impl BeaconStateTile {
             if let Vote::Attestation(p) = &p.vote &&
                 m.stream_id != LOCAL_GOSSIP_STREAM_ID
             {
-                self.operations.record_vote(&p.buf);
+                self.detection.record_vote(&p.buf);
             }
             match feedback {
                 Feedback::Accept => {
@@ -662,7 +662,7 @@ impl BeaconStateTile {
                 Err(Feedback::AlreadySeen) => {
                     let conflict = match (vote.topic, data.try_into()) {
                         (GossipTopic::BeaconAttestation(_), Ok(single)) => {
-                            self.operations.local_conflict(&vote, single)
+                            self.local_conflict(&vote, single)
                         }
                         _ => None,
                     };
@@ -1449,7 +1449,7 @@ impl BeaconStateTile {
                 .cached_shuffling(checked.shuffling_id)
                 .expect("resolved by check_aggregate");
             let committee = shuffling.committee(parsed.agg_slot, committee_index);
-            self.operations.record_aggregate(parsed.aggregate_bytes, committee);
+            self.detection.record_aggregate(parsed.aggregate_bytes, committee);
         }
         self.seen_aggregates.record(
             parsed.agg_slot,
@@ -2045,14 +2045,20 @@ impl BeaconStateTile {
 
     #[timed]
     pub(super) fn handle_voluntary_exit(&mut self, data: &[u8]) -> Feedback {
+        let Ok(exit) = data.try_into() else {
+            return Feedback::reject("exit size");
+        };
         let head = self.states.read_view(self.canonical_state_id());
-        self.operations.pool_voluntary_exit(data, &head, &self.spec, &self.ticker)
+        self.operations.pool_exit(exit, &head, &self.spec, &self.ticker)
     }
 
     pub(super) fn handle_proposer_slashing(&mut self, data: &[u8]) -> Feedback {
+        let Ok(slashing) = data.try_into() else {
+            return Feedback::reject("proposer slashing size");
+        };
         let head = self.states.read_view(self.canonical_state_id());
         self.operations.pool_proposer_slashing(
-            data,
+            slashing,
             &head,
             &mut self.sig_batch,
             &mut self.events_producer,
@@ -2082,8 +2088,11 @@ impl BeaconStateTile {
 
     #[timed]
     pub(super) fn handle_bls_to_execution_change(&mut self, data: &[u8]) -> Feedback {
+        let Ok(change) = data.try_into() else {
+            return Feedback::reject("bls change size");
+        };
         let head = self.states.read_view(self.canonical_state_id());
-        self.operations.pool_bls_change(data, &head)
+        self.operations.pool_bls_change(change, &head)
     }
 
     pub(super) fn discard_gossip(&mut self, m: &NewGossipMsg) {

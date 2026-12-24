@@ -29,7 +29,7 @@ impl Votes {
         let state = BeaconState::empty_test(0);
         let (mut tile, gossip, _rpc, _replay) =
             make_tile_with_producers(wall_slot, state, SpecConfig::mainnet());
-        tile.operations = Operations::new(0, 0, surround_epochs);
+        tile.detection = SlashingDetection::new(surround_epochs, 0);
         let (mut spine, adapter) = spine_adapter(&tile);
         seed_tile_with_keys(&mut tile, 128, 0);
         anchor_at_header_root(&mut tile);
@@ -285,13 +285,13 @@ fn attester_proofs_are_dropped_unpublished_from_the_disabled_epoch() {
         assert_eq!(rig.tile.handle_aggregate_and_proof(&aggregate, false), Feedback::Accept);
     }
     let wall_slot = rig.tile.ticker.current_slot();
-    assert!(rig.tile.operations.has_proofs(wall_slot));
+    assert!(rig.tile.detection.has_proofs(wall_slot));
     Arc::make_mut(&mut rig.tile.spec).attester_slashings_disabled_epoch = 1;
 
     rig.tile.publish_slashings(&mut rig.adapter.producers);
 
     assert!(rig.drain().originated.is_empty());
-    assert!(!rig.tile.operations.has_proofs(wall_slot));
+    assert!(!rig.tile.detection.has_proofs(wall_slot));
 }
 
 /// The API verifies local vote signatures, so a conflicting local vote is
@@ -473,7 +473,7 @@ fn tile_with_distinct_keys(validators: usize, surround_epochs: u8) -> Votes {
     arm_tile(&mut rig.tile, epoch_base, &seeds, 0);
     // Production sizes the history for the checkpoint's registry; this one
     // is armed after construction.
-    rig.tile.operations = Operations::new(validators, validators, surround_epochs);
+    rig.tile.detection = SlashingDetection::new(surround_epochs, validators);
     rig
 }
 

@@ -3924,7 +3924,7 @@ fn slashing_pool_publishes_admissions_and_prunes() {
         w.set_slashed(1, true);
         w.commit()
     };
-    tile.operations.prune(&tile.states.read_view(StateId { validators_idx, ..head_id }), 0);
+    tile.operations.prune(&tile.states.read_view(StateId { validators_idx, ..head_id }));
     assert_eq!(drain(&mut adapter), [PoolChange::ProposerSlashingRemoved { id }]);
 }
 
@@ -3973,7 +3973,7 @@ fn exit_pool_holds_exits_until_withdrawals_drain() {
         pw.commit()
     };
     assert!(selected_exits(&tile, StateId { pending_idx, ..head }).is_empty());
-    tile.operations.prune(&tile.states.read_view(StateId { pending_idx, ..head }), 0);
+    tile.operations.prune(&tile.states.read_view(StateId { pending_idx, ..head }));
     assert_eq!(selected_exits(&tile, head), [0], "includable once the withdrawal is paid out");
 }
 
@@ -3987,7 +3987,7 @@ fn exit_pool_prunes_exits_whose_exit_is_initiated() {
         w.set_exit_epoch(0, 300);
         w.commit()
     };
-    tile.operations.prune(&tile.states.read_view(StateId { validators_idx, ..head }), 0);
+    tile.operations.prune(&tile.states.read_view(StateId { validators_idx, ..head }));
     assert_eq!(selected_exits(&tile, head), [1]);
 }
 
@@ -4012,7 +4012,7 @@ fn bls_change_pool_packs_until_credentials_change() {
     };
     let changed = StateId { validators_idx, ..head };
     assert!(selected(&tile, changed).2.is_empty(), "credentials already changed");
-    tile.operations.prune(&tile.states.read_view(changed), 0);
+    tile.operations.prune(&tile.states.read_view(changed));
     assert!(selected(&tile, head).2.is_empty());
 }
 
