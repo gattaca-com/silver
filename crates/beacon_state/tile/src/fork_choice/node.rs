@@ -17,7 +17,7 @@ pub enum PayloadStatus {
     Full,
 }
 
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 pub struct ForkChoiceNode {
     pub(super) ix: usize,
     pub slot: Slot,
