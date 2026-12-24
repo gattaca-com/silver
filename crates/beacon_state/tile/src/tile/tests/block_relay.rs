@@ -162,7 +162,7 @@ impl BlockPublications {
     fn signed_by(&self, mut block: Vec<u8>, signer: u64) -> Vec<u8> {
         let epoch = SignedBeaconBlockView::slot(&block) / SLOTS_PER_EPOCH;
         let genesis_validators_root =
-            self.tile.states.owner.state().immutable.genesis_validators_root;
+            self.tile.states.read_view(self.tile.last_applied).imm.genesis_validators_root;
         let domain = bls::compute_domain(
             bls::DOMAIN_BEACON_PROPOSER,
             self.tile.spec.fork_version_at(epoch),
@@ -702,7 +702,7 @@ fn block_beyond_the_lookahead_takes_the_place() {
 
     let mut unrelayable = empty_block_at(slot, 0, *SignedBeaconBlockView::parent_root(&block_ssz));
     let payload = BODY + BEACON_BLOCK_BODY_FIXED;
-    let genesis_time = rig.tile.states.owner.state().immutable.genesis_time;
+    let genesis_time = rig.tile.states.owner().state().immutable.genesis_time;
     let timestamp = genesis_time + slot * rig.tile.spec.seconds_per_slot();
     unrelayable[payload + 428..payload + 436].copy_from_slice(&timestamp.to_le_bytes());
     let unrelayable = rig.signed_by(unrelayable, 0);

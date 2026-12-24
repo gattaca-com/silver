@@ -165,8 +165,8 @@ impl BeaconStateTile {
         }
         let PayloadBasis { slot, head_root, context, .. } = *basis;
         let state_id = self.epoch_start_state(self.last_applied, slot);
-        // Never committed: the ring slots it rolls are freed with the tail.
-        let mut fork = self.states.owner.apply_block_view(state_id);
+        // Never committed.
+        let mut fork = self.states.draft(state_id);
         let prev_randao = fork.view.randao_mixes.at_epoch(slot / SLOTS_PER_EPOCH);
         let withdrawals = match (context.fork.since_gloas(), context.full_parent) {
             (false, _) => get_expected_withdrawals(&fork.view).withdrawals,

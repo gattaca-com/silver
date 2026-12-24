@@ -9,7 +9,6 @@ use flux_profiler::timed;
 use silver_beacon_state_data::{
     B256, BUILDER_INDEX_SELF_BUILD, BeaconBlockHeader, BodyFork, BodyOffsets, ExecutionAddress,
     ExecutionPayloadBid, SLOTS_PER_EPOCH, Slot, StateId, bls::G2_POINT_AT_INFINITY,
-    hash_tree_root_block_header,
 };
 use silver_common::{
     BeaconApiResponse, BidPolicy, BuilderBid, BuilderBidsRequest, BuilderBidsResponse,
@@ -37,7 +36,7 @@ use super::{
     payload_attributes::{PayloadBasis, PayloadContext},
     payload_execution_requests::requests_layout_at,
 };
-use crate::stf::{self, BlockInput, decode_bid, get_expected_withdrawals};
+use crate::stf::{self, decode_bid, get_expected_withdrawals};
 
 mod attestation_rewards;
 mod bid_weight;
@@ -629,7 +628,7 @@ impl BeaconStateTile {
             return true;
         }
         // Never committed, as in `prepare_payload`.
-        let fork = self.states.owner.apply_block_view(parent);
+        let fork = self.states.draft(parent);
         let parent_header = &fork.view.slot.state().latest_execution_payload_header;
         let request = SidecarBidRequest {
             slot: proposal.slot,
@@ -935,12 +934,12 @@ impl BeaconStateTile {
         let Ok((parent, _)) = self.proposal_parent(proposal) else {
             return packed.clear();
         };
-        let pre_state = self.states.owner.read_view(parent);
+        let pre_state = self.states.read_view(parent);
         self.slashing_pool.select(&self.spec, &pre_state, &mut packed.slashings);
         let gloas = self.spec.gloas_active_at_slot(proposal.slot);
         let epoch = proposal.slot / SLOTS_PER_EPOCH;
-        match self.states.shuffling_cache.for_block(&pre_state, epoch) {
-            Some(shuffling) => {
+        match self.states.block_shuffling(parent, epoch) {
+            Some((pre_state, shuffling)) => {
                 let rewards = AttestationRewards::new(
                     &pre_state,
                     shuffling,
@@ -966,6 +965,7 @@ impl BeaconStateTile {
             proposal.parent_root,
             &mut packed.sync_aggregate,
         );
+        let pre_state = self.states.read_view(parent);
         packed.voluntary_exits.clear();
         let slashed = packed.slashings.offenders();
         self.exit_pool.select(&self.spec, &pre_state, slashed, &mut packed.voluntary_exits);
@@ -1468,7 +1468,8 @@ impl BeaconStateTile {
             state_root: [0; 32],
             body_root,
         };
-        let (block_root, post_state) = self.seal(&mut header, parent, offsets, block_fork)?;
+        let (block_root, post_state) =
+            self.states.seal(&self.spec, &mut header, parent, offsets, block_fork)?;
         let (contents, payload_at) =
             self.write_contents(&header, &body, offsets.fixed(), frame.cell_proofs.len())?;
 
@@ -1534,7 +1535,8 @@ impl BeaconStateTile {
             state_root: [0; 32],
             body_root,
         };
-        let (block_root, mut post_state) = self.seal(&mut header, parent, offsets, block_fork)?;
+        let (block_root, mut post_state) =
+            self.states.seal(&self.spec, &mut header, parent, offsets, block_fork)?;
         let execution_parent = self.execution_parent(slot, proposal.parent_root)?;
         let payload = commitment
             .local
@@ -1634,7 +1636,8 @@ impl BeaconStateTile {
             state_root: [0; 32],
             body_root,
         };
-        let (block_root, post_state) = self.seal(&mut header, parent, offsets, block_fork)?;
+        let (block_root, post_state) =
+            self.states.seal(&self.spec, &mut header, parent, offsets, block_fork)?;
         let mut body_parts: [&[u8]; 10] = [&[]; 10];
         body_parts[0] = offsets.fixed();
         body_parts[1..].copy_from_slice(&body.variable_fields());
@@ -1690,59 +1693,6 @@ impl BeaconStateTile {
             );
             ProduceBlockFailure::Internal
         })
-    }
-
-    /// Fills `state_root`, and commits the post-state.
-    #[timed]
-    fn seal(
-        &mut self,
-        header: &mut BeaconBlockHeader,
-        parent: StateId,
-        body: BodyOffsets<'_>,
-        block_fork: BlockFork,
-    ) -> Result<(B256, AppliedBlock), ProduceBlockFailure> {
-        let slot = header.slot;
-        let epoch = slot / SLOTS_PER_EPOCH;
-        let shuffling = {
-            let view = self.states.owner.read_view(parent);
-            self.states.shuffling_cache.for_block(&view, epoch).ok_or_else(|| {
-                silver_log::error!(
-                    epoch,
-                    state_epoch = view.slot.current_epoch(),
-                    "production shuffling unavailable from the parent state"
-                );
-                ProduceBlockFailure::Internal
-            })?
-        };
-        let mut fork = self.states.owner.apply_block_view(parent);
-        let mut votes = self.states.stf_scratch.votes.take();
-        let input = BlockInput {
-            header: &*header,
-            block_root: [0; 32],
-            body,
-            fork: block_fork,
-            shuffling: &shuffling,
-        };
-        let state_root = stf::post_state_root_unchecked(
-            &self.spec,
-            &mut fork,
-            &input,
-            &mut self.states.stf_scratch,
-            &mut votes,
-        );
-        header.state_root = match state_root {
-            Ok(state_root) => state_root,
-            Err(e) => {
-                self.states.stf_scratch.votes.recycle(votes);
-                silver_log::warn!(?e, slot, "assembled block fails the state transition");
-                return Err(ProduceBlockFailure::Invalid);
-            }
-        };
-
-        // The root commits to the state root, so the transition ran without it.
-        let block_root = hash_tree_root_block_header(header);
-        fork.view.slot.state_mut().latest_block_root = block_root;
-        Ok((block_root, AppliedBlock::commit(fork, header, block_fork, votes)))
     }
 
     /// SSZ `BlockContents` without the payload frame's parts. Returns where

@@ -466,9 +466,9 @@ fn finalized_block_below_its_epoch_start_accepts_its_envelope() {
     assert_eq!(rig.gossip_envelope(&signed), Feedback::Ignore, "settled below finality");
 
     let mut checkpoint = rig.tile.epoch_start_state(state_id, boundary);
-    rig.tile.states.owner.write().finalize(checkpoint, [&mut checkpoint]);
+    rig.tile.states.owner().write().finalize(checkpoint, [&mut checkpoint]);
     let mut bytes = Vec::new();
-    rig.tile.states.owner.state().encode_ssz(&mut bytes).unwrap();
+    rig.tile.states.owner().state().encode_ssz(&mut bytes).unwrap();
     let spec = (*rig.tile.spec).clone();
     drop(rig);
 

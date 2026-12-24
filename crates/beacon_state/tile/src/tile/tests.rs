@@ -47,7 +47,7 @@ use super::{
     block_production::Proposal,
     pending_blocks::{BlockArrival, BlockBlocker, ORPHAN_TIMEOUT_SLOTS, ProposerSlot},
     pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
-    shuffling_cache::{ShufflingCache, ShufflingRequest},
+    state_store::Committees,
     *,
 };
 use crate::{
@@ -383,8 +383,7 @@ fn arm_tile_state(
     let mut owner = BeaconStateOwner::new(bs);
     owner.publish_state_id(anchor);
 
-    tile.states.owner = owner;
-    tile.states.shuffling_cache = ShufflingCache::with_capacity(seeds.len());
+    tile.states = StateStore::new(owner);
     tile.last_applied = anchor;
     tile.sync_target = SyncUpdate::Following;
 
@@ -401,8 +400,7 @@ fn arm_tile_state(
         tile.spec.gloas_fork_epoch,
     );
 
-    let view = tile.states.owner.read_view(anchor);
-    tile.states.shuffling_cache.for_block(&view, start_slot / SLOTS_PER_EPOCH).unwrap();
+    tile.states.block_shuffling(anchor, start_slot / SLOTS_PER_EPOCH).unwrap();
 }
 
 fn seed_tile(tile: &mut BeaconStateTile, n: usize, start_slot: Slot) {
@@ -492,33 +490,33 @@ fn keyed_tile_at(start_slot: Slot) -> BeaconStateTile {
 fn state_advance_on_an_epoch_s_last_slot_precomputes_the_boundary() {
     let mut tile = keyed_tile_at(31);
     tile.on_state_advance(31);
-    assert_eq!(tile.states.precomputed_epochs.state_ids_mut().count(), 0);
+    assert_eq!(tile.states.precomputed_epoch_count(), 0);
 
     let mut transition_pieces = 0;
-    while tile.states.precomputed_epochs.state_ids_mut().count() == 0 {
+    while tile.states.precomputed_epoch_count() == 0 {
         assert!(tile.boundary_precompute_step(), "epoch 1 start state not warmed");
         transition_pieces += 1;
     }
     assert!(transition_pieces > 1, "transitioned in one step");
     let start = tile.epoch_start_state(tile.last_applied, 32);
-    let next = ShufflingId::from_state(&tile.states.owner.read_view(start), 2).unwrap();
-    assert!(tile.states.shuffling_cache.find(next).is_none(), "shuffled with the transition");
+    let next = ShufflingId::from_state(&tile.states.read_view(start), 2).unwrap();
+    assert!(tile.states.cached_shuffling(next).is_none(), "shuffled with the transition");
 
     let mut shuffle_steps = 0;
-    while tile.states.shuffling_cache.find(next).is_none() {
+    while tile.states.cached_shuffling(next).is_none() {
         assert!(tile.boundary_precompute_step(), "epoch 2 shuffling not warmed");
         shuffle_steps += 1;
     }
     assert!(shuffle_steps > 1, "shuffled in one step");
-    let shuffling = tile.states.shuffling_cache.find(next).unwrap();
+    let shuffling = tile.states.cached_shuffling(next).unwrap();
     assert!(shuffling.committee_aggs.is_none(), "aggregated with the shuffle");
 
     assert!(tile.boundary_precompute_step());
-    let shuffling = tile.states.shuffling_cache.find(next).unwrap();
+    let shuffling = tile.states.cached_shuffling(next).unwrap();
     assert!(shuffling.committee_aggs.is_none(), "exposed before every slot's aggregates");
 
     tile.run_boundary_precompute();
-    let shuffling = tile.states.shuffling_cache.find(next).unwrap();
+    let shuffling = tile.states.cached_shuffling(next).unwrap();
     assert!(shuffling.committee_aggs.is_some(), "epoch 2 aggregates not warmed");
 
     tile.on_slot_start(32, |_| {});
@@ -536,21 +534,17 @@ fn last_block_of_an_epoch_leaves_the_boundary_to_the_state_advance_tick() {
         let mut tile = keyed_tile_at(31);
         tile.sync_target = SyncUpdate::Following;
         tile.ticker.set_since_genesis_ms(31 * slot_ms + into_slot_ms);
-        let mut fork = tile.states.owner.apply_block_view(tile.last_applied);
+        let mut fork = tile.states.draft(tile.last_applied);
         fork.view.slot.state_mut().latest_block_header.slot = 31;
         tile.last_applied = fork.commit();
 
         tile.precompute_for_next_block();
         tile.run_boundary_precompute();
-        assert_eq!(
-            tile.states.precomputed_epochs.state_ids_mut().count(),
-            precomputed,
-            "{into_slot_ms}"
-        );
+        assert_eq!(tile.states.precomputed_epoch_count(), precomputed, "{into_slot_ms}");
 
         tile.on_state_advance(31);
         tile.run_boundary_precompute();
-        assert_eq!(tile.states.precomputed_epochs.state_ids_mut().count(), 1);
+        assert_eq!(tile.states.precomputed_epoch_count(), 1);
     }
 }
 
@@ -563,8 +557,8 @@ fn syncing_precomputes_the_boundary_at_once() {
     tile.on_state_advance(31);
 
     let start = tile.epoch_start_state(tile.last_applied, 32);
-    let next = ShufflingId::from_state(&tile.states.owner.read_view(start), 2).unwrap();
-    assert!(tile.states.shuffling_cache.find(next).is_some_and(|s| s.committee_aggs.is_some()));
+    let next = ShufflingId::from_state(&tile.states.read_view(start), 2).unwrap();
+    assert!(tile.states.cached_shuffling(next).is_some_and(|s| s.committee_aggs.is_some()));
     assert!(!tile.boundary_precompute_step());
 }
 
@@ -628,14 +622,13 @@ fn deposit_signature_verdicts_outlive_an_unfinalized_gloas_head() {
         slot: 0,
     };
     let leaf = [7; 32];
-    assert!(!tile.states.stf_scratch.deposit_signatures.is_valid([0; 4], &unsigned, leaf));
+    assert!(!tile.states.deposit_signatures().is_valid([0; 4], &unsigned, leaf));
 
     let gloas_head = tile.epoch_start_state(tile.last_applied, fork_slot);
-    let head = tile.states.owner.read_view(gloas_head);
-    assert!(head.since_gloas());
-    let signatures = &mut tile.states.stf_scratch.deposit_signatures;
-    assert!(!signatures.verify_before_gloas(gloas_fork_epoch, &head));
+    assert!(tile.states.read_view(gloas_head).since_gloas());
+    assert!(!tile.states.verify_deposits_before_gloas(&tile.spec, gloas_head));
 
+    let signatures = tile.states.deposit_signatures();
     assert_eq!(signatures.misses(), 1);
     signatures.is_valid([0; 4], &unsigned, leaf);
     assert_eq!(signatures.misses(), 1);
@@ -646,7 +639,7 @@ fn state_advance_within_an_epoch_precomputes_nothing() {
     let mut tile = keyed_tile_at(10);
     tile.on_state_advance(10);
     tile.run_boundary_precompute();
-    assert_eq!(tile.states.precomputed_epochs.state_ids_mut().count(), 0);
+    assert_eq!(tile.states.precomputed_epoch_count(), 0);
 }
 
 #[test]
@@ -666,14 +659,13 @@ fn precomputed_epoch_survives_finalization() {
 fn one_shot_epoch_2_root() -> B256 {
     let mut tile = make_tile();
     seed_tile(&mut tile, 4, 63);
-    let start = BeaconStateTile::process_slots_advance(
-        &mut tile.states.owner,
-        &tile.spec,
-        &mut tile.states.stf_scratch,
-        tile.last_applied,
-        64,
-    );
-    ssz_hash::hash_tree_root_state(&tile.states.owner.read_view(start))
+    let start = tile.states.advance(&tile.spec, tile.last_applied, 64);
+    ssz_hash::hash_tree_root_state(&tile.states.read_view(start))
+}
+
+fn epoch_start_piece(tile: &mut BeaconStateTile, epoch: Epoch) -> bool {
+    let at_once = tile.sync_target.is_syncing();
+    tile.states.epoch_start_piece(&tile.spec, tile.last_applied, epoch, at_once)
 }
 
 fn following_tile_at_slot_63() -> BeaconStateTile {
@@ -688,19 +680,15 @@ fn piecewise_epoch_transition_matches_one_shot() {
     let mut tile = following_tile_at_slot_63();
 
     let mut pieces = 0;
-    while tile.epoch_start_piece(2) {
+    while epoch_start_piece(&mut tile, 2) {
         pieces += 1;
-        assert_eq!(
-            tile.states.precomputed_epochs.state_ids_mut().count(),
-            0,
-            "cached mid-transition"
-        );
+        assert_eq!(tile.states.precomputed_epoch_count(), 0, "cached mid-transition");
     }
     assert!(pieces >= 3, "{pieces} pieces");
-    assert!(tile.states.epoch_transition_job.is_none());
+    assert!(!tile.states.is_mid_transition());
 
     let start = tile.epoch_start_state(tile.last_applied, 64);
-    assert_eq!(tile.slot_state_at(start).slot, 64);
+    assert_eq!(tile.states.slot_state(start).slot, 64);
     let root = ssz_hash::hash_tree_root_state(&tile.states.read_view(start));
     assert_eq!(root, one_shot_epoch_2_root());
 }
@@ -711,31 +699,25 @@ fn piecewise_epoch_transition_matches_one_shot() {
 fn piecewise_epoch_transition_survives_other_forks_between_pieces() {
     let mut tile = following_tile_at_slot_63();
 
-    while tile.epoch_start_piece(2) {
-        BeaconStateTile::process_slots_advance(
-            &mut tile.states.owner,
-            &tile.spec,
-            &mut tile.states.stf_scratch,
-            tile.last_applied,
-            130,
-        );
+    while epoch_start_piece(&mut tile, 2) {
+        tile.states.advance(&tile.spec, tile.last_applied, 130);
     }
 
     let start = tile.epoch_start_state(tile.last_applied, 64);
-    let root = ssz_hash::hash_tree_root_state(&tile.states.owner.read_view(start));
+    let root = ssz_hash::hash_tree_root_state(&tile.states.read_view(start));
     assert_eq!(root, one_shot_epoch_2_root());
 }
 
 #[test]
 fn epoch_start_state_finishes_a_transition_under_way() {
     let mut tile = following_tile_at_slot_63();
-    assert!(tile.epoch_start_piece(2));
-    assert!(tile.epoch_start_piece(2));
+    assert!(epoch_start_piece(&mut tile, 2));
+    assert!(epoch_start_piece(&mut tile, 2));
 
     let start = tile.epoch_start_state(tile.last_applied, 64);
 
-    assert!(tile.states.epoch_transition_job.is_none());
-    assert!(!tile.epoch_start_piece(2));
+    assert!(!tile.states.is_mid_transition());
+    assert!(!epoch_start_piece(&mut tile, 2));
     let root = ssz_hash::hash_tree_root_state(&tile.states.read_view(start));
     assert_eq!(root, one_shot_epoch_2_root());
 }
@@ -745,8 +727,8 @@ fn syncing_transitions_in_one_step() {
     let mut tile = following_tile_at_slot_63();
     tile.sync_target = SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] };
 
-    assert!(!tile.epoch_start_piece(2));
-    assert_eq!(tile.states.precomputed_epochs.state_ids_mut().count(), 1);
+    assert!(!epoch_start_piece(&mut tile, 2));
+    assert_eq!(tile.states.precomputed_epoch_count(), 1);
 }
 
 #[test]
@@ -757,13 +739,13 @@ fn epoch_transition_under_way_survives_finalization() {
 
     let mut forks = ThreeForks::new();
     forks.tile.sync_target = SyncUpdate::Following;
-    assert!(forks.tile.epoch_start_piece(1));
-    assert!(forks.tile.epoch_start_piece(1));
+    assert!(epoch_start_piece(&mut forks.tile, 1));
+    assert!(epoch_start_piece(&mut forks.tile, 1));
 
     forks.tile.maybe_finalize();
 
-    assert!(forks.tile.states.epoch_transition_job.is_some());
-    while forks.tile.epoch_start_piece(1) {}
+    assert!(forks.tile.states.is_mid_transition());
+    while epoch_start_piece(&mut forks.tile, 1) {}
     let start = forks.tile.epoch_start_state(forks.tile.last_applied, SLOTS_PER_EPOCH);
     let root = ssz_hash::hash_tree_root_state(&forks.tile.states.read_view(start));
     assert_eq!(root, one_shot_root);
@@ -774,12 +756,12 @@ fn finalization_drops_a_transition_off_a_pruned_block() {
     let mut forks = ThreeForks::new();
     forks.tile.sync_target = SyncUpdate::Following;
     forks.tile.last_applied = forks.f2_id;
-    assert!(forks.tile.epoch_start_piece(1));
+    assert!(epoch_start_piece(&mut forks.tile, 1));
     forks.tile.last_applied = forks.d_id;
 
     forks.tile.maybe_finalize();
 
-    assert!(forks.tile.states.epoch_transition_job.is_none());
+    assert!(!forks.tile.states.is_mid_transition());
 }
 
 /// A multi-epoch advance in one fork matches stepping one epoch at a time.
@@ -833,7 +815,7 @@ fn empty_slot_advance_preserves_parent_lookahead() {
     // as the head (the fork-choice anchor node keeps the lazy bundle —
     // this test never reads it).
     let anchor_epoch_idx = {
-        let mut g = tile.states.owner.write();
+        let mut g = tile.states.owner().write();
         let mut w = g.epoch.roll_inheriting(tile.last_applied.epoch_idx);
         let es = w.state_mut();
         for i in 0..PROPOSER_LOOKAHEAD_SIZE {
@@ -842,7 +824,8 @@ fn empty_slot_advance_preserves_parent_lookahead() {
         w.commit()
     };
     tile.last_applied.epoch_idx = Some(anchor_epoch_idx);
-    let before = tile.states.owner.state().epoch.view(anchor_epoch_idx).state().proposer_lookahead;
+    let before =
+        tile.states.owner().state().epoch.view(anchor_epoch_idx).state().proposer_lookahead;
 
     // Advance across the epoch 0 -> 1 boundary on empty slots.
     tile.on_slot_start(32, |_| {});
@@ -851,7 +834,7 @@ fn empty_slot_advance_preserves_parent_lookahead() {
     // Head forked onto a private epoch delta; the anchor's is untouched.
     let head_epoch_idx = tile.last_applied.epoch_idx.unwrap();
     assert_ne!(head_epoch_idx, anchor_epoch_idx, "head must COW its epoch delta");
-    let after = tile.states.owner.state().epoch.view(anchor_epoch_idx).state().proposer_lookahead;
+    let after = tile.states.owner().state().epoch.view(anchor_epoch_idx).state().proposer_lookahead;
     assert_eq!(before, after, "parent proposer_lookahead shifted in place");
 }
 
@@ -886,7 +869,7 @@ fn status_event_carries_the_head_s_execution_status() {
     // The child's post-state sits at its own slot, as an import leaves it.
     let child_state = {
         let anchor = tile.last_applied;
-        let mut g = tile.states.owner.write();
+        let mut g = tile.states.owner().write();
         let mut sw = g.slot_states.roll_from(anchor.slot_idx);
         sw.state_mut().slot = 11;
         StateId { slot_idx: sw.commit(), ..anchor }
@@ -1043,14 +1026,14 @@ impl HeadRig {
         // Distinct anchor roots expose accidental reads from a child's history.
         let anchor = {
             let base = tile.last_applied;
-            let mut g = tile.states.owner.write();
+            let mut g = tile.states.owner().write();
             let mut w = g.block_roots.roll_from(base.block_roots_idx);
             w.set(PREVIOUS_DECISION_SLOT as u32, ANCHOR_PREVIOUS);
             w.set(CURRENT_DECISION_SLOT as u32, ANCHOR_CURRENT);
             StateId { block_roots_idx: w.commit(), ..base }
         };
         tile.last_applied = anchor;
-        tile.states.owner.publish_state_id(anchor);
+        tile.states.publish(anchor);
         let cp = Checkpoint { epoch: 0, root: ANCHOR_ROOT };
         tile.fork_choice = ForkChoice::init(
             cp,
@@ -1087,7 +1070,7 @@ impl HeadRig {
         previous: B256,
         current: B256,
     ) -> StateId {
-        let mut g = self.tile.states.owner.write();
+        let mut g = self.tile.states.owner().write();
         let mut sw = g.slot_states.roll_from(parent.slot_idx);
         sw.state_mut().slot = slot;
         sw.state_mut().latest_block_root = block_root;
@@ -1977,7 +1960,7 @@ fn api_block_reaches_storage_through_control_and_beacon_state() {
     let mut storage = StorageTile::new(
         table,
         TCache::producer(TCacheId::StorageDelivery, TEST_RING_BYTES),
-        tile.states.owner.reader(),
+        tile.states.reader(),
         0,
         Arc::new(spec),
         directory.path().to_str().unwrap().to_owned(),
@@ -3408,7 +3391,7 @@ fn ve_with_pending_partial_withdrawal_ignored_until_drained() {
     // every live state id, the canonical head's included, at it.
     let old = tile.last_applied.pending_idx;
     let new = {
-        let mut g = tile.states.owner.write();
+        let mut g = tile.states.owner().write();
         let mut pw = g.pending.roll_from(old);
         pw.partial_withdrawals.push(PendingPartialWithdrawal {
             index: 0,
@@ -3622,7 +3605,7 @@ fn block_accepts(
     attester_slashing: Option<&[u8]>,
 ) -> bool {
     let head = tile.canonical_state_id();
-    let mut fork = tile.states.owner.apply_block_view(head);
+    let mut fork = tile.states.draft(head);
     let epoch = fork.epoch.view_opt(fork.epoch_idx);
     let proposers = proposer_slashings.concat();
     let attesters = attester_slashing.map(|a| [&4u32.to_le_bytes()[..], a].concat());
@@ -3662,7 +3645,7 @@ fn block_accepts(
 fn an_attester_slashing_must_still_penalise_someone() {
     let mut tile = make_tile();
     seed_tile(&mut tile, 4, 0);
-    let mut fork = tile.states.owner.apply_block_view(tile.canonical_state_id());
+    let mut fork = tile.states.draft(tile.canonical_state_id());
     let epoch = fork.epoch.view_opt(fork.epoch_idx);
     fork.view.validators.set_slashed(1, true);
     let slashing = wrap_attester_slashing(
@@ -3681,7 +3664,7 @@ fn an_attester_slashing_must_still_penalise_someone() {
 fn slashing_transition_checks_indices_outside_the_intersection() {
     let mut tile = make_tile();
     seed_tile_with_keys(&mut tile, 4, 0);
-    let mut fork = tile.states.owner.apply_block_view(tile.canonical_state_id());
+    let mut fork = tile.states.draft(tile.canonical_state_id());
     let epoch = fork.epoch.view_opt(fork.epoch_idx);
     let count = fork.view.validators.count();
     for invalid_first in [true, false] {
@@ -3793,7 +3776,7 @@ fn pooled_selection_applies_as_block_operations() {
 fn finalization_prunes_proofs_against_the_finalized_state() {
     let mut forks = ThreeForks::new();
     let (finalized_registry, head_registry) = {
-        let mut g = forks.tile.states.owner.write();
+        let mut g = forks.tile.states.owner().write();
         let mut w = g.validators.roll_from(forks.d_id.validators_idx);
         w.set_slashed(1, true);
         let finalized = w.commit();
@@ -3822,7 +3805,7 @@ fn finalization_prunes_proofs_against_the_finalized_state() {
     let tile = &mut forks.tile;
     let base = tile.fork_choice.node(0).state_id;
     let both_slashable = {
-        let mut g = tile.states.owner.write();
+        let mut g = tile.states.owner().write();
         let mut w = g.validators.roll_from(base.validators_idx);
         w.set_slashed(0, false);
         w.set_slashed(1, false);
@@ -3926,7 +3909,7 @@ fn slashing_pool_publishes_admissions_and_prunes() {
     assert_eq!(tile.events_producer.read_buffer(ssz).unwrap(), proof);
 
     let validators_idx = {
-        let mut g = tile.states.owner.write();
+        let mut g = tile.states.owner().write();
         let mut w = g.validators.roll_from(head_id.validators_idx);
         w.set_slashed(1, true);
         w.commit()
@@ -3973,7 +3956,7 @@ fn exit_pool_holds_exits_until_withdrawals_drain() {
     let mut tile = tile_with_pooled_exits(&[0]);
     let head = tile.canonical_state_id();
     let pending_idx = {
-        let mut g = tile.states.owner.write();
+        let mut g = tile.states.owner().write();
         let mut pw = g.pending.roll_from(head.pending_idx);
         pw.partial_withdrawals.push(PendingPartialWithdrawal {
             index: 0,
@@ -3992,7 +3975,7 @@ fn exit_pool_prunes_exits_whose_exit_is_initiated() {
     let mut tile = tile_with_pooled_exits(&[0, 1]);
     let head = tile.canonical_state_id();
     let validators_idx = {
-        let mut g = tile.states.owner.write();
+        let mut g = tile.states.owner().write();
         let mut w = g.validators.roll_from(head.validators_idx);
         w.set_exit_epoch(0, 300);
         w.commit()
@@ -4018,7 +4001,7 @@ fn bls_change_pool_packs_until_credentials_change() {
     assert_eq!(out, buf, "the first valid change, alone");
 
     let validators_idx = {
-        let mut g = tile.states.owner.write();
+        let mut g = tile.states.owner().write();
         let mut w = g.validators.roll_from(head.validators_idx);
         w.set_credentials(0, Withdrawals([0x01; 32]));
         w.commit()
@@ -4050,7 +4033,7 @@ fn block_known_parent_bad_sig_rejected() {
         // on the writer, commit, and repoint the head bundle's slot index
         // — append-only, no re-open of the published anchor fork.
         let new_slot_idx = {
-            let mut g = tile.states.owner.write();
+            let mut g = tile.states.owner().write();
             let mut sw = g.slot_states.roll_from(tile.last_applied.slot_idx);
             sw.state_mut().latest_block_header = genesis_header;
             sw.commit()
@@ -4150,9 +4133,9 @@ fn block_import_preserves_the_previous_vote_until_the_voted_block_arrives() {
     // Stage the transition result, then let the tile import each sibling
     // and recompute the head when its columns arrive.
     let mut import = |tile: &mut BeaconStateTile, block_root, slot, votes| {
-        let mut id = tile.state_at(parent, slot);
+        let mut id = tile.states.state_at(&tile.spec, parent, slot);
         {
-            let mut state = tile.states.owner.write();
+            let mut state = tile.states.owner().write();
             let mut writer = state.slot_states.roll_from(id.slot_idx);
             writer.state_mut().latest_block_root = block_root;
             id.slot_idx = writer.commit();
@@ -4227,7 +4210,7 @@ fn attestation_weighs_its_block() {
 fn anchor_at_header_root(tile: &mut BeaconStateTile) -> B256 {
     let base = tile.last_applied;
     let (root, anchor) = {
-        let mut g = tile.states.owner.write();
+        let mut g = tile.states.owner().write();
         let mut sw = g.slot_states.roll_from(base.slot_idx);
         let state = sw.state_mut();
         state.latest_block_header.state_root = ANCHOR_STATE_ROOT;
@@ -4236,9 +4219,9 @@ fn anchor_at_header_root(tile: &mut BeaconStateTile) -> B256 {
         (root, StateId { slot_idx: sw.commit(), ..base })
     };
     tile.last_applied = anchor;
-    tile.states.owner.publish_state_id(anchor);
+    tile.states.publish(anchor);
     let cp = Checkpoint { epoch: 0, root };
-    let slot = tile.slot_state_at(anchor).slot;
+    let slot = tile.states.slot_state(anchor).slot;
     let validators = tile.head_validator_count();
     tile.fork_choice = ForkChoice::init(
         cp,
@@ -4298,7 +4281,7 @@ fn attestations_from_another_decision_branch_are_ignored() {
             let anchor = tile.last_applied;
             let advanced = tile.epoch_start_state(anchor, first_slot);
             let head_state = {
-                let mut g = tile.states.owner.write();
+                let mut g = tile.states.owner().write();
                 let mut sw = g.slot_states.roll_from(advanced.slot_idx);
                 sw.state_mut().latest_block_root = HEAD;
                 StateId { slot_idx: sw.commit(), ..advanced }
@@ -4373,7 +4356,7 @@ fn gossip_verification_resolves_shufflings_after_multiple_empty_epochs() {
             (shuffling.committees_per_slot as u64 * (slot % SLOTS_PER_EPOCH) + ci as u64) % 64;
         let imm = seed_immutable(&tile);
         let root = tile.head_block_root();
-        assert_eq!(tile.slot_state_at(tile.canonical_state_id()).slot, 0);
+        assert_eq!(tile.states.slot_state(tile.canonical_state_id()).slot, 0);
         let result = if aggregate {
             let bytes = test_signing::sign_aggregate_and_proof(
                 0, 0, slot, epoch, root, root, ci, position, size, &imm,
@@ -5329,7 +5312,7 @@ fn block_ptc_checks_the_parent_slot_and_expands_signers_in_body_order() {
         members[i + 1] = 2;
     }
     tile.fork_choice.nodes[0].state_id.epoch_idx = Some({
-        let mut state = tile.states.owner.write();
+        let mut state = tile.states.owner().write();
         let mut epoch = state.epoch.roll_fresh();
         epoch.set_ptc_window(window);
         epoch.commit()
@@ -5785,10 +5768,10 @@ fn justified_moves_between_recomputes_weigh_latest_snapshot() {
     vote_all_for(&mut tile, anchor);
     tile.recompute_head(|_| {});
 
-    let mut fork = tile.states.owner.apply_block_view(tile.last_applied);
+    let mut fork = tile.states.draft(tile.last_applied);
     fork.view.validators.set_effective_balance(2, MAX_EFFECTIVE_BALANCE / 2);
     let lowered = fork.commit();
-    let mut fork = tile.states.owner.apply_block_view(tile.last_applied);
+    let mut fork = tile.states.draft(tile.last_applied);
     fork.view.validators.set_slashed(5, true);
     let slashed = fork.commit();
 
@@ -6018,7 +6001,7 @@ fn next_epoch_shuffling_is_posted_before_the_rolled_state_is_published() {
     let (mut tile, _gossip, _rpc, _spine, _adapter) = tile_with_producers(30);
     seed_tile(&mut tile, 4, 30);
     tile.sync_target = SyncUpdate::Following;
-    let reader = tile.states.owner.reader();
+    let reader = tile.states.reader();
     let published_epoch = || reader.read(|view| view.slot.current_epoch()).unwrap();
 
     let mut posted = Vec::new();
@@ -6042,7 +6025,7 @@ fn syncing_publishes_the_rolled_state_without_posting_shufflings() {
     tile.on_slot_start(SLOTS_PER_EPOCH + 2, |_| posted += 1);
 
     assert_eq!(posted, 0);
-    assert_eq!(tile.states.owner.reader().read(|view| view.slot.current_epoch()).unwrap(), 1);
+    assert_eq!(tile.states.reader().read(|view| view.slot.current_epoch()).unwrap(), 1);
 }
 
 #[test]
@@ -6459,7 +6442,7 @@ fn epoch_transition_keeps_base_until_finality() {
     // Queue the deposit append-only: roll a fresh pending fork off the
     // head, push, and repoint the head bundle at the committed id.
     tile.last_applied.pending_idx = {
-        let mut g = tile.states.owner.write();
+        let mut g = tile.states.owner().write();
         let mut pw = g.pending.roll_from(tile.last_applied.pending_idx);
         pw.deposits.push(deposit);
         pw.commit()
@@ -6469,12 +6452,12 @@ fn epoch_transition_keeps_base_until_finality() {
 
     // Base unchanged; the new validator lives on the head fork's delta.
     assert_eq!(
-        tile.states.owner.state().validators.finalized().validator_count(),
+        tile.states.owner().state().validators.finalized().validator_count(),
         1,
         "base must wait for finality"
     );
     let head_validators =
-        tile.states.owner.state().validators.view(tile.last_applied.validators_idx);
+        tile.states.owner().state().validators.view(tile.last_applied.validators_idx);
     assert_eq!(head_validators.count(), 2);
     assert_eq!(*head_validators.pubkey(1), pk);
 }
@@ -6495,7 +6478,7 @@ struct ThreeForks {
 
 impl ThreeForks {
     fn roll(&mut self, parent: StateId, slot: Slot, root: B256) -> StateId {
-        let mut g = self.tile.states.owner.write();
+        let mut g = self.tile.states.owner().write();
         let balances_idx = g.balances.roll_from(parent.balances_idx).commit();
         let mut sw = g.slot_states.roll_from(parent.slot_idx);
         sw.state_mut().slot = slot;
@@ -6560,13 +6543,13 @@ impl ThreeForks {
         forks.tile.last_applied = forks.d_id;
         forks.tile.fork_choice.set_finalized_checkpoint(f_cp);
         // Republish so the seqlock control matches the new head.
-        forks.tile.states.owner.publish_state_id(forks.d_id);
+        forks.tile.states.publish(forks.d_id);
         forks
     }
 
     fn block_roots(&self, id: StateId, slots: &[Slot]) -> Vec<B256> {
-        let roots = self.tile.states.owner.state().block_roots.view(id.block_roots_idx);
-        slots.iter().map(|&s| roots.at_slot(s)).collect()
+        let view = self.tile.states.read_view(id);
+        slots.iter().map(|&s| view.block_roots.at_slot(s)).collect()
     }
 
     /// A block staged on its data columns: STF committed to `id`, not in
@@ -6618,16 +6601,16 @@ fn multi_fork_finalize_promotes_and_rebases() {
     let d_id = forks.d_id;
 
     // Sanity: pre-finalize state.
-    assert_eq!(forks.tile.states.owner.state().slot_states.finalized_view().slot_number(), 0);
+    assert_eq!(forks.tile.states.owner().state().slot_states.finalized_view().slot_number(), 0);
     assert_eq!(forks.block_roots(d_id, &[1, 2]), [F_ROOT, D_ROOT]);
     assert!(forks.tile.fork_choice.find_node_idx(&F2_ROOT).is_some());
 
     forks.tile.maybe_finalize();
-    let tile = &forks.tile;
 
     // (a) Base advanced to F's slot scalars.
-    let base = tile.states.owner.state().slot_states.finalized_view();
+    let base = forks.tile.states.owner().state().slot_states.finalized_view();
     assert_eq!(base.slot_number(), 1, "base slot promoted to F's slot");
+    let tile = &forks.tile;
 
     // (b) F2 pruned from fork choice; F is now node 0 (anchor); D survives.
     assert!(tile.fork_choice.find_node_idx(&F2_ROOT).is_none(), "F2 dropped");
@@ -7048,7 +7031,7 @@ fn finalize_promotes_every_tier_into_checkpoint_encode() {
     let f_cp = Checkpoint { epoch: 0, root: F_ROOT };
 
     let f_id = {
-        let mut g = tile.states.owner.write();
+        let mut g = tile.states.owner().write();
         let bs = &mut *g;
 
         let mut w = bs.slot_states.roll_from(anchor_id.slot_idx);
@@ -7143,17 +7126,17 @@ fn finalize_promotes_every_tier_into_checkpoint_encode() {
     });
     tile.last_applied = f_id;
     tile.fork_choice.set_finalized_checkpoint(f_cp);
-    tile.states.owner.publish_state_id(f_id);
+    tile.states.publish(f_id);
 
     tile.maybe_finalize();
     assert_eq!(
-        tile.states.owner.state().slot_states.finalized_view().slot_number(),
+        tile.states.owner().state().slot_states.finalized_view().slot_number(),
         1,
         "finalize did not promote"
     );
 
     let mut ssz = Vec::new();
-    tile.states.owner.state().encode_ssz(&mut ssz).expect("encode");
+    tile.states.owner().state().encode_ssz(&mut ssz).expect("encode");
     let reloaded =
         BeaconState::decompose(&ssz, &SpecConfig::mainnet(), None).expect("decompose own encode");
     let mut owner = BeaconStateOwner::new(reloaded);
@@ -7302,7 +7285,7 @@ impl GossipPublications {
 fn slash_head(tile: &mut BeaconStateTile, validator: u32) {
     let head = tile.canonical_state_id();
     let validators = {
-        let mut state = tile.states.owner.write();
+        let mut state = tile.states.owner().write();
         let mut registry = state.validators.roll_from(head.validators_idx);
         registry.set_slashed(validator, true);
         registry.commit()
@@ -7507,7 +7490,7 @@ fn shufflings_follow_head_selection_across_reorgs() {
         ids
     };
     let selected_ids = |tile: &BeaconStateTile| {
-        let view = tile.states.owner.read_view(tile.last_applied);
+        let view = tile.states.read_view(tile.last_applied);
         let epoch = view.slot.current_epoch();
         [epoch, epoch + 1].map(|epoch| ShufflingId::from_state(&view, epoch).unwrap())
     };
@@ -7517,21 +7500,20 @@ fn shufflings_follow_head_selection_across_reorgs() {
 
     for branch in 10..20 {
         let fork = rig.post_state(rig.anchor, [branch; 32], 70, [branch; 32], [branch; 32]);
-        let view = rig.tile.states.owner.read_view(fork);
-        rig.tile.states.shuffling_cache.for_block(&view, 2).unwrap();
+        rig.tile.states.block_shuffling(fork, 2).unwrap();
     }
     rig.tile.post_shufflings(|event| rig.adapter.producers.produce(event));
     assert!(posted(rig.drain()).is_empty(), "eviction does not change the published selection");
 
     let fork = rig.post_state(rig.anchor, [0xB0; 32], 70, [0xBB; 32], [0xCC; 32]);
     let fork = {
-        let mut fork = rig.tile.states.owner.apply_block_view(fork);
+        let mut fork = rig.tile.states.draft(fork);
         fork.view.randao_mixes.mix_in_reveal(0, &[0xBB; 32]);
         fork.view.randao_mixes.mix_in_reveal(1, &[0xCC; 32]);
         fork.commit()
     };
-    let view = rig.tile.states.owner.read_view(fork);
-    rig.tile.states.shuffling_cache.precompute(&view, view.slot.current_epoch() + 1);
+    let epoch = rig.tile.states.slot_state(fork).slot / SLOTS_PER_EPOCH;
+    rig.tile.states.precompute_shufflings(fork, epoch + 1);
     rig.tile.post_shufflings(|event| rig.adapter.producers.produce(event));
     assert!(posted(rig.drain()).is_empty(), "computing a losing branch cannot replace API duties");
 
@@ -7556,27 +7538,18 @@ fn selected_head_shufflings_survive_side_branch_cache_pressure() {
         rig.import(root, 71, root, root);
         assert_eq!(rig.tile.head_block_root(), root);
         let head = rig.tile.last_applied;
-        {
-            let view = rig.tile.states.owner.read_view(head);
-            rig.tile.states.shuffling_cache.precompute(&view, 2);
-            rig.tile.states.shuffling_cache.precompute(&view, 3);
-        }
+        rig.tile.states.precompute_shufflings(head, 2);
+        rig.tile.states.precompute_shufflings(head, 3);
         for other in 10..20 {
             let root = [other; 32];
             let fork = rig.post_state(rig.anchor, root, 71, root, root);
-            let view = rig.tile.states.owner.read_view(fork);
-            rig.tile.states.shuffling_cache.precompute(&view, 2);
-            rig.tile.states.shuffling_cache.for_block(&view, 2).unwrap();
+            rig.tile.states.precompute_shufflings(fork, 2);
+            rig.tile.states.block_shuffling(fork, 2).unwrap();
         }
-        let view = rig.tile.states.owner.read_view(head);
         for epoch in 1..=3 {
+            let id = ShufflingId::from_state(&rig.tile.states.read_view(head), epoch).unwrap();
             assert!(
-                rig.tile
-                    .states
-                    .shuffling_cache
-                    .get(ShufflingRequest::new(&view, epoch).unwrap())
-                    .committee_aggs
-                    .is_some(),
+                rig.tile.states.committees(head, id).shuffling.committee_aggs.is_some(),
                 "selected head's shuffling must remain cached after competing branch requests",
             );
         }
@@ -7589,7 +7562,7 @@ fn published_shuffling_uses_the_selected_branches_active_set() {
     let mut rig = HeadRig::new();
     let fork = rig.post_state(rig.anchor, [0xB0; 32], 70, [0xBB; 32], [0xCC; 32]);
     let fork = {
-        let mut fork = rig.tile.states.owner.apply_block_view(fork);
+        let mut fork = rig.tile.states.draft(fork);
         fork.view.validators.set_exit_epoch(7, 2);
         fork.commit()
     };
@@ -9127,14 +9100,15 @@ fn pooled_attestations_land_in_the_produced_block() {
     let parent_root = tile.head_block_root();
     let (att_slot, epoch) = (slot - 1, slot / SLOTS_PER_EPOCH);
     assert_eq!(att_slot / SLOTS_PER_EPOCH, epoch, "fixture premise: one epoch");
-    let view = tile.states.owner.read_view(parent);
+    let view = tile.states.read_view(parent);
     assert_eq!(
         fixture_secret_key(0).sk_to_pk().to_bytes(),
         *view.validators.pubkey(0),
         "fixture premise: spec test keys"
     );
-    let request = ShufflingRequest::new(&view, epoch).unwrap();
-    let committee = tile.states.shuffling_cache.get(request).committee(att_slot, 0).to_vec();
+    let id = ShufflingId::from_state(&view, epoch).unwrap();
+    let Committees { view, shuffling } = tile.states.committees(parent, id);
+    let committee = shuffling.committee(att_slot, 0).to_vec();
     assert!(committee.len() > 1, "fixture premise: a committee to leave one out of");
 
     let mut data = [0u8; ATTESTATION_DATA_SIZE];
@@ -9192,8 +9166,7 @@ fn pooled_attestations_land_in_the_produced_block() {
     assert_eq!(AttestationView::data(attestation).as_bytes(), &data, "not the wrong source");
     assert_eq!(bitvector_word(AttestationView::committee_bits(attestation)), 1);
 
-    let view = tile.states.owner.read_view(parent);
-    let shuffling = tile.states.shuffling_cache.for_block(&view, epoch).unwrap();
+    let (view, shuffling) = tile.states.block_shuffling(parent, epoch).unwrap();
     let mut sigs = bls::SigBatch::new();
     stf::collect_sigs_attestations(
         view.imm,
@@ -9208,15 +9181,16 @@ fn pooled_attestations_land_in_the_produced_block() {
     assert!(sigs.verify_all(), "the packed signature verifies");
 
     let post_state = *tile.block_production.state_ids_mut().next().unwrap();
-    let post_state = tile.states.owner.read_view(post_state);
+    let post_state = tile.states.read_view(post_state);
     assert_eq!(post_state.current_participation.get(committee[0] as usize), 0);
     for &vi in attesters {
         assert_ne!(post_state.current_participation.get(vi as usize), 0, "validator {vi}");
     }
     assert!(consensus_value_gwei(&block) > 0, "the attestation pays the proposer");
 
+    let validators = tile.states.read_view(parent).validators;
     let attesting_balance: u64 =
-        attesters.iter().map(|&vi| view.validators.effective_balance(vi as usize)).sum();
+        attesters.iter().map(|&vi| validators.effective_balance(vi as usize)).sum();
     let root = stage_produced_block(&mut tile, &mut gossip, &mut adapter, &block, &block_ssz);
     assert_eq!(voted_weight(&mut tile, parent_root), 0, "still awaiting columns");
     tile.handle_data_columns_available(root, slot, &mut adapter.producers);

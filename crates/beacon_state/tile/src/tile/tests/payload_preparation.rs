@@ -40,7 +40,7 @@ impl PreparationRig {
         let mut rig = Self::new(state, spec, 1);
         let parent = rig.tile.last_applied;
         let id = {
-            let mut fork = rig.tile.states.owner.apply_block_view(parent);
+            let mut fork = rig.tile.states.draft(parent);
             let slot = fork.view.slot.state_mut();
             slot.latest_block_hash = EMPTY_HASH;
             slot.latest_execution_payload_bid.parent_block_hash = EMPTY_HASH;
@@ -296,7 +296,7 @@ fn full_parent_applies_deferred_requests_before_withdrawals() {
     );
     assert!(engine_requests(&mut rig.sink).is_empty());
     {
-        let fork = rig.tile.states.owner.apply_block_view(rig.tile.last_applied);
+        let fork = rig.tile.states.draft(rig.tile.last_applied);
         let without_requests = stf::get_expected_withdrawals_gloas(&fork.view).withdrawals;
         assert!(without_requests.iter().any(|w| w.validator_index == 0));
     }

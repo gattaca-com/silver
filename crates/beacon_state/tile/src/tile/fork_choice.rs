@@ -3,8 +3,8 @@ use std::mem;
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BodyFork, BodyOffsets, Checkpoint, PTC_SIZE, PtcCommittee, SLOTS_PER_EPOCH, Slot,
-    StateId, StateView,
+    B256, BodyFork, BodyOffsets, Checkpoint, PTC_SIZE, PtcCommittee, SLOTS_PER_EPOCH, ShufflingId,
+    Slot, StateId, StateView,
     bls::{self, CheckedSignature},
 };
 use silver_common::{
@@ -17,10 +17,7 @@ use silver_common::{
 };
 use silver_ssz::ssz_view::PAYLOAD_ATTESTATION_MESSAGE_SIZE;
 
-use super::{
-    BeaconStateTile, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, SelectedHead,
-    shuffling_cache::ShufflingRequest,
-};
+use super::{BeaconStateTile, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, SelectedHead};
 use crate::{
     fork_choice::PTC_MASK_WORDS,
     stf,
@@ -128,7 +125,7 @@ impl BeaconStateTile {
         self.weigh_boost_parent_equivocators();
         self.fork_choice.recompute_head();
         self.follow_head(emit);
-        self.states.shuffling_cache.protect_head(&self.states.owner.read_view(self.last_applied));
+        self.states.protect_shufflings(self.last_applied);
     }
 
     /// Runs on every recompute: a slashing can add equivocators mid-slot.
@@ -137,13 +134,14 @@ impl BeaconStateTile {
         let justified = self.justified_state();
         let node = self.fork_choice.node(parent);
         let slot = node.slot;
-        let view = self.states.owner.read_view(node.state_id);
-        let request = ShufflingRequest::new(&view, slot / SLOTS_PER_EPOCH)
-            .expect("shuffling decision is in the block's state history");
-        let shuffling = self.states.shuffling_cache.get(request);
+        let shuffling_id =
+            ShufflingId::from_state(&self.states.read_view(node.state_id), slot / SLOTS_PER_EPOCH)
+                .expect("shuffling decision is in the block's state history");
+        self.states.committees(node.state_id, shuffling_id);
+        let shuffling = self.states.cached_shuffling(shuffling_id).expect("just shuffled");
         let committees = (0..shuffling.committees_per_slot)
             .flat_map(|index| shuffling.committee(slot, index).iter().copied());
-        let validators = self.states.owner.read_view(justified).validators;
+        let validators = self.states.read_view(justified).validators;
         self.fork_choice.weigh_boost_parent_equivocators(committees, validators);
     }
 
@@ -152,11 +150,12 @@ impl BeaconStateTile {
     /// far as `last_applied` was.
     fn follow_head(&mut self, emit: impl FnMut(BeaconStateEvent)) {
         let head = self.canonical_state_id();
-        let head_slot = self.slot_state_at(head).slot;
-        if self.slot_state_at(head).latest_block_root == self.head_block_root() {
+        let head_slot = self.states.slot_state(head).slot;
+        if self.states.slot_state(head).latest_block_root == self.head_block_root() {
             return;
         }
-        self.last_applied = self.state_at(head, head_slot.max(self.head_state_slot()));
+        let slot = head_slot.max(self.head_state_slot());
+        self.last_applied = self.states.state_at(&self.spec, head, slot);
         self.publish_head_state(emit);
     }
 
@@ -338,11 +337,10 @@ impl BeaconStateTile {
         }
 
         let pubkey = *rv.validators.pubkey_decompressed(validator_index as usize);
-        let genesis_validators_root = rv.imm.genesis_validators_root;
         let fork_version = rv.epoch.fork_version_at(slot / SLOTS_PER_EPOCH);
         let domain = bls::domain_from_fork_data(
             bls::DOMAIN_PTC_ATTESTER,
-            &self.states.fork_data_roots.root(fork_version, &genesis_validators_root),
+            &self.states.fork_data_root(fork_version),
         );
         let signing_root =
             bls::compute_signing_root(&stf::hash_payload_attestation_data(data), &domain);

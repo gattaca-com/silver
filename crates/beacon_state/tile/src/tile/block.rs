@@ -18,10 +18,9 @@ use super::{
     pending_blocks::BlockBlocker, pending_envelopes::EnvelopeArrival,
 };
 use crate::{
-    Error,
-    error::{BlockError, PrecheckError, RejectReason},
+    error::{PrecheckError, RejectReason},
     fork_choice::{BlockImport, ExecutionStatus, ForkChoiceNode, PayloadStatus},
-    stf::{self, BlockInput},
+    stf,
 };
 
 /// Fulu proposer selection via `proposer_lookahead`, fixed at the state's
@@ -334,7 +333,7 @@ impl BeaconStateTile {
     /// Syncing runs it at once: a batch imports in one turn, so the next block
     /// would arrive before any later turn.
     pub(super) fn precompute_next_epoch_shuffling(&mut self, epoch: Epoch) {
-        self.boundary_precompute.request(epoch);
+        self.states.request_boundary_precompute(epoch);
         if self.sync_target.is_syncing() {
             self.run_boundary_precompute();
         }
@@ -520,7 +519,10 @@ impl BeaconStateTile {
         parsed: &ParsedBlock,
         data: &[u8],
     ) -> Result<AppliedBlock, Feedback> {
-        match self.apply_stf_and_commit(parsed, data) {
+        if let Some(applied) = self.block_production.take_produced_state(&parsed.block_root) {
+            return Ok(applied);
+        }
+        match self.states.apply(&self.spec, parsed, data, &mut self.sig_batch) {
             Ok(applied) => Ok(applied),
             Err(e) => {
                 silver_log::error!(
@@ -582,7 +584,7 @@ impl BeaconStateTile {
                 Some(parent_root),
             );
             producers.produce(BeaconStateEvent::BlockRejected { block_root, source });
-            self.states.stf_scratch.votes.recycle(applied.votes);
+            self.states.recycle(applied.votes);
             return;
         }
 
@@ -594,7 +596,7 @@ impl BeaconStateTile {
                 "staged block evicted from the tcache before its data columns arrived; re-requesting"
             );
             producers.produce(SyncNeed::missing_block(block_root, slot));
-            self.states.stf_scratch.votes.recycle(applied.votes);
+            self.states.recycle(applied.votes);
             return;
         };
 
@@ -603,74 +605,6 @@ impl BeaconStateTile {
             self.fork_choice.on_payload_valid(&block_root);
         }
         self.announce_imported(block_root, slot, data, ssz.to_read(), source, producers);
-    }
-
-    /// Run the per-block STF against a COW child of the parent post-state and
-    /// commit it. Holds the `&mut self.states.owner` borrow for the whole
-    /// transition (ending at `commit`), then returns the committed
-    /// `StateId`, the post- state justified checkpoint, and the execution
-    /// block hash.
-    #[timed]
-    fn apply_stf_and_commit(
-        &mut self,
-        parsed: &ParsedBlock,
-        data: &[u8],
-    ) -> crate::Result<AppliedBlock> {
-        if let Some(applied) = self.block_production.take_produced_state(&parsed.block_root) {
-            return Ok(applied);
-        }
-        let block_epoch = parsed.header.slot / SLOTS_PER_EPOCH;
-
-        // The parent's epoch-start state when the block crossed a boundary;
-        // `apply_block` bridges the rest.
-        let parent = self.epoch_start_state(parsed.parent_state_id, parsed.header.slot);
-
-        // Per-block attester shuffling against the pre-block state (active set
-        // + seed for an epoch are fixed at its prior boundary). Done before
-        // the held-writer view takes the `&mut self.states.owner` borrow. Reuse the
-        // branch-aware cache so consecutive same-epoch blocks skip the
-        // O(rounds·n) shuffle.
-        let sref = {
-            let view = self.states.owner.read_view(parent);
-            self.states.shuffling_cache.for_block(&view, block_epoch).ok_or_else(|| {
-                silver_log::error!(
-                    block_epoch,
-                    state_epoch = view.slot.current_epoch(),
-                    "block shuffling unavailable from the parent state"
-                );
-                Error::invalid_block(parsed.header.state_root, BlockError::SlotStateMismatch {
-                    block: parsed.header.slot,
-                    state: view.slot.slot_number(),
-                })
-            })?
-        };
-
-        let body =
-            BodyOffsets::validated(SignedBeaconBlockView::body(data), parsed.fork.body_fork())
-                .map_err(|e| Error::invalid_block(parsed.header.state_root, e.into()))?;
-        let mut fork = self.states.owner.apply_block_view(parent);
-        let mut votes = self.states.stf_scratch.votes.take();
-        let input = BlockInput {
-            header: &parsed.header,
-            block_root: parsed.block_root,
-            body,
-            fork: parsed.fork,
-            shuffling: &sref,
-        };
-        let transition = stf::apply_block(
-            &self.spec,
-            &mut fork,
-            &input,
-            &mut self.states.stf_scratch,
-            &mut self.sig_batch,
-            &mut votes,
-        );
-        if let Err(e) = transition {
-            self.states.stf_scratch.votes.recycle(votes);
-            return Err(e);
-        }
-
-        Ok(AppliedBlock::commit(fork, &parsed.header, parsed.fork, votes))
     }
 
     /// Fork-choice import and head publish; the tick-to-attestable window
@@ -706,7 +640,7 @@ impl BeaconStateTile {
         let ptc_timely =
             is_current_slot && self.ticker.is_before_payload_attestation_due(current_slot);
 
-        let view = self.states.owner.read_view(new_id);
+        let view = self.states.read_view(new_id);
         for (vote, validators) in votes.votes.iter() {
             if let Some(shuffling) = ShufflingId::from_state(&view, vote.target.target_epoch) {
                 self.fork_choice.record_block_vote(
@@ -742,7 +676,7 @@ impl BeaconStateTile {
         for &idx in &votes.equivocators {
             self.fork_choice.mark_equivocating(idx as usize);
         }
-        self.states.stf_scratch.votes.recycle(votes);
+        self.states.recycle(votes);
 
         // Spec `update_proposer_boost_root`: the FIRST current-slot block that
         // arrived before the attesting deadline gets a transient weight bonus,

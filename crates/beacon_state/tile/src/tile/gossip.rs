@@ -44,8 +44,7 @@ use super::{
     pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     seen_aggregates::Coverage,
     seen_proposer_preferences::ProposerPreferences,
-    shuffling_cache::ShufflingRequest,
-    state_store::StateStore,
+    state_store::Committees,
 };
 use crate::{
     counters::BeaconStateCounters,
@@ -353,13 +352,13 @@ impl BeaconStateTile {
         let canon_id = self.epoch_start_state(self.canonical_state_id(), att_slot);
         let att_epoch = att_slot / SLOTS_PER_EPOCH;
         // Validate committee membership against the canonical head.
-        let view = self.states.owner.read_view(canon_id);
-        let Some(request) = ShufflingRequest::new(&view, att_epoch) else {
+        let view = self.states.read_view(canon_id);
+        let Some(shuffling_id) = ShufflingId::from_state(&view, att_epoch) else {
             return Err(Feedback::Ignore);
         };
-        let shuffling_id = request.id();
         let attested = self.check_attested_block(SingleAttestationView::data(buf), shuffling_id)?;
-        let shuffling = self.states.shuffling_cache.get(request);
+        let fork_data_root = self.states.fork_data_root(self.spec.fork_version_at(target_epoch));
+        let Committees { view, shuffling } = self.states.committees(canon_id, shuffling_id);
         if committee_index >= shuffling.committees_per_slot {
             return Err(attested.committee_reject("attestation committee index out of range"));
         }
@@ -381,11 +380,7 @@ impl BeaconStateTile {
         if attester_index >= view.validators.count() {
             return Err(Feedback::reject("attester index out of range"));
         }
-        let fork_version = self.spec.fork_version_at(target_epoch);
-        let domain = bls::domain_from_fork_data(
-            bls::DOMAIN_BEACON_ATTESTER,
-            &self.states.fork_data_roots.root(fork_version, &view.imm.genesis_validators_root),
-        );
+        let domain = bls::domain_from_fork_data(bls::DOMAIN_BEACON_ATTESTER, &fork_data_root);
         let (data_root, signing_root) =
             self.attestation_root_memo.roots(SingleAttestationView::data(buf).as_bytes(), &domain);
 
@@ -547,7 +542,7 @@ impl BeaconStateTile {
             Err(_) => return Promotion::Dropped,
         };
 
-        let Some(shuffling) = self.states.shuffling_cache.find(shuffling_id) else {
+        let Some(shuffling) = self.states.cached_shuffling(shuffling_id) else {
             return Promotion::Dropped;
         };
         let validator_count = self.head_validator_count();
@@ -568,7 +563,7 @@ impl BeaconStateTile {
         let current_slot = self.ticker.current_slot();
         for (index, positions) in self.unknown_root_votes.committees(id) {
             let members = shuffling.committee(att_slot, index);
-            let attesters = &mut self.states.stf_scratch.active;
+            let attesters = &mut self.attesters;
             attesters.clear();
             attesters.extend(positions.map(|position| members[position]));
             self.fork_choice.record_or_defer_votes(
@@ -791,8 +786,7 @@ impl BeaconStateTile {
             return Err(Feedback::AlreadySeen);
         }
 
-        let canon_id = self.canonical_state_id();
-        let view = self.states.owner.read_view(canon_id);
+        let view = self.states.read_view(self.canonical_state_id());
         if validator as usize >= view.validators.count() {
             return Err(Feedback::reject("sync message validator out of range"));
         }
@@ -803,12 +797,11 @@ impl BeaconStateTile {
             return Err(Feedback::reject("sync message validator not in subcommittee"));
         }
 
+        let pubkey = *view.validators.pubkey_decompressed(validator as usize);
         let block_root = *SyncCommitteeView::beacon_block_root(buf);
         let fork_version = self.spec.fork_version_at(slot / SLOTS_PER_EPOCH);
-        let domain = bls::domain_from_fork_data(
-            bls::DOMAIN_SYNC_COMMITTEE,
-            &self.states.fork_data_roots.root(fork_version, &view.imm.genesis_validators_root),
-        );
+        let fork_data_root = self.states.fork_data_root(fork_version);
+        let domain = bls::domain_from_fork_data(bls::DOMAIN_SYNC_COMMITTEE, &fork_data_root);
         let signing_root = bls::compute_signing_root(&block_root, &domain);
         let signature = *SyncCommitteeView::signature(buf);
 
@@ -818,7 +811,7 @@ impl BeaconStateTile {
             validator,
             block_root,
             positions,
-            pubkey: *view.validators.pubkey_decompressed(validator as usize),
+            pubkey,
             signing_root,
             signature,
         })
@@ -879,8 +872,9 @@ impl BeaconStateTile {
             return Feedback::reject("contribution aggregator not selected");
         }
 
-        let canon_id = self.canonical_state_id();
-        let view = self.states.owner.read_view(canon_id);
+        let fork_version = self.spec.fork_version_at(slot / SLOTS_PER_EPOCH);
+        let fork_data_root = self.states.fork_data_root(fork_version);
+        let view = self.states.read_view(self.canonical_state_id());
         let count = view.validators.count();
         if aggregator as usize >= count {
             return Feedback::reject("contribution aggregator out of range");
@@ -890,9 +884,6 @@ impl BeaconStateTile {
             return Feedback::reject("contribution aggregator not in subcommittee");
         }
 
-        let fv = self.spec.fork_version_at(slot / SLOTS_PER_EPOCH);
-        let fork_data_root =
-            self.states.fork_data_roots.root(fv, &view.imm.genesis_validators_root);
         let domain = |ty| bls::domain_from_fork_data(ty, &fork_data_root);
 
         let sr_sp = bls::compute_signing_root(
@@ -1309,30 +1300,27 @@ impl BeaconStateTile {
         }
         let canon_id = self.epoch_start_state(self.canonical_state_id(), data.slot());
         let att_epoch = data.slot() / SLOTS_PER_EPOCH;
+        let view = self.states.read_view(canon_id);
+        let Some(shuffling_id) = ShufflingId::from_state(&view, att_epoch) else {
+            return Feedback::Ignore;
+        };
+        if self.fork_choice.check_vote(&data.into(), shuffling_id, VoteSource::Block) !=
+            VoteStatus::Eligible
         {
-            let view = self.states.owner.read_view(canon_id);
-            let n = view.validators.count();
-            let Some(request) = ShufflingRequest::new(&view, att_epoch) else {
-                return Feedback::Ignore;
-            };
-            if self.fork_choice.check_vote(&data.into(), request.id(), VoteSource::Block) !=
-                VoteStatus::Eligible
-            {
-                return Feedback::Ignore;
-            }
-            let shuffling = self.states.shuffling_cache.get(request);
-            if stf::AttestedCommittees::new(att, &shuffling)
-                .and_then(|c| c.attesters_into(n, &mut self.states.stf_scratch.active))
-                .is_err()
-            {
-                return Feedback::reject("attestation committees invalid");
-            }
-            if self.states.stf_scratch.active.is_empty() {
-                return Feedback::reject("attestation has no attesters");
-            }
+            return Feedback::Ignore;
+        }
+        let Committees { view, shuffling } = self.states.committees(canon_id, shuffling_id);
+        let n = view.validators.count();
+        if stf::AttestedCommittees::new(att, &shuffling)
+            .and_then(|c| c.attesters_into(n, &mut self.attesters))
+            .is_err()
+        {
+            return Feedback::reject("attestation committees invalid");
+        }
+        if self.attesters.is_empty() {
+            return Feedback::reject("attestation has no attesters");
         }
 
-        let n = self.states.owner.read_view(canon_id).validators.count();
         self.record_attester_votes(data, n);
         Feedback::Accept
     }
@@ -1340,7 +1328,7 @@ impl BeaconStateTile {
     fn record_attester_votes(&mut self, data: AttestationDataView<'_>, validator_count: usize) {
         self.fork_choice.record_or_defer_votes(
             stf::BlockVote::from(data).target,
-            &self.states.stf_scratch.active,
+            &self.attesters,
             validator_count,
             self.ticker.current_slot(),
         );
@@ -1377,16 +1365,16 @@ impl BeaconStateTile {
         parsed: &ParsedAggregateAndProof<'_>,
         checked: &CheckedAggregate,
     ) -> Option<Signature> {
-        let Self { states, spec, sig_batch, .. } = self;
-        let StateStore { owner, shuffling_cache, fork_data_roots, .. } = states;
-        let view = owner.read_view(checked.state_id);
-        let shuffling =
-            shuffling_cache.find(checked.shuffling_id).expect("resolved by check_aggregate");
+        let fork_version = self.spec.fork_version_at(parsed.agg_data.target_epoch());
+        let fork_data_root = self.states.fork_data_root(fork_version);
+        let view = self.states.read_view(checked.state_id);
+        let shuffling = self
+            .states
+            .cached_shuffling(checked.shuffling_id)
+            .expect("resolved by check_aggregate");
         let committees = stf::AttestedCommittees::new(parsed.aggregate_bytes, &shuffling)
             .expect("checked by check_aggregate");
         let data_root = checked.data_root;
-        let fork_version = spec.fork_version_at(parsed.agg_data.target_epoch());
-        let fork_data_root = fork_data_roots.root(fork_version, &view.imm.genesis_validators_root);
         let domain = |ty| bls::domain_from_fork_data(ty, &fork_data_root);
 
         // (1) selection_proof — signer = aggregator, msg = htr(uint64(slot)).
@@ -1408,6 +1396,7 @@ impl BeaconStateTile {
         let sr_att = bls::compute_signing_root(&data_root, &domain(bls::DOMAIN_BEACON_ATTESTER));
 
         let aggregator_pk = view.validators.pubkey_decompressed(parsed.aggregator_index);
+        let sig_batch = &mut self.sig_batch;
         sig_batch.push_one(aggregator_pk, parsed.selection_proof, sr_sp);
         sig_batch.push_one(aggregator_pk, parsed.outer_sig, sr_aap);
         committees.push_aggregate_sig(&view.validators, parsed.agg_sig, sr_att, sig_batch);
@@ -1563,7 +1552,7 @@ impl BeaconStateTile {
     }
 
     /// Every gossip rule but the signatures. Leaves the aggregate's attesters
-    /// in `stf_scratch.active`.
+    /// in `attesters`.
     fn check_aggregate(
         &mut self,
         parsed: &ParsedAggregateAndProof<'_>,
@@ -1602,16 +1591,15 @@ impl BeaconStateTile {
         }
 
         let state_id = self.epoch_start_state(self.canonical_state_id(), parsed.agg_slot);
-        let view = self.states.owner.read_view(state_id);
+        let view = self.states.read_view(state_id);
         let validator_count = view.validators.count();
         if parsed.aggregator_index >= validator_count {
             return Err(Feedback::reject("aggregator index out of range"));
         }
 
-        let Some(request) = ShufflingRequest::new(&view, parsed.att_epoch) else {
+        let Some(shuffling_id) = ShufflingId::from_state(&view, parsed.att_epoch) else {
             return Err(Feedback::Ignore);
         };
-        let shuffling_id = request.id();
         let attested = self.check_attested_block(parsed.agg_data, shuffling_id)?;
         if attested == AttestedBlock::Unknown {
             let root = *parsed.agg_data.beacon_block_root();
@@ -1624,7 +1612,7 @@ impl BeaconStateTile {
             }
             return Err(Feedback::Ignore);
         }
-        let shuffling = self.states.shuffling_cache.get(request);
+        let Committees { shuffling, .. } = self.states.committees(state_id, shuffling_id);
         if committee_index >= shuffling.committees_per_slot {
             return Err(attested.committee_reject("aggregate committee index out of range"));
         }
@@ -1641,8 +1629,8 @@ impl BeaconStateTile {
         else {
             return Err(attested.committee_reject("aggregate committees invalid"));
         };
-        if committees.attesters_into(validator_count, &mut self.states.stf_scratch.active).is_err() ||
-            self.states.stf_scratch.active.is_empty()
+        if committees.attesters_into(validator_count, &mut self.attesters).is_err() ||
+            self.attesters.is_empty()
         {
             return Err(attested.committee_reject("aggregate has no attesters"));
         }
@@ -1673,8 +1661,7 @@ impl BeaconStateTile {
         if !local {
             let shuffling = self
                 .states
-                .shuffling_cache
-                .find(checked.shuffling_id)
+                .cached_shuffling(checked.shuffling_id)
                 .expect("resolved by check_aggregate");
             let committee = shuffling.committee(parsed.agg_slot, committee_index);
             self.detection.record_aggregate(parsed.aggregate_bytes, committee);
@@ -2054,10 +2041,10 @@ impl BeaconStateTile {
         wall_slot: Slot,
         producers: &mut Producers,
     ) {
-        let (fork_choice, state) = (&self.fork_choice, &self.states.owner);
+        let (fork_choice, states) = (&self.fork_choice, &self.states);
         self.pending_envelopes.resend_unanswered(wall_slot, producers, |block_root, envelope| {
             let idx = fork_choice.find_node_idx(&block_root)?;
-            let rv = state.read_view(fork_choice.node(idx).state_id);
+            let rv = states.read_view(fork_choice.node(idx).state_id);
             new_payload_envelope_req(block_root, &rv.slot, envelope)
         });
     }
@@ -2387,9 +2374,9 @@ impl BeaconStateTile {
             return Feedback::reject("attester slashing size");
         }
         let canon_id = self.canonical_state_id();
-        let slashed = &mut self.states.stf_scratch.active;
+        let slashed = &mut self.attesters;
         let feedback = {
-            let view = self.states.owner.read_view(canon_id);
+            let view = self.states.read_view(canon_id);
             // Spec order: no validator left to slash is an IGNORE before any
             // validity REJECT.
             let seen = |vi| self.seen_attester_slashed.contains(vi);
@@ -2422,7 +2409,7 @@ impl BeaconStateTile {
                 self.fork_choice.mark_equivocating(idx as usize);
                 self.seen_attester_slashed.mark(idx as usize);
             }
-            let view = self.states.owner.read_view(canon_id);
+            let view = self.states.read_view(canon_id);
             let admission = self.slashing_pool.insert_attester_slashing(
                 data,
                 slashed,
