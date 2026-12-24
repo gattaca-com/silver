@@ -12,6 +12,7 @@ use super::{BeaconStateTile, Producers};
 use crate::{
     fork_choice::FcuExecutionHashes,
     payload_execution_requests::requests_layout_at,
+    proposer_settings::PayloadPurpose,
     stf::{self, get_expected_withdrawals},
 };
 
@@ -66,13 +67,12 @@ impl PayloadBasis {
 }
 
 impl BeaconStateTile {
-    /// `fallback_fee_recipient` pays when the proposer named none. Who
-    /// proposes is resolved first, so a slot with no one to pay is refused
+    /// Who proposes is resolved first, so a slot with no one to pay is refused
     /// before the execution parent or the head state is read.
     pub(super) fn payload_basis(
         &self,
         slot: Slot,
-        fallback_fee_recipient: Option<ExecutionAddress>,
+        purpose: PayloadPurpose,
     ) -> Result<PayloadBasis, ProduceBlockFailure> {
         if slot <= self.last_applied_block_slot() {
             return Err(ProduceBlockFailure::SlotNotProposable);
@@ -86,19 +86,9 @@ impl BeaconStateTile {
                     .shuffling_dependent_root(&self.head_block_root(), slot / SLOTS_PER_EPOCH)
             })
             .flatten();
-        let preferences =
-            dependent_root.and_then(|root| self.seen_proposer_preferences.get(slot, &root));
-        let local_preferences =
-            dependent_root.is_some_and(|root| self.seen_proposer_preferences.is_local(slot, &root));
-        let registered = self.proposer_preparations.fee_recipient(proposer);
-        // A proposer known only from the network is built for only on a fallback.
-        if !local_preferences && registered.is_none() && fallback_fee_recipient.is_none() {
-            return Err(ProduceBlockFailure::NoFeeRecipient);
-        }
-        let fee_recipient = preferences
-            .map(|prefs| prefs.fee_recipient)
-            .or(registered)
-            .or(fallback_fee_recipient)
+        let (fee_recipient, named_gas_limit) = self
+            .proposer_settings
+            .for_payload(purpose, slot, proposer, dependent_root)
             .ok_or(ProduceBlockFailure::NoFeeRecipient)?;
 
         let FcuExecutionHashes {
@@ -117,9 +107,9 @@ impl BeaconStateTile {
         } else {
             (head_block_hash, true)
         };
-        let target_gas_limit = match preferences {
+        let target_gas_limit = match named_gas_limit {
             _ if !is_gloas => 0,
-            Some(prefs) => prefs.target_gas_limit,
+            Some(named) => named,
             None => self
                 .spec
                 .scheduled_gas_limit(slot / SLOTS_PER_EPOCH)
@@ -188,7 +178,7 @@ impl BeaconStateTile {
 
     /// The EL builds for a local proposer; subscribers hear of every slot.
     pub(super) fn prepare_or_announce_payload(&mut self, slot: Slot, producers: &mut Producers) {
-        match self.payload_basis(slot, None) {
+        match self.payload_basis(slot, PayloadPurpose::OwnProposer) {
             Ok(basis) => {
                 let _ = self.prepare_payload_on(basis, producers);
             }
@@ -228,9 +218,7 @@ impl BeaconStateTile {
         if !self.payload_attributes.wanted {
             return;
         }
-        // Consumers are told to ignore the fee recipient, so zero may stand in.
-        let fallback_fee_recipient = Some(self.default_fee_recipient.unwrap_or_default());
-        if let Ok(basis) = self.payload_basis(slot, fallback_fee_recipient) &&
+        if let Ok(basis) = self.payload_basis(slot, PayloadPurpose::Announcement) &&
             self.payload_attributes.announced != Some(basis) &&
             let Ok(inputs) = self.payload_inputs(&basis)
         {

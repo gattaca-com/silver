@@ -78,7 +78,7 @@ impl ProductionRig {
         engine_requests(&mut sink);
         produced_blocks(&mut sink);
         sink.consume(|_: BuilderBidsRequest, _| {});
-        tile.default_fee_recipient = Some(bid.fee_recipient);
+        tile.proposer_settings.set_default_fee_recipient(bid.fee_recipient);
         let proposal = Proposal {
             slot,
             parent_root: tile.head_block_root(),
@@ -92,7 +92,7 @@ impl ProductionRig {
     }
 
     fn pool_bid(&mut self) {
-        self.tile.payload_bids_pool.record(self.bid.clone(), self.signature, true);
+        self.tile.builder_bids.record(self.bid.clone(), self.signature, true);
     }
 
     fn start(&mut self, id: u64) -> EnginePreparePayloadReq {

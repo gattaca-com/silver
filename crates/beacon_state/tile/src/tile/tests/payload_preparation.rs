@@ -11,7 +11,7 @@ use silver_common::{
 };
 
 use super::*;
-use crate::seen_proposer_preferences::ProposerPreferences;
+use crate::proposer_settings::ProposerPreferences;
 
 const FULL_HASH: B256 = [0x22; 32];
 const EMPTY_HASH: B256 = [0x11; 32];
@@ -67,7 +67,9 @@ impl PreparationRig {
     }
 
     fn prepare(&mut self, slot: Slot) -> EnginePreparePayloadReq {
-        self.tile.prepare_payload(slot, None, &mut self.adapter.producers).unwrap();
+        self.tile
+            .prepare_payload(slot, PayloadPurpose::OwnProposer, &mut self.adapter.producers)
+            .unwrap();
         self.preparation()
     }
 
@@ -290,7 +292,7 @@ fn full_parent_applies_deferred_requests_before_withdrawals() {
     let parent_root = rig.tile.head_block_root();
     let before = rig.state_root();
     assert_eq!(
-        rig.tile.prepare_payload(1, None, &mut rig.adapter.producers),
+        rig.tile.prepare_payload(1, PayloadPurpose::OwnProposer, &mut rig.adapter.producers),
         Err(ProduceBlockFailure::PayloadUnavailable),
         "missing requests must not be treated as empty"
     );
@@ -370,12 +372,12 @@ fn network_preferences_do_not_register_a_local_proposer() {
     let mut rig = PreparationRig::gloas(|_| {});
     let root = rig.tile.head_block_root();
     let prefs = ProposerPreferences { fee_recipient: [6; 20], target_gas_limit: 60_000_000 };
-    rig.tile.seen_proposer_preferences.seed(1, root, prefs, false);
+    rig.tile.proposer_settings.seed_preferences(1, root, prefs, false);
     assert_eq!(
-        rig.tile.prepare_payload(1, None, &mut rig.adapter.producers),
+        rig.tile.prepare_payload(1, PayloadPurpose::OwnProposer, &mut rig.adapter.producers),
         Err(ProduceBlockFailure::NoFeeRecipient)
     );
-    rig.tile.seen_proposer_preferences.seed(1, root, prefs, true);
+    rig.tile.proposer_settings.seed_preferences(1, root, prefs, true);
     let request = rig.prepare(1);
     assert_eq!(request.attrs_fee_recipient, [6; 20]);
     assert_eq!(request.attrs_target_gas_limit, 60_000_000);
@@ -392,7 +394,7 @@ fn arriving_preferences_replace_default_payload_attributes() {
     let first = rig.prepare(1);
     assert_eq!(first.attrs_target_gas_limit, 50_000_000);
     let root = rig.tile.head_block_root();
-    rig.tile.seen_proposer_preferences.seed(
+    rig.tile.proposer_settings.seed_preferences(
         1,
         root,
         ProposerPreferences { fee_recipient: [6; 20], target_gas_limit: 60_000_000 },
@@ -428,8 +430,8 @@ fn local_duplicate_preferences_are_authenticated_before_registration() {
     bytes[76..].copy_from_slice(&signature);
     let msg = gossip_msg(&mut gossip, &bytes, GossipTopic::ProposerPreferences);
     tile.handle_gossip(msg.ssz, msg, false, &mut adapter.producers);
-    assert!(tile.seen_proposer_preferences.get(1, &ANCHOR_ROOT).is_some());
-    assert!(!tile.seen_proposer_preferences.is_local(1, &ANCHOR_ROOT));
+    assert!(tile.proposer_settings.has_preferences(1, &ANCHOR_ROOT));
+    assert!(!tile.proposer_settings.is_local(1, &ANCHOR_ROOT));
     let mut relays = Vec::new();
     sink.consume(|event: PeerEvent, _| {
         if let PeerEvent::SendGossip { topic: GossipTopic::ProposerPreferences, ssz, .. } = event {
@@ -442,13 +444,13 @@ fn local_duplicate_preferences_are_authenticated_before_registration() {
     let mut msg = gossip_msg(&mut gossip, &bytes, GossipTopic::ProposerPreferences);
     msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
     tile.handle_gossip(msg.ssz, msg, false, &mut adapter.producers);
-    assert!(!tile.seen_proposer_preferences.is_local(1, &ANCHOR_ROOT));
+    assert!(!tile.proposer_settings.is_local(1, &ANCHOR_ROOT));
 
     bytes[76..].copy_from_slice(&signature);
     let mut msg = gossip_msg(&mut gossip, &bytes, GossipTopic::ProposerPreferences);
     msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
     tile.handle_gossip(msg.ssz, msg, false, &mut adapter.producers);
-    assert!(tile.seen_proposer_preferences.is_local(1, &ANCHOR_ROOT));
+    assert!(tile.proposer_settings.is_local(1, &ANCHOR_ROOT));
     sink.consume(|event: PeerEvent, _| {
         assert!(!matches!(event, PeerEvent::SendGossip { .. }), "duplicates are not relayed");
     });
@@ -469,7 +471,7 @@ fn local_preferences_relay_only_after_successful_validation() {
     let mut invalid = gossip_msg(&mut gossip, &bytes, GossipTopic::ProposerPreferences);
     invalid.stream_id = LOCAL_GOSSIP_STREAM_ID;
     tile.handle_gossip(invalid.ssz, invalid, false, &mut adapter.producers);
-    assert!(tile.seen_proposer_preferences.get(1, &ANCHOR_ROOT).is_none());
+    assert!(!tile.proposer_settings.has_preferences(1, &ANCHOR_ROOT));
     adapter.consume(|event: PeerEvent, _| {
         assert!(
             !matches!(event, PeerEvent::SendGossip { .. }),
@@ -488,7 +490,7 @@ fn local_preferences_relay_only_after_successful_validation() {
     let mut valid = gossip_msg(&mut gossip, &bytes, GossipTopic::ProposerPreferences);
     valid.stream_id = LOCAL_GOSSIP_STREAM_ID;
     tile.handle_gossip(valid.ssz, valid, false, &mut adapter.producers);
-    assert!(tile.seen_proposer_preferences.is_local(1, &ANCHOR_ROOT));
+    assert!(tile.proposer_settings.is_local(1, &ANCHOR_ROOT));
     let mut relays = Vec::new();
     adapter.consume(|event: PeerEvent, _| {
         if let PeerEvent::SendGossip { topic, originator_stream_id, ssz, .. } = event {

@@ -15,9 +15,8 @@ mod payload_execution_requests;
 mod payload_votes;
 mod pending_blocks;
 mod pending_envelopes;
-mod proposer_preparations;
+mod proposer_settings;
 mod seen_aggregates;
-mod seen_proposer_preferences;
 mod seen_validators;
 pub mod shuffling;
 mod shuffling_cache;
@@ -29,7 +28,6 @@ mod sync_contribution_pool;
 pub mod tile;
 mod unverified;
 mod validate;
-mod validator_custody;
 mod weak_subjectivity;
 
 #[cfg(test)]

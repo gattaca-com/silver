@@ -5,8 +5,8 @@ use std::{
 
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::{
-    B256, BidBuilderError, Builder, BuilderRegistry, ExecutionPayloadBid, MIN_SEED_LOOKAHEAD,
-    ParsedAggregateAndProof, SLOTS_PER_EPOCH, ShufflingId, Slot, SlotStateView, StateId,
+    B256, Builder, ExecutionPayloadBid, ParsedAggregateAndProof, SLOTS_PER_EPOCH, ShufflingId,
+    Slot, SlotStateView, StateId,
     bls::{self, CheckedSignature, Signature},
 };
 use silver_common::{
@@ -17,8 +17,8 @@ use silver_common::{
     metrics::timed,
     routes::{BeaconState, BlockPin, ControlGossip, EnvelopePin, PayloadCaches, PersistCaches},
     ssz_view::{
-        AttestationDataView, BuilderExitRequestView, ExecutionPayloadEnvelopeView as Envelope,
-        ExecutionPayloadView, PAYLOAD_ATTESTATION_MESSAGE_SIZE, PayloadAttestationDataView,
+        AttestationDataView, ExecutionPayloadEnvelopeView as Envelope, ExecutionPayloadView,
+        PAYLOAD_ATTESTATION_MESSAGE_SIZE, PayloadAttestationDataView,
         PayloadAttestationMessageView, ProposerPreferencesView as Prefs,
         SIGNED_PROPOSER_PREFERENCES_SIZE, SINGLE_ATT_SIZE, SYNC_COMMITTEE_MSG_SIZE,
         SignedAggregateAndProofView, SignedBeaconBlockView,
@@ -35,10 +35,11 @@ use crate::{
     attestation_pool::{
         AdmittedAggregate, AttestationPool, AttestedBlock, PreparedAttestation, Recorded,
     },
+    bid_pool::{BidParent, BidPool},
     counters::BeaconStateCounters,
     error::{EnvelopeError, RejectReason},
     fork_choice::{
-        PayloadAxis, VoteSource, VoteStatus, compute_shuffling_dependent_slot,
+        VoteSource, VoteStatus, compute_shuffling_dependent_slot,
         compute_shuffling_lookahead_start_slot,
     },
     merkle,
@@ -46,10 +47,7 @@ use crate::{
     pending_blocks::{BlockArrival, BlockBlocker},
     pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta, EnvelopeVerdict},
     ssz_hash,
-    stf::{
-        self, decode_bid, is_gas_limit_target_compatible, max_gas_limit_after,
-        verify_execution_payload_bid_signature,
-    },
+    stf::{self, decode_bid, max_gas_limit_after},
     sync_contribution_pool::SyncVote,
     unverified::Unverified,
     validate,
@@ -555,17 +553,17 @@ impl BeaconStateTile {
             return Feedback::reject("bid malformed");
         };
         let signature = SignedExecutionPayloadBidView::signature(signed_bid);
-        if let Err(feedback) = self.payload_bids_pool.admit(&bid, &self.ticker) {
+        if let Err(feedback) = self.builder_bids.admit(&bid, &self.ticker) {
             return feedback;
         }
         let proposing = self
             .fork_choice
             .shuffling_dependent_root(&bid.parent_block_root, bid.slot / SLOTS_PER_EPOCH)
-            .is_some_and(|root| self.seen_proposer_preferences.is_local(bid.slot, &root));
+            .is_some_and(|root| self.proposer_settings.is_local(bid.slot, &root));
         // Our own proposal still weighs a higher bid past the limit, else a
         // builder could show us only its low bids.
         match self.check_bid_on_parent(&bid, signature, |_, has_room| has_room || proposing) {
-            Ok(has_room) => self.payload_bids_pool.record(bid, *signature, has_room),
+            Ok(has_room) => self.builder_bids.record(bid, *signature, has_room),
             Err(feedback) => feedback,
         }
     }
@@ -579,30 +577,17 @@ impl BeaconStateTile {
         signature: &[u8; 96],
         accepts_builder: impl Fn(&Builder, bool) -> bool,
     ) -> Result<bool, Feedback> {
-        if bid.block_hash == bid.parent_block_hash {
-            return Err(Feedback::reject("bid block hash equals parent"));
-        }
-        let bid_epoch = bid.slot / SLOTS_PER_EPOCH;
-        let max_blobs = self.spec.blob_params_at(bid_epoch).max_blobs_per_block as usize;
-        if bid.blob_kzg_commitments.len() > max_blobs {
-            return Err(Feedback::reject("bid too many blob commitments"));
-        }
+        BidPool::check_contents(bid, &self.spec)?;
 
         let Some(idx) = self.fork_choice.find_node_idx(&bid.parent_block_root) else {
             return Err(Feedback::Ignore);
         };
         let node = self.fork_choice.node(idx);
-        if bid.slot <= node.slot {
-            return Err(Feedback::reject("bid slot not after parent"));
-        }
-        let (parent_state, parent_payload) = (node.state_id, node.payload);
-        let full = self.check_bid_against_parent_payload(
-            bid,
-            parent_state,
-            &parent_payload,
-            bid_epoch,
-            idx,
-        )?;
+        let parent_state = node.state_id;
+        let view = self.states.read_view(parent_state);
+        let parent =
+            BidParent { slot: node.slot, payload: node.payload.bid_block_hash, state: &view };
+        let full = parent.check(bid, || self.bid_suits_proposer_and_head(bid, idx))?;
 
         // The spec checks the builder on `process_slots(parent, bid.slot)`.
         // Only epoch processing moves what those checks read (finalization,
@@ -611,104 +596,26 @@ impl BeaconStateTile {
         // one the slot tick reuses rather than a fork-choice advance.
         let at_bid = self.epoch_start_state(parent_state, bid.slot);
         let view = self.states.read_view(at_bid);
-
-        let finalized_epoch = view.epoch.state().finalized_checkpoint.epoch;
-        let registry = BuilderRegistry::of_reader(&view);
-        let builder = match registry.check_bid(finalized_epoch, bid.builder_index, bid.value) {
-            Ok(builder) => builder,
-            Err(e @ BidBuilderError::InsufficientBalance { .. }) => {
-                silver_log::debug!(?e, "execution payload bid ignored");
-                return Err(Feedback::Ignore);
-            }
-            Err(e) => {
-                silver_log::debug!(?e, "invalid execution payload bid");
-                return Err(Feedback::reject("bid invalid"));
-            }
-        };
-        // The parent payload's exits apply only in the bid's own block, so the
-        // state above still shows the builder active.
-        if full {
-            let mut exits = self.payload_execution_requests.builder_exits(&bid.parent_block_root);
-            if exits.any(|request| {
-                *BuilderExitRequestView::pubkey(request) == builder.pubkey &&
-                    *BuilderExitRequestView::source_address(request) == builder.execution_address
-            }) {
-                return Err(Feedback::Ignore);
-            }
-        }
-        let has_room = self.payload_bids_pool.has_room(bid, registry.bid_limit(bid.builder_index));
-        if !accepts_builder(builder, has_room) {
-            return Err(Feedback::Ignore);
-        }
-
-        // Last of the checks: a pairing costs more than all of them together.
-        if let Err(e) = verify_execution_payload_bid_signature(
-            view.imm,
-            &view.epoch,
-            &view.builders,
-            bid,
-            signature,
-        ) {
-            silver_log::debug!(?e, "execution payload bid signature rejected");
-            return Err(Feedback::reject("bid bad signature"));
-        }
-
-        Ok(has_room)
+        let requests = &self.payload_execution_requests;
+        let full_parent = full.then_some(&bid.parent_block_root);
+        let exits = full_parent.into_iter().flat_map(|root| requests.builder_exits(root));
+        self.builder_bids.check_builder(bid, signature, &view, exits, accepts_builder)
     }
 
-    /// Retunrs whetehr the parent payload was full or not.
-    fn check_bid_against_parent_payload(
-        &self,
-        bid: &ExecutionPayloadBid,
-        parent_state: StateId,
-        parent_payload: &PayloadAxis,
-        bid_epoch: u64,
-        idx: usize,
-    ) -> Result<bool, Feedback> {
-        let parent = self.states.read_view(parent_state);
-        let parent_epoch = parent.slot.state().slot / SLOTS_PER_EPOCH;
-        if bid_epoch > parent_epoch + MIN_SEED_LOOKAHEAD {
-            return Err(Feedback::Ignore);
-        }
-
-        let Some(dependent_root) =
-            self.fork_choice.shuffling_dependent_root(&bid.parent_block_root, bid_epoch)
-        else {
-            return Err(Feedback::Ignore);
+    /// `idx` is the bid's parent. The payload the bid builds on must be
+    /// verified, for its gas limit to bound the bid's.
+    fn bid_suits_proposer_and_head(&self, bid: &ExecutionPayloadBid, idx: usize) -> bool {
+        let dependent_root = self
+            .fork_choice
+            .shuffling_dependent_root(&bid.parent_block_root, bid.slot / SLOTS_PER_EPOCH);
+        let parent_gas_limit = || {
+            let owner_idx = self.fork_choice.payload_owner(idx, &bid.parent_block_hash)?;
+            let verified = self.fork_choice.node(owner_idx).payload.verified;
+            verified.then(|| self.payload_gas_limit(owner_idx))
         };
-        let Some(prefs) = self.seen_proposer_preferences.get(bid.slot, &dependent_root) else {
-            return Err(Feedback::Ignore);
-        };
-        if bid.fee_recipient != prefs.fee_recipient {
-            return Err(Feedback::Ignore);
-        }
-
-        // Full: the bid builds on the parent's own payload. Empty: on the
-        // payload the parent itself built on, committed by an ancestor.
-        let full = bid.parent_block_hash == parent_payload.bid_block_hash;
-        if !full && bid.parent_block_hash != parent.slot.state().latest_block_hash {
-            return Err(Feedback::Ignore);
-        }
-        let Some(owner_idx) = self.fork_choice.payload_owner(idx, &bid.parent_block_hash) else {
-            return Err(Feedback::Ignore);
-        };
-        if !self.fork_choice.node(owner_idx).payload.verified {
-            return Err(Feedback::Ignore);
-        }
-        let parent_gas_limit = self.payload_gas_limit(owner_idx);
-        if !is_gas_limit_target_compatible(parent_gas_limit, bid.gas_limit, prefs.target_gas_limit)
-        {
-            return Err(Feedback::Ignore);
-        }
-
-        if !self.is_bid_compatible_with_head(bid) {
-            return Err(Feedback::Ignore);
-        }
-
-        if bid.prev_randao != parent.randao_mixes.at_epoch(parent_epoch) {
-            return Err(Feedback::reject("bid prev_randao mismatch"));
-        }
-        Ok(full)
+        dependent_root
+            .is_some_and(|root| self.proposer_settings.accepts_bid(bid, &root, parent_gas_limit)) &&
+            self.is_bid_compatible_with_head(bid)
     }
 
     fn payload_gas_limit(&self, owner_idx: usize) -> u64 {
@@ -776,7 +683,7 @@ impl BeaconStateTile {
         let prefs = SignedProposerPreferencesView::message(signed);
         let proposal_epoch = Prefs::proposal_slot(prefs) / SLOTS_PER_EPOCH;
         let lookahead_start = compute_shuffling_lookahead_start_slot(proposal_epoch);
-        if let Err(feedback) = self.seen_proposer_preferences.admit(
+        if let Err(feedback) = self.proposer_settings.admit_preferences(
             signed,
             local,
             lookahead_start,
@@ -800,7 +707,7 @@ impl BeaconStateTile {
         let at_lookahead =
             self.epoch_start_state(self.fork_choice.node(idx).state_id, lookahead_start);
         let view = self.states.read_view(at_lookahead);
-        self.seen_proposer_preferences.record(signed, local, &view, lookahead_start, &self.spec)
+        self.proposer_settings.record_preferences(signed, local, &view, lookahead_start, &self.spec)
     }
 
     /// EF `fork_choice` vector path only: production gossip reaches the same

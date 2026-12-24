@@ -1,10 +1,16 @@
 use std::collections::hash_map::Entry;
 
 use rustc_hash::FxHashMap;
-use silver_beacon_state_data::{B256, ExecutionPayloadBid, Slot};
-use silver_common::ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker};
+use silver_beacon_state_data::{
+    B256, BidBuilderError, Builder, BuilderRegistry, ExecutionPayloadBid, MIN_SEED_LOOKAHEAD,
+    SLOTS_PER_EPOCH, Slot, SpecConfig, StateView,
+};
+use silver_common::{
+    ssz_view::{BUILDER_EXIT_REQUEST_SIZE, BuilderExitRequestView},
+    ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
+};
 
-use crate::feedback::Feedback;
+use crate::{feedback::Feedback, stf::verify_execution_payload_bid_signature};
 
 /// The branch a bid extends: a parent beacon block and, through its full or
 /// empty payload, a parent execution payload. Bids compete within a branch.
@@ -25,10 +31,39 @@ impl From<&ExecutionPayloadBid> for BidBranch {
     }
 }
 
-/// What the proposer is paid: in-protocol `value` plus an out-of-protocol
-/// `execution_payment`. Widened so peer-supplied fields cannot overflow.
-fn payout(bid: &ExecutionPayloadBid) -> u128 {
-    bid.value as u128 + bid.execution_payment as u128
+/// The block a bid names as its parent.
+pub struct BidParent<'a> {
+    pub slot: Slot,
+    /// Block hash of the parent's own payload.
+    pub payload: B256,
+    pub state: &'a StateView<'a>,
+}
+
+impl BidParent<'_> {
+    /// Returns whether `bid` builds on the parent's own payload, and not on the
+    /// one the parent itself built on. `suits` is asked only about those two.
+    pub fn check(
+        &self,
+        bid: &ExecutionPayloadBid,
+        suits: impl FnOnce() -> bool,
+    ) -> Result<bool, Feedback> {
+        if bid.slot <= self.slot {
+            return Err(Feedback::reject("bid slot not after parent"));
+        }
+        let state = self.state.slot.state();
+        let epoch = state.slot / SLOTS_PER_EPOCH;
+        let full = bid.parent_block_hash == self.payload;
+        if bid.slot / SLOTS_PER_EPOCH > epoch + MIN_SEED_LOOKAHEAD ||
+            !(full || bid.parent_block_hash == state.latest_block_hash) ||
+            !suits()
+        {
+            return Err(Feedback::Ignore);
+        }
+        if bid.prev_randao != self.state.randao_mixes.at_epoch(epoch) {
+            return Err(Feedback::reject("bid prev_randao mismatch"));
+        }
+        Ok(full)
+    }
 }
 
 struct BidPoolEntry {
@@ -46,6 +81,12 @@ pub struct BidPool {
 }
 
 impl BidPool {
+    /// What the proposer is paid: in-protocol `value` plus an out-of-protocol
+    /// `execution_payment`. Widened so peer-supplied fields cannot overflow.
+    pub fn payout(bid: &ExecutionPayloadBid) -> u128 {
+        bid.value as u128 + bid.execution_payment as u128
+    }
+
     pub fn admit(&self, bid: &ExecutionPayloadBid, clock: &SlotTicker) -> Result<(), Feedback> {
         let is_current =
             |slot| clock.is_current_slot_with_disparity(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY);
@@ -64,12 +105,71 @@ impl BidPool {
     }
 
     fn is_candidate(&self, bid: &ExecutionPayloadBid) -> bool {
-        self.best.get(&BidBranch::from(bid)).is_none_or(|best| payout(bid) > payout(&best.bid))
+        self.best
+            .get(&BidBranch::from(bid))
+            .is_none_or(|best| Self::payout(bid) > Self::payout(&best.bid))
     }
 
-    /// Whether `bid`'s builder, allowed `limit` bids a branch, has one left.
-    pub fn has_room(&self, bid: &ExecutionPayloadBid, limit: u64) -> bool {
-        self.count(bid) < limit
+    pub fn check_contents(bid: &ExecutionPayloadBid, spec: &SpecConfig) -> Result<(), Feedback> {
+        if bid.block_hash == bid.parent_block_hash {
+            return Err(Feedback::reject("bid block hash equals parent"));
+        }
+        let blob_params = spec.blob_params_at(bid.slot / SLOTS_PER_EPOCH);
+        if bid.blob_kzg_commitments.len() > blob_params.max_blobs_per_block as usize {
+            return Err(Feedback::reject("bid too many blob commitments"));
+        }
+        Ok(())
+    }
+
+    /// The builder's standing on `state`, then `accepts_builder` given whether
+    /// the builder is within its bid limit, then the signature. Returns whether
+    /// it is within. `parent_exits` apply only in the bid's own block, so
+    /// `state` still shows their builders active.
+    pub fn check_builder<'a>(
+        &self,
+        bid: &ExecutionPayloadBid,
+        signature: &[u8; 96],
+        state: &StateView<'_>,
+        mut parent_exits: impl Iterator<Item = &'a [u8; BUILDER_EXIT_REQUEST_SIZE]>,
+        accepts_builder: impl Fn(&Builder, bool) -> bool,
+    ) -> Result<bool, Feedback> {
+        let finalized_epoch = state.epoch.state().finalized_checkpoint.epoch;
+        let registry = BuilderRegistry::of_reader(state);
+        let builder = match registry.check_bid(finalized_epoch, bid.builder_index, bid.value) {
+            Ok(builder) => builder,
+            Err(e @ BidBuilderError::InsufficientBalance { .. }) => {
+                silver_log::debug!(?e, "execution payload bid ignored");
+                return Err(Feedback::Ignore);
+            }
+            Err(e) => {
+                silver_log::debug!(?e, "invalid execution payload bid");
+                return Err(Feedback::reject("bid invalid"));
+            }
+        };
+        let exiting = parent_exits.any(|request| {
+            *BuilderExitRequestView::pubkey(request) == builder.pubkey &&
+                *BuilderExitRequestView::source_address(request) == builder.execution_address
+        });
+        if exiting {
+            return Err(Feedback::Ignore);
+        }
+        let has_room = self.count(bid) < registry.bid_limit(bid.builder_index);
+        if !accepts_builder(builder, has_room) {
+            return Err(Feedback::Ignore);
+        }
+
+        // Last of the checks: a pairing costs more than all of them together.
+        if let Err(e) = verify_execution_payload_bid_signature(
+            state.imm,
+            &state.epoch,
+            &state.builders,
+            bid,
+            signature,
+        ) {
+            silver_log::debug!(?e, "execution payload bid signature rejected");
+            return Err(Feedback::reject("bid bad signature"));
+        }
+        Ok(has_room)
     }
 
     /// Verified bids from `bid`'s builder on `bid`'s branch.
@@ -93,7 +193,7 @@ impl BidPool {
         *self.counts.entry((branch, bid.builder_index)).or_default() += 1;
         match self.best.entry(branch) {
             Entry::Occupied(mut best) => {
-                if payout(&bid) > payout(&best.get().bid) {
+                if Self::payout(&bid) > Self::payout(&best.get().bid) {
                     best.insert(BidPoolEntry { bid, signature });
                 }
             }
