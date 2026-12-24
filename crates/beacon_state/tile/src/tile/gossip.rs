@@ -332,10 +332,11 @@ impl BeaconStateTile {
                 continue;
             }
             let ready = attested.zip(self.states.cached_shuffling(shuffling_id));
-            let (n, slot) = (self.head_validator_count(), self.ticker.current_slot());
+            let n = self.head_validator_count();
             if let Recorded::Counted(target, attesters) =
                 self.attestation_pool.settle_buffered(id, ready)
             {
+                let slot = self.ticker.current_slot();
                 self.fork_choice.record_or_defer_votes(target, attesters, n, slot);
             }
         }
