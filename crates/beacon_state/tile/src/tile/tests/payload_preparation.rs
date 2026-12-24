@@ -370,12 +370,12 @@ fn network_preferences_do_not_register_a_local_proposer() {
     let mut rig = PreparationRig::gloas(|_| {});
     let root = rig.tile.head_block_root();
     let prefs = ProposerPreferences { fee_recipient: [6; 20], target_gas_limit: 60_000_000 };
-    rig.tile.seen_proposer_preferences.insert(1, root, prefs, false);
+    rig.tile.seen_proposer_preferences.seed(1, root, prefs, false);
     assert_eq!(
         rig.tile.prepare_payload(1, None, &mut rig.adapter.producers),
         Err(ProduceBlockFailure::NoFeeRecipient)
     );
-    rig.tile.seen_proposer_preferences.insert(1, root, prefs, true);
+    rig.tile.seen_proposer_preferences.seed(1, root, prefs, true);
     let request = rig.prepare(1);
     assert_eq!(request.attrs_fee_recipient, [6; 20]);
     assert_eq!(request.attrs_target_gas_limit, 60_000_000);
@@ -392,7 +392,7 @@ fn arriving_preferences_replace_default_payload_attributes() {
     let first = rig.prepare(1);
     assert_eq!(first.attrs_target_gas_limit, 50_000_000);
     let root = rig.tile.head_block_root();
-    rig.tile.seen_proposer_preferences.insert(
+    rig.tile.seen_proposer_preferences.seed(
         1,
         root,
         ProposerPreferences { fee_recipient: [6; 20], target_gas_limit: 60_000_000 },
@@ -428,7 +428,7 @@ fn local_duplicate_preferences_are_authenticated_before_registration() {
     bytes[76..].copy_from_slice(&signature);
     let msg = gossip_msg(&mut gossip, &bytes, GossipTopic::ProposerPreferences);
     tile.handle_gossip(msg.ssz, msg, false, &mut adapter.producers);
-    assert!(tile.seen_proposer_preferences.contains(1, &ANCHOR_ROOT));
+    assert!(tile.seen_proposer_preferences.get(1, &ANCHOR_ROOT).is_some());
     assert!(!tile.seen_proposer_preferences.is_local(1, &ANCHOR_ROOT));
     let mut relays = Vec::new();
     sink.consume(|event: PeerEvent, _| {
@@ -469,7 +469,7 @@ fn local_preferences_relay_only_after_successful_validation() {
     let mut invalid = gossip_msg(&mut gossip, &bytes, GossipTopic::ProposerPreferences);
     invalid.stream_id = LOCAL_GOSSIP_STREAM_ID;
     tile.handle_gossip(invalid.ssz, invalid, false, &mut adapter.producers);
-    assert!(!tile.seen_proposer_preferences.contains(1, &ANCHOR_ROOT));
+    assert!(tile.seen_proposer_preferences.get(1, &ANCHOR_ROOT).is_none());
     adapter.consume(|event: PeerEvent, _| {
         assert!(
             !matches!(event, PeerEvent::SendGossip { .. }),

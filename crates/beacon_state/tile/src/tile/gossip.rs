@@ -53,7 +53,6 @@ use crate::{
     merkle,
     payload_attestation_pool::PtcVote,
     seen_aggregates::Coverage,
-    seen_proposer_preferences::ProposerPreferences,
     ssz_hash,
     stf::{
         self, decode_bid, is_gas_limit_target_compatible, max_gas_limit_after,
@@ -972,28 +971,19 @@ impl BeaconStateTile {
             return Feedback::reject("proposer preferences size");
         };
         let prefs = SignedProposerPreferencesView::message(signed);
-        let proposal_slot = Prefs::proposal_slot(prefs);
-        let dependent_root = *Prefs::dependent_root(prefs);
-
-        let seen = self.seen_proposer_preferences.contains(proposal_slot, &dependent_root);
-        // Local duplicates still need authentication before enabling payload
-        // preparation.
-        if seen && !local {
-            return Feedback::AlreadySeen;
-        }
-        let proposal_epoch = proposal_slot / SLOTS_PER_EPOCH;
-        if !self.spec.gloas_active_at(proposal_epoch) {
-            return Feedback::Ignore;
-        }
-        if self.ticker.is_past_slot(proposal_slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
-            return Feedback::Ignore;
-        }
+        let proposal_epoch = Prefs::proposal_slot(prefs) / SLOTS_PER_EPOCH;
         let lookahead_start = compute_shuffling_lookahead_start_slot(proposal_epoch);
-        if self.ticker.is_future_slot(lookahead_start, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
-            return Feedback::Ignore;
+        if let Err(feedback) = self.seen_proposer_preferences.admit(
+            signed,
+            local,
+            lookahead_start,
+            &self.ticker,
+            &self.spec,
+        ) {
+            return feedback;
         }
 
-        let Some(idx) = self.fork_choice.find_node_idx(&dependent_root) else {
+        let Some(idx) = self.fork_choice.find_node_idx(Prefs::dependent_root(prefs)) else {
             return Feedback::Ignore;
         };
         let dependent_slot = compute_shuffling_dependent_slot(proposal_epoch);
@@ -1007,44 +997,7 @@ impl BeaconStateTile {
         let at_lookahead =
             self.epoch_start_state(self.fork_choice.node(idx).state_id, lookahead_start);
         let view = self.states.read_view(at_lookahead);
-        let validator_index = Prefs::validator_index(prefs);
-        let lookahead_idx = (proposal_slot - lookahead_start) as usize;
-        if view.epoch.proposer_at(lookahead_idx) != Some(validator_index) {
-            return Feedback::reject("proposer preferences wrong proposer");
-        }
-
-        let domain = bls::compute_domain(
-            bls::DOMAIN_PROPOSER_PREFERENCES,
-            self.spec.fork_version_at(proposal_slot / SLOTS_PER_EPOCH),
-            &view.imm.genesis_validators_root,
-        );
-        let signing_root = bls::compute_signing_root(&Prefs::hash_tree_root(prefs), &domain);
-        let pubkey = view.validators.pubkey_decompressed(validator_index as usize);
-        if !bls::verify_one(pubkey, SignedProposerPreferencesView::signature(signed), &signing_root)
-        {
-            return Feedback::reject("proposer preferences bad signature");
-        }
-
-        let target_gas_limit = Prefs::target_gas_limit(prefs);
-        let became_local = self.seen_proposer_preferences.insert(
-            proposal_slot,
-            dependent_root,
-            ProposerPreferences { fee_recipient: *Prefs::fee_recipient(prefs), target_gas_limit },
-            local,
-        );
-        if became_local &&
-            let Some(recommended) = self.spec.scheduled_gas_limit(proposal_epoch) &&
-            target_gas_limit > recommended
-        {
-            silver_log::warn!(
-                slot = proposal_slot,
-                epoch = proposal_epoch,
-                configured = target_gas_limit,
-                recommended,
-                "honouring a gas limit preference above the recommended maximum"
-            );
-        }
-        if seen { Feedback::AlreadySeen } else { Feedback::Accept }
+        self.seen_proposer_preferences.record(signed, local, &view, lookahead_start, &self.spec)
     }
 
     /// EF `fork_choice` vector path only: production gossip reaches the same

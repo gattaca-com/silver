@@ -8446,7 +8446,7 @@ fn a_proposal_waits_on_its_builders_and_falls_back_to_the_pool() {
     let parent_root = tile.head_block_root();
     let dependent_root =
         tile.fork_choice.shuffling_dependent_root(&parent_root, slot / SLOTS_PER_EPOCH).unwrap();
-    tile.seen_proposer_preferences.insert(
+    tile.seen_proposer_preferences.seed(
         slot,
         dependent_root,
         ProposerPreferences { fee_recipient: bid.fee_recipient, target_gas_limit: bid.gas_limit },
@@ -8564,7 +8564,7 @@ fn concurrent_builder_configs_report_their_winning_bids_total_payment() {
     bid.value = 10;
     let dependent_root =
         tile.fork_choice.shuffling_dependent_root(&parent_root, slot / SLOTS_PER_EPOCH).unwrap();
-    tile.seen_proposer_preferences.insert(
+    tile.seen_proposer_preferences.seed(
         slot,
         dependent_root,
         ProposerPreferences { fee_recipient: bid.fee_recipient, target_gas_limit: bid.gas_limit },
