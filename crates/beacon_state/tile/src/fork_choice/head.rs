@@ -134,9 +134,10 @@ impl ForkChoice {
         if viable { best_desc } else { justified_idx }
     }
 
-    /// A prune drops the justified block only if finality conflicts with it.
     fn justified_idx(&self) -> usize {
-        self.find_node_idx(&self.justified_checkpoint.root).unwrap_or(ROOT)
+        let idx = self.find_node_idx(&self.justified_checkpoint.root);
+        debug_assert!(idx.is_some(), "`lift_justified` and `prune` keep the justified block");
+        idx.unwrap_or(ROOT)
     }
 
     pub fn selected_head(&self) -> SelectedHead {

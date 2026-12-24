@@ -706,6 +706,24 @@ fn prune_drops_later_imported_siblings() {
     assert_eq!(fc.find_node_idx(&root(4)), None);
 }
 
+/// Two conflicting justified checkpoints: `root(2)` is justified, and finality
+/// lands on its sibling.
+#[test]
+fn finality_takes_over_from_a_pruned_justified_block() {
+    let mut fc = anchored(0);
+    let (jus, fin) = (fc.justified_checkpoint, fc.finalized_checkpoint());
+    fc.on_block(block(SLOTS_PER_EPOCH, root(2), root(1), jus, fin));
+    fc.on_block(block(SLOTS_PER_EPOCH, root(3), root(1), jus, fin));
+    fc.on_block(block(SLOTS_PER_EPOCH + 1, root(4), root(3), jus, fin));
+    fc.justified_checkpoint = cp(2, 2);
+
+    fc.set_finalized_checkpoint(cp(1, 3));
+    fc.prune();
+
+    assert_eq!(fc.justified_checkpoint, cp(1, 3));
+    assert_eq!(fc.find_head(), root(4));
+}
+
 #[test]
 fn moved_votes_move_weight() {
     let (group, id) = registry(&[42; 16]);
