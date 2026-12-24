@@ -5,9 +5,8 @@ use std::{
 
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::{
-    B256, BidBuilderError, Builder, BuilderRegistry, Epoch, ExecutionPayloadBid,
-    MIN_SEED_LOOKAHEAD, ParsedAggregateAndProof, SLOTS_PER_EPOCH, ShufflingId, Slot, SlotStateView,
-    StateId,
+    B256, BidBuilderError, Builder, BuilderRegistry, ExecutionPayloadBid, MIN_SEED_LOOKAHEAD,
+    ParsedAggregateAndProof, SLOTS_PER_EPOCH, ShufflingId, Slot, SlotStateView, StateId,
     bls::{self, CheckedSignature, Signature},
 };
 use silver_common::{
@@ -31,9 +30,7 @@ use silver_common::{
 use silver_slashing::Offence;
 use silver_ssz::ssz_view::SignedExecutionPayloadBidView;
 
-use super::{
-    BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, block::lookahead_proposer,
-};
+use super::{BeaconStateTile, Feedback, Producers, block::lookahead_proposer};
 use crate::{
     attestation_pool::{
         AdmittedAggregate, AttestationPool, AttestedBlock, PreparedAttestation, Recorded,
