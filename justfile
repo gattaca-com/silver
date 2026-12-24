@@ -46,7 +46,7 @@ fmt-check:
 # `silver_preset/minimal` and lint only the minimal preset.
 lint_features := "$(cargo metadata --locked --no-deps --format-version 1 | perl -MJSON::PP -0777 -ne 'print join \",\", map { my $p = $_->{name}; map { \"$p/$_\" } grep { !/^(default|minimal)$/ } sort keys %{$_->{features}} } @{decode_json($_)->{packages}}')"
 
-clippy: log-check
+clippy: log-check component-check
 	cargo clippy --locked --features "{{lint_features}}" --no-deps -- -D warnings -A clippy::collapsible_if
 
 # Lints what `clippy` lints, then type-checks every target (tests included).
@@ -58,6 +58,39 @@ clippy-minimal:
 # other crates' macros (flux derives, `#[instrument]`) never trip it.
 log-check:
 	! find crates -name '*.rs' -not -path 'crates/log/*' -exec perl -0777 -ne 'print "$ARGV\n" if /\btracing::(trace|debug|info|warn|error)!|\buse (::)?(flux::)?tracing::(\{[^;]*\b)?(trace|debug|info|warn|error)\b/' {} + | grep .
+
+# What the beacon state tile owns. Each is a module at the root of its crate, and
+# only the tile uses two of them together. `state_store` still takes
+# `shuffling_cache`.
+tile_components := "attestation_pool bid_pool envelope_arrivals fork_choice operations payload_attestation_pool payload_execution_requests pending_blocks pending_envelopes proposer_preparations seen_proposer_preferences shuffling_cache state_store sync_contribution_pool validator_custody"
+
+component-check:
+	#!/usr/bin/env perl
+	use strict;
+	use warnings;
+	my @components = qw({{tile_components}});
+	my $failed = 0;
+	for my $component (@components) {
+		my $module = "crates/beacon_state/tile/src/$component";
+		my @files = grep { -f } split /\n/, qx(find $module.rs $module -name '*.rs' 2>&1);
+		die "no file for component $component\n" unless @files;
+		my @others = grep { $_ ne $component && "$component $_" ne 'state_store shuffling_cache' } @components;
+		my $foreign = join '|', 'tile', @others;
+		for my $file (@files) {
+			open my $in, '<', $file or die "$file: $!\n";
+			my $code = do { local $/; <$in> } =~ s{//.*}{}gr;
+			my @named = $code =~ /\bBeaconStateTile\b/g;
+			while ($code =~ /\b(?:(?:crate|super|self)::)+(\{(?:[^{}]|(?1))*\}|\w+)/g) {
+				my $path = $1 =~ s/^\{|\}$//gr;
+				1 while $path =~ s/\{[^{}]*\}//;
+				push @named, $path =~ /(?:^|,)\s*($foreign)\b/g;
+			}
+			next unless @named;
+			print "$file names @named\n";
+			$failed = 1;
+		}
+	}
+	exit $failed;
 
 clippy-fix:
 	cargo clippy --fix --locked --features "{{lint_features}}" --no-deps --allow-dirty -- -D warnings -A clippy::collapsible_if
