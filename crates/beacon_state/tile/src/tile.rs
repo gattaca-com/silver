@@ -20,7 +20,7 @@ use silver_common::{
     NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus, PtcObservation, ReplayBlock,
     RequestId, RpcInbound, RpcResponse, SidecarBidResponse, SilverSpine, SyncAncestor, SyncUpdate,
     TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer, hex32, routes,
-    ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
+    ssz_view::{STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
     typed,
 };
@@ -141,8 +141,6 @@ pub struct BeaconStateTile {
     payload_attributes: PayloadAttributes,
     block_production: BlockProduction,
     operations: Operations,
-    /// The attesters of the message under check.
-    attesters: Vec<u32>,
     detection: SlashingDetection,
     proof_handoff_stalled: bool,
 
@@ -262,7 +260,6 @@ impl BeaconStateTile {
             payload_attributes: PayloadAttributes::default(),
             block_production: BlockProduction::new(payload_timeout),
             operations: Operations::new(val_cap),
-            attesters: Vec::with_capacity(MAX_ATTESTING_INDICES),
             detection,
             proof_handoff_stalled: false,
             last_applied: anchor,

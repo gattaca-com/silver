@@ -1537,11 +1537,6 @@ impl BeaconStateTile {
         }
     }
 
-    /// The newest epoch a vote can legitimately carry right now.
-    fn seen_window_epoch(&self) -> Epoch {
-        self.ticker.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY) / SLOTS_PER_EPOCH
-    }
-
     #[timed]
     pub(super) fn handle_voluntary_exit(&mut self, data: &[u8]) -> Feedback {
         let Ok(exit) = data.try_into() else {
