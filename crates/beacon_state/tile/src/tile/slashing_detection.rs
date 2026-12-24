@@ -97,10 +97,6 @@ impl BeaconStateTile {
             }
         }
 
-        if attester_slashings_disabled {
-            self.detection.discard_attester_proofs();
-            return;
-        }
         let slashable_attester = |index| slashable(&head, attesters, index);
         let verifiable =
             |epoch| self.spec.fork_version_at(epoch) == head.epoch.fork_version_at(epoch);
@@ -110,11 +106,14 @@ impl BeaconStateTile {
             let (offence, validator_index) = (proof.offence, proof.offenders().next());
             let offenders = proof.offenders().count();
             let (len, write) = (proof.slashing_len(), |ssz: &mut [u8]| proof.write_slashing(ssz));
-            if publish_slashing(events, stalled, SlashingKind::Attester, len, write, producers) {
+            if attester_slashings_disabled ||
+                publish_slashing(events, stalled, SlashingKind::Attester, len, write, producers)
+            {
                 silver_log::info!(
                     ?offence,
                     validator_index,
                     offenders,
+                    published = !attester_slashings_disabled,
                     "detected an attester offence"
                 );
                 self.detection.pop_attester_proof(wall_slot);

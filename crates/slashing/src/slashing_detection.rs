@@ -120,10 +120,6 @@ impl SlashingDetection {
         self.proofs.last()
     }
 
-    pub fn discard_attester_proofs(&mut self) {
-        self.proofs.clear();
-    }
-
     /// Spends one of this slot's publications.
     pub fn pop_attester_proof(&mut self, wall_slot: Slot) {
         self.proofs.pop();

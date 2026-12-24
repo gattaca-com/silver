@@ -277,7 +277,7 @@ fn failed_handoff_keeps_the_attester_proof_queued() {
 }
 
 #[test]
-fn attester_proofs_are_discarded_from_the_disabled_epoch() {
+fn attester_proofs_are_dropped_unpublished_from_the_disabled_epoch() {
     let mut rig = Votes::started(0);
     let [x, y, _] = peers(&mut rig);
     for (source, aggregator) in [(0, x), (1, y)] {
