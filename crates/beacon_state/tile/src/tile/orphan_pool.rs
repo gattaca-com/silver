@@ -13,7 +13,7 @@ use crate::pending_blocks::{BlockArrival, BlockBlocker, BlockMeta, ProposerSlot}
 impl BeaconStateTile {
     pub(super) fn met(&self, blocker: BlockBlocker) -> bool {
         match blocker {
-            BlockBlocker::ParentImported(root) => self.fork_choice.find_node_idx(&root).is_some(),
+            BlockBlocker::ParentImported(root) => self.fork_choice.contains(&root),
             BlockBlocker::ParentPayloadVerified(root) => {
                 self.fork_choice.is_payload_verified(&root)
             }
@@ -191,8 +191,7 @@ impl BeaconStateTile {
     ) {
         let parent_root = *SignedBeaconBlockView::parent_root(data);
         let slot = SignedBeaconBlockView::slot(data);
-        let parent =
-            self.fork_choice.find_node_idx(&parent_root).map(|idx| self.fork_choice.node(idx));
+        let parent = self.fork_choice.block(&parent_root);
         let fork = self.spec.body_fork_at_slot(slot);
         let parent_empty = parent.is_some_and(|parent| {
             fork.since_gloas() &&

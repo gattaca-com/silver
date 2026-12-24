@@ -17,8 +17,9 @@ pub enum PayloadStatus {
     Full,
 }
 
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 pub struct ForkChoiceNode {
+    pub(super) ix: usize,
     pub slot: Slot,
     pub block_root: B256,
     /// Retained because a reorg can select this block after its bytes have
@@ -26,7 +27,7 @@ pub struct ForkChoiceNode {
     pub state_root: B256,
     pub execution_block_hash: B256,
 
-    pub parent_ix: usize,
+    pub(super) parent_ix: usize,
 
     pub execution_status: ExecutionStatus,
 
@@ -35,17 +36,17 @@ pub struct ForkChoiceNode {
     pub state_id: StateId,
 
     // Total subtree weight = pending + empty.weight + full.weight.
-    pub weight: u64,
+    pub(super) weight: u64,
 
     pub(super) full: Branch,
     pub(super) empty: Branch,
 
-    pub checkpoints: NodeCheckpoints,
+    pub(super) checkpoints: NodeCheckpoints,
     pub payload: PayloadAxis,
     pub(super) ptc: PtcVotes,
     pub timely: bool,
-    pub ptc_timely: bool,
-    pub proposer_index: u64,
+    pub(super) ptc_timely: bool,
+    pub(super) proposer_index: u64,
 }
 
 impl ForkChoiceNode {
@@ -98,7 +99,7 @@ impl Branch {
 }
 
 #[derive(Clone, Copy)]
-pub struct NodeCheckpoints {
+pub(super) struct NodeCheckpoints {
     pub justified: Checkpoint,
     pub unrealized_justified: Checkpoint,
 }

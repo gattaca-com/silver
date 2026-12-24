@@ -1,19 +1,9 @@
 use std::mem;
 
 use silver_beacon_state_data::{B256, Slot};
-use silver_common::{
-    BeaconStateEvent, EngineFcuReq, HeadChange, PayloadResolution, SyncUpdate, hex32,
-};
+use silver_common::{BeaconStateEvent, EngineFcuReq, HeadChange, SyncUpdate, hex32};
 
-use crate::BeaconStateCounters;
-
-/// Head changes that require a Status even without an import or slot tick.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct HeadObservation {
-    pub root: B256,
-    pub optimistic: bool,
-    pub payload: PayloadResolution,
-}
+use crate::{BeaconStateCounters, block::HeadObservation};
 
 #[derive(Default)]
 pub struct LastAnnounced {
@@ -110,6 +100,8 @@ impl LastAnnounced {
 
 #[cfg(test)]
 mod tests {
+    use silver_common::PayloadResolution;
+
     use super::*;
 
     #[test]

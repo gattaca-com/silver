@@ -24,20 +24,19 @@ use crate::{
 impl BeaconStateTile {
     #[timed]
     pub(super) fn refresh_justified_balances(&mut self) {
-        let jc = self.fork_choice.justified_checkpoint;
-        if !self.fork_choice.justified.stale(jc) {
+        if !self.fork_choice.justified_balances_stale() {
             return;
         }
 
         let sid = self.justified_state();
         let validators = self.states.read_view(sid).validators;
-        self.fork_choice.justified.install(jc, validators);
+        self.fork_choice.install_justified_balances(validators);
     }
 
     /// Justified is lifted only to resident roots; fall back to the head if
     /// somehow absent (boot before the anchor node is wired).
     fn justified_state(&mut self) -> StateId {
-        self.checkpoint_state(self.fork_choice.justified_checkpoint).unwrap_or(self.last_applied)
+        self.checkpoint_state(self.fork_choice.justified_checkpoint()).unwrap_or(self.last_applied)
     }
 
     /// `false` when none is pending.
@@ -54,28 +53,20 @@ impl BeaconStateTile {
     #[timed]
     pub(super) fn precompute_justified_balances(&mut self) {
         let epoch = self.last_applied_block_slot() / SLOTS_PER_EPOCH;
-        let Some(idx) = self.fork_choice.find_node_idx(&self.head_block_root()) else {
+        let Some(cp) = self.fork_choice.next_justified(&self.head_block_root(), epoch) else {
             return;
         };
-        let Some(root) = self.fork_choice.checkpoint_block_of(idx, epoch * SLOTS_PER_EPOCH) else {
-            return;
-        };
-        let cp = Checkpoint { epoch, root };
-        if !self.fork_choice.justified.wants_candidate(cp) {
-            return;
-        }
         let Some(sid) = self.checkpoint_state(cp) else {
             return;
         };
         let validators = self.states.read_view(sid).validators;
-        self.fork_choice.justified.precompute(cp, validators);
+        self.fork_choice.precompute_justified_balances(cp, validators);
     }
 
     /// The spec's checkpoint state. With the boundary slot skipped, the root's
     /// post-state predates the epoch transition that sets effective balances.
     fn checkpoint_state(&mut self, cp: Checkpoint) -> Option<StateId> {
-        let idx = self.fork_choice.find_node_idx(&cp.root)?;
-        let block_state = self.fork_choice.node(idx).state_id;
+        let block_state = self.fork_choice.block(&cp.root)?.state_id;
         Some(self.epoch_start_state(block_state, cp.epoch * SLOTS_PER_EPOCH))
     }
 
@@ -98,10 +89,9 @@ impl BeaconStateTile {
     /// Runs on every recompute: a slashing can add equivocators mid-slot.
     fn weigh_boost_parent_equivocators(&mut self) {
         let Some(parent) = self.fork_choice.equivocated_boost_parent() else { return };
+        let (slot, state_id) = (parent.slot, parent.state_id);
         let justified = self.justified_state();
-        let node = self.fork_choice.node(parent);
-        let slot = node.slot;
-        let view = self.states.read_view(node.state_id);
+        let view = self.states.read_view(state_id);
         let request = ShufflingRequest::new(&view, slot / SLOTS_PER_EPOCH)
             .expect("shuffling decision is in the block's state history");
         let shuffling = self.shuffling_cache.get(request);
@@ -151,12 +141,7 @@ impl BeaconStateTile {
     /// Index bundle of fork-choice's canonical tip. For gossip-object
     /// validation per spec ("the head state").
     pub(super) fn canonical_state_id(&self) -> StateId {
-        let head_root = self.fork_choice.find_head();
-        let idx = self
-            .fork_choice
-            .find_node_idx(&head_root)
-            .expect("find_head returns a node-resident root");
-        self.fork_choice.node(idx).state_id
+        self.fork_choice.head().state_id
     }
 
     /// EL payload verdict, from either newPayload or an FCU response.
@@ -184,12 +169,8 @@ impl BeaconStateTile {
     }
 
     fn payload_committee(&self, root: &B256, slot: Slot) -> Option<(StateView<'_>, &PtcCommittee)> {
-        let idx = self.fork_choice.find_node_idx(root)?;
-        let node = self.fork_choice.node(idx);
-        if node.slot != slot {
-            return None;
-        }
-        let view = self.states.read_view(node.state_id);
+        let block = self.fork_choice.block(root).filter(|block| block.slot == slot)?;
+        let view = self.states.read_view(block.state_id);
         let committee =
             stf::get_ptc(&view.epoch, self.spec.gloas_fork_epoch, view.slot.current_epoch(), slot)?;
         Some((view, committee))

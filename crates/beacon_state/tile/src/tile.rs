@@ -18,8 +18,8 @@ use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
     DataColumnsEvent, DataKind, EngineResp, GossipKind, GossipTopic, HeadRoots, NewGossipMsg,
     Origin, PayloadValidationStatus, PtcObservation, ReplayBlock, RequestId, RpcInbound,
-    RpcResponse, SidecarBidResponse, SilverSpine, SyncAncestor, SyncUpdate, TCacheError,
-    TCacheProducer, TCacheRead, TCacheTable, TProducer, hex32, routes,
+    RpcResponse, SidecarBidResponse, SilverSpine, SyncUpdate, TCacheError, TCacheProducer,
+    TCacheRead, TCacheTable, TProducer, hex32, routes,
     ssz_view::{STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
     typed,
@@ -34,9 +34,9 @@ use crate::{
     bid_pool::BidPool,
     envelope_arrivals::EnvelopeArrivals,
     error::RejectReason,
-    fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
+    fork_choice::{AnchorPayload, ForkChoice, SelectedHead},
     gossip_bans::GossipBans,
-    last_announced::{HeadObservation, LastAnnounced},
+    last_announced::LastAnnounced,
     operations::Operations,
     payload_attestation_pool::PayloadAttestationPool,
     payload_execution_requests::PayloadExecutionRequests,
@@ -67,13 +67,6 @@ mod payload_publication;
 mod pending_aggregates;
 mod slashing_detection;
 pub use crate::{feedback::Feedback, proposer_settings::ValidatorCustody};
-
-/// Resolved once so each Status uses one fork's head metadata.
-#[derive(Clone, Copy)]
-struct SelectedHead {
-    observation: HeadObservation,
-    idx: usize,
-}
 
 struct Votes {
     // Pinned: the tail moves as later reads in the same pass arrive.
@@ -421,7 +414,7 @@ impl BeaconStateTile {
         self.shuffling_cache.protect_head(&view);
         self.shuffling_cache.precompute(&view, anchor_epoch + 1);
         self.shuffling_cache.precompute(&view, anchor_epoch);
-        self.fork_choice.justified.precompute(trusted, view.validators);
+        self.fork_choice.precompute_justified_balances(trusted, view.validators);
     }
 
     fn fork_digest(&mut self, epoch: Epoch) -> [u8; 4] {
@@ -454,9 +447,8 @@ impl BeaconStateTile {
         &self,
         fork_digest: [u8; 4],
         head_root: B256,
-        head_idx: usize,
+        slot: Slot,
     ) -> [u8; STATUS_V2_SIZE] {
-        let slot = self.fork_choice.node(head_idx).slot;
         let finalized = self.fork_choice.finalized_checkpoint();
 
         let earliest = finalized.epoch * SLOTS_PER_EPOCH;
@@ -476,39 +468,19 @@ impl BeaconStateTile {
         self.states.slot_state(self.last_applied).latest_block_header.slot
     }
 
-    fn selected_head(&self) -> SelectedHead {
-        let root = self.fork_choice.find_head();
-        let idx =
-            self.fork_choice.find_node_idx(&root).expect("find_head returns a node-resident root");
-        let optimistic = self.fork_choice.selected_execution_status(idx) != ExecutionStatus::Valid;
-        let payload = self.fork_choice.payload_resolution(idx);
-        SelectedHead { observation: HeadObservation { root, optimistic, payload }, idx }
-    }
-
     /// Overwritten checkpoint history makes the whole root bundle unavailable;
     /// partial metadata cannot describe the head.
     fn head_roots(&self, head: SelectedHead) -> Option<HeadRoots> {
-        let node = self.fork_choice.node(head.idx);
-        let epoch = node.slot / SLOTS_PER_EPOCH;
-        let view = self.states.read_view(node.state_id);
+        let epoch = head.slot / SLOTS_PER_EPOCH;
+        let view = self.states.read_view(head.state_id);
         let state_slot = view.slot.state().slot;
         let dependent =
             |epoch| view.block_roots.duty_dependent_root(epoch, head.observation.root, state_slot);
         Some(HeadRoots {
-            state_root: node.state_root,
+            state_root: head.state_root,
             previous_duty_dependent_root: dependent(epoch.saturating_sub(1))?,
             current_duty_dependent_root: dependent(epoch)?,
         })
-    }
-
-    fn sync_ancestor(&self, head: SelectedHead) -> Option<SyncAncestor> {
-        let target_slot = self.sync_target.target_slot()?;
-        if target_slot == 0 || self.fork_choice.node(head.idx).slot <= target_slot {
-            return None;
-        }
-        let block_root = self.fork_choice.checkpoint_block_of(head.idx, target_slot)?;
-        let idx = self.fork_choice.find_node_idx(&block_root)?;
-        Some(SyncAncestor { target_slot, block_root, block_slot: self.fork_choice.node(idx).slot })
     }
 
     fn status_event(&mut self, head: SelectedHead) -> BeaconStateEvent {
@@ -516,8 +488,7 @@ impl BeaconStateTile {
         let roots = self.head_roots(head);
         let head_change = self.last_announced.record_status(curr, roots.is_some());
 
-        let node = self.fork_choice.node(head.idx);
-        let view = self.states.read_view(node.state_id);
+        let view = self.states.read_view(head.state_id);
         let epoch_state = view.epoch.state();
         crate::BeaconStateCounters::HeadFinalizedEpoch.set(epoch_state.finalized_checkpoint.epoch);
         crate::BeaconStateCounters::HeadCurrentJustifiedEpoch
@@ -525,40 +496,37 @@ impl BeaconStateTile {
         crate::BeaconStateCounters::HeadActiveValidators.set(view.slot.active_validator_count());
         let blob_count = view.slot.state().latest_execution_payload_bid.blob_kzg_commitments.len();
         let head_ptc = PtcObservation {
-            slot: node.slot,
+            slot: head.slot,
             payload_present: self
                 .envelope_arrivals
                 .timely(&curr.root, self.ticker.slot_duration().as_millis() as u64),
-            blob_data_available: blob_count == 0 || !self.columns_pending(&curr.root, node.slot),
+            blob_data_available: blob_count == 0 || !self.columns_pending(&curr.root, head.slot),
         };
-        let epoch = node.slot / SLOTS_PER_EPOCH;
-        let epoch_transition = self
-            .fork_choice
-            .parent(head.idx)
-            .is_some_and(|parent| epoch > parent.slot / SLOTS_PER_EPOCH);
-        let build_on_full = self.fork_choice.should_build_on_full(head.idx, node.slot + 1);
         let wall_slot = self.ticker.current_slot();
         let wall_epoch = wall_slot / SLOTS_PER_EPOCH;
         let digest = self.fork_digest(wall_epoch);
 
         BeaconStateEvent::Status {
-            ssz: self.status_payload(digest, curr.root, head.idx),
+            ssz: self.status_payload(digest, curr.root, head.slot),
             latest_block_slot: self.last_applied_block_slot(),
-            sync_ancestor: self.sync_ancestor(head),
+            sync_ancestor: self
+                .sync_target
+                .target_slot()
+                .and_then(|slot| self.fork_choice.sync_ancestor(&curr.root, slot)),
             wall_slot,
             head_optimistic: curr.optimistic,
             enr_fork_id: self.spec.enr_fork_id(wall_epoch, digest),
             head_roots: roots,
             head_payload: curr.payload,
             head_ptc,
-            build_on_full,
+            build_on_full: head.build_on_full,
             head_change,
-            epoch_transition,
+            epoch_transition: head.epoch_transition,
         }
     }
 
     pub(super) fn publish_status(&mut self, producers: &mut Producers) {
-        self.publish_selected_head(self.selected_head(), producers);
+        self.publish_selected_head(self.fork_choice.selected_head(), producers);
     }
 
     fn publish_selected_head(&mut self, head: SelectedHead, producers: &mut Producers) {
@@ -654,12 +622,11 @@ impl BeaconStateTile {
     }
 
     fn announce_head_change(&mut self, producers: &mut Producers) {
-        let head = self.selected_head();
+        let head = self.fork_choice.selected_head();
         let root = head.observation.root;
-        let slot = self.fork_choice.node(head.idx).slot;
         let reorg = self
             .last_announced
-            .record_head(slot, root, |seen| self.fork_choice.lca_slot(seen, root));
+            .record_head(head.slot, root, |seen| self.fork_choice.lca_slot(seen, root));
         if let Some(reorg) = reorg {
             producers.produce(reorg);
         }
@@ -991,8 +958,8 @@ impl BeaconStateTile {
         self.sync_target = target;
         // A batch can cross the target before Control's selection reaches us.
         if let Some(slot) = target.target_slot().filter(|&s| s != 0) {
-            let head = self.selected_head();
-            if self.fork_choice.node(head.idx).slot > slot {
+            let head = self.fork_choice.selected_head();
+            if head.slot > slot {
                 self.publish_selected_head(head, producers);
             }
         }
@@ -1196,18 +1163,15 @@ impl BeaconStateTile {
     }
 
     pub fn ef_set_block_timely(&mut self, block_root: &B256, timely: bool) {
-        let idx = self.fork_choice.find_node_idx(block_root).expect("block in fork choice");
-        self.fork_choice.nodes[idx].timely = timely;
+        self.fork_choice.block_mut(block_root).timely = timely;
     }
 
     fn ef_state_of(&self, block_root: &B256) -> StateId {
-        let idx = self.fork_choice.find_node_idx(block_root).expect("block in fork choice");
-        self.fork_choice.node(idx).state_id
+        self.fork_choice.block(block_root).expect("block in fork choice").state_id
     }
 
     fn ef_replace_state(&mut self, block_root: &B256, new: StateId) {
-        let idx = self.fork_choice.find_node_idx(block_root).expect("block in fork choice");
-        let state_id = &mut self.fork_choice.nodes[idx].state_id;
+        let state_id = &mut self.fork_choice.block_mut(block_root).state_id;
         let old = *state_id;
         *state_id = new;
         if self.last_applied == old {

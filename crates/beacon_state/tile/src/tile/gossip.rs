@@ -38,7 +38,7 @@ use crate::{
     counters::BeaconStateCounters,
     error::{EnvelopeError, RejectReason},
     fork_choice::{
-        VoteSource, VoteStatus, compute_shuffling_dependent_slot,
+        ForkChoiceNode, VoteSource, VoteStatus, compute_shuffling_dependent_slot,
         compute_shuffling_lookahead_start_slot,
     },
     merkle,
@@ -279,9 +279,8 @@ impl BeaconStateTile {
     /// valid stay buffered.
     pub(super) fn promote_unknown_root_votes(&mut self, producers: &mut Producers) {
         let mut from = 0;
-        while let Some((id, data, shuffling_id)) = self
-            .attestation_pool
-            .next_buffered(from, |root| self.fork_choice.find_node_idx(root).is_some())
+        while let Some((id, data, shuffling_id)) =
+            self.attestation_pool.next_buffered(from, |root| self.fork_choice.contains(root))
         {
             from = id + 1;
             let attested = self.check_attested_block(data, shuffling_id).ok();
@@ -551,15 +550,14 @@ impl BeaconStateTile {
     ) -> Result<bool, Feedback> {
         BidPool::check_contents(bid, &self.spec)?;
 
-        let Some(idx) = self.fork_choice.find_node_idx(&bid.parent_block_root) else {
+        let Some(parent) = self.fork_choice.block(&bid.parent_block_root) else {
             return Err(Feedback::Ignore);
         };
-        let node = self.fork_choice.node(idx);
-        let parent_state = node.state_id;
+        let parent_state = parent.state_id;
         let view = self.states.read_view(parent_state);
-        let parent =
-            BidParent { slot: node.slot, payload: node.payload.bid_block_hash, state: &view };
-        let full = parent.check(bid, || self.bid_suits_proposer_and_head(bid, idx))?;
+        let bid_parent =
+            BidParent { slot: parent.slot, payload: parent.payload.bid_block_hash, state: &view };
+        let full = bid_parent.check(bid, || self.bid_suits_proposer_and_head(bid, parent))?;
 
         // The spec checks the builder on `process_slots(parent, bid.slot)`.
         // Only epoch processing moves what those checks read (finalization,
@@ -574,24 +572,26 @@ impl BeaconStateTile {
         self.builder_bids.check_builder(bid, signature, &view, exits, accepts_builder)
     }
 
-    /// `idx` is the bid's parent. The payload the bid builds on must be
-    /// verified, for its gas limit to bound the bid's.
-    fn bid_suits_proposer_and_head(&self, bid: &ExecutionPayloadBid, idx: usize) -> bool {
+    /// The payload the bid builds on must be verified, for its gas limit to
+    /// bound the bid's.
+    fn bid_suits_proposer_and_head(
+        &self,
+        bid: &ExecutionPayloadBid,
+        parent: &ForkChoiceNode,
+    ) -> bool {
         let dependent_root = self
             .fork_choice
             .shuffling_dependent_root(&bid.parent_block_root, bid.slot / SLOTS_PER_EPOCH);
         let parent_gas_limit = || {
-            let owner_idx = self.fork_choice.payload_owner(idx, &bid.parent_block_hash)?;
-            let verified = self.fork_choice.node(owner_idx).payload.verified;
-            verified.then(|| self.payload_gas_limit(owner_idx))
+            let owner = self.fork_choice.payload_owner(parent, &bid.parent_block_hash)?;
+            owner.payload.verified.then(|| self.payload_gas_limit(owner))
         };
         dependent_root
             .is_some_and(|root| self.proposer_settings.accepts_bid(bid, &root, parent_gas_limit)) &&
             self.is_bid_compatible_with_head(bid)
     }
 
-    fn payload_gas_limit(&self, owner_idx: usize) -> u64 {
-        let owner = self.fork_choice.node(owner_idx);
+    fn payload_gas_limit(&self, owner: &ForkChoiceNode) -> u64 {
         let owner_slot = self.states.read_view(owner.state_id).slot.state();
         // Envelope verification pins a payload's gas limit to its block's
         // committed bid; pre-Gloas the block carries the payload itself.
@@ -604,22 +604,15 @@ impl BeaconStateTile {
 
     /// Spec `get_max_payload_gas_limit`. A parent payload not yet held bounds
     /// nothing, so the block's own bid does.
-    fn max_payload_gas_limit(&self, idx: usize, bid_gas_limit: u64) -> u64 {
-        let parent_payload = self
-            .fork_choice
-            .payload_parent(idx)
-            .filter(|&owner_idx| self.fork_choice.node(owner_idx).payload.verified);
-        parent_payload.map_or(bid_gas_limit, |owner_idx| {
-            max_gas_limit_after(self.payload_gas_limit(owner_idx))
-        })
+    fn max_payload_gas_limit(&self, block: &ForkChoiceNode, bid_gas_limit: u64) -> u64 {
+        self.fork_choice
+            .verified_payload_parent(block)
+            .map_or(bid_gas_limit, |owner| max_gas_limit_after(self.payload_gas_limit(owner)))
     }
 
     /// Spec `is_bid_compatible_with_head`.
     fn is_bid_compatible_with_head(&self, bid: &ExecutionPayloadBid) -> bool {
-        let Some(head_idx) = self.fork_choice.find_node_idx(&self.fork_choice.find_head()) else {
-            return false;
-        };
-        let head = self.fork_choice.node(head_idx);
+        let head = self.fork_choice.head();
         let head_state = self.states.read_view(head.state_id);
         let head_slot = head_state.slot.state();
         // Pre-Gloas the head block carries its payload, which the header holds.
@@ -640,7 +633,7 @@ impl BeaconStateTile {
         if bid.parent_block_root != head.block_root {
             return false;
         }
-        if self.fork_choice.should_build_on_full(head_idx, bid.slot) {
+        if self.fork_choice.should_build_on_full(head, bid.slot) {
             bid.parent_block_hash == head.payload.bid_block_hash
         } else {
             builds_on_parent_payload
@@ -665,19 +658,18 @@ impl BeaconStateTile {
             return feedback;
         }
 
-        let Some(idx) = self.fork_choice.find_node_idx(Prefs::dependent_root(prefs)) else {
+        let Some(block) = self.fork_choice.block(Prefs::dependent_root(prefs)) else {
             return Feedback::Ignore;
         };
         let dependent_slot = compute_shuffling_dependent_slot(proposal_epoch);
-        if self.fork_choice.node(idx).slot > dependent_slot {
+        if block.slot > dependent_slot {
             return Feedback::reject("proposer preferences dependent root too late");
         }
-        if !self.fork_choice.is_valid_dependent_root(idx, dependent_slot) {
+        if !self.fork_choice.is_valid_dependent_root(block, dependent_slot) {
             return Feedback::Ignore;
         }
 
-        let at_lookahead =
-            self.epoch_start_state(self.fork_choice.node(idx).state_id, lookahead_start);
+        let at_lookahead = self.epoch_start_state(block.state_id, lookahead_start);
         let view = self.states.read_view(at_lookahead);
         self.proposer_settings.record_preferences(signed, local, &view, lookahead_start, &self.spec)
     }
@@ -1005,18 +997,18 @@ impl BeaconStateTile {
             return EnvelopeCheck::Reject;
         }
         let block_root = *Envelope::beacon_block_root(SignedPayload::message(ssz));
-        let Some(idx) = self.fork_choice.find_node_idx(&block_root) else {
+        let Some(block) = self.fork_choice.block(&block_root) else {
             return EnvelopeCheck::AwaitBlock(block_root);
         };
-        let node = self.fork_choice.node(idx);
         let finalized = self.fork_choice.finalized_checkpoint();
-        if node.slot < finalized.epoch * SLOTS_PER_EPOCH && block_root != finalized.root {
+        if block.slot < finalized.epoch * SLOTS_PER_EPOCH && block_root != finalized.root {
             return EnvelopeCheck::Ignore;
         }
-        let state_id = node.state_id;
+        let state_id = block.state_id;
         let rv = self.states.read_view(state_id);
         let bid_gas_limit = rv.slot.state().latest_execution_payload_bid.gas_limit;
-        let max_transactions = self.max_payload_gas_limit(idx, bid_gas_limit) / MIN_TRANSACTION_GAS;
+        let max_transactions =
+            self.max_payload_gas_limit(block, bid_gas_limit) / MIN_TRANSACTION_GAS;
         if let Err(e) =
             stf::verify_execution_payload_envelope(&rv, &self.spec, ssz, max_transactions)
         {
@@ -1115,20 +1107,20 @@ impl BeaconStateTile {
 
     pub(super) fn envelope_met(&self, blocker: EnvelopeBlocker) -> bool {
         match blocker {
-            EnvelopeBlocker::BlockImported(root) => self.fork_choice.find_node_idx(&root).is_some(),
+            EnvelopeBlocker::BlockImported(root) => self.fork_choice.contains(&root),
             EnvelopeBlocker::Verdict(root) => self.fork_choice.is_payload_verified(&root),
             EnvelopeBlocker::ColumnsAvailable(root) => {
                 self.pending_blocks.is_available(&root) ||
                     self.fork_choice
-                        .find_node_idx(&root)
-                        .is_some_and(|idx| !self.da_required(self.fork_choice.node(idx).slot))
+                        .block(&root)
+                        .is_some_and(|block| !self.da_required(block.slot))
             }
         }
     }
 
     fn bid_has_blobs(&self, block_root: &B256) -> bool {
-        let Some(idx) = self.fork_choice.find_node_idx(block_root) else { return false };
-        let view = self.states.read_view(self.fork_choice.node(idx).state_id);
+        let Some(block) = self.fork_choice.block(block_root) else { return false };
+        let view = self.states.read_view(block.state_id);
         !view.slot.state().latest_execution_payload_bid.blob_kzg_commitments.is_empty()
     }
 
@@ -1273,8 +1265,7 @@ impl BeaconStateTile {
     ) {
         let (fork_choice, states) = (&self.fork_choice, &self.states);
         self.pending_envelopes.resend_unanswered(wall_slot, producers, |block_root, envelope| {
-            let idx = fork_choice.find_node_idx(&block_root)?;
-            let rv = states.read_view(fork_choice.node(idx).state_id);
+            let rv = states.read_view(fork_choice.block(&block_root)?.state_id);
             new_payload_envelope_req(block_root, &rv.slot, envelope)
         });
     }
@@ -1308,18 +1299,17 @@ impl BeaconStateTile {
 
         // The block's own state is unknown; its parent's has the same signer
         // keys unless the parent's payload itself registered this builder.
-        let Some(parent_idx) =
-            self.fork_choice.find_node_idx(Envelope::parent_beacon_block_root(envelope))
+        let Some(parent) = self.fork_choice.block(Envelope::parent_beacon_block_root(envelope))
         else {
             return Feedback::Ignore;
         };
-        let rv = self.states.read_view(self.fork_choice.node(parent_idx).state_id);
+        let rv = self.states.read_view(parent.state_id);
         let fork_version = self.spec.fork_version_at(slot / SLOTS_PER_EPOCH);
         // Whether the block builds on its parent's payload is unknown. Either
         // payload's gas limit is within 1/1024 of the parent's, and real
         // transactions cost at least 21000 gas, far above MIN_TRANSACTION_GAS.
         let max_transactions =
-            max_gas_limit_after(self.payload_gas_limit(parent_idx)) / MIN_TRANSACTION_GAS;
+            max_gas_limit_after(self.payload_gas_limit(parent)) / MIN_TRANSACTION_GAS;
         let checked = stf::check_transaction_count(Envelope::payload(envelope), max_transactions)
             .and_then(|()| {
                 stf::verify_envelope_signature(
@@ -1639,7 +1629,7 @@ impl BeaconStateTile {
         if self.pending_blocks.holds_other_proposal(slot, proposer_index, block_root) {
             return true;
         }
-        self.fork_choice.nodes.iter().any(|node| {
+        self.fork_choice.blocks().any(|node| {
             node.slot == slot &&
                 node.block_root != *block_root &&
                 self.states
@@ -1708,7 +1698,7 @@ impl BeaconStateTile {
             head_slot = self.head_state_slot(),
             wall_slot = self.ticker.current_slot(),
             time_into_slot = ?self.ticker.slot_time_elapsed(),
-            justified_epoch = self.fork_choice.justified_checkpoint.epoch,
+            justified_epoch = self.fork_choice.justified_checkpoint().epoch,
             finalized_epoch = self.fork_choice.finalized_checkpoint().epoch,
             "gossip rejected"
         );

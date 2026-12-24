@@ -1,5 +1,5 @@
 use silver_beacon_state_data::{B256, BeaconBlockHeader, Checkpoint, StateId};
-use silver_common::{BlockSource, routes::BlockPin, ssz_hash::BlockFork};
+use silver_common::{BlockSource, PayloadResolution, routes::BlockPin, ssz_hash::BlockFork};
 
 use crate::{fork_choice::PayloadStatus, stf::BlockVotes};
 
@@ -50,4 +50,12 @@ impl StagedBlock {
         };
         Self { parsed, applied, ssz, source, el_valid: false }
     }
+}
+
+/// Head changes that require a Status even without an import or slot tick.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HeadObservation {
+    pub root: B256,
+    pub optimistic: bool,
+    pub payload: PayloadResolution,
 }
