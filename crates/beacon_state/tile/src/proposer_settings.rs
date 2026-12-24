@@ -37,8 +37,8 @@ struct Preparation {
     received_epoch: Epoch,
 }
 
-/// Why a payload is built, which decides who is paid when its proposer named
-/// no one to us.
+/// Why a payload is built, which decides whether one is built for a proposer
+/// who is not ours.
 #[derive(Clone, Copy)]
 pub enum PayloadPurpose {
     /// Ahead of any request, for our own proposers only.
@@ -204,36 +204,27 @@ impl ProposerSettings {
             is_gas_limit_target_compatible(parent_gas_limit, bid.gas_limit, target_gas_limit)
     }
 
-    /// Who `proposer`'s payload pays and its target gas limit, or `None` when
-    /// there is no one to pay.
+    /// Who `proposer`'s payload pays and the gas limit its preferences name, or
+    /// `None` when there is no one to pay.
     pub fn for_payload(
         &self,
         purpose: PayloadPurpose,
         slot: Slot,
         proposer: u64,
         dependent_root: Option<B256>,
-        head_gas_limit: u64,
-        spec: &SpecConfig,
-    ) -> Option<ProposerPreferences> {
+    ) -> Option<(ExecutionAddress, Option<u64>)> {
         let seen = dependent_root.and_then(|root| self.preferences.get(&(slot, root)));
-        let named = seen.map(|seen| seen.preferences.fee_recipient);
         let registered = self.preparations.get(&proposer).map(|own| own.fee_recipient);
-        let fallback = match purpose {
-            PayloadPurpose::OwnProposer => None,
-            PayloadPurpose::Refresh => self.default_fee_recipient,
-            PayloadPurpose::Request => named.or(self.default_fee_recipient),
-            PayloadPurpose::Announcement => Some(self.default_fee_recipient.unwrap_or_default()),
-        };
-        // A proposer known only from the network is built for only on a fallback.
-        let payable =
-            registered.is_some() || seen.is_some_and(|seen| seen.local) || fallback.is_some();
-        let target_gas_limit = match seen {
-            _ if !spec.gloas_active_at_slot(slot) => 0,
-            Some(seen) => seen.preferences.target_gas_limit,
-            None => spec.scheduled_gas_limit(slot / SLOTS_PER_EPOCH).unwrap_or(head_gas_limit),
-        };
-        let fee_recipient = named.or(registered).or(fallback).filter(|_| payable)?;
-        Some(ProposerPreferences { fee_recipient, target_gas_limit })
+        let ours = registered.is_some() || seen.is_some_and(|seen| seen.local);
+        let default = self.default_fee_recipient;
+        let payee = seen.map(|seen| seen.preferences.fee_recipient).or(registered).or(default);
+        let fee_recipient = match purpose {
+            PayloadPurpose::OwnProposer => payee.filter(|_| ours),
+            PayloadPurpose::Refresh => payee.filter(|_| ours || default.is_some()),
+            PayloadPurpose::Request => payee,
+            PayloadPurpose::Announcement => Some(payee.unwrap_or_default()),
+        }?;
+        Some((fee_recipient, seen.map(|seen| seen.preferences.target_gas_limit)))
     }
 
     /// Returns the raised custody, once an epoch, when the registered
@@ -285,10 +276,8 @@ mod tests {
         }
 
         fn paid(&self, slot: Slot, purpose: PayloadPurpose) -> Option<ExecutionAddress> {
-            let spec =
-                SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
-            let asked = self.for_payload(purpose, slot, 0, Some(ROOT), 30, &spec);
-            asked.map(|asked| asked.fee_recipient)
+            let asked = self.for_payload(purpose, slot, 0, Some(ROOT));
+            asked.map(|(fee_recipient, _)| fee_recipient)
         }
     }
 

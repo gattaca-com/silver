@@ -12,7 +12,7 @@ use super::{BeaconStateTile, Producers};
 use crate::{
     fork_choice::FcuExecutionHashes,
     payload_execution_requests::requests_layout_at,
-    proposer_settings::{PayloadPurpose, ProposerPreferences},
+    proposer_settings::PayloadPurpose,
     stf::{self, get_expected_withdrawals},
 };
 
@@ -68,7 +68,7 @@ impl PayloadBasis {
 
 impl BeaconStateTile {
     /// Who proposes is resolved first, so a slot with no one to pay is refused
-    /// before the execution parent is read.
+    /// before the execution parent or the head state is read.
     pub(super) fn payload_basis(
         &self,
         slot: Slot,
@@ -82,9 +82,9 @@ impl BeaconStateTile {
         let dependent_root = self
             .fork_choice
             .shuffling_dependent_root(&self.head_block_root(), slot / SLOTS_PER_EPOCH);
-        let ProposerPreferences { fee_recipient, target_gas_limit } = self
+        let (fee_recipient, named_gas_limit) = self
             .proposer_settings
-            .for_payload(purpose, slot, proposer, dependent_root, self.head_gas_limit(), &self.spec)
+            .for_payload(purpose, slot, proposer, dependent_root)
             .ok_or(ProduceBlockFailure::NoFeeRecipient)?;
 
         let FcuExecutionHashes {
@@ -102,6 +102,14 @@ impl BeaconStateTile {
             self.execution_parent(slot, head_root)?
         } else {
             (head_block_hash, true)
+        };
+        let target_gas_limit = match named_gas_limit {
+            _ if !is_gloas => 0,
+            Some(named) => named,
+            None => self
+                .spec
+                .scheduled_gas_limit(slot / SLOTS_PER_EPOCH)
+                .unwrap_or_else(|| self.head_gas_limit()),
         };
 
         let head = self.states.read_view(self.last_applied);
