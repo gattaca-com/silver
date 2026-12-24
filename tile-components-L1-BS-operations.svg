@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="830" height="472" class="design-drafter" viewBox="0 0 830 472" role="img" aria-label="Beacon state: two stores on the left, six parts on the right, joined only through the tile&#x27;s own code in the middle"><style>svg { --font-sans: ui-sans-serif, system-ui, sans-serif; --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace; --radius: 6px; --background: #ffffff; --foreground: #1f2328; --card: #f6f8fa; --border: #d0d7de; --muted-foreground: #656d76; --secondary: #eaeef2; --secondary-foreground: #1f2328; --chart-1: #0969da; --chart-2: #1a7f37; --warning: #bc4c00; --destructive: #cf222e; background: var(--background); }
+@media (prefers-color-scheme: dark) { svg { --background: #0d1117; --foreground: #e6edf3; --card: #161b22; --border: #30363d; --muted-foreground: #8d96a0; --secondary: #21262d; --secondary-foreground: #e6edf3; --chart-1: #4493f8; --chart-2: #3fb950; --warning: #f0883e; --destructive: #f85149; } }
+svg.design-drafter { width: 100%; height: auto; display: block; font-family: var(--font-sans); }
+.design-drafter .tile { fill: var(--card); stroke: var(--muted-foreground); stroke-width: 1.4; }
+.design-drafter .area { fill: none; stroke: var(--muted-foreground); stroke-width: 1; stroke-opacity: .55; }
+.design-drafter .areaP { fill: color-mix(in srgb, var(--warning) 7%, transparent); stroke: var(--warning); stroke-width: 1.2; }
+.design-drafter .areaC { fill: none; stroke: var(--warning); stroke-width: 1.2; stroke-dasharray: 5 3; }
+.design-drafter .swP { fill: none; stroke: var(--warning); stroke-width: 1.2; }
+.design-drafter .bar { fill: var(--muted-foreground); }
+.design-drafter .name { fill: var(--foreground); font-size: 13px; font-weight: 600; }
+.design-drafter .kind { fill: var(--muted-foreground); font-size: 9px; font-weight: 600; letter-spacing: .08em; }
+.design-drafter .row, .design-drafter .note, .design-drafter .far, .design-drafter .role, .design-drafter .cargo { fill: var(--muted-foreground); font-size: 10px; }
+.design-drafter .lbl { fill: var(--muted-foreground); font-size: 10px; paint-order: stroke; stroke-width: 5px; stroke-linejoin: round; }
+.design-drafter .onCard { stroke: var(--card); }
+.design-drafter .msg, .design-drafter .msgP, .design-drafter .join, .design-drafter .joinP, .design-drafter .wr, .design-drafter .wrP, .design-drafter .ref, .design-drafter .refP, .design-drafter .tr, .design-drafter .trP, .design-drafter .trD, .design-drafter .joinD, .design-drafter .inst { fill: none; stroke-linejoin: round; }
+.design-drafter .msgP { stroke: var(--warning); stroke-width: 1.3; marker-end: url(#p); }
+.design-drafter .duo, .design-drafter .duoP { fill: none; stroke-linejoin: round; stroke-width: 1.3; }
+.design-drafter .duo { stroke: var(--foreground); marker-start: url(#b); marker-end: url(#b); }
+.design-drafter .duoP { stroke: var(--warning); marker-start: url(#q); marker-end: url(#q); }</style><defs><marker id="p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0L10,5L0,10z" fill="var(--warning)"/></marker><marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="var(--foreground)"/></marker><marker id="q" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="var(--warning)"/></marker></defs>
+  <rect class="tile" x="14" y="14" width="802" height="426" rx="12"/>
+  <rect class="areaP" x="610" y="66" width="190" height="44" rx="8"/>
+  <rect class="area" x="610" y="124" width="190" height="44" rx="8"/>
+  <rect class="area" x="610" y="182" width="190" height="44" rx="8"/>
+  <rect x="610" y="240" width="190" height="44" rx="8" style="fill: color-mix(in srgb, var(--chart-1) 14%, transparent); stroke: var(--chart-1); stroke-width: 2.4"/>
+  <text class="kind" x="800" y="237" text-anchor="end" style="fill: var(--chart-1)">THIS PULL REQUEST</text>
+  <rect class="areaP" x="610" y="298" width="190" height="44" rx="8"/>
+  <rect class="areaP" x="610" y="356" width="190" height="44" rx="8"/>
+  <rect class="area" x="30" y="66" width="188" height="76" rx="8"/>
+  <rect class="area" x="30" y="298" width="188" height="44" rx="8"/>
+  <rect class="areaC" x="334" y="66" width="162" height="334" rx="8"/>
+  <rect class="bar" x="346" y="124" width="3" height="14" rx="0"/>
+  <rect class="bar" x="346" y="144" width="3" height="14" rx="0"/>
+  <rect class="bar" x="346" y="164" width="3" height="14" rx="0"/>
+  <path class="duoP" d="M498,88 H608"/>
+  <path class="duo" d="M498,146 H608"/>
+  <path class="duo" d="M498,204 H608"/>
+  <path class="duoP" d="M498,262 H608"/>
+  <path class="duoP" d="M498,320 H608"/>
+  <path class="duoP" d="M498,378 H608"/>
+  <path class="duo" d="M220,104 H332"/>
+  <path class="duo" d="M220,320 H332"/>
+  <text class="name" x="622" y="85">AttestationPool</text>
+  <text class="role" x="622" y="100">checks and pools attestations</text>
+  <text class="lbl onCard" x="553.0" y="80" text-anchor="middle">votes to count</text>
+  <text class="name" x="622" y="143">SyncContributionPool</text>
+  <text class="role" x="622" y="158">pools sync messages, contributions</text>
+  <text class="lbl onCard" x="553.0" y="138" text-anchor="middle">verdict</text>
+  <text class="name" x="622" y="201">PayloadAttestationPool</text>
+  <text class="role" x="622" y="216">pools payload timeliness votes</text>
+  <text class="lbl onCard" x="553.0" y="196" text-anchor="middle">payload votes</text>
+  <text class="name" x="622" y="259">Operations</text>
+  <text class="role" x="622" y="274">checks and pools exits, slashings</text>
+  <text class="lbl onCard" x="553.0" y="254" text-anchor="middle">slashed validators</text>
+  <text class="name" x="622" y="317">BlockIntake</text>
+  <text class="role" x="622" y="332">checks and parks blocks, payloads</text>
+  <text class="lbl onCard" x="553.0" y="312" text-anchor="middle">blocks to import</text>
+  <text class="name" x="622" y="375">Proposals</text>
+  <text class="role" x="622" y="390">builds our own blocks</text>
+  <text class="lbl onCard" x="553.0" y="370" text-anchor="middle">our block</text>
+  <text class="name" x="42" y="85">StateStore</text>
+  <text class="role" x="42" y="100">computes and keeps block states</text>
+  <text class="note" x="42" y="126">state loading is added here later</text>
+  <text class="kind" x="206" y="84" text-anchor="end">STORE</text>
+  <text class="kind" x="206" y="316" text-anchor="end">STORE</text>
+  <text class="name" x="42" y="317">ForkChoice</text>
+  <text class="role" x="42" y="332">weighs votes, picks the head</text>
+  <text class="lbl onCard" x="276.0" y="96" text-anchor="middle">states, committees</text>
+  <text class="lbl onCard" x="276.0" y="312" text-anchor="middle">known blocks, head</text>
+  <text class="kind" x="346" y="388">CHANGED INSIDE</text>
+  <text class="name" x="346" y="85">Tile code</text>
+  <text class="role" x="346" y="100">asks one, tells another</text>
+  <text class="row" x="356" y="135">the head&#x27;s state, clock, spec</text>
+  <text class="row" x="356" y="155">one signature batch</text>
+  <text class="row" x="356" y="175">last announced head</text>
+  <text class="name" x="30" y="34">Beacon state</text>
+  <text class="kind" x="800" y="34" text-anchor="end">TILE</text>
+  <text class="role" x="30" y="48">reads queues, calls its parts in order</text>
+  <text class="note" x="30" y="426">components never touch: only the tile connects them</text>
+  <g class="legend">
+    <rect class="area" x="14" y="452" width="22" height="13" rx="4"/>
+    <text class="note" x="44" y="462.5">component</text>
+    <rect class="bar" x="123" y="452" width="3" height="13"/>
+    <text class="note" x="144" y="462.5">state it owns</text>
+    <path class="duo" d="M224,458.5 H248"/>
+    <text class="note" x="254" y="462.5">facts go in, the named answer comes back</text>
+    <rect class="swP" x="670" y="452" width="16" height="13" rx="4"/>
+    <path class="msgP" d="M692,458.5 H718"/>
+    <text class="note" x="816" y="462.5" text-anchor="end">orange = proposed</text>
+  </g>
+</svg>
