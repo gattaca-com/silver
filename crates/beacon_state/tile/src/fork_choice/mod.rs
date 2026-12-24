@@ -4,8 +4,7 @@ use flux_profiler::timed;
 use silver_beacon_state_data::{
     B256, Checkpoint, Epoch, SLOTS_PER_EPOCH, ShufflingId, Slot, StateId, StateView, ValidatorsView,
 };
-use silver_common::{BeaconStateEvent, SYNC_FETCH_CEILING, hex32, ticker::SlotTicker};
-use silver_log::error;
+use silver_common::{BeaconStateEvent, SYNC_FETCH_CEILING, ticker::SlotTicker};
 
 use crate::{
     BeaconStateCounters,
@@ -366,17 +365,6 @@ impl ForkChoice {
         for (i, n) in self.nodes.iter_mut().enumerate() {
             n.ix = i;
             self.lookup.insert(n.block_root, i);
-        }
-        // Only two conflicting justified checkpoints put the justified block
-        // off the finalized chain. A finalized checkpoint is justified too.
-        if !self.contains(&self.justified_checkpoint.root) {
-            error!(
-                justified_epoch = self.justified_checkpoint.epoch,
-                justified_root = hex32(&self.justified_checkpoint.root),
-                finalized_epoch = self.finalized_checkpoint.epoch,
-                "finality pruned the justified block, the finalized checkpoint takes over"
-            );
-            self.justified_checkpoint = self.finalized_checkpoint;
         }
         self.vote_tracker.compact_targets();
         self.head_moved = true;
