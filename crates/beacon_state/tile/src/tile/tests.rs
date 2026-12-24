@@ -43,14 +43,14 @@ use silver_ssz::ssz_view::{
 #[cfg(feature = "ef_tests")]
 use super::block_production::Operations;
 use super::{
-    block::{ParsedBlock, StagedBlock, lookahead_proposer},
+    block::{StagedBlock, lookahead_proposer},
     block_production::Proposal,
     pending_blocks::{BlockArrival, BlockBlocker, ORPHAN_TIMEOUT_SLOTS, ProposerSlot},
     pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
-    state_store::Committees,
     *,
 };
 use crate::{
+    block::ParsedBlock,
     counters::BeaconStateCounters,
     error::{PrecheckError, RejectReason},
     fork_choice::{
@@ -58,6 +58,7 @@ use crate::{
         PayloadStatus,
     },
     merkle, ssz_hash,
+    state_store::Committees,
     stf::{self, BlockVote, BlockVotes, VoteTarget},
     test_signing,
 };

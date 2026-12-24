@@ -11,22 +11,26 @@ use silver_common::{
     ssz_view::SignedBeaconBlockView,
 };
 
-use super::{
-    block::{AppliedBlock, ParsedBlock},
+use self::{
     epoch_boundary_precompute::{EpochBoundaryPrecompute, EpochTransitionJob},
     fork_data_roots::ForkDataRoots,
     precomputed_epochs::PrecomputedEpochs,
-    shuffling_cache::{ShufflingCache, ShufflingRequest},
 };
 use crate::{
     Error,
+    block::{AppliedBlock, ParsedBlock},
     error::BlockError,
+    shuffling_cache::{ShufflingCache, ShufflingRequest},
     stf::{self, BlockInput, BlockVotes, EpochShuffling, ShufflingRef, StfScratch},
     weak_subjectivity::{weak_subjectivity_period_fulu, weak_subjectivity_period_gloas},
 };
 
+mod epoch_boundary_precompute;
+mod fork_data_roots;
+mod precomputed_epochs;
+
 /// The block states in memory, and what it takes to compute another one.
-pub(super) struct StateStore {
+pub struct StateStore {
     /// Finalized base and per-fork rings.
     owner: BeaconStateOwner,
     shuffling_cache: Box<ShufflingCache>,
@@ -37,13 +41,13 @@ pub(super) struct StateStore {
     fork_data_roots: ForkDataRoots,
 }
 
-pub(super) struct Committees<'a> {
-    pub(super) view: StateView<'a>,
-    pub(super) shuffling: EpochShuffling<'a>,
+pub struct Committees<'a> {
+    pub view: StateView<'a>,
+    pub shuffling: EpochShuffling<'a>,
 }
 
 impl StateStore {
-    pub(super) fn new(owner: BeaconStateOwner) -> Self {
+    pub fn new(owner: BeaconStateOwner) -> Self {
         let validator_capacity = owner.state().validators.finalized().capacity();
         Self {
             owner,
@@ -56,29 +60,29 @@ impl StateStore {
         }
     }
 
-    pub(super) fn reader(&self) -> BeaconStateReader {
+    pub fn reader(&self) -> BeaconStateReader {
         self.owner.reader()
     }
 
-    pub(super) fn publish(&mut self, id: StateId) {
+    pub fn publish(&mut self, id: StateId) {
         self.owner.publish_state_id(id);
     }
 
-    pub(super) fn read_view(&self, id: StateId) -> StateView<'_> {
+    pub fn read_view(&self, id: StateId) -> StateView<'_> {
         self.owner.read_view(id)
     }
 
-    pub(super) fn slot_state(&self, id: StateId) -> &SlotState {
+    pub fn slot_state(&self, id: StateId) -> &SlotState {
         self.owner.state().slot_states.view(id.slot_idx).state()
     }
 
     /// A child of `id` to compute on. Dropped uncommitted, it leaves no state:
     /// the ring slots it rolls are freed with the tail.
-    pub(super) fn draft(&mut self, id: StateId) -> ForkWriter<'_> {
+    pub fn draft(&mut self, id: StateId) -> ForkWriter<'_> {
         self.owner.apply_block_view(id)
     }
 
-    pub(super) fn state_at(&mut self, spec: &SpecConfig, from: StateId, slot: Slot) -> StateId {
+    pub fn state_at(&mut self, spec: &SpecConfig, from: StateId, slot: Slot) -> StateId {
         let from = self.epoch_start(spec, from, slot);
         if self.slot_state(from).slot == slot {
             return from;
@@ -89,7 +93,7 @@ impl StateStore {
     /// `from` advanced to the first slot of `slot`'s epoch when `slot` is in a
     /// later one, else `from`.
     #[timed]
-    pub(super) fn epoch_start(&mut self, spec: &SpecConfig, from: StateId, slot: Slot) -> StateId {
+    pub fn epoch_start(&mut self, spec: &SpecConfig, from: StateId, slot: Slot) -> StateId {
         let epoch = slot / SLOTS_PER_EPOCH;
         let from_state = self.slot_state(from);
         if epoch <= from_state.slot / SLOTS_PER_EPOCH {
@@ -110,18 +114,18 @@ impl StateStore {
 
     /// Always a child fork: `process_epoch` shifts `proposer_lookahead` in the
     /// shared epoch entry, and sibling blocks still build on `from`.
-    pub(super) fn advance(&mut self, spec: &SpecConfig, from: StateId, to: Slot) -> StateId {
+    pub fn advance(&mut self, spec: &SpecConfig, from: StateId, to: Slot) -> StateId {
         let mut fork = self.owner.apply_block_view(from);
         stf::process_slots(spec, &mut fork, to, &mut self.stf_scratch);
         fork.commit()
     }
 
-    pub(super) fn request_boundary_precompute(&mut self, epoch: Epoch) {
+    pub fn request_boundary_precompute(&mut self, epoch: Epoch) {
         self.boundary_precompute.request(epoch);
     }
 
     /// `false` when idle. `at_once` leaves no epoch transition half done.
-    pub(super) fn boundary_precompute_step(
+    pub fn boundary_precompute_step(
         &mut self,
         spec: &SpecConfig,
         head: StateId,
@@ -168,7 +172,7 @@ impl StateStore {
 
     /// One piece of `from`'s advance to `epoch`. `false` once its epoch start
     /// state is in `precomputed_epochs`, or was never needed.
-    pub(super) fn epoch_start_piece(
+    pub fn epoch_start_piece(
         &mut self,
         spec: &SpecConfig,
         from: StateId,
@@ -203,7 +207,7 @@ impl StateStore {
     /// Runs the block's state transition on a child of its parent state, and
     /// commits it.
     #[timed]
-    pub(super) fn apply(
+    pub fn apply(
         &mut self,
         spec: &SpecConfig,
         parsed: &ParsedBlock,
@@ -260,7 +264,7 @@ impl StateStore {
 
     /// Fills `state_root`, and commits the post-state.
     #[timed]
-    pub(super) fn seal(
+    pub fn seal(
         &mut self,
         spec: &SpecConfig,
         header: &mut BeaconBlockHeader,
@@ -312,20 +316,16 @@ impl StateStore {
         Ok((block_root, AppliedBlock::commit(fork, header, block_fork, votes)))
     }
 
-    pub(super) fn recycle(&mut self, votes: BlockVotes) {
+    pub fn recycle(&mut self, votes: BlockVotes) {
         self.stf_scratch.votes.recycle(votes);
     }
 
-    pub(super) fn verify_deposits_before_gloas(
-        &mut self,
-        spec: &SpecConfig,
-        head: StateId,
-    ) -> bool {
+    pub fn verify_deposits_before_gloas(&mut self, spec: &SpecConfig, head: StateId) -> bool {
         let head = self.owner.read_view(head);
         self.stf_scratch.deposit_signatures.verify_before_gloas(spec.gloas_fork_epoch, &head)
     }
 
-    pub(super) fn weak_subjectivity_period(&mut self, spec: &SpecConfig, id: StateId) -> Epoch {
+    pub fn weak_subjectivity_period(&mut self, spec: &SpecConfig, id: StateId) -> Epoch {
         let view = self.owner.read_view(id);
         let active = &mut self.stf_scratch.active;
         if view.since_gloas() {
@@ -336,7 +336,7 @@ impl StateStore {
     }
 
     /// Drops the epoch starts of blocks that are gone, or that finality passed.
-    pub(super) fn drop_outdated(&mut self, finalized_epoch: Epoch, known: impl Fn(&B256) -> bool) {
+    pub fn drop_outdated(&mut self, finalized_epoch: Epoch, known: impl Fn(&B256) -> bool) {
         self.precomputed_epochs.drop_outdated(finalized_epoch, &known);
         self.epoch_transition_job.take_if(|job| job.is_outdated(finalized_epoch, &known));
     }
@@ -344,7 +344,7 @@ impl StateStore {
     /// Makes `winner` the finalized base, and publishes `head`. Every other
     /// state is freed, except those `head` and `held` name: their ids are
     /// replaced.
-    pub(super) fn rebase<'a>(
+    pub fn rebase<'a>(
         &mut self,
         winner: StateId,
         head: &mut StateId,
@@ -364,19 +364,19 @@ impl StateStore {
     }
 
     /// Shuffles unless `shuffling`, which state `id` must decide, is cached.
-    pub(super) fn committees(&mut self, id: StateId, shuffling: ShufflingId) -> Committees<'_> {
+    pub fn committees(&mut self, id: StateId, shuffling: ShufflingId) -> Committees<'_> {
         let view = self.owner.read_view(id);
         let shuffling = self.shuffling_cache.get(ShufflingRequest::of(&view, shuffling));
         Committees { view, shuffling }
     }
 
-    pub(super) fn cached_shuffling(&self, id: ShufflingId) -> Option<EpochShuffling<'_>> {
+    pub fn cached_shuffling(&self, id: ShufflingId) -> Option<EpochShuffling<'_>> {
         self.shuffling_cache.find(id)
     }
 
     /// `None` unless the state is in the block's epoch and holds both decision
     /// roots.
-    pub(super) fn block_shuffling(
+    pub fn block_shuffling(
         &mut self,
         id: StateId,
         epoch: Epoch,
@@ -387,17 +387,17 @@ impl StateStore {
     }
 
     /// Keeps the shufflings around `head`'s epoch in the cache.
-    pub(super) fn protect_shufflings(&mut self, head: StateId) {
+    pub fn protect_shufflings(&mut self, head: StateId) {
         self.shuffling_cache.protect_head(&self.owner.read_view(head));
     }
 
     /// Warms an epoch and its predecessor, including their committee
     /// aggregates.
-    pub(super) fn precompute_shufflings(&mut self, id: StateId, epoch: Epoch) {
+    pub fn precompute_shufflings(&mut self, id: StateId, epoch: Epoch) {
         self.shuffling_cache.precompute(&self.owner.read_view(id), epoch);
     }
 
-    pub(super) fn post_shufflings(
+    pub fn post_shufflings(
         &mut self,
         head: StateId,
         producer: &mut TProducer,
@@ -406,7 +406,7 @@ impl StateStore {
         self.shuffling_cache.post_fresh(&self.owner.read_view(head), producer, emit);
     }
 
-    pub(super) fn fork_data_root(&mut self, version: Version) -> B256 {
+    pub fn fork_data_root(&mut self, version: Version) -> B256 {
         let genesis_validators_root = &self.owner.state().immutable.genesis_validators_root;
         self.fork_data_roots.root(version, genesis_validators_root)
     }
@@ -415,22 +415,22 @@ impl StateStore {
 /// For tests, which set up states that no block leads to.
 #[cfg(any(test, feature = "ef_tests"))]
 impl StateStore {
-    pub(super) fn owner(&mut self) -> &mut BeaconStateOwner {
+    pub fn owner(&mut self) -> &mut BeaconStateOwner {
         &mut self.owner
     }
 }
 
 #[cfg(test)]
 impl StateStore {
-    pub(super) fn precomputed_epoch_count(&mut self) -> usize {
+    pub fn precomputed_epoch_count(&mut self) -> usize {
         self.precomputed_epochs.state_ids_mut().count()
     }
 
-    pub(super) fn is_mid_transition(&self) -> bool {
+    pub fn is_mid_transition(&self) -> bool {
         self.epoch_transition_job.is_some()
     }
 
-    pub(super) fn deposit_signatures(&mut self) -> &mut stf::DepositSignatures {
+    pub fn deposit_signatures(&mut self) -> &mut stf::DepositSignatures {
         &mut self.stf_scratch.deposit_signatures
     }
 }

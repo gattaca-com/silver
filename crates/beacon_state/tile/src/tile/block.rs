@@ -1,14 +1,14 @@
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BeaconBlockHeader, BodyFork, BodyOffsets, Checkpoint, Epoch, ForkWriter, SLOTS_PER_EPOCH,
-    ShufflingId, Slot, StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
+    B256, BeaconBlockHeader, BodyFork, BodyOffsets, Epoch, SLOTS_PER_EPOCH, ShufflingId, Slot,
+    StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
     SyncNeed, TCacheRead, hex32,
     routes::{BlockPin, BlockRead, EnvelopePin, PayloadCaches, StorageDelivery},
-    ssz_hash::{BlockFork, HashedBody},
+    ssz_hash::HashedBody,
     ssz_view::{self, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView},
     typed::Read,
 };
@@ -17,10 +17,12 @@ use super::{
     BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, gossip::EnvelopeCheck,
     pending_blocks::BlockBlocker, pending_envelopes::EnvelopeArrival,
 };
+#[cfg(test)]
+use crate::stf::BlockVotes;
 use crate::{
+    block::{AppliedBlock, ParsedBlock},
     error::{PrecheckError, RejectReason},
     fork_choice::{BlockImport, ExecutionStatus, ForkChoiceNode, PayloadStatus},
-    stf,
 };
 
 /// Fulu proposer selection via `proposer_lookahead`, fixed at the state's
@@ -29,65 +31,6 @@ pub(super) fn lookahead_proposer(rv: &StateView<'_>, block_slot: Slot) -> Option
     let state_epoch = rv.slot.slot_number() / SLOTS_PER_EPOCH;
     let lookahead_idx = block_slot.checked_sub(state_epoch * SLOTS_PER_EPOCH)?;
     rv.epoch.proposer_at(lookahead_idx as usize)
-}
-
-pub(super) struct ParsedBlock {
-    pub(super) header: BeaconBlockHeader,
-    pub(super) block_root: B256,
-    pub(super) has_data_columns: bool,
-    pub(super) parent_state_id: StateId,
-    pub(super) fork: BlockFork,
-    pub(super) parent_payload_status: PayloadStatus,
-}
-
-pub(super) struct AppliedBlock {
-    id: StateId,
-    justified: Checkpoint,
-    unrealized: (Checkpoint, Checkpoint),
-    execution_block_hash: B256,
-    bid_block_hash: B256,
-    votes: stf::BlockVotes,
-}
-
-impl AppliedBlock {
-    /// Snapshots what the import reads off the live fork, then commits it.
-    pub(super) fn commit(
-        fork: ForkWriter<'_>,
-        header: &BeaconBlockHeader,
-        block_fork: BlockFork,
-        votes: stf::BlockVotes,
-    ) -> Self {
-        let es = fork.epoch_view().state();
-        let justified = es.current_justified_checkpoint;
-        // Spec `compute_pulled_up_tip`: the j/f this post-state would realize at
-        // its epoch boundary, read-only on the live view.
-        let unrealized = stf::unrealized_checkpoints(&fork.view, es, header.slot / SLOTS_PER_EPOCH);
-        let slot_state = fork.view.slot.state();
-        let execution_block_hash = if block_fork.since_gloas() {
-            slot_state.latest_block_hash
-        } else {
-            slot_state.latest_execution_payload_header.block_hash
-        };
-        let bid_block_hash = slot_state.latest_execution_payload_bid.block_hash;
-
-        Self {
-            id: fork.commit(),
-            justified,
-            unrealized,
-            execution_block_hash,
-            bid_block_hash,
-            votes,
-        }
-    }
-
-    pub(super) fn state_id_mut(&mut self) -> &mut StateId {
-        &mut self.id
-    }
-
-    /// Gwei.
-    pub(super) fn proposer_reward(&self) -> u64 {
-        self.votes.proposer_reward
-    }
 }
 
 /// A block whose post-state is committed but which waits for its data columns
@@ -111,11 +54,11 @@ impl StagedBlock {
         id: StateId,
         ssz: BlockPin,
         source: BlockSource,
-        votes: stf::BlockVotes,
+        votes: BlockVotes,
     ) -> Self {
         let applied = AppliedBlock {
             id,
-            justified: Checkpoint::default(),
+            justified: Default::default(),
             unrealized: Default::default(),
             execution_block_hash: [0u8; 32],
             bid_block_hash: [0u8; 32],

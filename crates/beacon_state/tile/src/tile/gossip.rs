@@ -44,7 +44,6 @@ use super::{
     pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     seen_aggregates::Coverage,
     seen_proposer_preferences::ProposerPreferences,
-    state_store::Committees,
 };
 use crate::{
     counters::BeaconStateCounters,
@@ -54,6 +53,7 @@ use crate::{
         compute_shuffling_lookahead_start_slot,
     },
     merkle, ssz_hash,
+    state_store::Committees,
     stf::{
         self, decode_bid, is_gas_limit_target_compatible, max_gas_limit_after,
         verify_execution_payload_bid_signature,

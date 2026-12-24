@@ -33,6 +33,7 @@ use crate::{
     error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
     ssz_hash,
+    state_store::StateStore,
     tile::{
         attestation_pool::{AttestationPool, UnknownRootVotes},
         attestation_root_memo::AttestationRootMemo,
@@ -52,13 +53,11 @@ use crate::{
         seen_aggregates::SeenAggregates,
         seen_proposer_preferences::SeenProposerPreferences,
         seen_validators::{SeenIndices, SeenValidators},
-        state_store::StateStore,
         sync_contribution_pool::SyncContributionPool,
     },
 };
 
 mod attestation_pool;
-mod precomputed_epochs;
 // `pub` for the crate's `attestation_root_memo` criterion bench.
 pub mod attestation_root_memo;
 mod bid_pool;
@@ -66,11 +65,9 @@ mod block;
 mod block_production;
 mod bls_change_pool;
 mod envelope_arrivals;
-mod epoch_boundary_precompute;
 mod exit_pool;
 mod finalize;
 mod fork_choice;
-mod fork_data_roots;
 mod gossip;
 mod orphan_pool;
 mod payload_attestation_pool;
@@ -84,9 +81,7 @@ mod proposer_preparations;
 mod seen_aggregates;
 mod seen_proposer_preferences;
 mod seen_validators;
-mod shuffling_cache;
 mod slashing_detection;
-mod state_store;
 mod sync_contribution_pool;
 mod validator_custody;
 
