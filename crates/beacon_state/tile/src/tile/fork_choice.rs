@@ -15,7 +15,7 @@ use silver_common::{
     },
 };
 
-use super::{BeaconStateTile, Feedback, Producers, SelectedHead};
+use super::{BeaconStateTile, Feedback, Producers};
 use crate::{
     payload_attestation_pool::PtcVote, payload_votes::PayloadVotes,
     shuffling_cache::ShufflingRequest, stf, unverified::Unverified,
@@ -125,27 +125,10 @@ impl BeaconStateTile {
         self.publish_head_state(emit);
     }
 
-    pub(super) fn publish_chain_change(
-        &mut self,
-        selected: SelectedHead,
-        producers: &mut Producers,
-    ) {
-        let head = selected.observation.root;
-        let slot = self.fork_choice.node(selected.idx).slot;
-        let reorg = self
-            .last_announced
-            .record_head(slot, head, |seen| self.fork_choice.lca_slot(seen, head));
-        if let Some(reorg) = reorg {
-            producers.produce(reorg);
-        }
-        self.publish_sync_gaps(producers);
-    }
-
     pub(super) fn publish_sync_gaps(&mut self, producers: &mut Producers) {
-        let chain = |from| self.fork_choice.ancestry(from).map(|node| (node.slot, node.block_root));
-        for gap in self.last_announced.next_sync_gaps(chain) {
-            producers.produce(gap);
-        }
+        self.last_announced.resume_sync_gaps(|from, floor| {
+            self.fork_choice.sync_gaps(from, floor, |gap| producers.produce(gap))
+        });
     }
 
     /// Monotonically lift fork-choice justified/finalized from the head post-

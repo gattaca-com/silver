@@ -2,8 +2,7 @@ use std::mem;
 
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
-    BeaconStateEvent, EngineFcuReq, HeadChange, PayloadResolution, SYNC_FETCH_CEILING, SyncUpdate,
-    hex32,
+    BeaconStateEvent, EngineFcuReq, HeadChange, PayloadResolution, SyncUpdate, hex32,
 };
 
 use crate::BeaconStateCounters;
@@ -26,7 +25,6 @@ pub struct LastAnnounced {
     replay_sync_gaps: bool,
     /// The block to go on from, and the slot to stop at.
     remaining_sync_gaps: Option<(B256, Slot)>,
-    sync_gaps: Vec<BeaconStateEvent>,
 }
 
 impl LastAnnounced {
@@ -78,13 +76,12 @@ impl LastAnnounced {
         lca_slot: impl FnOnce(B256) -> Option<Slot>,
     ) -> Option<BeaconStateEvent> {
         let replay = mem::take(&mut self.replay_sync_gaps);
-        let (seen_slot, seen_root) = self.last_seen_head;
+        let (seen_slot, seen_root) = mem::replace(&mut self.last_seen_head, (slot, root));
         if root == seen_root && !replay {
             return None;
         }
 
-        let lca_slot = lca_slot(seen_root);
-        if let Some(lca_slot) = lca_slot {
+        let lca_slot = lca_slot(seen_root).inspect(|lca_slot| {
             BeaconStateCounters::Reorgs.inc();
             silver_log::info!(
                 from = hex32(&seen_root),
@@ -92,11 +89,10 @@ impl LastAnnounced {
                 lca_slot,
                 "fork-choice reorg"
             );
-        }
+        });
         // Control's tail can still be near finality after a retarget.
         let floor = if replay { 0 } else { lca_slot.unwrap_or(seen_slot) };
         self.remaining_sync_gaps = Some((root, floor));
-        self.last_seen_head = (slot, root);
         lca_slot.map(|lca_slot| BeaconStateEvent::Reorg { lca_slot })
     }
 
@@ -104,28 +100,11 @@ impl LastAnnounced {
         self.remaining_sync_gaps.is_some()
     }
 
-    /// Oldest first; `chain` yields a block and its ancestors, newest first.
-    /// Bound the walk by parent links. One link can skip more than a whole
-    /// window.
-    pub fn next_sync_gaps<C: Iterator<Item = (Slot, B256)>>(
-        &mut self,
-        chain: impl Fn(B256) -> C,
-    ) -> impl Iterator<Item = BeaconStateEvent> {
-        if let Some((from, floor)) = self.remaining_sync_gaps.take() {
-            let mut links = chain(from)
-                .zip(chain(from).skip(1))
-                .take_while(|&((child_slot, _), _)| child_slot > floor);
-            for ((child_slot, child_root), (parent_slot, _)) in
-                links.by_ref().take(SYNC_FETCH_CEILING as usize)
-            {
-                if child_slot.saturating_sub(parent_slot) > 1 {
-                    let gap = BeaconStateEvent::SyncGap { parent_slot, child_slot, child_root };
-                    self.sync_gaps.push(gap);
-                }
-            }
-            self.remaining_sync_gaps = links.next().map(|((_, root), _)| (root, floor));
-        }
-        self.sync_gaps.drain(..).rev()
+    /// `walk` reports the gaps from a block down to a slot, and returns where
+    /// it stopped.
+    pub fn resume_sync_gaps(&mut self, walk: impl FnOnce(&B256, Slot) -> Option<(B256, Slot)>) {
+        self.remaining_sync_gaps =
+            self.remaining_sync_gaps.and_then(|(from, floor)| walk(&from, floor));
     }
 }
 
@@ -144,8 +123,12 @@ mod tests {
 
         let reorg = last.record_head(12, new, |seen| (seen == old).then_some(8));
         assert!(matches!(reorg, Some(BeaconStateEvent::Reorg { lca_slot: 8 })));
-        let gaps: Vec<_> = last.next_sync_gaps(|_| [(12, new), (8, [0; 32])].into_iter()).collect();
-        assert!(matches!(gaps[..], [BeaconStateEvent::SyncGap { parent_slot: 8, .. }]));
+        let mut walked = None;
+        last.resume_sync_gaps(|from, floor| {
+            walked = Some((*from, floor));
+            None
+        });
+        assert_eq!(walked, Some((new, 8)));
         assert!(!last.has_sync_gaps());
         assert!(last.record_head(12, new, |_| None).is_none());
     }

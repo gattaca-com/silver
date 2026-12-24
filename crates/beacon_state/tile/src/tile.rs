@@ -10,7 +10,7 @@ use flux::{
 };
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BeaconStateOwner, BeaconStateReader, Checkpoint, CheckpointState,
-    ExecutionAddress, SLOTS_PER_EPOCH, Slot, SpecConfig, StateId,
+    Epoch, ExecutionAddress, SLOTS_PER_EPOCH, Slot, SpecConfig, StateId,
     bls::{self, CheckedSignature, Signature, SignatureChecker},
     hash_tree_root_block_header,
 };
@@ -147,6 +147,7 @@ pub struct BeaconStateTile {
 
     bootstrap_root: B256,
     last_announced: LastAnnounced,
+    cached_fork_digest: Option<(Epoch, [u8; 4])>,
 
     /// Every BLS verification the tile runs, for blocks and for gossip alike.
     ///
@@ -251,6 +252,7 @@ impl BeaconStateTile {
             justified_balances_pending: false,
             bootstrap_root: [0; 32],
             last_announced: LastAnnounced::default(),
+            cached_fork_digest: None,
             sig_batch: bls::SigBatch::new(),
             pending_blocks: PendingBlocks::new(syncing.pending),
             pending_envelopes: PendingEnvelopes::new(syncing.pending.max_dc),
@@ -429,6 +431,16 @@ impl BeaconStateTile {
         self.fork_choice.justified.precompute(trusted, view.validators);
     }
 
+    fn fork_digest(&mut self, epoch: Epoch) -> [u8; 4] {
+        if let Some((_, digest)) = self.cached_fork_digest.filter(|&(cached, _)| cached == epoch) {
+            return digest;
+        }
+        let gvr = self.states.read_view(self.last_applied).imm.genesis_validators_root;
+        let digest = self.spec.fork_digest_at(epoch, &gvr);
+        self.cached_fork_digest = Some((epoch, digest));
+        digest
+    }
+
     pub fn assert_within_weak_subjectivity(&mut self) {
         if !self.verify_weak_subjectivity {
             return;
@@ -532,15 +544,14 @@ impl BeaconStateTile {
             .parent(head.idx)
             .is_some_and(|parent| epoch > parent.slot / SLOTS_PER_EPOCH);
         let build_on_full = self.fork_choice.should_build_on_full(head.idx, node.slot + 1);
-        let wall_slot = self.ticker.current_slot();
-        let wall_epoch = wall_slot / SLOTS_PER_EPOCH;
-        let digest = self.spec.fork_digest_at(wall_epoch, &view.imm.genesis_validators_root);
+        let wall_epoch = self.ticker.current_slot() / SLOTS_PER_EPOCH;
+        let digest = self.fork_digest(wall_epoch);
 
         BeaconStateEvent::Status {
             ssz: self.status_payload(digest, curr.root, head.idx),
             latest_block_slot: self.last_applied_block_slot(),
             sync_ancestor: self.sync_ancestor(head),
-            wall_slot,
+            wall_slot: self.ticker.current_slot(),
             head_optimistic: curr.optimistic,
             enr_fork_id: self.spec.enr_fork_id(wall_epoch, digest),
             head_roots: roots,
@@ -650,7 +661,15 @@ impl BeaconStateTile {
 
     fn announce_head_change(&mut self, producers: &mut Producers) {
         let head = self.selected_head();
-        self.publish_chain_change(head, producers);
+        let root = head.observation.root;
+        let slot = self.fork_choice.node(head.idx).slot;
+        let reorg = self
+            .last_announced
+            .record_head(slot, root, |seen| self.fork_choice.lca_slot(seen, root));
+        if let Some(reorg) = reorg {
+            producers.produce(reorg);
+        }
+        self.publish_sync_gaps(producers);
         if self.last_announced.needs_status(&head.observation) {
             self.publish_selected_head(head, producers);
         }
