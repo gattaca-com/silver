@@ -162,7 +162,7 @@ impl BlockPublications {
     fn signed_by(&self, mut block: Vec<u8>, signer: u64) -> Vec<u8> {
         let epoch = SignedBeaconBlockView::slot(&block) / SLOTS_PER_EPOCH;
         let genesis_validators_root =
-            self.tile.states.read_view(self.tile.last_applied).imm.genesis_validators_root;
+            self.tile.states.read_view(self.tile.states.last_applied()).imm.genesis_validators_root;
         let domain = bls::compute_domain(
             bls::DOMAIN_BEACON_PROPOSER,
             self.tile.spec.fork_version_at(epoch),

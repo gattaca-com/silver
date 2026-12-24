@@ -407,8 +407,7 @@ impl BeaconStateTile {
         if let Some(applied) = self.block_production.take_produced_state(&parsed.block_root) {
             return Ok(applied);
         }
-        let shufflings = &mut self.shuffling_cache;
-        match self.states.apply(&self.spec, shufflings, parsed, data, &mut self.sig_batch) {
+        match self.states.apply(&self.spec, parsed, data, &mut self.sig_batch) {
             Ok(applied) => Ok(applied),
             Err(e) => {
                 silver_log::error!(
@@ -511,15 +510,15 @@ impl BeaconStateTile {
         // post-state checkpoints — an epoch-boundary block's justified advance
         // lands this import, not one recompute later. Recompute moves
         // `last_applied` back to the head if this block lost.
-        self.last_applied = new_id;
+        let adopted = self.states.adopt(new_id);
 
         if parsed.fork.since_gloas() {
             self.notify_ptc_from_block(block_data, parsed.fork.body_fork());
         }
 
         self.recompute_head(&mut emit);
-        if self.last_applied == new_id {
-            self.publish_head_state(emit);
+        if self.states.last_applied() == new_id {
+            self.publish_head_state(adopted, emit);
         }
         self.fork_choice.lift_finalized(self.head_finalized_checkpoint());
     }
@@ -736,7 +735,7 @@ impl BeaconStateTile {
         };
         let parent_root = SignedBeaconBlockView::parent_root(data);
         let parent_state_id = self.fork_choice.block(parent_root).map(|parent| parent.state_id);
-        let state_id = parent_state_id.unwrap_or(self.last_applied);
+        let state_id = parent_state_id.unwrap_or(self.states.last_applied());
         let rv = self.states.read_view(state_id);
 
         let block_slot = SignedBeaconBlockView::slot(data);

@@ -111,7 +111,7 @@ impl BeaconStateTile {
                 .unwrap_or_else(|| self.head_gas_limit()),
         };
 
-        let head = self.states.read_view(self.last_applied);
+        let head = self.states.read_view(self.states.last_applied());
         let parent_block_number =
             (!is_gloas).then(|| head.slot.state().latest_execution_payload_header.block_number);
         Ok(PayloadBasis {
@@ -133,7 +133,7 @@ impl BeaconStateTile {
     }
 
     fn head_gas_limit(&self) -> u64 {
-        let head = self.states.read_view(self.last_applied);
+        let head = self.states.read_view(self.states.last_applied());
         if head.since_gloas() {
             head.slot.state().latest_execution_payload_bid.gas_limit
         } else {
@@ -150,7 +150,7 @@ impl BeaconStateTile {
             return Ok(cache.inputs);
         }
         let PayloadBasis { slot, head_root, context, .. } = *basis;
-        let state_id = self.epoch_start_state(self.last_applied, slot);
+        let state_id = self.epoch_start_state(self.states.last_applied(), slot);
         // Never committed.
         let mut fork = self.states.draft(state_id);
         let prev_randao = fork.view.randao_mixes.at_epoch(slot / SLOTS_PER_EPOCH);

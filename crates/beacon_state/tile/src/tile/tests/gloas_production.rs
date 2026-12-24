@@ -35,7 +35,7 @@ struct ProductionRig {
 
 impl ProductionRig {
     fn separate_parent_payloads(&mut self) {
-        let mut fork = self.tile.states.draft(self.tile.last_applied);
+        let mut fork = self.tile.states.draft(self.tile.states.last_applied());
         let state = fork.view.slot.state_mut();
         state.latest_block_hash = [0x11; 32];
         state.latest_execution_payload_bid.parent_block_hash = [0x11; 32];
@@ -47,7 +47,7 @@ impl ProductionRig {
         }
         fork.view.slot.state_mut().latest_block_root = hash_tree_root_block_header(&header);
         let id = fork.commit();
-        self.tile.last_applied = id;
+        *self.tile.states.last_applied_mut() = id;
         self.tile.seed_anchor(id, header, self.tile.head_validator_count());
         self.proposal.parent_root = self.tile.head_block_root();
     }

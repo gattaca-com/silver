@@ -445,7 +445,7 @@ impl BeaconStateTile {
     }
 
     pub(super) fn proposer_on_head(&self, slot: Slot) -> Option<u64> {
-        let head = self.states.read_view(self.last_applied);
+        let head = self.states.read_view(self.states.last_applied());
         let head_epoch_start = head.slot.state().slot / SLOTS_PER_EPOCH * SLOTS_PER_EPOCH;
         let proposer = head.epoch.proposer_at(slot.checked_sub(head_epoch_start)? as usize);
         if proposer.is_none() {
@@ -682,7 +682,7 @@ impl BeaconStateTile {
         proposal: &Proposal,
     ) -> Result<(StateId, u64), ProduceBlockFailure> {
         let from = if self.head_block_root() == proposal.parent_root {
-            self.last_applied
+            self.states.last_applied()
         } else {
             let parent = self.fork_choice.block(&proposal.parent_root).ok_or_else(|| {
                 silver_log::warn!(slot = proposal.slot, "proposal parent left fork choice");
@@ -931,7 +931,8 @@ impl BeaconStateTile {
         let Ok((parent, _)) = self.proposal_parent(proposal) else {
             return packed.clear();
         };
-        let pre_state = self.states.read_view(parent);
+        let (pre_state, shuffling) =
+            self.states.block_shuffling(parent, proposal.slot / SLOTS_PER_EPOCH);
         self.operations.select(
             &self.spec,
             &pre_state,
@@ -940,8 +941,7 @@ impl BeaconStateTile {
             &mut packed.bls_to_execution_changes,
         );
         let gloas = self.spec.gloas_active_at_slot(proposal.slot);
-        let epoch = proposal.slot / SLOTS_PER_EPOCH;
-        match self.shuffling_cache.for_block(&pre_state, epoch) {
+        match shuffling {
             Some(shuffling) => {
                 let rewards = AttestationRewards::new(
                     &pre_state,
@@ -1301,7 +1301,7 @@ impl BeaconStateTile {
         {
             return Err(ProduceBlockFailure::Invalid);
         }
-        let genesis_time = self.states.read_view(self.last_applied).imm.genesis_time;
+        let genesis_time = self.states.read_view(self.states.last_applied()).imm.genesis_time;
         if ExecutionPayloadView::slot_number(execution) != proposal.slot ||
             *ExecutionPayloadView::parent_hash(execution) != branch.parent_hash ||
             ExecutionPayloadView::timestamp(execution) !=
@@ -1464,9 +1464,8 @@ impl BeaconStateTile {
             state_root: [0; 32],
             body_root,
         };
-        let shufflings = &mut self.shuffling_cache;
         let (block_root, post_state) =
-            self.states.seal(&self.spec, shufflings, &mut header, parent, offsets, block_fork)?;
+            self.states.seal(&self.spec, &mut header, parent, offsets, block_fork)?;
         let (contents, payload_at) =
             self.write_contents(&header, &body, offsets.fixed(), frame.cell_proofs.len())?;
 
@@ -1532,9 +1531,8 @@ impl BeaconStateTile {
             state_root: [0; 32],
             body_root,
         };
-        let shufflings = &mut self.shuffling_cache;
         let (block_root, post_state) =
-            self.states.seal(&self.spec, shufflings, &mut header, parent, offsets, block_fork)?;
+            self.states.seal(&self.spec, &mut header, parent, offsets, block_fork)?;
         let execution_parent = self.execution_parent(slot, proposal.parent_root)?;
         let payload = commitment
             .local
@@ -1634,9 +1632,8 @@ impl BeaconStateTile {
             state_root: [0; 32],
             body_root,
         };
-        let shufflings = &mut self.shuffling_cache;
         let (block_root, post_state) =
-            self.states.seal(&self.spec, shufflings, &mut header, parent, offsets, block_fork)?;
+            self.states.seal(&self.spec, &mut header, parent, offsets, block_fork)?;
         let mut body_parts: [&[u8]; 10] = [&[]; 10];
         body_parts[0] = offsets.fixed();
         body_parts[1..].copy_from_slice(&body.variable_fields());

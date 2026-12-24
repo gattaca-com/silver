@@ -21,7 +21,6 @@ mod proposer_settings;
 mod seen_aggregates;
 mod seen_validators;
 pub mod shuffling;
-mod shuffling_cache;
 pub mod ssz_hash;
 pub mod ssz_hash_gloas;
 mod state_store;
