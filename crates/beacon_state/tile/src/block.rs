@@ -57,7 +57,8 @@ impl<'a> UncheckedBlock<'a> {
             .map_err(|kind| PrecheckError::BodyOverLimits { block_slot, kind })
     }
 
-    pub fn new(data: &'a [u8], body: BodyOffsets<'a>, hashed: HashedBody) -> Self {
+    pub fn new(data: &'a [u8], body: BodyOffsets<'a>, built: Option<HashedBody>) -> Self {
+        let hashed = built.unwrap_or_else(|| HashedBody::of(&body));
         let header = BeaconBlockHeader {
             slot: SignedBeaconBlockView::slot(data),
             proposer_index: SignedBeaconBlockView::proposer_index(data),
@@ -104,6 +105,7 @@ impl<'a> UncheckedBlock<'a> {
         parent: &ForkChoiceNode,
         state: &StateView<'_>,
         expected_proposer: Option<u64>,
+        pre_verified: bool,
         spec: &SpecConfig,
     ) -> Result<ParsedBlock, PrecheckError> {
         let BeaconBlockHeader { slot: block_slot, parent_root, proposer_index, .. } = self.header;
@@ -153,6 +155,9 @@ impl<'a> UncheckedBlock<'a> {
 
         if !is_gloas {
             self.check_fulu_payload(state, spec)?;
+        }
+        if !pre_verified && !self.signed_by_proposer(state, spec) {
+            return Err(PrecheckError::InvalidSignature { block_root });
         }
         Ok(parsed)
     }
@@ -250,7 +255,7 @@ impl<'a> UncheckedBlock<'a> {
     }
 
     /// The proposer's index must exist in `state`.
-    pub fn signed_by_proposer(&self, state: &StateView<'_>, spec: &SpecConfig) -> bool {
+    fn signed_by_proposer(&self, state: &StateView<'_>, spec: &SpecConfig) -> bool {
         let domain = bls::compute_domain(
             bls::DOMAIN_BEACON_PROPOSER,
             spec.fork_version_at(self.header.slot / SLOTS_PER_EPOCH),

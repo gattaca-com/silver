@@ -7,7 +7,6 @@ use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineNewPayloadReq, EngineReq, SyncNeed,
     TCacheRead, hex32,
     routes::{BlockPin, BlockRead, EnvelopePin, PayloadCaches, StorageDelivery},
-    ssz_hash::HashedBody,
     ssz_view::{self, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView},
     typed::Read,
 };
@@ -310,46 +309,26 @@ impl BeaconStateTile {
         data: &[u8],
         pre_verified: bool,
     ) -> Result<ParsedBlock, PrecheckError> {
-        let (block, parsed) = match self.precheck_block(data) {
-            Ok(checked) => checked,
-            Err(err) => {
-                silver_log::warn!(head_slot = self.head_state_slot(), "{err}");
-                return Err(err);
-            }
-        };
-
-        if !pre_verified &&
-            !block.signed_by_proposer(&self.states.read_view(parsed.parent_state_id), &self.spec)
-        {
-            silver_log::warn!(
+        let checked = self.precheck_block(data, pre_verified);
+        match &checked {
+            Err(PrecheckError::InvalidSignature { block_root }) => silver_log::warn!(
                 head_slot = self.head_state_slot(),
-                block_root = ?hex32(&parsed.block_root),
+                block_root = ?hex32(block_root),
                 "block BLS proposer signature invalid"
-            );
-            return Err(PrecheckError::InvalidSignature { block_root: parsed.block_root });
+            ),
+            Err(err) => silver_log::warn!(head_slot = self.head_state_slot(), "{err}"),
+            Ok(_) => {}
         }
-
-        Ok(parsed)
+        checked
     }
 
-    /// The parent's lookahead ends with the epoch after it, so a block further
-    /// out has its proposer read from its own epoch-start state.
     pub(super) fn check_distant_proposer(
         &mut self,
         parsed: &ParsedBlock,
     ) -> Result<(), PrecheckError> {
-        let slot = parsed.header.slot;
-        if self.states.expected_proposer(parsed.parent_state_id, slot).is_some() {
-            return Ok(());
-        }
-        let epoch_start = self.epoch_start_state(parsed.parent_state_id, slot);
-        let expected = self.states.expected_proposer(epoch_start, slot).ok_or(
-            PrecheckError::UnconfirmedProposer {
-                proposer_index: parsed.header.proposer_index,
-                block_root: parsed.block_root,
-            },
-        )?;
-        parsed.check_proposer(expected)
+        let expected =
+            self.states.distant_proposer(&self.spec, parsed.parent_state_id, parsed.header.slot);
+        expected.map_or(Ok(()), |expected| parsed.check_proposer(expected))
     }
 
     /// The STF, then the fork-choice import, unless the block still waits for
@@ -506,15 +485,15 @@ impl BeaconStateTile {
         self.fork_choice.lift_finalized(self.head_finalized_checkpoint());
     }
 
-    fn precheck_block<'a>(
+    fn precheck_block(
         &mut self,
-        data: &'a [u8],
-    ) -> Result<(UncheckedBlock<'a>, ParsedBlock), PrecheckError> {
+        data: &[u8],
+        pre_verified: bool,
+    ) -> Result<ParsedBlock, PrecheckError> {
         let body = UncheckedBlock::decode_body(data, &self.spec)?;
-        let hashed = self
-            .built_body_hash(SignedBeaconBlockView::slot(data), SignedBeaconBlockView::body(data))
-            .unwrap_or_else(|| HashedBody::of(&body));
-        let block = UncheckedBlock::new(data, body, hashed);
+        let built = self
+            .built_body_hash(SignedBeaconBlockView::slot(data), SignedBeaconBlockView::body(data));
+        let block = UncheckedBlock::new(data, body, built);
         let BeaconBlockHeader { slot: block_slot, parent_root, .. } = block.header;
         let block_root = block.block_root;
 
@@ -543,7 +522,6 @@ impl BeaconStateTile {
 
         let expected_proposer = self.states.expected_proposer(parent.state_id, block_slot);
         let state = self.states.read_view(parent.state_id);
-        let parsed = block.check_on_parent(parent, &state, expected_proposer, &self.spec)?;
-        Ok((block, parsed))
+        block.check_on_parent(parent, &state, expected_proposer, pre_verified, &self.spec)
     }
 }

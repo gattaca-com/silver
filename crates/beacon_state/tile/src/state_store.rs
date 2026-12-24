@@ -174,6 +174,24 @@ impl StateStore {
         state.epoch.view_opt(id.epoch_idx).proposer_at(lookahead_idx as usize)
     }
 
+    /// `from`'s lookahead ends with the epoch after its own, so a later
+    /// `slot` has its proposer read from its own epoch start state. `None`
+    /// when `from` names it.
+    pub fn distant_proposer(
+        &mut self,
+        spec: &SpecConfig,
+        from: StateId,
+        slot: Slot,
+    ) -> Option<u64> {
+        if self.expected_proposer(from, slot).is_some() {
+            return None;
+        }
+        let start = self.epoch_start(spec, from, slot);
+        debug_assert_eq!(self.slot_state(start).slot, slot - slot % SLOTS_PER_EPOCH);
+        let epoch = self.owner.state().epoch.view_opt(start.epoch_idx);
+        Some(epoch.state().proposer_lookahead[(slot % SLOTS_PER_EPOCH) as usize])
+    }
+
     pub fn validator_count(&self, id: StateId) -> usize {
         self.owner.state().validators.view(id.validators_idx).count()
     }
