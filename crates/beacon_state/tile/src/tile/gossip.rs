@@ -311,7 +311,6 @@ impl BeaconStateTile {
         };
         let shuffling_id = request.id();
         let attested = self.check_attested_block(SingleAttestationView::data(buf), shuffling_id)?;
-        let fork_data_root = self.states.fork_data_root(self.spec.fork_version_at(target_epoch));
         let shuffling = self.shuffling_cache.get(request);
         if committee_index >= shuffling.committees_per_slot {
             return Err(attested.committee_reject("attestation committee index out of range"));
@@ -334,6 +333,7 @@ impl BeaconStateTile {
         if attester_index >= view.validators.count() {
             return Err(Feedback::reject("attester index out of range"));
         }
+        let fork_data_root = self.states.fork_data_root(self.spec.fork_version_at(target_epoch));
         let domain = bls::domain_from_fork_data(bls::DOMAIN_BEACON_ATTESTER, &fork_data_root);
         let (data_root, signing_root) =
             self.attestation_root_memo.roots(SingleAttestationView::data(buf).as_bytes(), &domain);

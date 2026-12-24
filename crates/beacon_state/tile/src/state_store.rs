@@ -2,9 +2,9 @@ use std::{cell::RefCell, iter};
 
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BeaconBlockHeader, BeaconStateOwner, BeaconStateReader, BodyOffsets, Epoch, ForkWriter,
-    SLOTS_PER_EPOCH, ShufflingId, Slot, SlotState, SpecConfig, StateId, StateView, Version, bls,
-    hash_tree_root_block_header,
+    B256, BeaconBlockHeader, BeaconStateOwner, BeaconStateReader, BodyOffsets, Epoch, EpochState,
+    ForkWriter, SLOTS_PER_EPOCH, ShufflingId, Slot, SlotState, SpecConfig, StateId, StateView,
+    Version, bls, hash_tree_root_block_header,
 };
 use silver_common::{ProduceBlockFailure, ssz_hash::BlockFork, ssz_view::SignedBeaconBlockView};
 
@@ -58,6 +58,14 @@ impl StateStore {
         self.owner.state().slot_states.view(id.slot_idx).state()
     }
 
+    pub fn epoch_state(&self, id: StateId) -> &EpochState {
+        self.owner.state().epoch.view_opt(id.epoch_idx).state()
+    }
+
+    pub fn validator_count(&self, id: StateId) -> usize {
+        self.owner.state().validators.view(id.validators_idx).count()
+    }
+
     /// A child of `id` to compute on. Dropped uncommitted, it leaves no state:
     /// the ring slots it rolls are freed with the tail.
     pub fn draft(&mut self, id: StateId) -> ForkWriter<'_> {
@@ -103,7 +111,12 @@ impl StateStore {
     }
 
     pub fn request_boundary_precompute(&mut self, epoch: Epoch) {
-        self.boundary_precompute.request(epoch);
+        use EpochBoundaryPrecompute::{Shuffle, Transition};
+        // Unfinished work for a later epoch is needed first.
+        if !matches!(self.boundary_precompute, Transition { epoch: e } | Shuffle { epoch: e } if e > epoch)
+        {
+            self.boundary_precompute = Transition { epoch };
+        }
     }
 
     /// `false` when idle. `at_once` leaves no epoch transition half done.
@@ -381,11 +394,9 @@ impl StateStore {
         let genesis_validators_root = &self.owner.state().immutable.genesis_validators_root;
         self.fork_data_roots.borrow_mut().root(version, genesis_validators_root)
     }
-}
 
-/// For tests, which set up states that no block leads to.
-#[cfg(any(test, feature = "ef_tests"))]
-impl StateStore {
+    /// For tests, which set up states that no block leads to.
+    #[cfg(any(test, feature = "ef_tests"))]
     pub fn owner(&mut self) -> &mut BeaconStateOwner {
         &mut self.owner
     }
@@ -410,23 +421,11 @@ impl PrecomputedEpochs {
         self.0.iter().flatten().find(|e| e.root == root && e.epoch == epoch).map(|e| e.state)
     }
 
+    /// Fills an empty slot, else replaces the lowest-epoch entry.
     fn insert(&mut self, root: B256, epoch: Epoch, state: StateId) {
         debug_assert!(self.find(root, epoch).is_none());
-        let slot = self.find_slot();
-        self.0[slot] = Some(Entry { root, epoch, state });
-    }
-
-    /// Empty slot first, otherwise the lowest-epoch entry.
-    fn find_slot(&self) -> usize {
-        if let Some(empty) = self.0.iter().position(Option::is_none) {
-            return empty;
-        }
-        self.0
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, e)| e.as_ref().map(|e| (slot, e.epoch)))
-            .min_by_key(|&(_, epoch)| epoch)
-            .map_or(0, |(slot, _)| slot)
+        let slot = self.0.iter_mut().min_by_key(|entry| entry.as_ref().map(|e| e.epoch));
+        *slot.expect("the table has slots") = Some(Entry { root, epoch, state });
     }
 
     /// Entries off pruned blocks, or at or before the finalized epoch, can no
@@ -452,16 +451,6 @@ enum EpochBoundaryPrecompute {
     Transition { epoch: Epoch },
     Shuffle { epoch: Epoch },
     Aggregate { id: ShufflingId, then: Option<ShufflingId> },
-}
-
-impl EpochBoundaryPrecompute {
-    /// Unfinished work for a later epoch is needed first.
-    fn request(&mut self, epoch: Epoch) {
-        if !matches!(*self, Self::Transition { epoch: e } | Self::Shuffle { epoch: e } if e > epoch)
-        {
-            *self = Self::Transition { epoch };
-        }
-    }
 }
 
 /// ~2.2 M mainnet validators make five ranges of ~5 ms each.
