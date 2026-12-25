@@ -7,15 +7,17 @@ use silver_beacon_state_data::{
     BLSPubkey, BeaconBlockHeader, BeaconState, BodyFork, BodyOffsets,
     EPOCHS_PER_SYNC_COMMITTEE_PERIOD, EpochState, EpochStateFinalized, Eth1Data, HistoricalSummary,
     Id, Immutable, PROPOSER_LOOKAHEAD_SIZE, PendingDeposit, PendingPartialWithdrawal,
-    SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE, SYNC_SUBCOMMITTEE_SIZE, ShufflingId, StateView,
-    SyncCommittee, TreeGroup, TreeSpec, Validator, Withdrawals, hash_tree_root_block_header,
+    SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE, SYNC_SUBCOMMITTEE_SIZE,
+    ShufflingId, StateId, StateView, SyncCommittee, TreeGroup, TreeSpec, Validator, Withdrawals,
+    hash_tree_root_block_header,
 };
 use silver_common::{
-    BeaconApiResponse, BidPolicy, BlockStage, EngineFcuResp, EngineGetPayloadResp,
-    EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipTopic, HeadChange,
-    LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult, MessageId, NodeId, P2pStreamId,
-    PayloadResolution, PayloadValidationStatus, PeerConnectionId, PeerEvent, Pending, PoolChange,
-    ProduceBlockFailure, ProposerPreparation, RpcOffence, RpcResponseInbound, SYNC_FETCH_CEILING,
+    BeaconApiResponse, BidPolicy, BlockSource, BlockStage, DataKind, EngineFcuResp,
+    EngineGetPayloadResp, EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipTopic,
+    HeadChange, HeadRoots, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult,
+    MessageId, NodeId, Origin, P2pStreamId, PayloadResolution, PayloadValidationStatus,
+    PeerConnectionId, PeerEvent, Pending, PoolChange, ProduceBlockFailure, ProposerPreparation,
+    PtcObservation, RequestId, RpcOffence, RpcResponse, RpcResponseInbound, SYNC_FETCH_CEILING,
     SlotRange, StreamProtocol, SyncNeed, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable,
     TProducer, block_root_fulu, routes,
     routes::BlockPin,
@@ -7665,7 +7667,7 @@ fn following_services_ticks_and_duties_between_full_gossip_passes() {
     sink.subscribe_broadcast::<BeaconApiResponse>();
     sink.subscribe_broadcast::<BeaconStateEvent>();
 
-    let count = 2 * gossip::VOTE_BATCH_CAP + 1;
+    let count = 2 * votes::VOTE_BATCH_CAP + 1;
     for _ in 0..count {
         let mut msg = gossip_msg(&mut gp, &[0; 32], GossipTopic::BeaconAttestation(0));
         msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
@@ -7673,7 +7675,7 @@ fn following_services_ticks_and_duties_between_full_gossip_passes() {
     }
 
     let mut completed = 0;
-    for (slot, expected) in [(10, gossip::VOTE_BATCH_CAP), (11, count - 1), (12, count)] {
+    for (slot, expected) in [(10, votes::VOTE_BATCH_CAP), (11, count - 1), (12, count)] {
         tile.ticker.set_current_slot(slot);
         sink.produce(BeaconApiRequest::AggregateAttestation {
             request_id: slot,
@@ -7703,7 +7705,7 @@ fn syncing_preserves_unread_gossip_until_following() {
     tile.on_attach(&mut adapter);
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     sink.subscribe_broadcast::<PeerEvent>();
-    for _ in 0..2 * gossip::VOTE_BATCH_CAP {
+    for _ in 0..2 * votes::VOTE_BATCH_CAP {
         sink.producers.produce_gossip(gossip_msg(
             &mut gp,
             &[0; 32],

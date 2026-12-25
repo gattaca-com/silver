@@ -9,18 +9,14 @@ use flux::{
     tile::Tile,
 };
 use silver_beacon_state_data::{
-    B256, BeaconBlockHeader, BeaconStateOwner, BeaconStateReader, Checkpoint, CheckpointState,
-    Epoch, ExecutionAddress, SLOTS_PER_EPOCH, Slot, SpecConfig, StateId,
-    bls::{self, CheckedSignature, Signature, SignatureChecker},
-    hash_tree_root_block_header,
+    B256, BeaconStateOwner, BeaconStateReader, Checkpoint, CheckpointState, Epoch,
+    ExecutionAddress, Slot, SpecConfig, bls,
 };
 use silver_common::{
-    BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
-    DataColumnsEvent, DataKind, EngineResp, GossipKind, GossipTopic, HeadRoots, NewGossipMsg,
-    Origin, PayloadValidationStatus, PtcObservation, ReplayBlock, RequestId, RpcInbound,
-    RpcResponse, SidecarBidResponse, SilverSpine, SyncUpdate, TCacheError, TCacheProducer,
-    TCacheRead, TCacheTable, TProducer, hex32, routes,
-    ssz_view::{STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
+    BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BuilderBidsResponse, DataColumnsEvent,
+    EngineResp, GossipKind, NewGossipMsg, PayloadValidationStatus, ReplayBlock, RpcInbound,
+    SidecarBidResponse, SilverSpine, SyncUpdate, TCacheError, TCacheProducer, TCacheTable,
+    TProducer, hex32, routes,
     ticker::{SlotTicker, TickEvent},
     typed,
 };
@@ -29,11 +25,12 @@ use silver_slashing::SlashingDetection;
 
 // `pub` for the crate's `attestation_root_memo` criterion bench.
 pub use crate::shared::attestation_root_memo;
+pub use crate::{components::proposer_settings::ValidatorCustody, shared::feedback::Feedback};
 use crate::{
     components::{
         block_production::{BlockProduction, PayloadAttributes, Proposal},
         builder_bids::BuilderBids,
-        fork_choice::{AnchorPayload, ForkChoice, SelectedHead},
+        fork_choice::ForkChoice,
         gossip_bans::GossipBans,
         last_announced::LastAnnounced,
         operation_pools::OperationPools,
@@ -41,17 +38,24 @@ use crate::{
         pending_blocks::{PendingBlocks, StagedVerdict},
         pending_envelopes::PendingEnvelopes,
         proposer_settings::ProposerSettings,
-        states::{StateStore, UnsentHead},
-        vote_pools::{Vote, VotePools},
+        states::StateStore,
+        vote_pools::VotePools,
     },
-    error::RejectReason,
-    shared::unverified::Unverified,
     ssz_hash,
-    tile::{block_production::PackedOperations, gossip::BatchedVote},
-    validate,
+    tile::{
+        aggregates::AggregateBatch, block_production::PackedOperations, votes::SingleVoteBatch,
+    },
 };
+
+mod aggregates;
+mod anchor;
+mod api_requests;
+mod bids;
 mod block;
 mod block_production;
+#[cfg(feature = "ef_tests")]
+mod ef_harness;
+mod envelopes;
 mod finalize;
 mod fork_choice;
 mod gossip;
@@ -59,71 +63,10 @@ mod orphan_pool;
 mod payload_attributes;
 mod payload_publication;
 mod slashing_detection;
-pub use crate::{components::proposer_settings::ValidatorCustody, shared::feedback::Feedback};
-
-struct SingleVoteBatch {
-    // Pinned: the tail moves as later reads in the same pass arrive.
-    deferred: Vec<BatchedVote>,
-    prepared: Vec<(BatchedVote, Unverified<Vote>)>,
-    checker: SignatureChecker,
-    checked: Vec<Option<CheckedSignature>>,
-    pending: Vec<(BatchedVote, Unverified<Vote>, CheckedSignature)>,
-}
-
-impl SingleVoteBatch {
-    fn new() -> Self {
-        Self {
-            deferred: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
-            prepared: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
-            checker: SignatureChecker::with_capacity(gossip::VOTE_BATCH_CAP),
-            checked: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
-            pending: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
-        }
-    }
-
-    /// Pairs only the first candidate for each dedup key, but retains later
-    /// candidates. If that representative makes the batch fail, fallback
-    /// verification can still find a later valid candidate for the same key. An
-    /// API-verified representative is never paired, and may be refused, so it
-    /// vouches for no later candidate. A sync message on several subnets
-    /// carries one signature, paired once.
-    fn pair(
-        &mut self,
-        batched: BatchedVote,
-        p: Unverified<Vote>,
-        sig: CheckedSignature,
-        sig_batch: &mut bls::SigBatch,
-    ) {
-        let key = p.vote.dedup_key();
-        let paired = self
-            .pending
-            .iter()
-            .any(|(m, q, _)| !m.vote.is_api_verified() && q.vote.dedup_key() == key) ||
-            matches!(p.vote, Vote::SyncMessage(_)) &&
-                sig_batch.contains(&p.pubkey, sig, &p.signing_root);
-        if !paired && !batched.vote.is_api_verified() {
-            sig_batch.push_parsed(&p.pubkey, sig, p.signing_root);
-        }
-        self.pending.push((batched, p, sig));
-    }
-}
-
-struct AggregateBatch {
-    // Pinned until the flush, like `SingleVoteBatch::deferred`.
-    deferred: Vec<BatchedVote>,
-    /// Index into `deferred` and aggregate signature of each aggregate whose
-    /// signatures joined the tile's `sig_batch`.
-    pending: Vec<(usize, Signature)>,
-}
-
-impl AggregateBatch {
-    fn new() -> Self {
-        Self {
-            deferred: Vec::with_capacity(gossip::AGGREGATE_BATCH_CAP),
-            pending: Vec::with_capacity(gossip::AGGREGATE_BATCH_CAP),
-        }
-    }
-}
+mod slot;
+mod status;
+mod sync;
+mod votes;
 
 pub struct BeaconStateTile {
     sync_target: SyncUpdate,
@@ -181,7 +124,7 @@ type Producers = <SilverSpine as FluxSpine>::Producers;
 // duties.
 fn gossip_budget(kind: GossipKind) -> usize {
     match kind {
-        GossipKind::BeaconAttestation => gossip::VOTE_BATCH_CAP,
+        GossipKind::BeaconAttestation => votes::VOTE_BATCH_CAP,
         GossipKind::BeaconAggregateAndProof |
         GossipKind::PayloadAttestationMessage |
         GossipKind::SyncCommittee => 16,
@@ -340,387 +283,9 @@ impl BeaconStateTile {
         ssz_hash::hash_tree_root_state(&rv)
     }
 
-    /// Anchor block root. Compute on a local header copy so the state's
-    /// `latest_block_header.state_root` stays `[0;32]` — the first
-    /// post-bootstrap `process_slot` hashes that canonical state and a
-    /// patched value would shift the result.
-    fn roll_anchor(
-        owner: &mut BeaconStateOwner,
-        expected_root: Option<B256>,
-    ) -> (StateId, BeaconBlockHeader) {
-        let mut writer = owner.fresh_fork_writer();
-        let rv = writer.read();
-        let mut header = rv.slot.state().latest_block_header;
-        if header.state_root == [0u8; 32] {
-            header.state_root = ssz_hash::hash_tree_root_state(&rv);
-        }
-        let real_root = hash_tree_root_block_header(&header);
-        if let Some(expected) = expected_root {
-            assert_eq!(
-                real_root,
-                expected,
-                "checkpoint state anchors to 0x{}, expected 0x{}",
-                hex32(&real_root),
-                hex32(&expected)
-            );
-        }
-        writer.view.slot.state_mut().latest_block_root = real_root;
-        (writer.commit(), header)
-    }
-
-    /// Seed fork choice from the freshly-anchored real state and publish the
-    /// `anchor` — the second half of `new` for a non-stub state. (Caches are
-    /// already sized for the real validator count in `new`.)
-    fn seed_anchor(
-        &mut self,
-        anchor: StateId,
-        header: BeaconBlockHeader,
-        validators_capacity: usize,
-    ) {
-        let slot = self.states.slot_state(anchor).slot;
-
-        let (block_root, anchor_payload) = {
-            let rv = self.states.read_view(anchor);
-            let slot_state = rv.slot.state();
-            let anchor_payload = if rv.since_gloas() {
-                AnchorPayload::Gloas {
-                    latest_block_hash: slot_state.latest_block_hash,
-                    bid_block_hash: slot_state.latest_execution_payload_bid.block_hash,
-                }
-            } else {
-                AnchorPayload::PreGloas(slot_state.latest_execution_payload_header.block_hash)
-            };
-            (slot_state.latest_block_root, anchor_payload)
-        };
-
-        let trusted = Checkpoint { epoch: slot.div_ceil(SLOTS_PER_EPOCH), root: block_root };
-        self.bootstrap_root = block_root;
-        self.last_announced = LastAnnounced::new(header.slot, block_root);
-
-        // A checkpoint state can be ahead of its latest block. Peers need
-        // the block's slot in Status.
-        self.fork_choice = ForkChoice::init(
-            trusted,
-            trusted,
-            header.slot,
-            block_root,
-            header.state_root,
-            anchor_payload,
-            anchor,
-            validators_capacity,
-            self.spec.gloas_fork_epoch,
-        );
-
-        let unsent = self.states.adopt(anchor);
-        self.states.publish(unsent);
-
-        self.assert_within_weak_subjectivity();
-
-        // Warm {E-1, E, E+1} shufflings and aggregates before the first
-        // message, so no block or attestation pays a shuffle inline.
-        let anchor_epoch = slot / SLOTS_PER_EPOCH;
-        self.states.precompute_shufflings(anchor_epoch + 1);
-        self.states.precompute_shufflings(anchor_epoch);
-        let validators = self.states.read_view(anchor).validators;
-        self.fork_choice.precompute_justified_balances(trusted, validators);
-    }
-
-    fn fork_digest(&mut self, epoch: Epoch) -> [u8; 4] {
-        if let Some((_, digest)) = self.cached_fork_digest.filter(|&(cached, _)| cached == epoch) {
-            return digest;
-        }
-        let gvr = self.states.read_view(self.states.last_applied()).imm.genesis_validators_root;
-        let digest = self.spec.fork_digest_at(epoch, &gvr);
-        self.cached_fork_digest = Some((epoch, digest));
-        digest
-    }
-
-    pub fn assert_within_weak_subjectivity(&mut self) {
-        if !self.verify_weak_subjectivity {
-            return;
-        }
-
-        let ws_period =
-            self.states.weak_subjectivity_period(&self.spec, self.states.last_applied());
-        let checkpoint_epoch = self.head_state_slot() / SLOTS_PER_EPOCH;
-        let current_epoch = self.ticker.current_slot() / SLOTS_PER_EPOCH;
-        assert!(
-            current_epoch <= checkpoint_epoch + ws_period,
-            "checkpoint epoch {checkpoint_epoch} is outside the weak-subjectivity period \
-             ({ws_period} epochs); wall epoch {current_epoch} — refusing stale anchor \
-             (override with `disable_weak_subjectivity_check = true` in the config)",
-        );
-    }
-
-    fn status_payload(
-        &self,
-        fork_digest: [u8; 4],
-        head_root: B256,
-        slot: Slot,
-    ) -> [u8; STATUS_V2_SIZE] {
-        let finalized = self.fork_choice.finalized_checkpoint();
-
-        let earliest = finalized.epoch * SLOTS_PER_EPOCH;
-
-        let mut buf = [0u8; STATUS_V2_SIZE];
-        buf[0..4].copy_from_slice(&fork_digest);
-        buf[4..36].copy_from_slice(&finalized.root);
-        buf[36..44].copy_from_slice(&finalized.epoch.to_le_bytes());
-        buf[44..76].copy_from_slice(&head_root);
-        buf[76..84].copy_from_slice(&slot.to_le_bytes());
-        buf[84..92].copy_from_slice(&earliest.to_le_bytes());
-        buf
-    }
-
     /// Slot of the last applied block, which may differ from the selected head.
     fn last_applied_block_slot(&self) -> Slot {
         self.states.slot_state(self.states.last_applied()).latest_block_header.slot
-    }
-
-    /// Overwritten checkpoint history makes the whole root bundle unavailable;
-    /// partial metadata cannot describe the head.
-    fn head_roots(&self, head: SelectedHead) -> Option<HeadRoots> {
-        let epoch = head.slot / SLOTS_PER_EPOCH;
-        let view = self.states.read_view(head.state_id);
-        let state_slot = view.slot.state().slot;
-        let dependent =
-            |epoch| view.block_roots.duty_dependent_root(epoch, head.observation.root, state_slot);
-        Some(HeadRoots {
-            state_root: head.state_root,
-            previous_duty_dependent_root: dependent(epoch.saturating_sub(1))?,
-            current_duty_dependent_root: dependent(epoch)?,
-        })
-    }
-
-    fn status_event(&mut self, head: SelectedHead) -> BeaconStateEvent {
-        let curr = head.observation;
-        let roots = self.head_roots(head);
-        let head_change = self.last_announced.record_status(curr, roots.is_some());
-
-        let view = self.states.read_view(head.state_id);
-        let epoch_state = view.epoch.state();
-        crate::BeaconStateCounters::HeadFinalizedEpoch.set(epoch_state.finalized_checkpoint.epoch);
-        crate::BeaconStateCounters::HeadCurrentJustifiedEpoch
-            .set(epoch_state.current_justified_checkpoint.epoch);
-        crate::BeaconStateCounters::HeadActiveValidators.set(view.slot.active_validator_count());
-        let blob_count = view.slot.state().latest_execution_payload_bid.blob_kzg_commitments.len();
-        let head_ptc = PtcObservation {
-            slot: head.slot,
-            payload_present: self
-                .pending_envelopes
-                .seen_in_time(&curr.root, self.ticker.slot_duration().as_millis() as u64),
-            blob_data_available: blob_count == 0 || !self.columns_pending(&curr.root, head.slot),
-        };
-        let wall_slot = self.ticker.current_slot();
-        let wall_epoch = wall_slot / SLOTS_PER_EPOCH;
-        let digest = self.fork_digest(wall_epoch);
-
-        BeaconStateEvent::Status {
-            ssz: self.status_payload(digest, curr.root, head.slot),
-            latest_block_slot: self.last_applied_block_slot(),
-            sync_ancestor: self
-                .sync_target
-                .target_slot()
-                .and_then(|slot| self.fork_choice.sync_ancestor(&curr.root, slot)),
-            wall_slot,
-            head_optimistic: curr.optimistic,
-            enr_fork_id: self.spec.enr_fork_id(wall_epoch, digest),
-            head_roots: roots,
-            head_payload: curr.payload,
-            head_ptc,
-            build_on_full: head.build_on_full,
-            head_change,
-            epoch_transition: head.epoch_transition,
-        }
-    }
-
-    pub(super) fn publish_status(&mut self, producers: &mut Producers) {
-        self.publish_selected_head(self.fork_choice.selected_head(), producers);
-    }
-
-    fn publish_selected_head(&mut self, head: SelectedHead, producers: &mut Producers) {
-        let event = self.status_event(head);
-        producers.produce(event);
-        self.refresh_payload_preparation(producers);
-        self.refresh_payload_attributes(producers);
-    }
-
-    fn serve_aggregate(
-        &mut self,
-        request_id: u64,
-        slot: Slot,
-        committee_index: u64,
-        data_root: B256,
-        producers: &mut Producers,
-    ) {
-        let aggregate = self.vote_pools.attestations.aggregate(slot, committee_index, data_root);
-        let ssz = aggregate.and_then(|aggregate| {
-            let mut verifiable = false;
-            let written = self
-                .events_producer
-                .write_with(aggregate.ssz_len(), |buffer| verifiable = aggregate.write_ssz(buffer));
-            if written.is_none() {
-                silver_log::error!(
-                    slot,
-                    committee_index,
-                    "beacon_state tcache full; aggregate not served"
-                );
-            }
-            written.filter(|_| verifiable)
-        });
-        producers.produce(BeaconApiResponse::AggregateAttestation { request_id, ssz });
-    }
-
-    fn serve_contribution(
-        &mut self,
-        request_id: u64,
-        slot: Slot,
-        subcommittee_index: u64,
-        beacon_block_root: B256,
-        producers: &mut Producers,
-    ) {
-        let pool = &self.vote_pools.sync_contributions;
-        let contribution = pool.contribution(slot, subcommittee_index, beacon_block_root);
-        let ssz = contribution.and_then(|contribution| {
-            let written =
-                self.events_producer.write_with(SYNC_COMMITTEE_CONTRIBUTION_SIZE, |buffer| {
-                    contribution.write_ssz(buffer.try_into().expect("reserved to size"))
-                });
-            if written.is_none() {
-                silver_log::error!(
-                    slot,
-                    subcommittee_index,
-                    "beacon_state tcache full; contribution not served"
-                );
-            }
-            written
-        });
-        producers.produce(BeaconApiResponse::SyncCommitteeContribution { request_id, ssz });
-    }
-
-    fn record_proposer_preparations(
-        &mut self,
-        preparations: TCacheRead,
-        producers: &mut Producers,
-    ) {
-        let acquired = self.reader.acquire_in::<routes::BoundaryProcessing>(preparations);
-        let Ok((encoded, _)) = acquired.buffer() else {
-            silver_log::error!(
-                seq = acquired.seq(),
-                "proposer preparations overwritten before read"
-            );
-            return;
-        };
-        let epoch = self.ticker.current_slot() / SLOTS_PER_EPOCH;
-        self.proposer_settings.record_preparations(encoded, epoch);
-        self.refresh_payload_preparation(producers);
-        self.refresh_payload_attributes(producers);
-    }
-
-    fn post_shufflings(&mut self, emit: impl FnMut(BeaconStateEvent)) {
-        self.states.post_shufflings(&mut self.events_producer, emit);
-    }
-
-    fn publish_head_state(&mut self, unsent: UnsentHead, emit: impl FnMut(BeaconStateEvent)) {
-        if !self.sync_target.is_syncing() {
-            self.post_shufflings(emit);
-        }
-        self.states.publish(unsent);
-    }
-
-    fn announce_head_change(&mut self, producers: &mut Producers) {
-        let head = self.fork_choice.selected_head();
-        let root = head.observation.root;
-        let reorg = self
-            .last_announced
-            .record_head(head.slot, root, |seen| self.fork_choice.lca_slot(seen, root));
-        if let Some(reorg) = reorg {
-            producers.produce(reorg);
-        }
-        self.publish_sync_gaps(producers);
-        if self.last_announced.needs_status(&head.observation) {
-            self.publish_selected_head(head, producers);
-        }
-        self.send_fcu(false, producers);
-    }
-
-    /// Returns `true` iff at least one slot was processed (so head_slot
-    /// definitely advanced, and finalized may have advanced via an epoch
-    /// transition along the way).
-    fn on_slot_start(&mut self, target_slot: Slot, emit: impl FnMut(BeaconStateEvent)) -> bool {
-        let Some(unsent) = self.states.roll_to(&self.spec, target_slot) else {
-            return false;
-        };
-        self.publish_head_state(unsent, emit);
-        // Empty-slot epoch transitions can advance justified/finalized in the
-        // head post-state; reflect that in fork choice before finalizing.
-        self.lift_checkpoints();
-        self.maybe_finalize();
-        true
-    }
-
-    fn epoch_start_state(&mut self, from: StateId, slot: Slot) -> StateId {
-        self.states.epoch_start(&self.spec, from, slot)
-    }
-
-    /// `false` when idle.
-    fn boundary_precompute_step(&mut self) -> bool {
-        // A sync batch imports in one turn.
-        let at_once = self.sync_target.is_syncing();
-        self.states.boundary_precompute_step(&self.spec, at_once)
-    }
-
-    fn run_boundary_precompute(&mut self) {
-        while self.boundary_precompute_step() {}
-    }
-
-    /// 3/4 into `slot`. Covers a boundary the block path did not reach
-    /// because the epoch's last slot is empty.
-    fn on_state_advance(&mut self, slot: Slot) {
-        self.precompute_epoch_start(slot + 1);
-    }
-
-    /// When `slot` opens a later epoch than the head state's: its epoch start
-    /// state, and on it the next epoch's shuffling. Publishing that state at
-    /// the boundary posts both shufflings first, so without this the epoch
-    /// transition and a full shuffle run between the tick and the publish,
-    /// and next-epoch duties asked for at the boundary meet the old state.
-    fn precompute_epoch_start(&mut self, slot: Slot) {
-        let epoch = slot / SLOTS_PER_EPOCH;
-        if epoch > self.states.slot_state(self.states.last_applied()).slot / SLOTS_PER_EPOCH {
-            self.precompute_next_epoch_shuffling(epoch);
-        }
-    }
-
-    fn on_fc_lookahead(&mut self, _slot: Slot) {
-        // Pre-emptive get_head for next slot.
-        // TODO: self.get_head() and cache result
-    }
-
-    /// Per-slot fork-choice tick (spec `on_tick_per_slot`): advance the head
-    /// state across empty slots, then run the fork-choice tick. Returns whether
-    /// a state advance occurred.
-    fn slot_tick(&mut self, slot: Slot, producers: &mut Producers) -> bool {
-        let advanced = self.on_slot_start(slot, |event| producers.produce(event));
-        // Finality rises on imports and slot starts alike, with no event of its own.
-        self.release_envelopes_awaiting_columns(self.data_availability_floor(), producers);
-        if advanced {
-            // Head-derived epoch, never the wall clock (wall-clock epochs
-            // diverge from the head during sync and poison the cache).
-            // Covers epochs with no blocks, where no post-apply hook fired.
-            let state_epoch =
-                self.states.slot_state(self.states.last_applied()).slot / SLOTS_PER_EPOCH;
-            self.precompute_next_epoch_shuffling(state_epoch);
-        }
-        self.fork_choice_tick(|event| producers.produce(event));
-        self.vote_pools.on_slot(slot);
-        self.builder_bids.on_slot(slot);
-        let head = self.states.read_view(self.states.last_applied());
-        if let Some(custody_raised) = self.proposer_settings.on_slot(slot, &head) {
-            producers.produce(custody_raised);
-        }
-        self.pending_envelopes.expire_seen(slot);
-        advanced
     }
 
     fn handle_engine_response(&mut self, eng_resp: EngineResp, producers: &mut Producers) {
@@ -906,25 +471,6 @@ impl BeaconStateTile {
         self.reader.free_except(undrained);
     }
 
-    /// Votes and aggregates may be verified independently. Flush before a
-    /// later operation can observe their effects.
-    fn on_gossip(&mut self, m: NewGossipMsg, producers: &mut Producers) {
-        if self.gossip_bans.contains(&m) {
-            self.discard_gossip(&m);
-            return;
-        }
-        match m.topic {
-            GossipTopic::BeaconAttestation(_) |
-            GossipTopic::SyncCommittee(_) |
-            GossipTopic::PayloadAttestationMessage => return self.defer_vote(m, producers),
-            GossipTopic::BeaconAggregateAndProof => return self.defer_aggregate(m, producers),
-            GossipTopic::SyncCommitteeContributionAndProof => {}
-            _ => self.flush_aggregates(producers),
-        }
-        self.flush_votes(producers);
-        self.handle_gossip(m.ssz, m, false, producers);
-    }
-
     fn consume_shared(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         adapter.consume(|target: SyncUpdate, producers| self.on_sync_update(target, producers));
 
@@ -949,298 +495,6 @@ impl BeaconStateTile {
         });
 
         adapter.consume(|m: ReplayBlock, producers| self.on_replay(m, producers));
-    }
-
-    fn on_sync_update(&mut self, target: SyncUpdate, producers: &mut Producers) {
-        if target.is_syncing() != self.sync_target.is_syncing() {
-            silver_log::info!(from = ?self.sync_target, to = ?target, "BeaconState mode transition");
-        }
-        self.last_announced.on_sync_target(self.sync_target, target);
-        self.sync_target = target;
-        // A batch can cross the target before Control's selection reaches us.
-        if let Some(slot) = target.target_slot().filter(|&s| s != 0) {
-            let head = self.fork_choice.selected_head();
-            if head.slot > slot {
-                self.publish_selected_head(head, producers);
-            }
-        }
-        let floor = self.data_availability_floor();
-        let dropped = self.pending_blocks.drop_staged_through(floor);
-        if dropped > 0 {
-            silver_log::warn!(
-                dropped,
-                floor,
-                "staged blocks dropped: at or below the data availability floor"
-            );
-        }
-        self.release_envelopes_awaiting_columns(floor, producers);
-    }
-
-    fn on_rpc_inbound(&mut self, m: RpcInbound, producers: &mut Producers) {
-        let RpcInbound::Response(rsp) = m else { return };
-        let id = RequestId::from(rsp.application_id);
-        let stream_id = rsp.stream_id;
-        match rsp.response {
-            RpcResponse::BeaconBlock { fork_digest: _, ssz }
-                if id.is(DataKind::Block, Origin::Live) =>
-            {
-                silver_log::debug!(?stream_id, "received beacon block over rpc");
-                let Some(acquired) = rsp.acquire(ssz, &mut self.reader, |e| producers.produce(e))
-                else {
-                    return
-                };
-                self.handle_rpc_block(
-                    stream_id,
-                    typed::Pin::<routes::PayloadCaches, _>::from(acquired).into(),
-                    false,
-                    producers,
-                );
-            }
-            RpcResponse::ExecutionPayloadEnvelope { fork_digest: _, ssz }
-                if id.is(DataKind::Envelope, Origin::Live) =>
-            {
-                let Some(acquired) = rsp.acquire(ssz, &mut self.reader, |e| producers.produce(e))
-                else {
-                    return
-                };
-                match acquired.buffer() {
-                    Ok((data, _)) => {
-                        self.handle_execution_payload_envelope(
-                            typed::Pin::<routes::PayloadCaches, _>::from(acquired.clone()).into(),
-                            data,
-                            BlockSource::Rpc,
-                            producers,
-                        );
-                    }
-                    Err(e) => silver_log::error!(
-                        ?e,
-                        seq = acquired.seq(),
-                        "rpc envelope buffer acquire failed"
-                    ),
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Replay an on-disk block stream (no EL notify / producer events), then
-    /// emit completion status on `Done`.
-    fn on_replay(&mut self, m: ReplayBlock, producers: &mut Producers) {
-        match m {
-            ReplayBlock::Block { ssz } => {
-                self.replay_block(ssz, |event| producers.produce(event));
-            }
-            ReplayBlock::Envelope { ssz } => {
-                self.replay_envelope(ssz, |event| producers.produce(event));
-            }
-            ReplayBlock::Done => {
-                producers.produce(BeaconStateEvent::ReplayComplete);
-                self.publish_status(producers);
-            }
-        }
-    }
-}
-
-/// EF `fork_choice`/`sync` vector harness API: thin gated wrappers over the
-/// private production methods.
-#[cfg(feature = "ef_tests")]
-impl BeaconStateTile {
-    pub fn ef_fork_choice(&self) -> &ForkChoice {
-        &self.fork_choice
-    }
-
-    pub fn ef_tick(&mut self, since_genesis_ms: u64) {
-        self.ticker.set_since_genesis_ms(since_genesis_ms);
-        self.fork_choice_tick(|_| {});
-    }
-
-    pub fn ef_apply_block(&mut self, ssz: &[u8]) -> Option<B256> {
-        match self.try_apply_block(ssz, |_| {}) {
-            Feedback::BlockImported(r) => Some(r),
-            _ => None,
-        }
-    }
-
-    pub fn ef_apply_attestation(&mut self, ssz: &[u8]) {
-        self.apply_attestation(ssz);
-        self.recompute_head(|_| {});
-    }
-
-    pub fn ef_apply_attester_slashing(&mut self, ssz: &[u8]) {
-        if self.handle_attester_slashing(ssz) == Feedback::Accept {
-            self.recompute_head(|_| {});
-        }
-    }
-
-    pub fn ef_apply_execution_payload(&mut self, ssz: &[u8]) -> bool {
-        // EF vectors have no execution client: validate against the committed bid
-        // and mark the payload valid synchronously (production notifies the EL).
-        let Some(block_root) = self.ef_processable_envelope(ssz) else { return false };
-        self.mark_envelope_verified(block_root, ssz);
-        self.fork_choice.on_payload_valid(&block_root);
-        self.recompute_head(|_| {});
-        true
-    }
-
-    fn ef_processable_envelope(&self, ssz: &[u8]) -> Option<B256> {
-        match self.validate_execution_payload_envelope(ssz) {
-            gossip::EnvelopeCheck::Ready { block_root, .. } => Some(block_root),
-            gossip::EnvelopeCheck::AwaitBlock(_) |
-            gossip::EnvelopeCheck::Ignore |
-            gossip::EnvelopeCheck::Reject => None,
-        }
-    }
-
-    pub fn ef_apply_payload_attestation(&mut self, ssz: &[u8]) -> bool {
-        match self.prepare_ptc(ssz) {
-            Ok(p) => {
-                let Some(signature) = CheckedSignature::parse(&p.signature) else {
-                    return false;
-                };
-                self.commit_ptc(&p.vote, &signature);
-                self.recompute_head(|_| {});
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
-    /// The production verdict path minus the staged-block and envelope
-    /// branches, which EF setups never reach.
-    pub fn ef_payload_verdict(
-        &mut self,
-        block_root: B256,
-        status: PayloadValidationStatus,
-        latest_valid_hash: Option<B256>,
-    ) {
-        if matches!(
-            self.pending_blocks.on_payload_verdict(&block_root, status),
-            StagedVerdict::NotStaged
-        ) {
-            self.on_payload_verdict(&block_root, latest_valid_hash, status, |_| {});
-        }
-    }
-
-    /// A setup block the vector declares failed: recorded as a failed
-    /// transition, as importing it would.
-    pub fn ef_mark_block_failed(&mut self, block_root: B256, slot: Slot) {
-        self.pending_blocks.reject(block_root, slot, RejectReason::FailedTransition, None);
-    }
-
-    /// An envelope seen on gossip and verified against its bid, with the EL
-    /// verdict still outstanding (`ef_payload_verdict` delivers it).
-    pub fn ef_receive_execution_payload(&mut self, ssz: &[u8]) -> bool {
-        let Some(block_root) = self.ef_processable_envelope(ssz) else { return false };
-        self.mark_envelope_verified(block_root, ssz);
-        self.recompute_head(|_| {});
-        true
-    }
-
-    pub fn ef_set_finalized_checkpoint(&mut self, cp: Checkpoint) {
-        self.fork_choice.lift_finalized(cp);
-        self.recompute_head(|_| {});
-    }
-
-    /// Overwrites `block_root`'s post-state `finalized_checkpoint` in a new
-    /// epoch entry; siblings sharing the old entry keep theirs.
-    pub fn ef_set_state_finalized_checkpoint(&mut self, block_root: &B256, cp: Checkpoint) {
-        let old = self.ef_state_of(block_root);
-        let epoch_idx = {
-            let mut g = self.states.owner().write();
-            let mut w = g.epoch.roll_inheriting(old.epoch_idx);
-            w.state_mut().finalized_checkpoint = cp;
-            w.commit()
-        };
-        self.ef_replace_state(block_root, StateId { epoch_idx: Some(epoch_idx), ..old });
-    }
-
-    /// Overwrites `block_root`'s post-state committed bid `gas_limit` in a
-    /// child fork.
-    pub fn ef_set_state_bid_gas_limit(&mut self, block_root: &B256, gas_limit: u64) {
-        let mut fork = self.states.draft(self.ef_state_of(block_root));
-        fork.view.slot.state_mut().latest_execution_payload_bid.gas_limit = gas_limit;
-        let new = fork.commit();
-        self.ef_replace_state(block_root, new);
-    }
-
-    pub fn ef_set_block_timely(&mut self, block_root: &B256, timely: bool) {
-        self.fork_choice.block_mut(block_root).timely = timely;
-    }
-
-    fn ef_state_of(&self, block_root: &B256) -> StateId {
-        self.fork_choice.block(block_root).expect("block in fork choice").state_id
-    }
-
-    fn ef_replace_state(&mut self, block_root: &B256, new: StateId) {
-        let state_id = &mut self.fork_choice.block_mut(block_root).state_id;
-        let old = *state_id;
-        *state_id = new;
-        if self.states.last_applied() == old {
-            let _ = self.states.adopt(new);
-        }
-    }
-
-    /// The `beacon_block` gossip verdict: precheck plus proposer signature,
-    /// which is what production relays on.
-    pub fn ef_gossip_block(&mut self, ssz: &[u8]) -> Feedback {
-        match self.admit_block(ssz, BlockSource::Gossip, false) {
-            Ok(_) => Feedback::Accept,
-            Err(err) => err.feedback(),
-        }
-    }
-
-    pub fn ef_gossip_attestation(&mut self, ssz: &[u8], subnet: u64) -> Feedback {
-        self.handle_attestation(ssz, subnet)
-    }
-
-    pub fn ef_gossip_aggregate_and_proof(&mut self, ssz: &[u8]) -> Feedback {
-        self.handle_aggregate_and_proof(ssz, false)
-    }
-
-    pub fn ef_gossip_voluntary_exit(&mut self, ssz: &[u8]) -> Feedback {
-        self.handle_voluntary_exit(ssz)
-    }
-
-    pub fn ef_gossip_proposer_slashing(&mut self, ssz: &[u8]) -> Feedback {
-        self.handle_proposer_slashing(ssz)
-    }
-
-    pub fn ef_gossip_attester_slashing(&mut self, ssz: &[u8]) -> Feedback {
-        self.handle_attester_slashing(ssz)
-    }
-
-    pub fn ef_gossip_bls_to_execution_change(&mut self, ssz: &[u8]) -> Feedback {
-        self.handle_bls_to_execution_change(ssz)
-    }
-
-    pub fn ef_gossip_sync_contribution(&mut self, ssz: &[u8]) -> Feedback {
-        self.handle_sync_contribution(ssz)
-    }
-
-    /// The gossip envelope path minus the EL round-trip and the spine.
-    pub fn ef_gossip_execution_payload(&mut self, ssz: &[u8]) -> Feedback {
-        match self.validate_execution_payload_envelope(ssz) {
-            gossip::EnvelopeCheck::Ready { block_root, .. } => {
-                if self.fork_choice.is_payload_verified(&block_root) {
-                    return Feedback::AlreadySeen;
-                }
-                if !validate::envelope_block_hash_matches(ssz) {
-                    return Feedback::reject("envelope block hash");
-                }
-                self.mark_envelope_verified(block_root, ssz);
-                self.recompute_head(|_| {});
-                Feedback::Accept
-            }
-            gossip::EnvelopeCheck::AwaitBlock(block_root)
-                if self.pending_blocks.failed_transition(&block_root) =>
-            {
-                Feedback::reject("envelope block failed validation")
-            }
-            gossip::EnvelopeCheck::AwaitBlock(_) | gossip::EnvelopeCheck::Ignore => {
-                Feedback::Ignore
-            }
-            gossip::EnvelopeCheck::Reject => Feedback::reject("envelope invalid"),
-        }
     }
 }
 

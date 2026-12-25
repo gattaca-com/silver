@@ -6,14 +6,14 @@ use silver_beacon_state_data::{
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineNewPayloadReq, EngineReq, SyncNeed,
     TCacheRead, hex32,
-    routes::{BlockPin, BlockRead, EnvelopePin, PayloadCaches, StorageDelivery},
-    ssz_view::{self, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView},
+    routes::{BlockPin, BlockRead, PayloadCaches, StorageDelivery},
+    ssz_view::{self, SignedBeaconBlockView},
     typed::Read,
 };
 
-use super::{BeaconStateTile, Feedback, Producers, gossip::EnvelopeCheck};
+use super::{BeaconStateTile, Feedback, Producers};
 use crate::{
-    components::{pending_blocks::BlockBlocker, pending_envelopes::EnvelopeArrival},
+    components::pending_blocks::BlockBlocker,
     error::{PrecheckError, RejectReason},
     shared::block::{AppliedBlock, ParsedBlock, StagedBlock, UncheckedBlock},
 };
@@ -172,13 +172,6 @@ impl BeaconStateTile {
         self.precompute_for_next_block();
     }
 
-    pub(super) fn send_fcu(&mut self, imported: bool, producers: &mut Producers) {
-        let fcu = self.fork_choice.fcu_request();
-        if self.last_announced.record_fcu(&fcu, imported) {
-            producers.produce(EngineReq::Fcu(fcu));
-        }
-    }
-
     /// Work the next block would otherwise do inline, run off the newest
     /// applied block once every consumer has been told about it.
     pub(super) fn precompute_for_next_block(&mut self) {
@@ -262,43 +255,6 @@ impl BeaconStateTile {
 
         if matches!(feedback, Feedback::BlockImported(_)) {
             self.precompute_next_epoch_shuffling(block_slot / SLOTS_PER_EPOCH);
-        }
-    }
-
-    pub(super) fn replay_envelope(&mut self, read: TCacheRead, emit: impl FnMut(BeaconStateEvent)) {
-        let acquired = self.reader.acquire(Read::<StorageDelivery>::produced(read));
-        self.apply_disk_envelope(acquired.into(), emit);
-    }
-
-    pub(super) fn apply_disk_envelope(
-        &mut self,
-        acquired: EnvelopePin,
-        emit: impl FnMut(BeaconStateEvent),
-    ) {
-        let Some((data, _)) = acquired.buffer().ok() else {
-            return;
-        };
-
-        match self.validate_execution_payload_envelope(data) {
-            EnvelopeCheck::Ready { block_root, .. } => {
-                self.mark_envelope_verified(block_root, data);
-                self.recompute_head(emit);
-            }
-            EnvelopeCheck::AwaitBlock(block_root) => {
-                silver_log::info!(
-                    block = hex32(&block_root),
-                    "replayed envelope parked until its block imports"
-                );
-                if !SignedExecutionPayloadEnvelopeView::check_canonical(data) {
-                    silver_log::warn!("replayed on-disk envelope rejected");
-                    return;
-                }
-                let arrival = EnvelopeArrival::Disk;
-                self.pending_envelopes.park_unchecked(block_root, acquired.clone(), data, arrival);
-            }
-            EnvelopeCheck::Ignore | EnvelopeCheck::Reject => {
-                silver_log::warn!("replayed on-disk envelope rejected")
-            }
         }
     }
 
@@ -455,7 +411,7 @@ impl BeaconStateTile {
     /// Fork-choice import and head publish; the tick-to-attestable window
     /// ends when this returns.
     #[timed]
-    fn import_block(
+    pub(super) fn import_block(
         &mut self,
         parsed: ParsedBlock,
         applied: AppliedBlock,
