@@ -95,9 +95,12 @@ component-check:
 			my @named = $code =~ /\bBeaconStateTile\b|\b(?:crate|super|self) as \w+/g;
 			my $rooted = qr/\b(?:crate|super|self)::(?:\w+::)*(?:\w+|\*|(\{(?:[^{}]|(?1))*\}))/;
 			while ($code =~ /$rooted/g) {
-				push @named, grep { /^(?:(?:crate|super|self)::)+(?:components::)?(?:vote_pools::)?(?:$foreign)\b|\bcomponents(?:::(?:self|\*))?$|^crate::\*/ } leaves($&);
+				push @named, grep { /^(?:(?:crate|super|self)::)+(?:components::)?(?:vote_pools::)?(?:$foreign)\b|\bcomponents(?:::(?:self|\*))?$|^crate::(?:\*|ForkChoice|ForkChoiceNode|ValidatorCustody)$/ } leaves($&);
 			}
 			push @named, $code =~ s/$rooted//gr =~ /(?<![\w:])(?:$foreign)::/g;
+			# A glob of the module around an entry brings in its siblings.
+			my $top = $file eq "$module.rs" || $file eq "$module/mod.rs";
+			push @named, 'its surroundings' if $code =~ /\bsuper::super::(?:super::)*\*/ || $top && $code =~ /^(?:pub )?use super::\*/m;
 			@named = grep { $_ ne ($allowed{$file} // '') } @named;
 			next unless @named;
 			print "$file names @named\n";
