@@ -167,6 +167,7 @@ impl BeaconStateTile {
         if self.spec.gloas_active_at_slot(proposal.slot) {
             let (branch, _) = self.execution_branch(proposal.slot, proposal.parent_root)?;
             if self.block_production.await_bids(request_id, proposal, local) {
+                self.answer_complete(producers);
                 let view = self.states.read_view(parent);
                 producers.produce(BuilderBidsRequest {
                     request_id,
@@ -195,6 +196,7 @@ impl BeaconStateTile {
                 }
             })?;
         if let Some(request) = bid_request {
+            self.answer_complete(producers);
             producers.produce(request);
         }
         Ok(None)
