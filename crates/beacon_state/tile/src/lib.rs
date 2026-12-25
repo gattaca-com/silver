@@ -13,6 +13,8 @@ mod validate;
 mod weak_subjectivity;
 
 #[cfg(test)]
+pub(crate) mod test_gossip;
+#[cfg(test)]
 pub(crate) mod test_signing;
 #[cfg(test)]
 pub(crate) mod test_state;

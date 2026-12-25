@@ -104,3 +104,78 @@ impl PendingAggregates {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use silver_common::GossipTopic;
+
+    use super::*;
+    use crate::test_gossip::*;
+
+    const TOPIC: GossipTopic = GossipTopic::BeaconAggregateAndProof;
+
+    #[test]
+    fn use_vacancies_then_evict_the_oldest_uncorroborated_root() {
+        let mut gossip = GossipProducer::new();
+        let mut pending = PendingAggregates::new();
+        let msg = gossip_msg(&mut gossip, b"aggregate", TOPIC);
+        let root = |i| root_with(i as u64, 0xaa);
+        for i in 0..MAX_BLOCKS {
+            assert!(!pending.insert(root(i), 10, msg));
+        }
+        assert!(!pending.insert(root(0), 10, from_peer(msg, 1, 0)));
+        assert!(!pending.insert(root(1), 10, from_peer(msg, 1, 0)));
+        pending.take(&root(2)).unwrap();
+        pending.insert(root(MAX_BLOCKS), 10, msg);
+        assert!(pending.insert(root(0), 10, from_peer(msg, 2, 0)), "reused the vacancy");
+        pending.insert(root(MAX_BLOCKS + 1), 10, msg);
+        assert!(pending.take(&root(1)).is_none());
+        assert!(!pending.insert(root(1), 10, from_peer(msg, 2, 0)), "old reports were evicted");
+        assert!(pending.take(&root(3)).is_none(), "age follows arrival order, not array index");
+        assert_eq!(pending.take(&root(0)).unwrap().len(), 3);
+        assert_eq!(pending.take(&root(1)).unwrap().len(), 1);
+        assert!(pending.take(&root(MAX_BLOCKS)).is_some());
+    }
+
+    #[test]
+    fn when_every_root_is_corroborated_evict_the_first_to_arrive() {
+        let mut gossip = GossipProducer::new();
+        let mut pending = PendingAggregates::new();
+        let msg = gossip_msg(&mut gossip, b"aggregate", TOPIC);
+        let root = |i| root_with(i as u64, 0xaa);
+        for i in 0..MAX_BLOCKS {
+            pending.insert(root(i), 10, msg);
+        }
+        for i in (0..MAX_BLOCKS).rev() {
+            assert!(!pending.insert(root(i), 10, from_peer(msg, 1, 0)));
+            assert!(pending.insert(root(i), 10, from_peer(msg, 2, 0)));
+        }
+        pending.insert(root(MAX_BLOCKS), 11, msg);
+        assert!(pending.take(&root(0)).is_none());
+        assert_eq!(pending.take(&root(MAX_BLOCKS)).unwrap().len(), 1);
+        for i in 1..MAX_BLOCKS {
+            assert_eq!(pending.take(&root(i)).unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn per_block_bound_and_slot_expiry_are_independent_of_later_reports() {
+        let mut gossip = GossipProducer::new();
+        let mut pending = PendingAggregates::new();
+        let msg = gossip_msg(&mut gossip, b"aggregate", TOPIC);
+        let old = [0xaa; 32];
+        let new = [0xbb; 32];
+        pending.insert(old, 10, msg);
+        pending.on_slot(11);
+        pending.insert(old, 11, from_peer(msg, 1, 0));
+        assert!(pending.insert(old, 11, from_peer(msg, 2, 0)));
+        for i in 0..=MAX_PER_BLOCK {
+            pending.insert(new, 11, from_peer(msg, i, 0));
+        }
+        pending.on_slot(12);
+        assert!(pending.take(&old).is_none());
+        let remaining = pending.take(&new).unwrap();
+        assert_eq!(remaining.len(), MAX_PER_BLOCK);
+        assert_eq!(remaining.front().unwrap().stream_id.peer().index(), 1);
+    }
+}
