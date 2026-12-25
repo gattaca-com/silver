@@ -11,9 +11,9 @@ use silver_slashing::{Offence, SignedHeader};
 
 use super::{BeaconStateTile, Producers};
 use crate::{
-    block::{ParsedBlock, UncheckedBlock},
+    components::operation_pools::OperationPools,
     error::PrecheckError,
-    operations::Operations,
+    shared::block::{ParsedBlock, UncheckedBlock},
 };
 
 impl BeaconStateTile {
@@ -30,9 +30,9 @@ impl BeaconStateTile {
         if source == BlockSource::Gossip && SignedBeaconBlockView::check_size(data) {
             let slot = SignedBeaconBlockView::slot(data);
             let proposer_index = SignedBeaconBlockView::proposer_index(data);
-            if self.detection.proposals.is_closed(slot, proposer_index, |index| {
+            if self.slashing_detection.proposals.is_closed(slot, proposer_index, |index| {
                 let head = self.states.read_view(self.canonical_state_id());
-                self.operations.slashable(SlashingKind::Proposer, &head, index)
+                self.operation_pools.slashable(SlashingKind::Proposer, &head, index)
             }) {
                 UncheckedBlock::decode_body(data, &self.spec)?;
                 return Err(PrecheckError::SecondProposal { slot, proposer_index });
@@ -41,7 +41,7 @@ impl BeaconStateTile {
         let parsed = self.parse_and_verify_block(data, pre_verified)?;
         let (slot, proposer_index) = (parsed.header.slot, parsed.header.proposer_index);
         let header = SignedHeader::of_block(data, &parsed.header.body_root);
-        if self.detection.proposals.observe(header, source == BlockSource::LocalGossip) {
+        if self.slashing_detection.proposals.observe(header, source == BlockSource::LocalGossip) {
             match source {
                 BlockSource::Rpc => {}
                 BlockSource::LocalGossip => {
@@ -73,7 +73,7 @@ impl BeaconStateTile {
         if m.stream_id != LOCAL_GOSSIP_STREAM_ID {
             return None;
         }
-        let offence = self.detection.conflicts_with_public(single)?;
+        let offence = self.slashing_detection.conflicts_with_public(single)?;
         let validator_index = SingleAttestationView::attester_index(single);
         refuse_local(offence, validator_index, SingleAttestationView::slot(single));
         Some(offence)
@@ -82,32 +82,32 @@ impl BeaconStateTile {
     /// At most one proof of each kind per call, so the tile loop paces them.
     pub(super) fn publish_slashings(&mut self, producers: &mut Producers) {
         let wall_slot = self.ticker.current_slot();
-        if !self.detection.has_proofs(wall_slot) {
+        if !self.slashing_detection.has_proofs(wall_slot) {
             return;
         }
         let attester_slashings_disabled =
-            Operations::attester_slashings_disabled(&self.spec, &self.ticker);
+            OperationPools::attester_slashings_disabled(&self.spec, &self.ticker);
         let head = self.states.read_view(self.canonical_state_id());
         let (events, stalled) = (&mut self.events_producer, &mut self.proof_handoff_stalled);
 
         let slashable_proposer =
-            |index| self.operations.slashable(SlashingKind::Proposer, &head, index);
-        if let Some(proof) = self.detection.proposals.next_proof(slashable_proposer) {
+            |index| self.operation_pools.slashable(SlashingKind::Proposer, &head, index);
+        if let Some(proof) = self.slashing_detection.proposals.next_proof(slashable_proposer) {
             let slot = ProposerSlashingView::h1_slot(proof);
             let proposer_index = ProposerSlashingView::h1_proposer_index(proof);
             let (len, write) = (proof.len(), |ssz: &mut [u8]| ssz.copy_from_slice(proof));
             if publish_slashing(events, stalled, SlashingKind::Proposer, len, write, producers) {
                 silver_log::info!(slot, proposer_index, "detected a double proposal");
-                self.detection.proposals.pop_proof();
+                self.slashing_detection.proposals.pop_proof();
             }
         }
 
         let slashable_attester =
-            |index| self.operations.slashable(SlashingKind::Attester, &head, index);
+            |index| self.operation_pools.slashable(SlashingKind::Attester, &head, index);
         let verifiable =
             |epoch| self.spec.fork_version_at(epoch) == head.epoch.fork_version_at(epoch);
         if let Some(proof) =
-            self.detection.next_attester_proof(wall_slot, slashable_attester, verifiable)
+            self.slashing_detection.next_attester_proof(wall_slot, slashable_attester, verifiable)
         {
             let (offence, validator_index) = (proof.offence, proof.offenders().next());
             let offenders = proof.offenders().count();
@@ -122,7 +122,7 @@ impl BeaconStateTile {
                     published = !attester_slashings_disabled,
                     "detected an attester offence"
                 );
-                self.detection.pop_attester_proof(wall_slot);
+                self.slashing_detection.pop_attester_proof(wall_slot);
             }
         }
     }

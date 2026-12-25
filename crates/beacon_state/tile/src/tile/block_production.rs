@@ -14,13 +14,15 @@ use silver_ssz::block_body::EMPTY_SYNC_AGGREGATE;
 
 use super::{BeaconStateTile, Producers};
 use crate::{
-    block::BidBranch,
-    block_production::{
-        BidCommitment, BlockDraft, BodyOperations, CompleteProposal, PayloadBasis, PayloadSource,
-        Proposal, ProposalParent, SealedBlock,
+    components::{
+        block_production::{
+            BidCommitment, BlockDraft, BodyOperations, CompleteProposal, PayloadBasis,
+            PayloadSource, Proposal, ProposalParent, SealedBlock,
+        },
+        payload_execution_requests::requests_layout_at,
+        proposer_settings::PayloadPurpose,
     },
-    payload_execution_requests::requests_layout_at,
-    proposer_settings::PayloadPurpose,
+    shared::block::BidBranch,
     stf::{self, get_expected_withdrawals},
 };
 
@@ -403,7 +405,7 @@ impl BeaconStateTile {
     ) {
         let (pre_state, shuffling) =
             self.states.block_shuffling(parent, proposal.slot / SLOTS_PER_EPOCH);
-        self.operations.select(
+        self.operation_pools.select(
             &self.spec,
             &pre_state,
             &mut packed.slashings,

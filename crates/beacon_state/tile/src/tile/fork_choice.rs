@@ -1,24 +1,10 @@
 use std::mem;
 
-use flux::spine::SpineProducers;
 use flux_profiler::timed;
-use silver_beacon_state_data::{
-    B256, BodyFork, BodyOffsets, Checkpoint, PtcCommittee, SLOTS_PER_EPOCH, Slot, StateId,
-    StateView, bls::CheckedSignature,
-};
-use silver_common::{
-    BeaconStateEvent, PayloadValidationStatus,
-    ssz_view::{
-        PAYLOAD_ATTESTATION_SIZE, PayloadAttestationDataView as PayloadAttestationData,
-        PayloadAttestationMessageView as PayloadAttestationMessage,
-        PayloadAttestationView as PayloadAttestation, SignedBeaconBlockView,
-    },
-};
+use silver_beacon_state_data::{B256, Checkpoint, SLOTS_PER_EPOCH, StateId};
+use silver_common::{BeaconStateEvent, PayloadValidationStatus};
 
-use super::{BeaconStateTile, Feedback, Producers};
-use crate::{
-    payload_attestation_pool::PtcVote, payload_votes::PayloadVotes, stf, unverified::Unverified,
-};
+use super::BeaconStateTile;
 
 impl BeaconStateTile {
     #[timed]
@@ -99,12 +85,6 @@ impl BeaconStateTile {
         self.fork_choice.weigh_boost_parent_equivocators(committees, validators);
     }
 
-    pub(super) fn publish_sync_gaps(&mut self, producers: &mut Producers) {
-        self.last_announced.resume_sync_gaps(|from, floor| {
-            self.fork_choice.sync_gaps(from, floor, |gap| producers.produce(gap))
-        });
-    }
-
     /// Monotonically lift fork-choice justified/finalized from the head post-
     /// state, but only to roots present in our node list — during sync the
     /// post-state often names checkpoints from blocks we never imported.
@@ -149,56 +129,6 @@ impl BeaconStateTile {
             PayloadValidationStatus::Unanswered | PayloadValidationStatus::Refused => {
                 unreachable!("fork choice only takes an EL answer that judged the payload")
             }
-        }
-    }
-
-    fn payload_committee(&self, root: &B256, slot: Slot) -> Option<(StateView<'_>, &PtcCommittee)> {
-        let block = self.fork_choice.block(root).filter(|block| block.slot == slot)?;
-        let view = self.states.read_view(block.state_id);
-        let committee =
-            stf::get_ptc(&view.epoch, self.spec.gloas_fork_epoch, view.slot.current_epoch(), slot)?;
-        Some((view, committee))
-    }
-
-    pub(super) fn prepare_ptc(&mut self, ssz: &[u8]) -> Result<Unverified<PtcVote>, Feedback> {
-        let message = ssz.try_into().map_err(|_| Feedback::reject("ptc message size"))?;
-        self.vote_pools.payload_attestations.admit(message, &self.ticker)?;
-        let data = PayloadAttestationMessage::data(message);
-        let root = PayloadAttestationData::beacon_block_root(data);
-        let slot = PayloadAttestationData::slot(data);
-        let Some((view, committee)) = self.payload_committee(root, slot) else {
-            if self.pending_blocks.failed_transition(root) {
-                return Err(Feedback::reject("ptc block failed validation"));
-            }
-            return Err(Feedback::Ignore);
-        };
-        let fork_version = view.epoch.fork_version_at(slot / SLOTS_PER_EPOCH);
-        let fork_data_root = self.states.fork_data_root(fork_version);
-        PtcVote::prepare(message, &view, committee, &fork_data_root)
-    }
-
-    pub(super) fn commit_ptc(&mut self, vote: &PtcVote, signature: &CheckedSignature) {
-        self.fork_choice.record_ptc_votes(&vote.votes);
-        self.vote_pools.payload_attestations.record(vote, signature);
-    }
-
-    pub(super) fn notify_ptc_from_block(&mut self, block_data: &[u8], body_fork: BodyFork) {
-        let body = SignedBeaconBlockView::body(block_data);
-        let Some(section) =
-            BodyOffsets::new(body, body_fork).ok().and_then(|body| body.payload_attestations())
-        else {
-            return;
-        };
-
-        for pa in section.as_chunks::<PAYLOAD_ATTESTATION_SIZE>().0 {
-            let data = PayloadAttestation::data(pa);
-            let root = PayloadAttestationData::beacon_block_root(data);
-            let slot = PayloadAttestationData::slot(data);
-            let Some((_, committee)) = self.payload_committee(root, slot) else {
-                continue;
-            };
-            let votes = PayloadVotes::from_aggregate(pa, committee);
-            self.fork_choice.record_ptc_votes(&votes);
         }
     }
 }

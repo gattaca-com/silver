@@ -9,7 +9,7 @@ use silver_common::{
     },
 };
 
-use super::{BeaconStateTile, Producers, gossip::EnvelopeCheck};
+use super::{BeaconStateTile, Producers, envelopes::EnvelopeCheck};
 
 impl BeaconStateTile {
     pub(super) fn publish_payload_envelope(

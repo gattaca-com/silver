@@ -59,36 +59,62 @@ clippy-minimal:
 log-check:
 	! find crates -name '*.rs' -not -path 'crates/log/*' -exec perl -0777 -ne 'print "$ARGV\n" if /\btracing::(trace|debug|info|warn|error)!|\buse (::)?(flux::)?tracing::(\{[^;]*\b)?(trace|debug|info|warn|error)\b/' {} + | grep .
 
-# What the beacon state tile owns. Each is a module at the root of its crate, and
-# only the tile uses two of them together.
-tile_components := "attestation_pool bid_pool block_production fork_choice gossip_bans last_announced operations payload_attestation_pool payload_execution_requests pending_aggregates pending_blocks pending_envelopes proposer_settings state_store sync_contribution_pool"
-
+# In the beacon state tile, only `tile` uses two components together. An entry of
+# `components/`, and a pool of `vote_pools/`, names no other entry and not the
+# tile. A file of `shared/` names neither.
 component-check:
 	#!/usr/bin/env perl
 	use strict;
 	use warnings;
-	my @components = qw({{tile_components}});
+	my $src = "crates/beacon_state/tile/src";
+	# A block's rules on its parent read the parent's node, which has private parts.
+	my %allowed = ("$src/shared/block.rs" => "crate::components::fork_choice::ForkChoiceNode");
 	my $failed = 0;
-	for my $component (@components) {
-		my $module = "crates/beacon_state/tile/src/$component";
-		my @files = grep { -f } split /\n/, qx(find $module.rs $module -name '*.rs' 2>&1);
-		die "no file for component $component\n" unless @files;
-		my @others = grep { $_ ne $component } @components;
-		my $foreign = join '|', 'tile', @others;
-		for my $file (@files) {
+
+	# The paths a `use` tree stands for.
+	sub leaves {
+		my ($tree) = @_;
+		my ($head, $body) = $tree =~ /^([^{]*)\{(.*)\}/s or return $tree =~ s/\s+as\s.*|\s+//gsr;
+		my @parts = ('');
+		my $depth = 0;
+		for my $c (split //, $body) {
+			$depth += ($c eq '{') - ($c eq '}');
+			if ($c eq ',' && !$depth) { push @parts, '' } else { $parts[-1] .= $c }
+		}
+		return map { leaves($head . s/^\s+//r) } grep { /\S/ } @parts;
+	}
+
+	sub entries { map { s{.*/|\.rs$}{}gr } glob "$_[0]/*" }
+
+	sub check {
+		my ($module, @foreign) = @_;
+		my $foreign = join '|', @foreign;
+		for my $file (split /\n/, qx(find $module.rs $module -name '*.rs' 2>/dev/null)) {
 			open my $in, '<', $file or die "$file: $!\n";
 			my $code = do { local $/; <$in> } =~ s{//.*}{}gr =~ s/\br#//gr =~ s/\s*::\s*/::/gr;
-			my @named = $code =~ /\bBeaconStateTile\b|\b(?:crate|super|self) as \w+|(?<![\w:])(?:$foreign)::/g;
-			while ($code =~ /\b(?:(?:crate|super|self)::)+(\{(?:[^{}]|(?1))*\}|\w+)/g) {
-				my $path = $1 =~ s/^\{|\}$//gr;
-				1 while $path =~ s/\{[^{}]*\}//;
-				push @named, $path =~ /(?:^|,)\s*($foreign)\b/g;
+			my @named = $code =~ /\bBeaconStateTile\b|\b(?:crate|super|self) as \w+/g;
+			my $rooted = qr/\b(?:crate|super|self)::(?:\w+::)*(?:\w+|\*|(\{(?:[^{}]|(?1))*\}))/;
+			while ($code =~ /$rooted/g) {
+				push @named, grep { /^(?:(?:crate|super|self)::)+(?:components::)?(?:vote_pools::)?(?:$foreign)\b|\bcomponents(?:::(?:self|\*))?$|^crate::(?:\*|ForkChoice|ForkChoiceNode|ValidatorCustody)$/ } leaves($&);
 			}
+			push @named, $code =~ s/$rooted//gr =~ /(?<![\w:])(?:$foreign)::/g;
+			# A glob of the module around an entry brings in its siblings.
+			my $top = $file eq "$module.rs" || $file eq "$module/mod.rs";
+			push @named, 'its surroundings' if $code =~ /\bsuper::super::(?:super::)*\*/ || $top && $code =~ /^(?:pub )?use super::\*/m;
+			@named = grep { $_ ne ($allowed{$file} // '') } @named;
 			next unless @named;
 			print "$file names @named\n";
 			$failed = 1;
 		}
 	}
+
+	my @components = entries("$src/components") or die "no components\n";
+	my %all = map { $_ => 1 } @components;
+	my @pools = entries("$src/components/vote_pools") or die "no vote pools\n";
+	my %pools = map { $_ => 1 } @pools;
+	for my $own (sort keys %all) { check("$src/components/$own", 'tile', grep { $_ ne $own } keys %all) }
+	for my $own (sort keys %pools) { check("$src/components/vote_pools/$own", grep { $_ ne $own } keys %pools) }
+	check("$src/shared", 'tile', 'components', keys %all);
 	exit $failed;
 
 clippy-fix:
