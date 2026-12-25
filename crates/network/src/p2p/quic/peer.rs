@@ -1047,6 +1047,13 @@ impl Peer {
 
     fn remove_stream(&mut self, id: StreamId, rpc_codec_pool: &mut RpcCodecPool) {
         let _ = self.connection.send_stream(id).finish();
+        // With a received FIN still unread, `stop` sends STOP_SENDING for a
+        // stream the remote already finished. Teku then never returns its
+        // stream credit.
+        if let Ok(mut chunks) = self.connection.recv_stream(id).read(true) {
+            while let Ok(Some(_)) = chunks.next(usize::MAX) {}
+            let _ = chunks.finalize();
+        }
         let _ = self.connection.recv_stream(id).stop(VarInt::from_u32(0));
 
         if let Some(in_id) = self.inbound_gossip &&
@@ -3846,6 +3853,13 @@ mod tests {
             pair.server_peer.streams.is_empty(),
             "responder must close its stream after the final response chunk"
         );
+        for peer in [&pair.client_peer, &pair.server_peer] {
+            assert_eq!(
+                peer.connection.stats().frame_tx.stop_sending,
+                0,
+                "a stream whose FIN arrived must not be stopped"
+            );
+        }
         assert_eq!(client_h.rpc_codec_pool.idle_len(), 1);
         assert_eq!(server_h.rpc_codec_pool.idle_len(), 1);
     }
