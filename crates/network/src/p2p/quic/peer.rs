@@ -1047,6 +1047,13 @@ impl Peer {
 
     fn remove_stream(&mut self, id: StreamId, rpc_codec_pool: &mut RpcCodecPool) {
         let _ = self.connection.send_stream(id).finish();
+        // With a received FIN still unread, `stop` sends STOP_SENDING for a
+        // stream the remote already finished. Teku then never returns its
+        // stream credit.
+        if let Ok(mut chunks) = self.connection.recv_stream(id).read(true) {
+            while let Ok(Some(_)) = chunks.next(usize::MAX) {}
+            let _ = chunks.finalize();
+        }
         let _ = self.connection.recv_stream(id).stop(VarInt::from_u32(0));
 
         if let Some(in_id) = self.inbound_gossip &&
@@ -1317,6 +1324,12 @@ impl Stream {
             }
             Ok(state) => {
                 silver_log::trace!(id=?self.p2p_id, ?state, "stream state");
+                if matches!(state, StreamState::AwaitingFin { .. }) {
+                    self.rpc_application_id = None;
+                    if let Some(codec) = self.rpc_codec.take() {
+                        rpc_codec_pool.release(codec);
+                    }
+                }
                 let mut result = SpinResult::Ok;
                 // After the negotiate state machine has transitioned past
                 // Done (`set_protocol` fires inside `state.spin`), the
@@ -1712,8 +1725,8 @@ mod tests {
     use quinn_proto::{DatagramEvent, Endpoint, EndpointConfig};
     use silver_common::{
         CacheFrameError, CacheSegment, GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME, GossipMsgOut, Keypair,
-        MAX_GOSSIP_FRAME_SIZE, P2pSend, RpcOutbound, RpcResponse, RpcResponseOutbound, TCache,
-        TCacheId, TCacheProducer, TCacheTable, TConsumer, TProducer, TReadMode, routes,
+        MAX_GOSSIP_FRAME_SIZE, P2pSend, RpcInbound, RpcOutbound, RpcResponse, RpcResponseOutbound,
+        TCache, TCacheId, TCacheProducer, TCacheTable, TConsumer, TProducer, TReadMode, routes,
         test_util::follow_producer_floor, typed,
     };
 
@@ -3846,8 +3859,132 @@ mod tests {
             pair.server_peer.streams.is_empty(),
             "responder must close its stream after the final response chunk"
         );
+        for peer in [&pair.client_peer, &pair.server_peer] {
+            assert_eq!(
+                peer.connection.stats().frame_tx.stop_sending,
+                0,
+                "a stream whose FIN arrived must not be stopped"
+            );
+        }
         assert_eq!(client_h.rpc_codec_pool.idle_len(), 1);
         assert_eq!(server_h.rpc_codec_pool.idle_len(), 1);
+    }
+
+    /// A client whose ping was answered in full, without the answer's FIN.
+    struct AnsweredPing {
+        pair: PeerPair,
+        client_h: PeerHarness,
+        server_h: PeerHarness,
+        id: StreamId,
+        now: Instant,
+    }
+
+    impl AnsweredPing {
+        fn new() -> Self {
+            use silver_common::{RpcRequest, RpcRequestOutbound};
+
+            let mut client_h = PeerHarness::new();
+            let mut server_h = PeerHarness::new();
+            let mut pair = PeerPair::new();
+            let now = Instant::now();
+            let request = RpcOutbound::Request(RpcRequestOutbound {
+                application_id: 7,
+                peer: pair.client_peer.id.connection,
+                request: RpcRequest::Ping([0; 8]),
+            });
+            let msg = AcquiredRpcOutbound::from((request, &mut client_h.context.reader));
+            assert!(matches!(pair.client_peer.send_rpc(msg), SendResult::Ok));
+
+            let mut request_stream = None;
+            for _ in 0..50 {
+                pair.step(now, &mut client_h, &mut server_h, &mut |_| {}, &mut |e| {
+                    if let NetEvent::RpcInbound(RpcInbound::Request(req)) = e {
+                        request_stream = Some(req.stream_id);
+                    }
+                });
+            }
+            let id = request_stream.expect("server never read the ping").stream_id();
+
+            let ssz = [1; 8];
+            let mut wire = vec![0, ssz.len() as u8];
+            let mut codec = RpcCodecPool::default().acquire(RpcCodecDirection::Incoming);
+            codec.enc.compress(&ssz, &mut wire).unwrap();
+            let written = pair.server_peer.connection.send_stream(id).write(&wire).unwrap();
+            assert_eq!(written, wire.len());
+
+            let mut answered = Self { pair, client_h, server_h, id, now };
+            let events = answered.step(now);
+            assert!(
+                events.iter().any(|e| matches!(e, NetEvent::RpcInbound(RpcInbound::Response(_)))),
+                "the answer must not wait for its FIN"
+            );
+            assert!(answered.awaiting_fin());
+            assert_eq!(answered.client_h.rpc_codec_pool.idle_len(), 1);
+            answered
+        }
+
+        fn step(&mut self, now: Instant) -> Vec<NetEvent> {
+            let mut events = Vec::new();
+            for _ in 0..5 {
+                self.pair.step(
+                    now,
+                    &mut self.client_h,
+                    &mut self.server_h,
+                    &mut |e| events.push(e),
+                    &mut |_| {},
+                );
+            }
+            events
+        }
+
+        fn awaiting_fin(&mut self) -> bool {
+            self.pair
+                .client_peer
+                .streams
+                .get_mut(&self.id)
+                .is_some_and(|s| matches!(s.state.get_mut(), StreamState::AwaitingFin { .. }))
+        }
+
+        fn stops_sent(&self) -> u64 {
+            self.pair.client_peer.connection.stats().frame_tx.stop_sending
+        }
+    }
+
+    #[test]
+    fn late_fin_ends_an_answered_request_without_stop_sending() {
+        let mut ping = AnsweredPing::new();
+        ping.pair.server_peer.connection.send_stream(ping.id).finish().unwrap();
+        ping.step(ping.now);
+        assert!(ping.pair.client_peer.streams.is_empty());
+        assert_eq!(ping.stops_sent(), 0);
+    }
+
+    #[test]
+    fn answered_request_without_a_fin_is_stopped_at_its_deadline() {
+        let mut ping = AnsweredPing::new();
+        ping.step(ping.now + Duration::from_millis(4_900));
+        assert!(ping.awaiting_fin());
+        assert_eq!(ping.stops_sent(), 0);
+
+        let events = ping.step(ping.now + Duration::from_secs(5));
+        assert!(ping.pair.client_peer.streams.is_empty());
+        assert_eq!(ping.stops_sent(), 1);
+        assert!(!events.iter().any(|e| matches!(e, NetEvent::StreamClosed { .. })));
+    }
+
+    #[test]
+    fn stop_sending_does_not_fail_an_answered_request() {
+        let mut ping = AnsweredPing::new();
+        let mut events = Vec::new();
+        ping.pair.client_peer.handle_stream_event(
+            quinn_proto::StreamEvent::Stopped { id: ping.id, error_code: VarInt::from_u32(0) },
+            ping.now,
+            &mut ping.client_h.context,
+            &mut ping.client_h.rpc_codec_pool,
+            &mut |e| events.push(e),
+        );
+        assert!(!events.iter().any(|e| matches!(e, NetEvent::StreamClosed { .. })));
+        assert!(ping.awaiting_fin());
     }
 
     /// Warm up the client's outbound gossip stream and queue 4 KiB frames until
