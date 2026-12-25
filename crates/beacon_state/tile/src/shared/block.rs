@@ -14,8 +14,8 @@ use silver_common::{
 };
 
 use crate::{
+    components::fork_choice::ForkChoiceNode,
     error::{PrecheckError, RejectReason},
-    fork_choice::{ExecutionStatus, ForkChoiceNode, PayloadStatus},
     stf::BlockVotes,
 };
 
@@ -351,4 +351,18 @@ pub struct HeadObservation {
     pub root: B256,
     pub optimistic: bool,
     pub payload: PayloadResolution,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionStatus {
+    Optimistic,
+    Valid,
+    Invalid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PayloadStatus {
+    Pending,
+    Empty,
+    Full,
 }

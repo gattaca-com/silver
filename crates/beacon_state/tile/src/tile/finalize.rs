@@ -52,9 +52,9 @@ impl BeaconStateTile {
                 .chain(self.block_production.state_ids_mut()),
         );
 
-        self.detection.proposals.prune_finalized(finalized_slot);
+        self.slashing_detection.proposals.prune_finalized(finalized_slot);
 
         let finalized = self.states.read_view(self.fork_choice.base().state_id);
-        self.operations.prune(&finalized);
+        self.operation_pools.prune(&finalized);
     }
 }

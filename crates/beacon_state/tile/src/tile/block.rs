@@ -13,10 +13,9 @@ use silver_common::{
 
 use super::{BeaconStateTile, Feedback, Producers, gossip::EnvelopeCheck};
 use crate::{
-    block::{AppliedBlock, ParsedBlock, StagedBlock, UncheckedBlock},
+    components::{pending_blocks::BlockBlocker, pending_envelopes::EnvelopeArrival},
     error::{PrecheckError, RejectReason},
-    pending_blocks::BlockBlocker,
-    pending_envelopes::EnvelopeArrival,
+    shared::block::{AppliedBlock, ParsedBlock, StagedBlock, UncheckedBlock},
 };
 
 impl BeaconStateTile {

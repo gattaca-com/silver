@@ -4,7 +4,7 @@ use silver_common::{
 };
 
 use super::BoundaryPin;
-use crate::{block::BidBranch, stf::payload_withdrawals_match_expected};
+use crate::{shared::block::BidBranch, stf::payload_withdrawals_match_expected};
 
 const MAX_CACHED_ENVELOPES: usize = 64;
 

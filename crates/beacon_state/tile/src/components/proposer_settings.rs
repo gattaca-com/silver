@@ -14,7 +14,7 @@ use silver_common::{
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
 };
 
-use crate::{feedback::Feedback, stf::is_gas_limit_target_compatible};
+use crate::{shared::feedback::Feedback, stf::is_gas_limit_target_compatible};
 
 mod validator_custody;
 pub use validator_custody::ValidatorCustody;

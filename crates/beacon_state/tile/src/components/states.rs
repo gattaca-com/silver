@@ -13,8 +13,8 @@ use silver_common::{
 
 use crate::{
     Error,
-    block::{AppliedBlock, ParsedBlock},
     error::BlockError,
+    shared::block::{AppliedBlock, ParsedBlock},
     shuffling::Committees,
     ssz_hash::hash_tree_root_fork_data,
     stf::{

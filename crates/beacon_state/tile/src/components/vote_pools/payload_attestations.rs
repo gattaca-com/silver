@@ -14,11 +14,13 @@ use silver_common::{
 use silver_ssz::ssz_view::PAYLOAD_ATTESTATION_MESSAGE_SIZE;
 
 use crate::{
-    feedback::Feedback,
-    payload_votes::{PTC_MASK_WORDS, PayloadVotes, seats},
-    seen_validators::SeenValidators,
+    shared::{
+        feedback::Feedback,
+        payload_votes::{PTC_MASK_WORDS, PayloadVotes, seats},
+        seen_validators::SeenValidators,
+        unverified::Unverified,
+    },
     stf,
-    unverified::Unverified,
 };
 
 /// Verified payload attestation messages, aggregated per

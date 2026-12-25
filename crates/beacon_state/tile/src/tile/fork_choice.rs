@@ -17,7 +17,9 @@ use silver_common::{
 
 use super::{BeaconStateTile, Feedback, Producers};
 use crate::{
-    payload_attestation_pool::PtcVote, payload_votes::PayloadVotes, stf, unverified::Unverified,
+    components::vote_pools::payload_attestations::PtcVote,
+    shared::{payload_votes::PayloadVotes, unverified::Unverified},
+    stf,
 };
 
 impl BeaconStateTile {

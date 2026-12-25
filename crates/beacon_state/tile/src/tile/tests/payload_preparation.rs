@@ -11,7 +11,7 @@ use silver_common::{
 };
 
 use super::*;
-use crate::proposer_settings::ProposerPreferences;
+use crate::components::proposer_settings::ProposerPreferences;
 
 const FULL_HASH: B256 = [0x22; 32];
 const EMPTY_HASH: B256 = [0x11; 32];

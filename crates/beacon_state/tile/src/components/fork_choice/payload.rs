@@ -4,8 +4,11 @@ use silver_beacon_state_data::B256;
 use silver_beacon_state_data::PTC_SIZE;
 use silver_log::{info, warn};
 
-use super::{ExecutionStatus, ForkChoice, ForkChoiceNode, NULL, PayloadStatus};
-use crate::payload_votes::PayloadVotes;
+use super::{ForkChoice, ForkChoiceNode, NULL};
+use crate::shared::{
+    block::{ExecutionStatus, PayloadStatus},
+    payload_votes::PayloadVotes,
+};
 
 impl ForkChoice {
     #[timed]

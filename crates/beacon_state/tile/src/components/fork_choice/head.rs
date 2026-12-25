@@ -5,10 +5,10 @@ use silver_beacon_state_data::{
 use silver_common::{EngineFcuReq, PayloadResolution, SyncAncestor};
 
 use super::{
-    ExecutionStatus, ForkChoice, ForkChoiceNode, GENESIS_EPOCH, NULL, PROPOSER_SCORE_BOOST_PERCENT,
-    PayloadStatus, REORG_HEAD_WEIGHT_THRESHOLD, ROOT, WeightDelta, committee_fraction,
+    ForkChoice, ForkChoiceNode, GENESIS_EPOCH, NULL, PROPOSER_SCORE_BOOST_PERCENT,
+    REORG_HEAD_WEIGHT_THRESHOLD, ROOT, WeightDelta, committee_fraction,
 };
-use crate::block::HeadObservation;
+use crate::shared::block::{ExecutionStatus, HeadObservation, PayloadStatus};
 
 /// Resolved once so each Status uses one fork's head metadata.
 #[derive(Clone, Copy)]

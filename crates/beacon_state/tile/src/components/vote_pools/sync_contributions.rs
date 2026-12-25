@@ -19,12 +19,14 @@ use silver_ssz::block_body::EMPTY_SYNC_AGGREGATE;
 
 use crate::{
     counters::BeaconStateCounters,
-    feedback::Feedback,
     merkle,
-    seen_aggregates::{Coverage, SeenAggregates},
-    seen_validators::SeenValidators,
+    shared::{
+        feedback::Feedback,
+        seen_aggregates::{Coverage, SeenAggregates},
+        seen_validators::SeenValidators,
+        unverified::Unverified,
+    },
     ssz_hash,
-    unverified::Unverified,
 };
 
 /// Retention is two slots (current + previous), with four subcommittees

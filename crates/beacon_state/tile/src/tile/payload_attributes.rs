@@ -4,9 +4,11 @@ use silver_common::{EngineFcuReq, ProduceBlockFailure, ssz_hash_gloas::Execution
 
 use super::{BeaconStateTile, Producers};
 use crate::{
-    block_production::{PayloadBasis, PayloadContext, PayloadInputs},
-    payload_execution_requests::requests_layout_at,
-    proposer_settings::PayloadPurpose,
+    components::{
+        block_production::{PayloadBasis, PayloadContext, PayloadInputs},
+        payload_execution_requests::requests_layout_at,
+        proposer_settings::PayloadPurpose,
+    },
     stf::{self, get_expected_withdrawals},
 };
 

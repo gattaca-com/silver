@@ -14,13 +14,13 @@ use silver_common::{
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, slot_component_ms},
 };
 
-use crate::{feedback::Feedback, validate::envelope_block_hash_matches};
+use crate::{shared::feedback::Feedback, validate::envelope_block_hash_matches};
 
 type Producers = <SilverSpine as FluxSpine>::Producers;
 
 /// Slots a signed envelope waits for its block, its own included. A block
 /// later than that has its envelope fetched by root, like any other.
-pub(super) const BLOCK_WAIT_SLOTS: Slot = 2;
+pub const BLOCK_WAIT_SLOTS: Slot = 2;
 
 const PAYLOAD_DUE_BPS: u64 = 5000;
 
@@ -28,7 +28,7 @@ const PAYLOAD_DUE_BPS: u64 = 5000;
 /// block's checks between `BlockImported` and `Verdict`; only the last release
 /// marks its payload verified.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(super) enum EnvelopeBlocker {
+pub enum EnvelopeBlocker {
     BlockImported(B256),
     Verdict(B256),
     ColumnsAvailable(B256),
@@ -42,20 +42,20 @@ impl EnvelopeBlocker {
     }
 }
 
-pub(super) struct EnvelopeMeta {
-    pub(super) slot: Slot,
-    pub(super) arrival: EnvelopeArrival,
+pub struct EnvelopeMeta {
+    pub slot: Slot,
+    pub arrival: EnvelopeArrival,
     unanswered: bool,
 }
 
 impl EnvelopeMeta {
-    pub(super) fn new(slot: Slot, arrival: EnvelopeArrival) -> Self {
+    pub fn new(slot: Slot, arrival: EnvelopeArrival) -> Self {
         Self { slot, arrival, unanswered: false }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum EnvelopeArrival {
+pub enum EnvelopeArrival {
     /// Over gossip only its signature is checked before its block: the signer
     /// can still put a body the bid does not commit to under it. Sync fetches
     /// it ahead of its block with nothing checked: sync runs past the gossip
@@ -66,7 +66,7 @@ pub(super) enum EnvelopeArrival {
 }
 
 impl EnvelopeArrival {
-    pub(super) fn source(self) -> BlockSource {
+    pub fn source(self) -> BlockSource {
         match self {
             Self::Network(source) => source,
             Self::Disk => BlockSource::Rpc,
@@ -86,7 +86,7 @@ struct FirstSeen {
 /// Announced only once the EL has not rejected it: consensus checks cannot tie
 /// the body to its block hash, so a forged body would otherwise be persisted
 /// and served. Each stage holds one envelope per block root.
-pub(super) struct PendingEnvelopes {
+pub struct PendingEnvelopes {
     awaiting_block: Waiting<B256, EnvelopeMeta, EnvelopePin>,
     awaiting_verdict: Waiting<B256, EnvelopeMeta, EnvelopePin>,
     awaiting_columns: Waiting<B256, EnvelopeMeta, EnvelopePin>,
@@ -99,7 +99,7 @@ pub(super) struct PendingEnvelopes {
     first_seen: FxHashMap<B256, FirstSeen>,
 }
 
-pub(super) enum EnvelopeVerdict {
+pub enum EnvelopeVerdict {
     NotJudged,
     /// With the envelope that waited for the verdict.
     Judged(Option<Pending<EnvelopeMeta, EnvelopePin>>),
@@ -107,7 +107,7 @@ pub(super) enum EnvelopeVerdict {
 
 impl PendingEnvelopes {
     /// Sync fetches up to `cap` envelopes ahead of their blocks.
-    pub(super) fn new(cap: usize) -> Self {
+    pub fn new(cap: usize) -> Self {
         Self {
             awaiting_block: Waiting::new(cap),
             awaiting_verdict: Waiting::new(cap),
@@ -145,7 +145,7 @@ impl PendingEnvelopes {
     }
 
     /// False when the buffer is full. A lapped copy is replaced.
-    pub(super) fn park(
+    pub fn park(
         &mut self,
         blocker: EnvelopeBlocker,
         pending: Pending<EnvelopeMeta, EnvelopePin>,
@@ -166,7 +166,7 @@ impl PendingEnvelopes {
     }
 
     /// A lapped envelope is fetched again.
-    pub(super) fn unblock(
+    pub fn unblock(
         &mut self,
         blocker: EnvelopeBlocker,
         producers: &mut Producers,
@@ -192,17 +192,17 @@ impl PendingEnvelopes {
 
     /// The EL has the envelope, so its verdict is pending even when the ring
     /// lapped the copy held here.
-    pub(super) fn awaits_verdict(&self, block_root: &B256) -> bool {
+    pub fn awaits_verdict(&self, block_root: &B256) -> bool {
         !self.awaiting_verdict.waiting_on(block_root).is_empty()
     }
 
     /// Passed its block's checks: the EL has it, or only its columns are left.
-    pub(super) fn checked(&self, block_root: &B256) -> bool {
+    pub fn checked(&self, block_root: &B256) -> bool {
         self.live(EnvelopeBlocker::Verdict(*block_root)).is_some() ||
             self.live(EnvelopeBlocker::ColumnsAvailable(*block_root)).is_some()
     }
 
-    pub(super) fn holds(&self, block_root: &B256) -> bool {
+    pub fn holds(&self, block_root: &B256) -> bool {
         self.checked(block_root) || self.awaiting_block(block_root).is_some()
     }
 
@@ -213,7 +213,7 @@ impl PendingEnvelopes {
     }
 
     /// Hand the buffer back with `recycle_roots`.
-    pub(super) fn awaiting_columns_through(&mut self, slot: Slot) -> Vec<B256> {
+    pub fn awaiting_columns_through(&mut self, slot: Slot) -> Vec<B256> {
         let mut roots = mem::take(&mut self.spare_roots);
         let due = self
             .awaiting_columns
@@ -223,14 +223,14 @@ impl PendingEnvelopes {
         roots
     }
 
-    pub(super) fn recycle_roots(&mut self, mut roots: Vec<B256>) {
+    pub fn recycle_roots(&mut self, mut roots: Vec<B256>) {
         roots.clear();
         self.spare_roots = roots;
     }
 
     /// A signer publishes one envelope per slot, so a second root under the
     /// same signer and slot is the signer spamming, not a payload to keep.
-    pub(super) fn admits_signed(&self, block_root: &B256, ssz: &[u8], clock: &SlotTicker) -> bool {
+    pub fn admits_signed(&self, block_root: &B256, ssz: &[u8], clock: &SlotTicker) -> bool {
         let envelope = SignedPayload::message(ssz);
         let slot = ExecutionPayloadView::slot_number(Envelope::payload(envelope));
         let builder_index = Envelope::builder_index(envelope);
@@ -248,7 +248,7 @@ impl PendingEnvelopes {
 
     /// Every check runs when its block imports, and a copy that fails it is
     /// refetched by root. The first copy parked stays.
-    pub(super) fn park_synced(
+    pub fn park_synced(
         &mut self,
         block_root: B256,
         acquired: EnvelopePin,
@@ -271,7 +271,7 @@ impl PendingEnvelopes {
     }
 
     /// The first copy parked stays. The slot of a newly parked one.
-    pub(super) fn park_unchecked(
+    pub fn park_unchecked(
         &mut self,
         block_root: B256,
         acquired: EnvelopePin,
@@ -289,7 +289,7 @@ impl PendingEnvelopes {
 
     /// BLS signatures are deterministic: a rejected one either repeats the
     /// rejected envelope or fails verification.
-    pub(super) fn is_el_rejected(&self, ssz: &[u8]) -> bool {
+    pub fn is_el_rejected(&self, ssz: &[u8]) -> bool {
         SignedPayload::check_size(ssz) &&
             self.el_rejected.contains_key(SignedPayload::signature(ssz))
     }
@@ -305,7 +305,7 @@ impl PendingEnvelopes {
     }
 
     /// The EL's answer to the envelope of an imported block.
-    pub(super) fn on_verdict(
+    pub fn on_verdict(
         &mut self,
         block_root: B256,
         status: PayloadValidationStatus,
@@ -346,13 +346,13 @@ impl PendingEnvelopes {
         EnvelopeVerdict::NotJudged
     }
 
-    pub(super) fn record_seen(&mut self, block_root: B256, slot: Slot, ms_since_genesis: u64) {
+    pub fn record_seen(&mut self, block_root: B256, slot: Slot, ms_since_genesis: u64) {
         self.first_seen.entry(block_root).or_insert(FirstSeen { slot, ms_since_genesis });
     }
 
     /// Spec `payload_present` for a PTC member: seen before
     /// `PAYLOAD_DUE_BPS` into the block's slot.
-    pub(super) fn seen_in_time(&self, block_root: &B256, slot_ms: u64) -> bool {
+    pub fn seen_in_time(&self, block_root: &B256, slot_ms: u64) -> bool {
         self.first_seen.get(block_root).is_some_and(|first| {
             first.ms_since_genesis <=
                 first.slot * slot_ms + slot_component_ms(slot_ms, PAYLOAD_DUE_BPS)
@@ -360,11 +360,11 @@ impl PendingEnvelopes {
     }
 
     /// PTC members attest only to the current slot's block.
-    pub(super) fn expire_seen(&mut self, slot: Slot) {
+    pub fn expire_seen(&mut self, slot: Slot) {
         self.first_seen.retain(|_, first| first.slot >= slot.saturating_sub(1));
     }
 
-    pub(super) fn expire(&mut self, wall_slot: Slot) {
+    pub fn expire(&mut self, wall_slot: Slot) {
         let oldest_slot = (wall_slot + 1).saturating_sub(BLOCK_WAIT_SLOTS);
         self.awaiting_block.trim(|_, parked| {
             parked.retain(|p| !p.meta.arrival.signed() || p.meta.slot >= oldest_slot)
@@ -375,7 +375,7 @@ impl PendingEnvelopes {
     /// left fork choice. A block at or below the finalized slot is never
     /// imported, so an envelope synced or replayed ahead of it is never
     /// released.
-    pub(super) fn drop_outdated(&mut self, finalized_slot: Slot, keep: impl Fn(&B256) -> bool) {
+    pub fn drop_outdated(&mut self, finalized_slot: Slot, keep: impl Fn(&B256) -> bool) {
         for waiting in [&mut self.awaiting_verdict, &mut self.awaiting_columns] {
             waiting.trim(|root, checked| {
                 if !keep(root) {
@@ -407,7 +407,7 @@ impl PendingEnvelopes {
 
     /// Runs once per `wall_slot`. `request` builds the EL request; an envelope
     /// it has none for waits on. A lapped copy is fetched again.
-    pub(super) fn resend_unanswered(
+    pub fn resend_unanswered(
         &mut self,
         wall_slot: Slot,
         producers: &mut Producers,
@@ -444,7 +444,7 @@ impl PendingEnvelopes {
     }
 
     /// A held envelope needs no second copy.
-    pub(super) fn request(&self, block_root: B256, slot: Slot, producers: &mut Producers) {
+    pub fn request(&self, block_root: B256, slot: Slot, producers: &mut Producers) {
         if !self.holds(&block_root) {
             producers.produce(SyncNeed::missing_envelope(block_root, slot));
         }

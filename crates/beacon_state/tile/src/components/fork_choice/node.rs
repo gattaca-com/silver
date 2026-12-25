@@ -1,21 +1,10 @@
 use silver_beacon_state_data::{B256, Checkpoint, PTC_SIZE, Slot, StateId};
 
 use super::{NULL, WeightDelta};
-use crate::payload_votes::PTC_MASK_WORDS;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExecutionStatus {
-    Optimistic,
-    Valid,
-    Invalid,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PayloadStatus {
-    Pending,
-    Empty,
-    Full,
-}
+use crate::shared::{
+    block::{ExecutionStatus, PayloadStatus},
+    payload_votes::PTC_MASK_WORDS,
+};
 
 #[cfg_attr(test, derive(Clone))]
 pub struct ForkChoiceNode {

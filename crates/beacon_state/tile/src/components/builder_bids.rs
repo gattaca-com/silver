@@ -10,7 +10,10 @@ use silver_common::{
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
 };
 
-use crate::{block::BidBranch, feedback::Feedback, stf::verify_execution_payload_bid_signature};
+use crate::{
+    shared::{block::BidBranch, feedback::Feedback},
+    stf::verify_execution_payload_bid_signature,
+};
 
 /// The block a bid names as its parent.
 pub struct BidParent<'a> {
@@ -55,13 +58,13 @@ struct BidPoolEntry {
 /// Highest-payout verified bid per branch, and how many bids each builder
 /// has had verified on each branch.
 #[derive(Default)]
-pub struct BidPool {
+pub struct BuilderBids {
     slot: Slot,
     best: FxHashMap<BidBranch, BidPoolEntry>,
     counts: FxHashMap<(BidBranch, u64), u64>,
 }
 
-impl BidPool {
+impl BuilderBids {
     /// What the proposer is paid: in-protocol `value` plus an out-of-protocol
     /// `execution_payment`. Widened so peer-supplied fields cannot overflow.
     pub fn payout(bid: &ExecutionPayloadBid) -> u128 {
@@ -220,7 +223,7 @@ mod tests {
 
     #[test]
     fn builder_is_counted_per_branch() {
-        let mut pool = BidPool::default();
+        let mut pool = BuilderBids::default();
         pool.add(bid(5, 1, 1, 7, 10), [0; 96]);
         assert!(pool.is_candidate(&bid(5, 1, 1, 7, 20)), "a builder may raise its own bid");
         pool.add(bid(5, 1, 1, 7, 20), [0; 96]);
@@ -232,7 +235,7 @@ mod tests {
 
     #[test]
     fn only_a_strictly_higher_payout_competes() {
-        let mut pool = BidPool::default();
+        let mut pool = BuilderBids::default();
         pool.add(bid(5, 1, 1, 7, 10), [0; 96]);
         assert!(!pool.is_candidate(&bid(5, 1, 1, 8, 10)), "a tie is not higher");
         assert!(pool.is_candidate(&bid(5, 1, 1, 8, 11)));
@@ -243,7 +246,7 @@ mod tests {
 
     #[test]
     fn execution_payment_counts_without_overflow() {
-        let mut pool = BidPool::default();
+        let mut pool = BuilderBids::default();
         pool.add(bid(5, 1, 1, 7, 10), [0; 96]);
         let mut paid = bid(5, 1, 1, 8, 5);
         paid.execution_payment = 6;
@@ -258,7 +261,7 @@ mod tests {
 
     #[test]
     fn new_slot_keeps_next_slot_bids() {
-        let mut pool = BidPool::default();
+        let mut pool = BuilderBids::default();
         pool.add(bid(5, 1, 1, 7, 10), [0; 96]);
         pool.add(bid(6, 1, 1, 7, 10), [0; 96]);
         pool.on_slot(6);

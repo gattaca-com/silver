@@ -15,11 +15,12 @@ use silver_common::{
 use silver_slashing::{Selection, SlashingPool};
 
 use crate::{
-    error::VoluntaryExitError, feedback::Feedback, seen_validators::SeenIndices, ssz_hash, stf,
-    validate,
+    error::VoluntaryExitError,
+    shared::{feedback::Feedback, seen_validators::SeenIndices},
+    ssz_hash, stf, validate,
 };
 
-pub struct Operations {
+pub struct OperationPools {
     seen_exits: SeenIndices,
     seen_bls_changes: SeenIndices,
     seen_proposer_slashings: SeenIndices,
@@ -47,7 +48,7 @@ pub struct Operations {
     events: Option<SpineProducer<BeaconStateEvent>>,
 }
 
-impl Operations {
+impl OperationPools {
     pub fn new(validator_capacity: usize) -> Self {
         Self {
             seen_exits: SeenIndices::new(validator_capacity),
@@ -373,7 +374,7 @@ fn credentials_match(state: &StateReadView, vi: u32, ssz: &[u8; SIGNED_BLS_CHANG
 mod tests {
     use super::*;
 
-    impl Operations {
+    impl OperationPools {
         /// For proofs gossip would refuse: unsigned, or against unknown
         /// validators.
         pub fn slashing_pool(&mut self) -> &mut SlashingPool {

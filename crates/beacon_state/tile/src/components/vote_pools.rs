@@ -1,11 +1,13 @@
-use silver_beacon_state_data::Slot;
+pub mod attestations;
+pub mod payload_attestations;
+pub mod pending_aggregates;
+pub mod sync_contributions;
 
-use crate::{
-    attestation_pool::{AttestationPool, PreparedAttestation},
-    payload_attestation_pool::{PayloadAttestationPool, PtcVote},
-    pending_aggregates::PendingAggregates,
-    sync_contribution_pool::{SyncContributionPool, SyncVote},
-};
+use attestations::{AttestationPool, PreparedAttestation};
+use payload_attestations::{PayloadAttestationPool, PtcVote};
+use pending_aggregates::PendingAggregates;
+use silver_beacon_state_data::Slot;
+use sync_contributions::{SyncContributionPool, SyncVote};
 
 /// The pools share no state, so the tile asks each one directly. Only a step
 /// over several of them is a method here.

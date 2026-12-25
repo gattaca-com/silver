@@ -18,15 +18,17 @@ use silver_common::{
 };
 
 use crate::{
-    attestation_root_memo::AttestationRootMemo,
     counters::BeaconStateCounters,
-    feedback::Feedback,
     merkle,
-    seen_aggregates::{Coverage, SeenAggregates},
-    seen_validators::SeenValidators,
+    shared::{
+        attestation_root_memo::AttestationRootMemo,
+        feedback::Feedback,
+        seen_aggregates::{Coverage, SeenAggregates},
+        seen_validators::SeenValidators,
+        unverified::Unverified,
+    },
     shuffling::Committees,
     stf::{AttestedCommittees, BlockVote, EpochShuffling, VoteTarget},
-    unverified::Unverified,
     validate,
 };
 

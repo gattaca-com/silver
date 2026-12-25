@@ -1,36 +1,15 @@
 #![allow(clippy::result_large_err)]
 
-mod attestation_pool;
-pub mod attestation_root_memo;
-mod bid_pool;
-mod block;
-mod block_production;
+mod components;
 pub mod counters;
 pub mod error;
-mod feedback;
-mod fork_choice;
-mod gossip_bans;
-mod last_announced;
-mod operations;
-mod payload_attestation_pool;
-mod payload_execution_requests;
-mod payload_votes;
-mod pending_aggregates;
-mod pending_blocks;
-mod pending_envelopes;
-mod proposer_settings;
-mod seen_aggregates;
-mod seen_validators;
+mod shared;
 pub mod shuffling;
 pub mod ssz_hash;
 pub mod ssz_hash_gloas;
-mod state_store;
 pub mod stf;
-mod sync_contribution_pool;
 pub mod tile;
-mod unverified;
 mod validate;
-mod vote_pools;
 mod weak_subjectivity;
 
 #[cfg(test)]
@@ -38,12 +17,14 @@ pub(crate) mod test_signing;
 #[cfg(test)]
 pub(crate) mod test_state;
 
-pub use counters::BeaconStateCounters;
-pub use error::{Error, PrecheckError, Result};
-pub use feedback::Feedback;
 // Fork-choice store types, exposed only for the EF vector harnesses' read
 // access via `BeaconStateTile::ef_fork_choice`.
 #[cfg(feature = "ef_tests")]
-pub use fork_choice::{ExecutionStatus, ForkChoice, ForkChoiceNode};
+pub use components::fork_choice::{ForkChoice, ForkChoiceNode};
+pub use counters::BeaconStateCounters;
+pub use error::{Error, PrecheckError, Result};
+#[cfg(feature = "ef_tests")]
+pub use shared::block::ExecutionStatus;
+pub use shared::{attestation_root_memo, feedback::Feedback};
 pub use silver_common::{merkle, ticker::SlotTicker};
 pub use tile::{BeaconStateTile, ValidatorCustody};

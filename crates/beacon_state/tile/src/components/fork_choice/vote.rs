@@ -4,11 +4,10 @@ use silver_beacon_state_data::{
 };
 use silver_ssz::ssz_view::{MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTING_INDICES};
 
-use super::{
-    ExecutionStatus, ForkChoice, ForkChoiceNode, PayloadStatus, vote_targets::VoteTargets,
-};
+use super::{ForkChoice, ForkChoiceNode, vote_targets::VoteTargets};
 use crate::{
     BeaconStateCounters,
+    shared::block::{ExecutionStatus, PayloadStatus},
     stf::{BlockVote, VoteInsert, VoteTarget},
 };
 
@@ -431,7 +430,7 @@ impl ForkChoice {
 #[cfg(test)]
 mod tests {
     use super::VoteTracker;
-    use crate::{fork_choice::vote_targets::MIN_COMPACT_AT, stf::VoteTarget};
+    use crate::{components::fork_choice::vote_targets::MIN_COMPACT_AT, stf::VoteTarget};
 
     /// Without finality, `prune` never runs, yet every epoch adds new targets.
     /// The table must still shrink on its own and keep each validator's newest

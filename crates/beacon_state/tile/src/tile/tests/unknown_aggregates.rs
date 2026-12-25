@@ -1,5 +1,7 @@
 use super::*;
-use crate::pending_aggregates::{MAX_BLOCKS, MAX_PER_BLOCK, PendingAggregates};
+use crate::components::vote_pools::pending_aggregates::{
+    MAX_BLOCKS, MAX_PER_BLOCK, PendingAggregates,
+};
 
 const TOPIC: GossipTopic = GossipTopic::BeaconAggregateAndProof;
 

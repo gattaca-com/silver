@@ -10,17 +10,17 @@ use silver_common::{
 use silver_config::PendingBounds;
 
 use crate::{
-    block::StagedBlock,
     error::{PrecheckError, RejectReason},
+    shared::block::StagedBlock,
 };
 
 const MAX_ORPHANS_PER_PARENT: usize = 4;
 /// A parent still missing this many wall slots after the park is not coming
 /// over gossip; sync fetches it and the pins stop holding the ring.
-pub(super) const ORPHAN_TIMEOUT_SLOTS: Slot = 2;
+pub const ORPHAN_TIMEOUT_SLOTS: Slot = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(super) enum BlockBlocker {
+pub enum BlockBlocker {
     ParentImported(B256),
     ParentPayloadVerified(B256),
 }
@@ -34,10 +34,10 @@ impl BlockBlocker {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ProposerSlot {
-    pub(super) slot: Slot,
-    pub(super) proposer_index: u64,
-    pub(super) scheduled: bool,
+pub struct ProposerSlot {
+    pub slot: Slot,
+    pub proposer_index: u64,
+    pub scheduled: bool,
 }
 
 /// Eviction order: unscheduled before scheduled, then oldest first.
@@ -47,17 +47,17 @@ struct Rank {
     slot: Slot,
 }
 
-pub(super) struct BlockMeta {
-    pub(super) root: B256,
-    pub(super) slot: Slot,
+pub struct BlockMeta {
+    pub root: B256,
+    pub slot: Slot,
     proposer_index: u64,
     rank: Rank,
-    pub(super) arrival: BlockArrival,
+    pub arrival: BlockArrival,
     parked_at: Slot,
 }
 
 impl BlockMeta {
-    pub(super) fn new(
+    pub fn new(
         root: B256,
         proposer_slot: ProposerSlot,
         arrival: BlockArrival,
@@ -73,13 +73,13 @@ impl BlockMeta {
     }
 }
 
-pub(super) enum BlockArrival {
+pub enum BlockArrival {
     Gossip(NewGossipMsg),
     Rpc(P2pStreamId),
 }
 
 impl BlockArrival {
-    pub(super) fn source(&self) -> BlockSource {
+    pub fn source(&self) -> BlockSource {
         match self {
             Self::Gossip(m) if m.stream_id == LOCAL_GOSSIP_STREAM_ID => BlockSource::LocalGossip,
             Self::Gossip(_) => BlockSource::Gossip,
@@ -95,7 +95,7 @@ struct Rejected {
     payload_parent: Option<B256>,
 }
 
-pub(super) enum StagedVerdict {
+pub enum StagedVerdict {
     NotStaged,
     Kept,
     /// `dropped_from` is `None` when an earlier failure had dropped the block.
@@ -253,7 +253,7 @@ impl Orphans {
 /// Every block held for a dependency, and what travels with it. Orphans wait on
 /// a parent's import or its payload; staged blocks wait on their data columns.
 /// A staged root is in at most one of `staged` / `available` at rest.
-pub(super) struct PendingBlocks {
+pub struct PendingBlocks {
     orphans: Orphans,
     payload_orphans: Orphans,
     staged: FxHashMap<B256, StagedBlock>,
@@ -265,7 +265,7 @@ pub(super) struct PendingBlocks {
 }
 
 impl PendingBlocks {
-    pub(super) fn new(bounds: PendingBounds) -> Self {
+    pub fn new(bounds: PendingBounds) -> Self {
         Self {
             orphans: Orphans::new(bounds.max_parents),
             payload_orphans: Orphans::new(bounds.max_dc),
@@ -286,7 +286,7 @@ impl PendingBlocks {
     /// False when the block may not wait. An orphan waits only above the
     /// finalized slot, at most `future_tolerance` slots ahead of the wall
     /// clock and `max_chain_len` slots ahead of the head.
-    pub(super) fn park(
+    pub fn park(
         &mut self,
         blocker: BlockBlocker,
         pending: Pending<BlockMeta, BlockPin>,
@@ -317,22 +317,18 @@ impl PendingBlocks {
         self.orphans_of(blocker).park(blocker.parent(), pending)
     }
 
-    pub(super) fn unblock(&mut self, blocker: BlockBlocker) -> Released<BlockMeta, BlockPin> {
+    pub fn unblock(&mut self, blocker: BlockBlocker) -> Released<BlockMeta, BlockPin> {
         self.orphans_of(blocker).waiting.unblock(&blocker.parent())
     }
 
-    pub(super) fn recycle(
-        &mut self,
-        blocker: BlockBlocker,
-        released: Released<BlockMeta, BlockPin>,
-    ) {
+    pub fn recycle(&mut self, blocker: BlockBlocker, released: Released<BlockMeta, BlockPin>) {
         self.orphans_of(blocker).waiting.recycle(released);
     }
 
     /// Drops orphans parked longer than `ORPHAN_TIMEOUT_SLOTS`; `expired` is
     /// called once per blocker left with no children, with a dropped child's
     /// slot, so the dependency can be requested again.
-    pub(super) fn expire(&mut self, wall_slot: Slot, mut expired: impl FnMut(BlockBlocker, Slot)) {
+    pub fn expire(&mut self, wall_slot: Slot, mut expired: impl FnMut(BlockBlocker, Slot)) {
         self.orphans
             .expire(wall_slot, |parent, slot| expired(BlockBlocker::ParentImported(parent), slot));
         self.payload_orphans.expire(wall_slot, |parent, slot| {
@@ -340,12 +336,12 @@ impl PendingBlocks {
         });
     }
 
-    pub(super) fn orphan_parents(&self) -> usize {
+    pub fn orphan_parents(&self) -> usize {
         self.orphans.waiting.len()
     }
 
     #[cfg(test)]
-    pub(super) fn len_of(&self, blocker: BlockBlocker) -> usize {
+    pub fn len_of(&self, blocker: BlockBlocker) -> usize {
         let orphans = match blocker {
             BlockBlocker::ParentImported(_) => &self.orphans,
             BlockBlocker::ParentPayloadVerified(_) => &self.payload_orphans,
@@ -353,39 +349,39 @@ impl PendingBlocks {
         orphans.waiting.waiting_on(&blocker.parent()).len()
     }
 
-    pub(super) fn staged_len(&self) -> usize {
+    pub fn staged_len(&self) -> usize {
         self.staged.len()
     }
 
-    pub(super) fn can_stage(&self) -> bool {
+    pub fn can_stage(&self) -> bool {
         self.staged.len() < self.bounds.max_dc
     }
 
-    pub(super) fn is_staged(&self, block_root: &B256) -> bool {
+    pub fn is_staged(&self, block_root: &B256) -> bool {
         self.staged.contains_key(block_root)
     }
 
     /// Whether the block waits here on a dependency, so fetching it is waste.
-    pub(super) fn holds(&self, block_root: &B256) -> bool {
+    pub fn holds(&self, block_root: &B256) -> bool {
         self.staged.contains_key(block_root) ||
             self.orphans.holds(block_root) ||
             self.payload_orphans.holds(block_root)
     }
 
-    pub(super) fn is_available(&self, block_root: &B256) -> bool {
+    pub fn is_available(&self, block_root: &B256) -> bool {
         self.available.contains_key(block_root)
     }
 
-    pub(super) fn rejected_reason(&self, block_root: &B256) -> Option<RejectReason> {
+    pub fn rejected_reason(&self, block_root: &B256) -> Option<RejectReason> {
         self.rejected.get(block_root).map(|r| r.reason)
     }
 
-    pub(super) fn failed_transition(&self, block_root: &B256) -> bool {
+    pub fn failed_transition(&self, block_root: &B256) -> bool {
         self.rejected_reason(block_root) == Some(RejectReason::FailedTransition)
     }
 
     /// A new copy of a block that is staged or rejected here.
-    pub(super) fn check_block(&self, block_root: B256) -> Result<(), PrecheckError> {
+    pub fn check_block(&self, block_root: B256) -> Result<(), PrecheckError> {
         if self.is_staged(&block_root) {
             return Err(PrecheckError::AwaitingData { block_root });
         }
@@ -395,11 +391,7 @@ impl PendingBlocks {
         }
     }
 
-    pub(super) fn check_parent(
-        &self,
-        parent_root: B256,
-        block_root: B256,
-    ) -> Result<(), PrecheckError> {
+    pub fn check_parent(&self, parent_root: B256, block_root: B256) -> Result<(), PrecheckError> {
         let Some(rejected) = self.rejected.get(&parent_root) else { return Ok(()) };
         let Rejected { reason, payload_processed, .. } = *rejected;
         Err(PrecheckError::ParentRejected { parent_root, block_root, reason, payload_processed })
@@ -408,7 +400,7 @@ impl PendingBlocks {
     /// The block can never import, so neither can its orphans. `payload_parent`
     /// is its parent, when its payload builds on the parent's: only then does
     /// the EL's latest valid hash judge the parent's chain.
-    pub(super) fn reject(
+    pub fn reject(
         &mut self,
         block_root: B256,
         slot: Slot,
@@ -425,7 +417,7 @@ impl PendingBlocks {
         self.orphans.waiting.discard(&block_root);
     }
 
-    pub(super) fn stage(&mut self, staged: StagedBlock) -> B256 {
+    pub fn stage(&mut self, staged: StagedBlock) -> B256 {
         let block_root = staged.parsed.block_root;
         debug_assert!(!self.staged.contains_key(&block_root));
         debug_assert!(!self.available.contains_key(&block_root));
@@ -434,12 +426,7 @@ impl PendingBlocks {
     }
 
     /// Whether a held block other than `block_root` is `proposer`'s at `slot`.
-    pub(super) fn holds_other_proposal(
-        &self,
-        slot: Slot,
-        proposer: u64,
-        block_root: &B256,
-    ) -> bool {
+    pub fn holds_other_proposal(&self, slot: Slot, proposer: u64, block_root: &B256) -> bool {
         self.staged.iter().any(|(root, block)| {
             let header = &block.parsed.header;
             header.slot == slot && header.proposer_index == proposer && root != block_root
@@ -449,7 +436,7 @@ impl PendingBlocks {
 
     /// Availability is announced once, so the record outlives the release
     /// until finalization prunes it.
-    pub(super) fn mark_available(&mut self, block_root: B256, slot: Slot) -> Option<StagedBlock> {
+    pub fn mark_available(&mut self, block_root: B256, slot: Slot) -> Option<StagedBlock> {
         self.available.insert(block_root, slot);
         self.staged.remove(&block_root)
     }
@@ -458,7 +445,7 @@ impl PendingBlocks {
     /// Valid waits on the hold and is replayed at import; Invalid drops the
     /// hold and is remembered as rejected so neither a re-fetch nor a child's
     /// parent chase runs the block again.
-    pub(super) fn on_payload_verdict(
+    pub fn on_payload_verdict(
         &mut self,
         block_root: &B256,
         status: PayloadValidationStatus,
@@ -497,11 +484,7 @@ impl PendingBlocks {
     /// the finalized block when its parent went with it, or when it sits at or
     /// below the finalized slot, beside that block. Its orphans go with it.
     #[timed]
-    pub(super) fn drop_outdated(
-        &mut self,
-        finalized_slot: Slot,
-        parent_known: impl Fn(&B256) -> bool,
-    ) {
+    pub fn drop_outdated(&mut self, finalized_slot: Slot, parent_known: impl Fn(&B256) -> bool) {
         let Self { staged, orphans, .. } = self;
         staged.retain(|root, block| {
             let header = &block.parsed.header;
@@ -530,7 +513,7 @@ impl PendingBlocks {
     /// At or below the data availability floor no block waits for its
     /// columns, and range sync re-delivers the staged ones; a copy left staged
     /// would shadow that delivery.
-    pub(super) fn drop_staged_through(&mut self, slot: Slot) -> usize {
+    pub fn drop_staged_through(&mut self, slot: Slot) -> usize {
         let Self { staged, orphans, .. } = self;
         let before = staged.len();
         staged.retain(|root, block| {
@@ -543,7 +526,7 @@ impl PendingBlocks {
         before - staged.len()
     }
 
-    pub(super) fn state_ids_mut(&mut self) -> impl Iterator<Item = &mut StateId> {
+    pub fn state_ids_mut(&mut self) -> impl Iterator<Item = &mut StateId> {
         self.staged.values_mut().map(|staged| &mut staged.applied.id)
     }
 }

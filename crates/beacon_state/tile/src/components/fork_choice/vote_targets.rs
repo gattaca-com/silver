@@ -1,7 +1,7 @@
 use rustc_hash::FxHashMap;
 
-use super::{ForkChoiceNode, NodeLookup, PayloadStatus, vote::branch_voted_for};
-use crate::stf::VoteTarget;
+use super::{ForkChoiceNode, NodeLookup, vote::branch_voted_for};
+use crate::{shared::block::PayloadStatus, stf::VoteTarget};
 
 /// A few epochs' worth of targets. Below this size we never compact early.
 pub(super) const MIN_COMPACT_AT: usize = 4096;

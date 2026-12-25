@@ -1983,7 +1983,7 @@ fn repeated_ptc_observations_replace_only_the_selected_positions() {
     let mut votes = super::node::PtcVotes::default();
     votes.record(0, true, true);
     votes.record(1, true, false);
-    let mut positions = [0; crate::payload_votes::PTC_MASK_WORDS];
+    let mut positions = [0; crate::shared::payload_votes::PTC_MASK_WORDS];
     positions[0] = 1;
     votes.record_mask(&positions, false, false);
     assert_eq!((votes.present_count(), votes.da_count()), (1, 0));

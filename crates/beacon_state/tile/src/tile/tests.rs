@@ -42,21 +42,22 @@ use silver_ssz::ssz_view::{
 
 use super::*;
 #[cfg(feature = "ef_tests")]
-use crate::block_production::{BodyOperations, PayloadSource};
+use crate::components::block_production::{BodyOperations, PayloadSource};
 use crate::{
-    attestation_pool::is_aggregator,
-    block::{ParsedBlock, StagedBlock},
+    components::{
+        fork_choice::{AnchorPayload, BlockImport, PROPOSER_SCORE_BOOST_PERCENT, PayloadAxis},
+        pending_blocks::{BlockArrival, BlockBlocker, ORPHAN_TIMEOUT_SLOTS, ProposerSlot},
+        pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
+        proposer_settings::PayloadPurpose,
+        vote_pools::attestations::is_aggregator,
+    },
     counters::BeaconStateCounters,
     error::{PrecheckError, RejectReason},
-    fork_choice::{
-        AnchorPayload, BlockImport, ExecutionStatus, PROPOSER_SCORE_BOOST_PERCENT, PayloadAxis,
-        PayloadStatus,
-    },
     merkle,
-    payload_votes::{PTC_MASK_WORDS, PayloadVotes},
-    pending_blocks::{BlockArrival, BlockBlocker, ORPHAN_TIMEOUT_SLOTS, ProposerSlot},
-    pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
-    proposer_settings::PayloadPurpose,
+    shared::{
+        block::{ExecutionStatus, ParsedBlock, PayloadStatus, StagedBlock},
+        payload_votes::{PTC_MASK_WORDS, PayloadVotes},
+    },
     ssz_hash,
     stf::{self, BlockVote, BlockVotes, VoteTarget},
     test_signing,
@@ -3600,7 +3601,7 @@ fn as_zero_intersection_with_valid_sigs_ignored() {
 fn selected(tile: &BeaconStateTile, state: StateId) -> (Selection, Vec<u8>, Vec<u8>) {
     let (mut slashings, mut exits, mut changes) = Default::default();
     let view = tile.states.read_view(state);
-    tile.operations.select(&tile.spec, &view, &mut slashings, &mut exits, &mut changes);
+    tile.operation_pools.select(&tile.spec, &view, &mut slashings, &mut exits, &mut changes);
     (slashings, exits, changes)
 }
 
@@ -3810,7 +3811,7 @@ fn finalization_prunes_proofs_against_the_finalized_state() {
     for vi in [0u64, 1] {
         let mut proof = [0u8; PROPOSER_SLASHING_SIZE];
         proof[8..16].copy_from_slice(&vi.to_le_bytes());
-        forks.tile.operations.slashing_pool().insert_proposer_slashing(
+        forks.tile.operation_pools.slashing_pool().insert_proposer_slashing(
             &proof,
             &head,
             &mut forks.tile.events_producer,
@@ -3893,7 +3894,7 @@ fn bls_change_accept() {
 fn slashing_pool_publishes_admissions_and_prunes() {
     let (mut tile, _gp, _rp, _spine, mut adapter) = tile_with_producers(1);
     seed_tile_with_keys(&mut tile, 4, 0);
-    tile.operations.with_producer(adapter.producers.beacon_events);
+    tile.operation_pools.with_producer(adapter.producers.beacon_events);
     // The consumer attaches on first use; what was produced before is unseen.
     adapter.consume(|_: BeaconStateEvent, _| {});
     let mut proof = [0u8; PROPOSER_SLASHING_SIZE];
@@ -3904,7 +3905,7 @@ fn slashing_pool_publishes_admissions_and_prunes() {
     let head_id = tile.canonical_state_id();
     let admission = {
         let head = tile.states.read_view(head_id);
-        tile.operations.slashing_pool().insert_proposer_slashing(
+        tile.operation_pools.slashing_pool().insert_proposer_slashing(
             &proof,
             &head,
             &mut tile.events_producer,
@@ -3933,7 +3934,7 @@ fn slashing_pool_publishes_admissions_and_prunes() {
         w.set_slashed(1, true);
         w.commit()
     };
-    tile.operations.prune(&tile.states.read_view(StateId { validators_idx, ..head_id }));
+    tile.operation_pools.prune(&tile.states.read_view(StateId { validators_idx, ..head_id }));
     assert_eq!(drain(&mut adapter), [PoolChange::ProposerSlashingRemoved { id }]);
 }
 
@@ -3982,7 +3983,7 @@ fn exit_pool_holds_exits_until_withdrawals_drain() {
         pw.commit()
     };
     assert!(selected_exits(&tile, StateId { pending_idx, ..head }).is_empty());
-    tile.operations.prune(&tile.states.read_view(StateId { pending_idx, ..head }));
+    tile.operation_pools.prune(&tile.states.read_view(StateId { pending_idx, ..head }));
     assert_eq!(selected_exits(&tile, head), [0], "includable once the withdrawal is paid out");
 }
 
@@ -3996,7 +3997,7 @@ fn exit_pool_prunes_exits_whose_exit_is_initiated() {
         w.set_exit_epoch(0, 300);
         w.commit()
     };
-    tile.operations.prune(&tile.states.read_view(StateId { validators_idx, ..head }));
+    tile.operation_pools.prune(&tile.states.read_view(StateId { validators_idx, ..head }));
     assert_eq!(selected_exits(&tile, head), [1]);
 }
 
@@ -4021,7 +4022,7 @@ fn bls_change_pool_packs_until_credentials_change() {
     };
     let changed = StateId { validators_idx, ..head };
     assert!(selected(&tile, changed).2.is_empty(), "credentials already changed");
-    tile.operations.prune(&tile.states.read_view(changed));
+    tile.operation_pools.prune(&tile.states.read_view(changed));
     assert!(selected(&tile, head).2.is_empty());
 }
 
@@ -5143,7 +5144,9 @@ fn sync_aggregator_slot(imm: &Immutable, qualify: bool) -> (u64, u64) {
     for slot in 31..4096 {
         for sub in 0..4u64 {
             let proof = test_signing::sync_selection_proof(0, slot, sub, imm);
-            if crate::sync_contribution_pool::is_sync_aggregator(&proof) == qualify {
+            if crate::components::vote_pools::sync_contributions::is_sync_aggregator(&proof) ==
+                qualify
+            {
                 return (slot, sub);
             }
         }
@@ -5156,7 +5159,7 @@ fn sync_aggregator_slot_for_two_subcommittees(imm: &Immutable) -> (u64, u64, u64
         let mut first = None;
         for sub in 0..4u64 {
             let proof = test_signing::sync_selection_proof(0, slot, sub, imm);
-            if crate::sync_contribution_pool::is_sync_aggregator(&proof) {
+            if crate::components::vote_pools::sync_contributions::is_sync_aggregator(&proof) {
                 if let Some(other) = first {
                     return (slot, other, sub);
                 }
@@ -8493,7 +8496,7 @@ fn a_proposal_waits_on_its_builders_and_falls_back_to_the_pool() {
         ssz_view::{BeaconBlockBodyGloasView, SignedExecutionPayloadBidView},
     };
 
-    use crate::proposer_settings::ProposerPreferences;
+    use crate::components::proposer_settings::ProposerPreferences;
 
     let (pre_ssz, block_ssz, _) = sanity_fixture_of("gloas", "empty_block_transition");
     let spec = SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
@@ -8586,7 +8589,8 @@ fn concurrent_builder_configs_report_their_winning_bids_total_payment() {
     };
 
     use crate::{
-        proposer_settings::ProposerPreferences, ssz_hash_gloas::hash_execution_payload_bid,
+        components::proposer_settings::ProposerPreferences,
+        ssz_hash_gloas::hash_execution_payload_bid,
     };
 
     let (pre_ssz, block_ssz, _) = sanity_fixture_of("gloas", "builder_payment_after_missed_epochs");
@@ -9034,17 +9038,17 @@ fn pooled_slashings_land_in_the_produced_block() {
         &build_ia_with_indices(epoch, 0xAA, &indices),
         &build_ia_with_indices(epoch, 0xBB, &indices),
     );
-    tile.operations.slashing_pool().insert_proposer_slashing(
+    tile.operation_pools.slashing_pool().insert_proposer_slashing(
         &equivocation,
         &head,
         &mut tile.events_producer,
     );
-    tile.operations.slashing_pool().insert_proposer_slashing(
+    tile.operation_pools.slashing_pool().insert_proposer_slashing(
         &proposer_slashing(count + 5),
         &head,
         &mut tile.events_producer,
     );
-    tile.operations.slashing_pool().insert_attester_slashing(
+    tile.operation_pools.slashing_pool().insert_attester_slashing(
         &double_vote,
         &voters,
         &head,
@@ -9391,7 +9395,7 @@ fn pooled_exits_and_bls_changes_land_in_the_produced_block() {
     }
     equivocation[208 + 80] = 1;
     let head = tile.states.read_view(tile.canonical_state_id());
-    tile.operations.slashing_pool().insert_proposer_slashing(
+    tile.operation_pools.slashing_pool().insert_proposer_slashing(
         &equivocation,
         &head,
         &mut tile.events_producer,

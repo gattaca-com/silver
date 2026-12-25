@@ -12,7 +12,7 @@ use silver_common::{
     typed, wei_saturating,
 };
 
-use crate::block::{AppliedBlock, BidBranch};
+use crate::shared::block::{AppliedBlock, BidBranch};
 
 mod bid_commitment;
 mod bid_weight;

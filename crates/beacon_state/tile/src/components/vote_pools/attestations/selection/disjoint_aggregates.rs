@@ -1,4 +1,4 @@
-use crate::attestation_pool::committee_bits::bit_positions;
+use crate::components::vote_pools::attestations::committee_bits::bit_positions;
 
 /// Search steps before the best set found so far is returned as is. Honest
 /// committees finish in about one step per aggregate; the budget only bounds

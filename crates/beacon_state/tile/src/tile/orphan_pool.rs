@@ -8,7 +8,7 @@ use silver_common::{
 };
 
 use super::{BeaconStateTile, Feedback, Producers};
-use crate::pending_blocks::{BlockArrival, BlockBlocker, BlockMeta, ProposerSlot};
+use crate::components::pending_blocks::{BlockArrival, BlockBlocker, BlockMeta, ProposerSlot};
 
 impl BeaconStateTile {
     pub(super) fn met(&self, blocker: BlockBlocker) -> bool {

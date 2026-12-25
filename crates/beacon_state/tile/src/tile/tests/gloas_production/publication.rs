@@ -5,7 +5,8 @@ use silver_common::{
 
 use super::*;
 use crate::{
-    error::EnvelopeError, pending_envelopes::BLOCK_WAIT_SLOTS, tile::gossip::MIN_TRANSACTION_GAS,
+    components::pending_envelopes::BLOCK_WAIT_SLOTS, error::EnvelopeError,
+    tile::gossip::MIN_TRANSACTION_GAS,
 };
 
 impl ProductionRig {

@@ -28,25 +28,27 @@ use silver_config::SyncingConfig;
 use silver_slashing::SlashingDetection;
 
 // `pub` for the crate's `attestation_root_memo` criterion bench.
-pub use crate::attestation_root_memo;
+pub use crate::shared::attestation_root_memo;
 use crate::{
-    bid_pool::BidPool,
-    block_production::{BlockProduction, PayloadAttributes, Proposal},
+    components::{
+        block_production::{BlockProduction, PayloadAttributes, Proposal},
+        builder_bids::BuilderBids,
+        fork_choice::{AnchorPayload, ForkChoice, SelectedHead},
+        gossip_bans::GossipBans,
+        last_announced::LastAnnounced,
+        operation_pools::OperationPools,
+        payload_execution_requests::PayloadExecutionRequests,
+        pending_blocks::{PendingBlocks, StagedVerdict},
+        pending_envelopes::PendingEnvelopes,
+        proposer_settings::ProposerSettings,
+        states::{StateStore, UnsentHead},
+        vote_pools::{Vote, VotePools},
+    },
     error::RejectReason,
-    fork_choice::{AnchorPayload, ForkChoice, SelectedHead},
-    gossip_bans::GossipBans,
-    last_announced::LastAnnounced,
-    operations::Operations,
-    payload_execution_requests::PayloadExecutionRequests,
-    pending_blocks::{PendingBlocks, StagedVerdict},
-    pending_envelopes::PendingEnvelopes,
-    proposer_settings::ProposerSettings,
+    shared::unverified::Unverified,
     ssz_hash,
-    state_store::{StateStore, UnsentHead},
     tile::{block_production::PackedOperations, gossip::BatchedVote},
-    unverified::Unverified,
     validate,
-    vote_pools::{Vote, VotePools},
 };
 mod block;
 mod block_production;
@@ -57,7 +59,7 @@ mod orphan_pool;
 mod payload_attributes;
 mod payload_publication;
 mod slashing_detection;
-pub use crate::{feedback::Feedback, proposer_settings::ValidatorCustody};
+pub use crate::{components::proposer_settings::ValidatorCustody, shared::feedback::Feedback};
 
 struct SingleVoteBatch {
     // Pinned: the tail moves as later reads in the same pass arrive.
@@ -140,8 +142,8 @@ pub struct BeaconStateTile {
     payload_attributes: PayloadAttributes,
     /// Reused by every block we build.
     packed_operations: PackedOperations,
-    operations: Operations,
-    detection: SlashingDetection,
+    operation_pools: OperationPools,
+    slashing_detection: SlashingDetection,
     proof_handoff_stalled: bool,
 
     states: StateStore,
@@ -164,7 +166,7 @@ pub struct BeaconStateTile {
     /// Gloas: payload envelopes that wait, and when each was first seen.
     pending_envelopes: PendingEnvelopes,
     /// Gload: payload bids for the current slot
-    builder_bids: BidPool,
+    builder_bids: BuilderBids,
     payload_execution_requests: PayloadExecutionRequests,
 
     verify_weak_subjectivity: bool,
@@ -216,12 +218,12 @@ impl BeaconStateTile {
         let mut owner = BeaconStateOwner::new(state);
         let val_cap = owner.state().validators.finalized().capacity();
         let validators = owner.state().validators.finalized().validator_count();
-        let detection = SlashingDetection::new(surround_epochs, validators);
+        let slashing_detection = SlashingDetection::new(surround_epochs, validators);
         if surround_epochs > 0 {
             silver_log::info!(
                 surround_epochs,
                 validators,
-                reserved_mib = detection.reserved_bytes() >> 20,
+                reserved_mib = slashing_detection.reserved_bytes() >> 20,
                 "reserved surround vote history"
             );
         }
@@ -241,8 +243,8 @@ impl BeaconStateTile {
             block_production: BlockProduction::new(payload_timeout),
             payload_attributes: PayloadAttributes::default(),
             packed_operations: PackedOperations::default(),
-            operations: Operations::new(val_cap),
-            detection,
+            operation_pools: OperationPools::new(val_cap),
+            slashing_detection,
             proof_handoff_stalled: false,
             justified_balances_pending: false,
             bootstrap_root: [0; 32],
@@ -251,7 +253,7 @@ impl BeaconStateTile {
             sig_batch: bls::SigBatch::new(),
             pending_blocks: PendingBlocks::new(syncing.pending),
             pending_envelopes: PendingEnvelopes::new(syncing.pending.max_dc),
-            builder_bids: BidPool::default(),
+            builder_bids: BuilderBids::default(),
             payload_execution_requests: PayloadExecutionRequests::default(),
             verify_weak_subjectivity,
             reader: typed::Reader::new(tcaches),
@@ -1272,7 +1274,7 @@ impl Tile<SilverSpine> for BeaconStateTile {
 
     fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {
         self.open_tcaches().expect("tcache wiring");
-        self.operations.with_producer(adapter.producers.beacon_events);
+        self.operation_pools.with_producer(adapter.producers.beacon_events);
         true
     }
 

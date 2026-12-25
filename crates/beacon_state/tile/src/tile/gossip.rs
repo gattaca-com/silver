@@ -31,25 +31,29 @@ use silver_ssz::ssz_view::SignedExecutionPayloadBidView;
 
 use super::{BeaconStateTile, Feedback, Producers};
 use crate::{
-    attestation_pool::{
-        AdmittedAggregate, AttestationPool, AttestedBlock, PreparedAttestation, Recorded,
+    components::{
+        builder_bids::{BidParent, BuilderBids},
+        fork_choice::{
+            ForkChoiceNode, VoteSource, VoteStatus, compute_shuffling_dependent_slot,
+            compute_shuffling_lookahead_start_slot,
+        },
+        pending_blocks::{BlockArrival, BlockBlocker},
+        pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta, EnvelopeVerdict},
+        vote_pools::{
+            Vote,
+            attestations::{
+                AdmittedAggregate, AttestationPool, AttestedBlock, PreparedAttestation, Recorded,
+            },
+            sync_contributions::SyncVote,
+        },
     },
-    bid_pool::{BidParent, BidPool},
     counters::BeaconStateCounters,
     error::{EnvelopeError, RejectReason},
-    fork_choice::{
-        ForkChoiceNode, VoteSource, VoteStatus, compute_shuffling_dependent_slot,
-        compute_shuffling_lookahead_start_slot,
-    },
     merkle,
-    pending_blocks::{BlockArrival, BlockBlocker},
-    pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta, EnvelopeVerdict},
+    shared::unverified::Unverified,
     ssz_hash,
     stf::{self, decode_bid, max_gas_limit_after},
-    sync_contribution_pool::SyncVote,
-    unverified::Unverified,
     validate,
-    vote_pools::Vote,
 };
 
 pub(super) const VOTE_BATCH_CAP: usize = 1024;
@@ -320,7 +324,7 @@ impl BeaconStateTile {
             if let Vote::Attestation(p) = &p.vote &&
                 m.stream_id != LOCAL_GOSSIP_STREAM_ID
             {
-                self.detection.record_vote(&p.buf);
+                self.slashing_detection.record_vote(&p.buf);
             }
             accepted |= feedback == Feedback::Accept;
             self.gossip_verdict(&batched, feedback, producers);
@@ -475,7 +479,7 @@ impl BeaconStateTile {
         signature: &[u8; 96],
         accepts_builder: impl Fn(&Builder, bool) -> bool,
     ) -> Result<bool, Feedback> {
-        BidPool::check_contents(bid, &self.spec)?;
+        BuilderBids::check_contents(bid, &self.spec)?;
 
         let Some(parent) = self.fork_choice.block(&bid.parent_block_root) else {
             return Err(Feedback::Ignore);
@@ -904,7 +908,7 @@ impl BeaconStateTile {
         if !local {
             let committee =
                 committees.shuffling.committee(parsed.agg_slot, admitted.committee_index);
-            self.detection.record_aggregate(parsed.aggregate_bytes, committee);
+            self.slashing_detection.record_aggregate(parsed.aggregate_bytes, committee);
         }
         match recorded {
             Recorded::Counted(target, attesters) => {
@@ -1338,7 +1342,7 @@ impl BeaconStateTile {
             return Feedback::reject("exit size");
         };
         let head = self.states.read_view(self.canonical_state_id());
-        self.operations.pool_exit(exit, &head, &self.spec, &self.ticker)
+        self.operation_pools.pool_exit(exit, &head, &self.spec, &self.ticker)
     }
 
     pub(super) fn handle_proposer_slashing(&mut self, data: &[u8]) -> Feedback {
@@ -1346,7 +1350,7 @@ impl BeaconStateTile {
             return Feedback::reject("proposer slashing size");
         };
         let head = self.states.read_view(self.canonical_state_id());
-        self.operations.pool_proposer_slashing(
+        self.operation_pools.pool_proposer_slashing(
             slashing,
             &head,
             &mut self.sig_batch,
@@ -1356,7 +1360,7 @@ impl BeaconStateTile {
 
     pub(super) fn handle_attester_slashing(&mut self, data: &[u8]) -> Feedback {
         let head = self.states.read_view(self.canonical_state_id());
-        let offenders = match self.operations.pool_attester_slashing(
+        let offenders = match self.operation_pools.pool_attester_slashing(
             data,
             &head,
             &self.spec,
@@ -1381,7 +1385,7 @@ impl BeaconStateTile {
             return Feedback::reject("bls change size");
         };
         let head = self.states.read_view(self.canonical_state_id());
-        self.operations.pool_bls_change(change, &head)
+        self.operation_pools.pool_bls_change(change, &head)
     }
 
     pub(super) fn discard_gossip(&mut self, m: &NewGossipMsg) {

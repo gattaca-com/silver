@@ -10,7 +10,10 @@ use silver_common::{
 };
 
 use super::{BoundaryPin, bid_weight::BidWeight, wei_from_gwei};
-use crate::{block::BidBranch, feedback::Feedback, stf::decode_bid};
+use crate::{
+    shared::{block::BidBranch, feedback::Feedback},
+    stf::decode_bid,
+};
 
 /// What a Gloas proposal builds on.
 pub struct ProposalParent {

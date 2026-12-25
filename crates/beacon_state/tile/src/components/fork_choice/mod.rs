@@ -8,7 +8,7 @@ use silver_common::{BeaconStateEvent, SYNC_FETCH_CEILING, ticker::SlotTicker};
 
 use crate::{
     BeaconStateCounters,
-    block::{AppliedBlock, ParsedBlock},
+    shared::block::{AppliedBlock, ExecutionStatus, ParsedBlock, PayloadStatus},
     stf::VoteBatch,
 };
 
@@ -27,7 +27,7 @@ pub(crate) use head::{compute_shuffling_dependent_slot, compute_shuffling_lookah
 use justified_balances::JustifiedBalances;
 use lookup::NodeLookup;
 use node::{Branch, NodeCheckpoints, PtcVotes};
-pub use node::{ExecutionStatus, ForkChoiceNode, PayloadAxis, PayloadStatus};
+pub use node::{ForkChoiceNode, PayloadAxis};
 use vote::{PendingBlockVote, VoteTracker, WeightDelta};
 pub(crate) use vote::{VoteSource, VoteStatus};
 
