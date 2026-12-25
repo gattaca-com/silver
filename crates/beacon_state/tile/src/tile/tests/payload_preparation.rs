@@ -147,7 +147,7 @@ fn preparation_publishes_the_attributes_it_asks_the_el_for() {
         payloads.push(Withdrawal { index: 42, validator_index: 3, address: [4; 20], amount: 5 });
         view.slot.state_mut().payload_expected_withdrawals = payloads;
     });
-    rig.tile.payload_attributes.wanted = true;
+    rig.tile.payload_attributes.want(true);
     let proposer = rig.register(1);
     let request = rig.prepare(1);
     let [attributes] = rig.payload_attributes()[..] else { panic!("one event per preparation") };
@@ -177,7 +177,7 @@ fn preparation_publishes_the_attributes_it_asks_the_el_for() {
 #[test]
 fn head_change_announces_before_the_preparation_tick() {
     let mut rig = PreparationRig::gloas(|_| {});
-    rig.tile.payload_attributes.wanted = true;
+    rig.tile.payload_attributes.want(true);
     rig.tile.publish_status(&mut rig.adapter.producers);
     assert_eq!(rig.announced_parents(), [(1, EMPTY_HASH, [0; 20])]);
     assert!(engine_requests(&mut rig.sink).is_empty(), "announcing does not prepare");
@@ -189,7 +189,7 @@ fn head_change_announces_before_the_preparation_tick() {
 #[test]
 fn parent_payload_flips_are_announced_again() {
     let mut rig = PreparationRig::gloas(|_| {});
-    rig.tile.payload_attributes.wanted = true;
+    rig.tile.payload_attributes.want(true);
     rig.tile.publish_status(&mut rig.adapter.producers);
     assert_eq!(rig.announced_parents(), [(1, EMPTY_HASH, [0; 20])]);
 
@@ -208,7 +208,7 @@ fn parent_payload_flips_are_announced_again() {
 #[test]
 fn missed_slot_moves_the_announcement_to_the_current_slot() {
     let mut rig = PreparationRig::gloas(|_| {});
-    rig.tile.payload_attributes.wanted = true;
+    rig.tile.payload_attributes.want(true);
     rig.tile.publish_status(&mut rig.adapter.producers);
     assert_eq!(rig.announced_parents(), [(1, EMPTY_HASH, [0; 20])]);
 
@@ -221,7 +221,7 @@ fn missed_slot_moves_the_announcement_to_the_current_slot() {
 #[test]
 fn attestation_deadline_announces_the_slot_after_a_missing_block() {
     let mut rig = PreparationRig::gloas(|_| {});
-    rig.tile.payload_attributes.wanted = true;
+    rig.tile.payload_attributes.want(true);
     rig.tile.publish_status(&mut rig.adapter.producers);
     assert_eq!(rig.announced_parents(), [(1, EMPTY_HASH, [0; 20])]);
 
@@ -240,7 +240,7 @@ fn attestation_deadline_announces_the_slot_after_a_missing_block() {
 #[test]
 fn attestation_deadline_is_silent_once_the_block_was_announced() {
     let mut rig = PreparationRig::gloas(|_| {});
-    rig.tile.payload_attributes.wanted = true;
+    rig.tile.payload_attributes.want(true);
     // Block 0 is the head during slot 0: its import announced slot 1.
     rig.tile.ticker.set_current_slot(0);
     rig.tile.publish_status(&mut rig.adapter.producers);
@@ -253,7 +253,7 @@ fn attestation_deadline_is_silent_once_the_block_was_announced() {
 #[test]
 fn late_registration_announces_its_fee_recipient() {
     let mut rig = PreparationRig::gloas(|_| {});
-    rig.tile.payload_attributes.wanted = true;
+    rig.tile.payload_attributes.want(true);
     rig.tile.publish_status(&mut rig.adapter.producers);
     assert_eq!(rig.announced_parents(), [(1, EMPTY_HASH, [0; 20])]);
 
@@ -519,7 +519,7 @@ fn first_gloas_slot_prepares_on_the_last_fulu_payload() {
     assert!(!head.since_gloas());
     let parent = head.slot.state().latest_execution_payload_header.clone();
     rig.register(slot);
-    rig.tile.payload_attributes.wanted = true;
+    rig.tile.payload_attributes.want(true);
     let request = rig.prepare(slot);
     assert!(request.is_gloas);
     assert_eq!(request.head_block_hash, parent.block_hash);

@@ -10,26 +10,7 @@ use silver_common::{
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
 };
 
-use crate::{feedback::Feedback, stf::verify_execution_payload_bid_signature};
-
-/// The branch a bid extends: a parent beacon block and, through its full or
-/// empty payload, a parent execution payload. Bids compete within a branch.
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-pub struct BidBranch {
-    pub slot: Slot,
-    pub parent_root: B256,
-    pub parent_hash: B256,
-}
-
-impl From<&ExecutionPayloadBid> for BidBranch {
-    fn from(bid: &ExecutionPayloadBid) -> Self {
-        Self {
-            slot: bid.slot,
-            parent_root: bid.parent_block_root,
-            parent_hash: bid.parent_block_hash,
-        }
-    }
-}
+use crate::{block::BidBranch, feedback::Feedback, stf::verify_execution_payload_bid_signature};
 
 /// The block a bid names as its parent.
 pub struct BidParent<'a> {

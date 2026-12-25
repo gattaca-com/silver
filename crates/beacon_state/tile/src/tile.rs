@@ -32,6 +32,7 @@ pub use crate::attestation_root_memo;
 use crate::{
     attestation_pool::AttestationPool,
     bid_pool::BidPool,
+    block_production::{BlockProduction, PayloadAttributes, Proposal},
     envelope_arrivals::EnvelopeArrivals,
     error::RejectReason,
     fork_choice::{AnchorPayload, ForkChoice, SelectedHead},
@@ -47,9 +48,8 @@ use crate::{
     state_store::{StateStore, UnsentHead},
     sync_contribution_pool::SyncContributionPool,
     tile::{
-        block_production::{BlockProduction, Proposal},
+        block_production::PackedOperations,
         gossip::{BatchedVote, Vote},
-        payload_attributes::PayloadAttributes,
         pending_aggregates::PendingAggregates,
     },
     unverified::Unverified,
@@ -120,8 +120,10 @@ pub struct BeaconStateTile {
     aggregates: AggregateBatch,
     sync_contribution_pool: SyncContributionPool,
     proposer_settings: ProposerSettings,
-    payload_attributes: PayloadAttributes,
     block_production: BlockProduction,
+    payload_attributes: PayloadAttributes,
+    /// Reused by every block we build.
+    packed_operations: PackedOperations,
     operations: Operations,
     detection: SlashingDetection,
     proof_handoff_stalled: bool,
@@ -224,8 +226,9 @@ impl BeaconStateTile {
             aggregates: AggregateBatch::new(),
             sync_contribution_pool: SyncContributionPool::new(val_cap),
             proposer_settings: ProposerSettings::new(default_fee_recipient, validator_custody),
-            payload_attributes: PayloadAttributes::default(),
             block_production: BlockProduction::new(payload_timeout),
+            payload_attributes: PayloadAttributes::default(),
+            packed_operations: PackedOperations::default(),
             operations: Operations::new(val_cap),
             detection,
             proof_handoff_stalled: false,
@@ -777,7 +780,8 @@ impl BeaconStateTile {
             TickEvent::SlotStart(slot) => {
                 self.expire_orphans(slot, &mut adapter.producers);
                 self.pending_envelopes.expire(slot);
-                self.block_production.prune_before(slot, &mut adapter.producers);
+                self.block_production.prune_before(slot);
+                self.answer_complete(&mut adapter.producers);
                 let prev_head = self.fork_choice.find_head();
                 let advanced = self.slot_tick(slot, &mut adapter.producers);
                 if advanced || self.fork_choice.find_head() != prev_head {
@@ -812,7 +816,8 @@ impl BeaconStateTile {
                 );
             }
             BeaconApiRequest::PublishBlock { ssz, hashed_body: Some(body), .. } => {
-                self.hold_submitted_body(ssz, body)
+                let submission = self.reader.acquire_in::<routes::BoundaryProcessing>(ssz);
+                self.block_production.hold_submitted_body(submission, body)
             }
             BeaconApiRequest::AggregateAttestation {
                 request_id,

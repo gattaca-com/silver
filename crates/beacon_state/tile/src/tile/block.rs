@@ -559,8 +559,10 @@ impl BeaconStateTile {
         let body = SignedBeaconBlockView::body(data);
         let offsets = self.decode_body(data)?;
         let is_gloas = self.spec.gloas_active_at(block_epoch);
-        let HashedBody { root: body_root, fork } =
-            self.built_body_hash(block_slot, body).unwrap_or_else(|| HashedBody::of(&offsets));
+        let HashedBody { root: body_root, fork } = self
+            .block_production
+            .body_hash(block_slot, body, &self.events_producer)
+            .unwrap_or_else(|| HashedBody::of(&offsets));
 
         let block_header = BeaconBlockHeader {
             slot: block_slot,

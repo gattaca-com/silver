@@ -1,69 +1,14 @@
 use flux::spine::SpineProducers;
-use silver_beacon_state_data::{
-    B256, ExecutionAddress, ForkName, ForkWriter, PayloadWithdrawals, SLOTS_PER_EPOCH, Slot,
-    SpecConfig, SszRecord, Withdrawal,
-};
-use silver_common::{
-    BeaconStateEvent, EngineFcuReq, PreparedPayloadAttributes, ProduceBlockFailure, TCacheProducer,
-    TCacheRead, TProducer, ssz_hash_gloas::ExecutionRequestsView, ssz_view::WITHDRAWAL_SIZE,
-};
+use silver_beacon_state_data::{ForkWriter, PayloadWithdrawals, SLOTS_PER_EPOCH, Slot, SpecConfig};
+use silver_common::{EngineFcuReq, ProduceBlockFailure, ssz_hash_gloas::ExecutionRequestsView};
 
 use super::{BeaconStateTile, Producers};
 use crate::{
+    block_production::{PayloadBasis, PayloadContext, PayloadInputs},
     payload_execution_requests::requests_layout_at,
     proposer_settings::PayloadPurpose,
     stf::{self, get_expected_withdrawals},
 };
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct PayloadContext {
-    pub(super) head_block_hash: B256,
-    pub(super) fee_recipient: ExecutionAddress,
-    pub(super) target_gas_limit: u64,
-    pub(super) fork: ForkName,
-    pub(super) full_parent: bool,
-}
-
-/// What resolves without touching state, so a repeat is caught before the
-/// withdrawal sweep.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct PayloadBasis {
-    pub(super) slot: Slot,
-    pub(super) proposer: u64,
-    pub(super) head_root: B256,
-    pub(super) safe_block_hash: B256,
-    pub(super) finalized_block_hash: B256,
-    pub(super) parent_block_number: Option<u64>,
-    pub(super) timestamp: u64,
-    pub(super) context: PayloadContext,
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct PayloadInputs {
-    pub(super) prev_randao: B256,
-    pub(super) withdrawals: PayloadWithdrawals,
-}
-
-/// Every basis is announced once while the API has `payload_attributes`
-/// subscribers. `inputs` are kept for the basis they were computed on, so a
-/// slot both prepared and announced is swept once.
-#[derive(Default)]
-pub(super) struct PayloadAttributes {
-    pub(super) wanted: bool,
-    announced: Option<PayloadBasis>,
-    computed_for: Option<PayloadBasis>,
-    inputs: PayloadInputs,
-}
-
-impl PayloadBasis {
-    /// RANDAO and withdrawals do not depend on who is paid.
-    fn shares_inputs_with(&self, other: &PayloadBasis) -> bool {
-        self.slot == other.slot &&
-            self.head_root == other.head_root &&
-            self.context.fork == other.context.fork &&
-            self.context.full_parent == other.context.full_parent
-    }
-}
 
 impl BeaconStateTile {
     /// Who proposes is resolved first, so a slot with no one to pay is refused
@@ -98,7 +43,8 @@ impl BeaconStateTile {
         let EngineFcuReq { head_block_hash, safe_block_hash, finalized_block_hash, .. } =
             self.fork_choice.fcu_request();
         let (head_block_hash, full_parent) = if is_gloas {
-            self.execution_parent(slot, head_root)?
+            let (branch, full) = self.execution_branch(slot, head_root)?;
+            (branch.parent_hash, full)
         } else {
             (head_block_hash, true)
         };
@@ -145,9 +91,8 @@ impl BeaconStateTile {
         &mut self,
         basis: &PayloadBasis,
     ) -> Result<PayloadInputs, ProduceBlockFailure> {
-        let cache = &self.payload_attributes;
-        if cache.computed_for.is_some_and(|computed| computed.shares_inputs_with(basis)) {
-            return Ok(cache.inputs);
+        if let Some(inputs) = self.payload_attributes.known_inputs(basis) {
+            return Ok(inputs);
         }
         let PayloadBasis { slot, head_root, context, .. } = *basis;
         let state_id = self.epoch_start_state(self.states.last_applied(), slot);
@@ -165,10 +110,7 @@ impl BeaconStateTile {
             }
             (true, false) => withdrawals_owed_by_empty_parent(&fork),
         };
-        let inputs = PayloadInputs { prev_randao, withdrawals };
-        self.payload_attributes.computed_for = Some(*basis);
-        self.payload_attributes.inputs = inputs;
-        Ok(inputs)
+        Ok(PayloadInputs { prev_randao, withdrawals })
     }
 
     /// The EL builds for a local proposer; subscribers hear of every slot.
@@ -189,70 +131,40 @@ impl BeaconStateTile {
         wanted: bool,
         producers: &mut Producers,
     ) {
-        self.payload_attributes.wanted = wanted;
-        self.payload_attributes.announced = None;
+        self.payload_attributes.want(wanted);
         self.refresh_payload_attributes(producers);
     }
 
-    /// Follows the next slot still to be produced. The slot stays announced
-    /// through its own start, where fork choice re-decides its parent payload.
     pub(super) fn refresh_payload_attributes(&mut self, producers: &mut Producers) {
-        if !self.payload_attributes.wanted {
-            return;
-        }
         let current = self.ticker.current_slot();
         let unproduced = current.max(self.last_applied_block_slot() + 1);
-        let slot = match self.payload_attributes.announced {
-            Some(announced) if announced.slot >= current => announced.slot.max(unproduced),
-            _ => unproduced,
-        };
+        let slot = self.payload_attributes.slot_to_announce(current, unproduced);
         self.announce_payload_attributes(slot, producers);
     }
 
     pub(super) fn announce_payload_attributes(&mut self, slot: Slot, producers: &mut Producers) {
-        if !self.payload_attributes.wanted {
+        if !self.payload_attributes.wanted() {
             return;
         }
         if let Ok(basis) = self.payload_basis(slot, PayloadPurpose::Announcement) &&
-            self.payload_attributes.announced != Some(basis) &&
+            !self.payload_attributes.is_announced(&basis) &&
             let Ok(inputs) = self.payload_inputs(&basis)
         {
             self.publish_payload_attributes(&basis, &inputs, producers);
         }
     }
 
-    /// Publishes each basis once, and only to subscribers.
     pub(super) fn publish_payload_attributes(
         &mut self,
         basis: &PayloadBasis,
         inputs: &PayloadInputs,
         producers: &mut Producers,
     ) {
-        let attributes = &mut self.payload_attributes;
-        if !attributes.wanted || attributes.announced == Some(*basis) {
-            return;
+        if let Some(event) =
+            self.payload_attributes.announce(basis, inputs, &mut self.events_producer)
+        {
+            producers.produce(event);
         }
-        let mut withdrawals = None;
-        if !inputs.withdrawals.is_empty() {
-            withdrawals =
-                post_withdrawals(&mut self.events_producer, basis.slot, &inputs.withdrawals);
-            if withdrawals.is_none() {
-                return;
-            }
-        }
-        attributes.announced = Some(*basis);
-        producers.produce(BeaconStateEvent::PayloadAttributes(PreparedPayloadAttributes {
-            proposal_slot: basis.slot,
-            proposer_index: basis.proposer,
-            parent_block_root: basis.head_root,
-            parent_block_hash: basis.context.head_block_hash,
-            parent_block_number: basis.parent_block_number,
-            timestamp: basis.timestamp,
-            prev_randao: inputs.prev_randao,
-            fee_recipient: basis.context.fee_recipient,
-            target_gas_limit: basis.context.target_gas_limit,
-            withdrawals,
-        }));
     }
 }
 
@@ -281,21 +193,4 @@ fn withdrawals_owed_by_empty_parent(fork: &ForkWriter<'_>) -> PayloadWithdrawals
         withdrawals.push(*withdrawal);
     }
     withdrawals
-}
-
-fn post_withdrawals(
-    producer: &mut TProducer,
-    slot: Slot,
-    withdrawals: &[Withdrawal],
-) -> Option<TCacheRead> {
-    let len = withdrawals.len() * WITHDRAWAL_SIZE;
-    let posted = producer.write_with(len, |mut out| {
-        for withdrawal in withdrawals {
-            withdrawal.write_ssz(&mut out).expect("reserved to size");
-        }
-    });
-    if posted.is_none() {
-        silver_log::warn!(slot, "beacon_state tcache full; payload attributes not posted");
-    }
-    posted
 }
