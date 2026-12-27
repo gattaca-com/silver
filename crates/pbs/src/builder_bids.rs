@@ -16,7 +16,7 @@ use silver_ssz::ssz_view::{SignedBeaconBlockView, SignedExecutionPayloadBidView}
 use crate::{
     CONSENSUS_VERSION,
     builder_config::{BuilderConfig, MAX_BUILDER_ENTRIES, plain_http_url},
-    builder_pools::{BuilderCall, BuilderPools, MAX_REQUESTS},
+    builder_pools::{BuilderCall, BuilderPools, MAX_CONNECTIONS},
     builder_preferences::{
         BuilderPreferencesEntry, MAX_PREFERENCES, PreferenceFailures, PreferencesBody,
     },
@@ -108,7 +108,7 @@ struct RequestBuffers {
 }
 
 impl BuilderBids {
-    pub const MAX_SOCKETS: usize = MAX_REQUESTS;
+    pub const MAX_SOCKETS: usize = MAX_CONNECTIONS;
 
     pub fn new(
         registry: &Registry,
@@ -532,7 +532,11 @@ mod tests {
     use std::{
         io::{Read, Write},
         net::{TcpListener, TcpStream},
-        sync::mpsc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
         thread,
         time::Instant,
     };
@@ -543,7 +547,7 @@ mod tests {
     use super::*;
     use crate::{
         builder_config::tests::{Entry, auth_ssz, config},
-        builder_pools::PREFERENCE_CONNECTIONS,
+        builder_pools::{MAX_REQUESTS, PREFERENCE_CONNECTIONS},
         builder_preferences::tests::{entry as preferences_entry, list},
         json_payload_bid::tests::{bid_json, hex_of},
     };
@@ -577,16 +581,57 @@ mod tests {
     /// elsewhere. Requests go back as received;
     /// `silent` answers none.
     fn builder(silent: bool) -> (String, mpsc::Receiver<Vec<u8>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let (sent, received) = mpsc::channel();
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let sent = sent.clone();
-                thread::spawn(move || serve(stream.unwrap(), silent, &sent));
-            }
-        });
+        let CountedBuilder { url, received, .. } = CountedBuilder::new(silent);
         (url, received)
+    }
+
+    /// A `builder` that counts its connections.
+    struct CountedBuilder {
+        url: String,
+        received: mpsc::Receiver<Vec<u8>>,
+        accepted: Arc<AtomicUsize>,
+        closed: Arc<AtomicUsize>,
+    }
+
+    impl CountedBuilder {
+        fn new(silent: bool) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (sent, received) = mpsc::channel();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let closed = Arc::new(AtomicUsize::new(0));
+            let counts = (accepted.clone(), closed.clone());
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let (accepted, closed) = counts.clone();
+                    let sent = sent.clone();
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    thread::spawn(move || {
+                        serve(stream.unwrap(), silent, &sent);
+                        closed.fetch_add(1, Ordering::SeqCst);
+                    });
+                }
+            });
+            Self { url, received, accepted, closed }
+        }
+
+        fn accepted(&self) -> usize {
+            self.accepted.load(Ordering::SeqCst)
+        }
+
+        fn open(&self) -> usize {
+            let closed = self.closed.load(Ordering::SeqCst);
+            self.accepted() - closed
+        }
+
+        /// Waits for closes on their way here.
+        fn assert_open(&self, expected: usize) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while self.open() != expected && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(self.open(), expected, "open connections");
+        }
     }
 
     fn serve(mut stream: TcpStream, silent: bool, sent: &mpsc::Sender<Vec<u8>>) {
@@ -659,6 +704,40 @@ mod tests {
             });
         }
         answer.unwrap()
+    }
+
+    /// Asks `url` for `count` bids at once and waits for the answers.
+    fn bid_round(bids: &mut BuilderBids, readiness: &mut Readiness, url: &str, count: usize) {
+        let body = config(0, 100, &vec![entry(url, [0, 0, 100]); count]);
+        bids.request(&request(), BuilderConfig::parse(&body).unwrap());
+        assert_eq!(bids.bid_rounds.live.last().unwrap().unanswered, count);
+        answered(bids, readiness);
+    }
+
+    fn signed_block() -> Vec<u8> {
+        let mut signed_block = vec![0x55; 120];
+        signed_block[100..108].copy_from_slice(&SLOT.to_le_bytes());
+        signed_block
+    }
+
+    /// Spins until a builder has received a signed block.
+    fn received_block(
+        bids: &mut BuilderBids,
+        readiness: &mut Readiness,
+        received: &mpsc::Receiver<Vec<u8>>,
+    ) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(Instant::now() < deadline, "no submission");
+            readiness.wait(Duration::from_millis(5));
+            bids.spin(readiness.events(), &mut |_| panic!("no bid round was asked"));
+            let block = received.try_iter().find(|request| {
+                String::from_utf8_lossy(request).contains("/eth/v1/builder/beacon_blocks ")
+            });
+            if let Some(block) = block {
+                return block;
+            }
+        }
     }
 
     #[test]
@@ -744,13 +823,13 @@ mod tests {
         let mut readiness = Readiness::new(64);
         let mut bids = builder_bids(&readiness, Duration::from_secs(2));
 
-        for index in 0..MAX_REQUESTS + 2 {
+        for index in 0..MAX_CONNECTIONS + 2 {
             let body = config(0, 100, &[entry(&format!("{url}/relay/{index}"), [0, 0, 100])]);
             bids.request(&request(), BuilderConfig::parse(&body).unwrap());
             let (id, frame) = answered(&mut bids, &mut readiness);
             assert_eq!(id, 77);
             assert_eq!(BuilderBid::iter(&frame).count(), 1);
-            assert!(bids.pools.len() <= MAX_REQUESTS);
+            assert!(bids.pools.len() <= MAX_CONNECTIONS);
         }
     }
 
@@ -789,12 +868,88 @@ mod tests {
         let expected: Vec<_> = (0..MAX_REQUESTS as u64).chain([999]).collect();
         assert_eq!(answered, expected);
         bids.request(&request, BuilderConfig::parse(&body).unwrap());
-        assert_eq!(
-            bids.bid_rounds.live.last().unwrap().unanswered,
-            1,
-            "an idle pool is handed over"
-        );
-        assert_eq!(bids.pools.len(), MAX_REQUESTS);
+        assert_eq!(bids.bid_rounds.live.last().unwrap().unanswered, 1, "a new url is asked again");
+    }
+
+    #[test]
+    fn open_connections_stay_within_one_budget_across_builders() {
+        let builder = CountedBuilder::new(false);
+        let mut readiness = Readiness::new(MAX_CONNECTIONS);
+        let mut bids = builder_bids(&readiness, Duration::from_secs(5));
+
+        for index in 0..MAX_REQUESTS {
+            let url = format!("{}/{index}", builder.url);
+            bid_round(&mut bids, &mut readiness, &url, MAX_REQUESTS);
+            builder.assert_open(MAX_CONNECTIONS.min((index + 1) * MAX_REQUESTS));
+        }
+    }
+
+    #[test]
+    fn the_connection_idle_longest_closes_first() {
+        let [newer, older, last] = [(); 3].map(|_| CountedBuilder::new(false));
+        let mut readiness = Readiness::new(MAX_CONNECTIONS);
+        let mut bids = builder_bids(&readiness, Duration::from_secs(5));
+
+        bid_round(&mut bids, &mut readiness, &newer.url, 1);
+        bid_round(&mut bids, &mut readiness, &older.url, 33);
+        bid_round(&mut bids, &mut readiness, &newer.url, 32);
+        bid_round(&mut bids, &mut readiness, &last.url, 1);
+        older.assert_open(32);
+        newer.assert_open(32);
+        last.assert_open(1);
+    }
+
+    #[test]
+    fn the_builder_idle_longest_makes_way_for_a_new_url() {
+        let [reused, others] = [(); 2].map(|_| CountedBuilder::new(false));
+        let mut readiness = Readiness::new(MAX_CONNECTIONS);
+        let mut bids = builder_bids(&readiness, Duration::from_secs(5));
+
+        bid_round(&mut bids, &mut readiness, &reused.url, 1);
+        for index in 1..MAX_CONNECTIONS {
+            bid_round(&mut bids, &mut readiness, &format!("{}/{index}", others.url), 1);
+        }
+        bid_round(&mut bids, &mut readiness, &reused.url, 1);
+        bid_round(&mut bids, &mut readiness, &format!("{}/new", others.url), 1);
+        bid_round(&mut bids, &mut readiness, &reused.url, 1);
+        assert_eq!(reused.accepted(), 1);
+    }
+
+    #[test]
+    fn a_signed_block_goes_out_past_a_full_round_of_bids() {
+        for block_path in ["/bids", "/block"] {
+            let (url, received) = builder(true);
+            let mut readiness = Readiness::new(MAX_CONNECTIONS);
+            let mut bids = builder_bids(&readiness, Duration::from_secs(5));
+            let entries = vec![entry(&format!("{url}/bids"), [0, 0, 100]); MAX_REQUESTS];
+            let body = config(0, 100, &entries);
+            bids.request(&request(), BuilderConfig::parse(&body).unwrap());
+
+            bids.submit_block(&format!("{url}{block_path}"), &signed_block());
+            let block = received_block(&mut bids, &mut readiness, &received);
+            assert!(block.starts_with(format!("POST {block_path}/eth").as_bytes()));
+            assert!(block.ends_with(&signed_block()));
+        }
+    }
+
+    #[test]
+    fn a_signed_block_reuses_the_winner_s_connection_after_a_full_round() {
+        let builder = CountedBuilder::new(false);
+        let urls: Vec<_> =
+            (0..MAX_REQUESTS).map(|index| format!("{}/relay/{index}", builder.url)).collect();
+        let entries: Vec<_> = urls.iter().map(|url| entry(url, [0, 0, 100])).collect();
+        let mut readiness = Readiness::new(MAX_CONNECTIONS);
+        let mut bids = builder_bids(&readiness, Duration::from_secs(5));
+
+        let body = config(0, 100, &entries);
+        bids.request(&request(), BuilderConfig::parse(&body).unwrap());
+        let (_, frame) = answered(&mut bids, &mut readiness);
+        assert_eq!(BuilderBid::iter(&frame).count(), MAX_REQUESTS);
+
+        bids.submit_block(&urls[0], &signed_block());
+        received_block(&mut bids, &mut readiness, &builder.received);
+        assert_eq!(builder.accepted(), MAX_REQUESTS);
+        builder.assert_open(MAX_REQUESTS);
     }
 
     #[test]
@@ -802,19 +957,9 @@ mod tests {
         let (url, received) = builder(false);
         let mut readiness = Readiness::new(64);
         let mut bids = builder_bids(&readiness, Duration::from_secs(2));
-        let mut signed_block = vec![0x55; 120];
-        signed_block[100..108].copy_from_slice(&SLOT.to_le_bytes());
-        bids.submit_block(&format!("{url}/relay"), &signed_block);
+        bids.submit_block(&format!("{url}/relay"), &signed_block());
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let request = loop {
-            assert!(Instant::now() < deadline, "no submission");
-            readiness.wait(Duration::from_millis(5));
-            bids.spin(readiness.events(), &mut |_| panic!("no bid round was asked"));
-            if let Ok(request) = received.try_recv() {
-                break request;
-            }
-        };
+        let request = received_block(&mut bids, &mut readiness, &received);
         let text = String::from_utf8_lossy(&request);
         assert!(
             text.starts_with("POST /relay/eth/v1/builder/beacon_blocks HTTP/1.1\r\n"),
@@ -822,7 +967,7 @@ mod tests {
         );
         assert!(text.contains("Eth-Consensus-Version: gloas"), "{text}");
         assert!(text.contains("Content-Type: application/octet-stream"), "{text}");
-        assert!(request.ends_with(&signed_block));
+        assert!(request.ends_with(&signed_block()));
         for _ in 0..10 {
             readiness.wait(Duration::from_millis(5));
             bids.spin(readiness.events(), &mut |_| panic!("no bid round was asked"));
