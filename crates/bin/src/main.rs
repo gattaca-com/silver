@@ -373,7 +373,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     control_tile
         .set_gossip_clock(ticker.clone(), &checkpoint.state().immutable.genesis_validators_root);
     let beacon_state_tile = BeaconStateTile::new(
-        ticker,
+        ticker.clone(),
         spec.clone(),
         &config.syncing_config(),
         tcaches,
@@ -421,6 +421,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         local_enr,
         &identify,
         &spec,
+        ticker,
         beacon_state_tile.reader(),
         config.engine_config(),
         config.pbs(),

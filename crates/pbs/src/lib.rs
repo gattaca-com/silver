@@ -23,6 +23,7 @@ mod header_fetch;
 mod json_bid;
 mod json_payload_bid;
 mod registrations;
+mod warmups;
 
 pub use builder_bids::{BuilderBids, BuilderEvent};
 pub use builder_config::{BuilderConfig, BuilderEntry, plain_http_url};
