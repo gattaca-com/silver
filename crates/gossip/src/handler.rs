@@ -12,8 +12,8 @@ use silver_common::{
     BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn, GossipOffer,
     GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
     MAX_ROUTABLE_GOSSIP_DOMAINS, MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId,
-    PeerEvent, PeerId, RpcOffence, RpcSeverity, SelfBuiltGossip, SilverSpine, SilverSpineProducers,
-    StreamProtocol, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer,
+    PeerEvent, PeerId, SelfBuiltGossip, SilverSpine, SilverSpineProducers, StreamProtocol,
+    TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer,
     cell_store::PartialColumnsMode, msg_id_valid_snappy, routes, typed,
 };
 
@@ -26,11 +26,10 @@ use crate::{
         ihave_entries_len, iwant_entries_len,
     },
     dedup::DedupCache,
-    field_budget::rpc_within_field_budget,
+    field_allowance::FrameDecision,
     generated::RPCView,
     mcache::MessageCache,
     message::{copy_compressed_to_protobuf_output, handle_incoming},
-    publish_budget::{Admission, PublishBudget},
     topic_preview,
 };
 
@@ -62,7 +61,6 @@ pub struct GossipHandler {
     snap_scratch: Vec<u8>,
 
     extensions: ExtensionTracker,
-    publish_budget: PublishBudget,
     disconnected: FxHashSet<PeerConnectionId>,
     disconnect_order: VecDeque<(PeerConnectionId, NetworkInstant)>,
     processed_through: Instant,
@@ -127,11 +125,10 @@ impl GossipHandler {
             incoming_gossip_publish: ssz_gossip_publish,
             domains: ActiveDomains::new(domain),
             dedup_cache: DedupCache::default(),
-            admission: GossipAdmission::new(validator_count),
+            admission: GossipAdmission::new(validator_count, slot_duration),
             tx: GossipTx::new(protobuf_gossip_publish),
             mcache,
             extensions: ExtensionTracker::default(),
-            publish_budget: PublishBudget::new(slot_duration),
             disconnected: FxHashSet::default(),
             disconnect_order: VecDeque::new(),
             processed_through: Instant::now(),
@@ -455,19 +452,31 @@ impl GossipHandler {
             // entries toward their own; the rest of the frame is control.
             let mut counted = 0;
 
-            let gossip_proto = if !rpc_within_field_budget(buffer) {
-                silver_log::warn!(?stream_id, len = buffer.len(), "RPC field budget exceeded");
-                out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidFrame {
-                    p2p_peer: stream_id.peer(),
-                }));
-                None
-            } else {
-                match RPCView::decode_view(buffer) {
+            let gossip_proto = match self.admission.peers.admit_frame(stream_id.peer(), buffer, now)
+            {
+                FrameDecision::Decode => match RPCView::decode_view(buffer) {
                     Ok(p) => Some(p),
                     Err(e) => {
                         silver_log::debug!(?stream_id, len = buffer.len(), ?e, "RPC decode failed");
                         None
                     }
+                },
+                FrameDecision::TooManyFields => {
+                    silver_log::warn!(?stream_id, len = buffer.len(), "RPC field budget exceeded");
+                    out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidFrame {
+                        p2p_peer: stream_id.peer(),
+                    }));
+                    None
+                }
+                FrameDecision::OverAllowance { first } => {
+                    if first {
+                        silver_log::warn!(
+                            ?stream_id,
+                            "peer used up its RPC fields; dropping frames"
+                        );
+                    }
+                    out.unobserved(stream_id.peer());
+                    None
                 }
             };
             if let Some(gossip_proto) = gossip_proto {
@@ -550,30 +559,7 @@ impl GossipHandler {
                     );
                 }
 
-                let publish = &gossip_proto.publish;
-                let admission = match publish.is_empty() {
-                    true => Admission::Admitted,
-                    false => self.publish_budget.admit(stream_id.peer(), publish.len(), now),
-                };
-                let publish = match admission {
-                    Admission::Admitted => &publish[..],
-                    Admission::Dropped { first } => {
-                        if first {
-                            silver_log::warn!(
-                                ?stream_id,
-                                entries = publish.len(),
-                                "gossip publish budget exceeded"
-                            );
-                            out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::RpcMisbehaviour {
-                                p2p_peer: stream_id.peer(),
-                                severity: RpcSeverity::Fatal,
-                                offence: RpcOffence::GossipPublishSpam,
-                            }));
-                        }
-                        &[]
-                    }
-                };
-                for gossip_msg in publish {
+                for gossip_msg in &gossip_proto.publish {
                     if gossip_msg.key.is_some() ||
                         gossip_msg.signature.is_some() ||
                         gossip_msg.seqno.is_some() ||
@@ -636,7 +622,6 @@ impl GossipHandler {
             self.disconnected.remove(&peer);
             self.admission.peers.disconnected(peer);
             self.extensions.streams.remove(&peer);
-            self.publish_budget.remove(peer);
         }
 
         self.reader.free_after_ingress(drained);
@@ -766,7 +751,7 @@ mod tests {
     use crate::{
         control::MAX_WANT_IDS,
         field_budget::MAX_RPC_FIELDS,
-        generated::{ControlGraft, ControlIWant, ControlMessage, RPC},
+        generated::{ControlGraft, ControlIHave, ControlIWant, ControlMessage, RPC},
     };
 
     const PEER: PeerConnectionId = PeerConnectionId::new(1, 2);
@@ -944,6 +929,158 @@ mod tests {
             let lines = logs.iter().filter(|&&byte| byte == b'\n').count();
             assert_eq!(lines, 0, "{name}");
         }
+    }
+
+    const TOPIC: GossipTopic = GossipTopic::BeaconAttestation(0);
+    const WIRE: &str = "/eth2/00000000/beacon_attestation_0/ssz_snappy";
+
+    /// A handler subscribed to `TOPIC`, fed one frame at a time.
+    struct Fixture {
+        handler: GossipHandler,
+        adapter: SpineAdapter<SilverSpine>,
+        incoming: TProducer,
+        _spine: Box<SilverSpine>,
+        _dir: ShmemDir,
+    }
+
+    #[derive(Debug, Default, PartialEq)]
+    struct Received {
+        gossip: usize,
+        ihave_ids: Option<usize>,
+        dont_wants: usize,
+        unobserved: usize,
+        invalid_frames: usize,
+        invalid_controls: usize,
+    }
+
+    struct Observer;
+    impl Tile<SilverSpine> for Observer {
+        fn loop_body(&mut self, _: &mut SpineAdapter<SilverSpine>) {}
+    }
+
+    impl Fixture {
+        /// Slots last a day, so that no allowance returns during a test.
+        fn new() -> Self {
+            let dir = ShmemDir::new().unwrap();
+            let mut spine = Box::new(SilverSpine::new_with_base_dir(dir.path(), None));
+            let mut adapter = SpineAdapter::connect_tile(&Observer, &mut spine);
+            adapter.subscribe_broadcast::<GossipMsgIn>();
+            let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 20);
+            let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 16);
+            let mut handler = GossipHandler::new(
+                TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
+                TCache::producer(TCacheId::ControlProcessing, 1 << 16),
+                protobuf,
+                Some(GossipDomain::new([0; 4], ForkName::Fulu)),
+                Duration::from_secs(24 * 60 * 60),
+                128,
+            )
+            .unwrap();
+            handler.open_tcaches().unwrap();
+            handler.set_subscriptions([(TOPIC, [0; 4])]);
+            handler.set_slot(1);
+            Self { handler, adapter, incoming, _spine: spine, _dir: dir }
+        }
+
+        fn receive(&mut self, peer: PeerConnectionId, frame: &[u8]) -> Received {
+            let stream = P2pStreamId::new(peer, 0, StreamProtocol::GossipSub, true);
+            self.incoming.loop_start();
+            let tcache = self
+                .incoming
+                .write_with(size_of::<P2pStreamId>() + frame.len(), |buf| {
+                    let (id, body) = buf.split_at_mut(size_of::<P2pStreamId>());
+                    id.copy_from_slice(stream.as_ref());
+                    body.copy_from_slice(frame);
+                })
+                .unwrap();
+            self.adapter.produce(GossipMsgIn { p2p_id: stream, tcache });
+            self.spin()
+        }
+
+        fn spin(&mut self) -> Received {
+            let mut received = Received::default();
+            self.handler.spin(&mut self.adapter, None::<&mut TProducer>, &mut |event, _, _, _| {
+                match event {
+                    SpinEvent::IHave { received: ids, .. } => received.ihave_ids = Some(ids),
+                    SpinEvent::Event(GossipHandlerEvent::NewGossip(_)) => received.gossip += 1,
+                    SpinEvent::Event(GossipHandlerEvent::PeerEvent(event)) => match event {
+                        PeerEvent::P2pGossipDontWant { .. } => received.dont_wants += 1,
+                        PeerEvent::P2pGossipUnobserved { .. } => received.unobserved += 1,
+                        PeerEvent::P2pGossipInvalidFrame { .. } => received.invalid_frames += 1,
+                        PeerEvent::P2pGossipInvalidControl { .. } => received.invalid_controls += 1,
+                        PeerEvent::P2pGossipExtensions { .. } | PeerEvent::NewGossip { .. } => {}
+                        _ => panic!("unexpected peer event"),
+                    },
+                    _ => panic!("unexpected event"),
+                }
+            });
+            received
+        }
+
+        /// Spends a slot's fields on empty subscriptions, in turn on `peers`.
+        fn exhaust(&mut self, peers: &[PeerConnectionId]) {
+            let frame = [0x0a, 0x00].repeat(MAX_RPC_FIELDS as usize);
+            for &peer in peers.iter().cycle().take(64) {
+                assert_eq!(self.receive(peer, &frame), Received::default());
+            }
+        }
+    }
+
+    fn message_ids(count: usize) -> Vec<Vec<u8>> {
+        (0..count).map(|i| vec![i as u8; MESSAGE_ID_LEN]).collect()
+    }
+
+    fn ihave_frame(message_ids: Vec<Vec<u8>>) -> Vec<u8> {
+        let ihave = ControlIHave { topic_id: Some(WIRE.into()), message_ids, ..Default::default() };
+        let control = ControlMessage { ihave: vec![ihave], ..Default::default() };
+        RPC { control: control.into(), ..Default::default() }.encode_to_vec()
+    }
+
+    const OVER_ALLOWANCE: Received = Received {
+        gossip: 0,
+        ihave_ids: None,
+        dont_wants: 0,
+        unobserved: 1,
+        invalid_frames: 0,
+        invalid_controls: 0,
+    };
+
+    #[test]
+    fn all_connections_of_a_peer_spend_one_field_allowance() {
+        let mut fixture = Fixture::new();
+        let [first, second, reconnected, other] =
+            [1, 2, 3, 4].map(|index| PeerConnectionId::new(index, 1));
+        let id = PeerId::from_protobuf_encoded(&[1]);
+        fixture.handler.on_connect(first, id);
+        fixture.handler.on_connect(second, id);
+        fixture.handler.on_connect(other, PeerId::from_protobuf_encoded(&[2]));
+        let advert = ihave_frame(message_ids(100));
+
+        fixture.exhaust(&[first, second]);
+        assert_eq!(fixture.receive(first, &advert), OVER_ALLOWANCE);
+        assert_eq!(fixture.receive(second, &advert), OVER_ALLOWANCE);
+
+        fixture.handler.on_disconnect(first, NetworkInstant::now());
+        fixture.handler.on_disconnect(second, NetworkInstant::now());
+        fixture.spin();
+        fixture.handler.on_connect(reconnected, id);
+        assert_eq!(fixture.receive(reconnected, &advert), OVER_ALLOWANCE);
+
+        assert_eq!(fixture.receive(other, &advert).ihave_ids, Some(100));
+    }
+
+    #[test]
+    fn a_peer_over_its_allowance_is_logged_once() {
+        static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        let mut fixture = Fixture::new();
+        fixture.exhaust(&[PEER]);
+        let _guard =
+            tracing_subscriber::fmt().with_writer(|| LOGS.make_writer()).finish().set_default();
+        for _ in 0..10 {
+            assert_eq!(fixture.receive(PEER, &ihave_frame(message_ids(100))), OVER_ALLOWANCE);
+        }
+        let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
+        assert_eq!(logs.lines().count(), 1, "{logs}");
     }
 
     #[test]

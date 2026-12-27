@@ -684,27 +684,28 @@ mod tests {
 
     #[test]
     fn id_lists_are_cut_to_the_field_budget() {
-        use crate::field_budget::rpc_within_field_budget;
+        use crate::field_budget::count_fields;
 
         let ids = vec![MessageId::default(); MAX_RPC_FIELDS as usize + 1];
         let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 20);
 
         let read = copy_ihaves_to_protobuf_output(&mut producer, "t", ids.iter()).unwrap();
         let frame = read_bytes(read, &producer);
-        assert!(rpc_within_field_budget(&frame));
+        assert_eq!(count_fields(&frame, MAX_RPC_FIELDS), Some(MAX_RPC_FIELDS));
         let rpc = RPCView::decode_view(&frame).unwrap();
         let ihave = rpc.control.as_option().unwrap().ihave.iter().next().unwrap();
         assert_eq!(ihave.message_ids.len(), MAX_IHAVE_IDS);
 
         let read = copy_iwants_to_protobuf_output(&mut producer, ids.iter()).unwrap();
         let frame = read_bytes(read, &producer);
-        assert!(rpc_within_field_budget(&frame));
+        assert_eq!(count_fields(&frame, MAX_RPC_FIELDS), Some(MAX_RPC_FIELDS));
         let rpc = RPCView::decode_view(&frame).unwrap();
         let iwant = rpc.control.as_option().unwrap().iwant.iter().next().unwrap();
         assert_eq!(iwant.message_ids.len(), MAX_WANT_IDS);
 
         let read = copy_idontwants_to_protobuf_output(&mut producer, ids.iter()).unwrap();
-        assert!(rpc_within_field_budget(&read_bytes(read, &producer)));
+        let frame = read_bytes(read, &producer);
+        assert_eq!(count_fields(&frame, MAX_RPC_FIELDS), Some(MAX_RPC_FIELDS));
     }
 
     /// Charge all IDs to the budget. Only request IDs we could recognise.

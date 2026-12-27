@@ -1,5 +1,6 @@
 mod control;
 mod dedup;
+mod field_allowance;
 mod field_budget;
 #[path = "generated/protobuf.gossipsub.rs"]
 #[allow(dead_code)]
@@ -11,7 +12,6 @@ mod handler;
 mod mcache;
 mod message;
 mod partial;
-mod publish_budget;
 mod tx;
 
 pub use control::{

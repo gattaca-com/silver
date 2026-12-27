@@ -1,9 +1,11 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fxhash::FxHashMap;
 use silver_common::{
     ATTESTATION_SUBNETS, GossipKind, GossipTopic, PeerConnectionId, PeerId, SLOTS_PER_EPOCH,
 };
+
+use crate::field_allowance::{FieldAllowance, FrameDecision};
 
 #[derive(Clone, Copy, Default)]
 struct Credit {
@@ -21,8 +23,8 @@ pub(super) struct GossipAdmission {
 }
 
 impl GossipAdmission {
-    pub(super) fn new(validators: usize) -> Self {
-        Self { peers: PeerLimits::new(validators), ..Self::default() }
+    pub(super) fn new(validators: usize, slot_duration: Duration) -> Self {
+        Self { peers: PeerLimits::new(validators, slot_duration), ..Self::default() }
     }
 
     pub(super) fn loop_start(&mut self) {
@@ -76,6 +78,7 @@ struct Window {
 #[derive(Default)]
 struct Peer {
     connections: usize,
+    fields: FieldAllowance,
     topics: FxHashMap<GossipTopic, Window>,
 }
 
@@ -95,6 +98,7 @@ impl Peer {
 #[derive(Default)]
 pub(super) struct PeerLimits {
     slot: Option<u64>,
+    slot_nanos: u128,
     has_bans: bool,
     attestation_limit: usize,
     identities: FxHashMap<PeerId, PeerConnectionId>,
@@ -111,11 +115,16 @@ pub(super) enum Decision {
 }
 
 impl PeerLimits {
-    pub(super) fn new(validators: usize) -> Self {
+    pub(super) fn new(validators: usize, slot_duration: Duration) -> Self {
+        assert!(!slot_duration.is_zero(), "slot duration must be positive");
         // Four times the expected votes per subnet, with room for a committee
         // even on networks that use fewer than 64 committees per slot.
         let per_subnet = validators.div_ceil(SLOTS_PER_EPOCH as usize * ATTESTATION_SUBNETS);
-        Self { attestation_limit: 4 * per_subnet.max(128), ..Self::default() }
+        Self {
+            slot_nanos: slot_duration.as_nanos(),
+            attestation_limit: 4 * per_subnet.max(128),
+            ..Self::default()
+        }
     }
 
     pub(super) fn connected(&mut self, connection: PeerConnectionId, id: PeerId) {
@@ -129,6 +138,7 @@ impl PeerLimits {
         let peer = self.peers.entry(key).or_default();
         peer.connections += 1;
         if let Some(early) = early {
+            peer.fields.merge(early.fields);
             for (topic, w) in early.topics {
                 if Some(w.slot) == self.slot {
                     let merged = peer.window(topic, w.slot);
@@ -199,6 +209,16 @@ impl PeerLimits {
             .is_some_and(|w| w.banned && self.slot == Some(w.slot))
     }
 
+    pub(super) fn admit_frame(
+        &mut self,
+        connection: PeerConnectionId,
+        rpc: &[u8],
+        now: Instant,
+    ) -> FrameDecision {
+        let key = self.connections.get(&connection).map_or(connection, |&(_, key)| key);
+        self.peers.entry(key).or_default().fields.admit(rpc, self.slot_nanos, now)
+    }
+
     pub(super) fn admit(&mut self, connection: PeerConnectionId, topic: GossipTopic) -> Decision {
         let key = self.connections.get(&connection).map_or(connection, |&(_, key)| key);
         // A standalone decoder without a chain clock has no slot window.
@@ -227,11 +247,12 @@ impl PeerLimits {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use Decision::*;
 
     use super::*;
+    use crate::field_budget::MAX_RPC_FIELDS;
+
+    const SLOT: Duration = Duration::from_secs(12);
 
     const A: PeerConnectionId = PeerConnectionId::new(1, 1);
     const B: PeerConnectionId = PeerConnectionId::new(2, 1);
@@ -240,7 +261,7 @@ mod tests {
 
     #[test]
     fn same_identity_shares_limits_through_reconnect_without_penalising_a_reused_index() {
-        let mut peers = PeerLimits::new(1_000_000);
+        let mut peers = PeerLimits::new(1_000_000, SLOT);
         let id = PeerId::from_protobuf_encoded(&[1]);
         peers.set_slot(42);
         peers.connected(A, id);
@@ -265,7 +286,7 @@ mod tests {
 
     #[test]
     fn early_frames_merge_on_connect_and_stale_feedback_does_not_renew_a_ban() {
-        let mut peers = PeerLimits::new(128);
+        let mut peers = PeerLimits::new(128, SLOT);
         peers.set_slot(1);
         let id = PeerId::from_protobuf_encoded(&[3]);
         peers.connected(A, id);
@@ -287,8 +308,31 @@ mod tests {
     }
 
     #[test]
+    fn early_frames_spend_the_fields_of_the_peer_that_sent_them() {
+        let start = Instant::now();
+        let frame = [0x0a, 0x00].repeat(MAX_RPC_FIELDS as usize);
+        // Without a chain clock.
+        let mut peers = PeerLimits::new(128, SLOT);
+        let id = PeerId::from_protobuf_encoded(&[4]);
+        peers.connected(A, id);
+        for (connection, frames) in [(A, 31), (B, 33)] {
+            for _ in 0..frames {
+                assert_eq!(peers.admit_frame(connection, &frame, start), FrameDecision::Decode);
+            }
+        }
+        peers.connected(B, id);
+        for (connection, first) in [(A, true), (B, false)] {
+            assert_eq!(
+                peers.admit_frame(connection, &frame, start),
+                FrameDecision::OverAllowance { first }
+            );
+        }
+        assert_eq!(peers.admit_frame(B, &frame, start + SLOT), FrameDecision::Decode);
+    }
+
+    #[test]
     fn credits_cover_all_writers_and_skip_scans_on_the_unprotected_path() {
-        let mut admission = GossipAdmission::new(128);
+        let mut admission = GossipAdmission::new(128, SLOT);
         let block = GossipKind::BeaconBlock;
         let vote = GossipKind::BeaconAttestation;
         let no_scan = |_| panic!("unexpected capacity scan");
