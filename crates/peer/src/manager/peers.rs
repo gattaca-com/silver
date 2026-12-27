@@ -351,7 +351,7 @@ impl PeerManager {
 
     /// No log: a flood would write one line per message.
     ///
-    /// The message was credited P2 and P3 on arrival, before validation.
+    /// The message was credited P3 on arrival, before validation.
     /// Ignored for its slot it was never delivered, so the credit goes back.
     pub(super) fn add_out_of_range_delivery(&mut self, conn: PeerConnectionId, topic: GossipTopic) {
         let meshed = self.mesh.get(&topic).is_some_and(|meshes| meshes.contains(conn));
@@ -359,11 +359,8 @@ impl PeerManager {
             return;
         };
         peer.behaviour_penalty += OUT_OF_RANGE_PENALTY;
-        if let Some(t) = peer.topic_stats.get_mut(&topic) {
-            t.first_deliveries = (t.first_deliveries - 1.0).max(0.0);
-            if meshed {
-                t.mesh_deliveries = (t.mesh_deliveries - 1.0).max(0.0);
-            }
+        if meshed && let Some(t) = peer.topic_stats.get_mut(&topic) {
+            t.mesh_deliveries = (t.mesh_deliveries - 1.0).max(0.0);
         }
     }
 

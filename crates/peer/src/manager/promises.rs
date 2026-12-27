@@ -279,8 +279,9 @@ impl PeerManager {
     }
 
     /// The first recognised delivery clears every wait for this ID before
-    /// validation. Credit the sender and tell the other mesh peers to stop
-    /// sending copies.
+    /// validation. The sender earns P3 now, as a syncing node validates
+    /// nothing and would prune its whole mesh, but P2 only once we relay it.
+    /// Tell the other mesh peers to stop sending copies.
     #[timed]
     pub(super) fn on_new_gossip(
         &mut self,
@@ -294,14 +295,6 @@ impl PeerManager {
         crate::counters::GossipTopicCounters::recv(topic);
 
         self.promises.remove(&msg_hash);
-
-        if !matches!(topic, GossipTopic::DataColumnSidecar(_)) &&
-            let Some(peer) = self.peers.get_mut(&sender_conn)
-        {
-            let t = peer.topic_stats.entry(topic).or_default();
-            // P2 — first-delivery credit (capped + weighted in `compute_score`).
-            t.first_deliveries += 1.0;
-        }
 
         if !matches!(topic, GossipTopic::DataColumnSidecar(_)) {
             let credited_peer = self.credit_mesh_delivery(sender_conn, topic);
@@ -429,6 +422,12 @@ impl PeerManager {
             GossipFlowCounters::published(topic);
         } else {
             GossipFlowCounters::accepted(topic);
+            // A column earned its credit with its own verdict.
+            if !matches!(topic, GossipTopic::DataColumnSidecar(_)) &&
+                let Some(peer) = self.peers.get_mut(&sender)
+            {
+                peer.topic_stats.entry(topic).or_default().first_deliveries += 1.0;
+            }
         }
         let meshed = self.mesh.get(&topic).and_then(|m| m.get(digest));
         let mesh_len = meshed.map_or(0, |mesh| mesh.peers.len());
@@ -540,7 +539,8 @@ mod tests {
     use std::{io::Write as _, time::Duration};
 
     use silver_common::{
-        PeerEvent, SszCache, StreamProtocol, SyncUpdate, TCache, TCacheId, TCacheProducer,
+        P2pStreamId, PeerEvent, SszCache, StreamProtocol, SyncUpdate, TCache, TCacheId,
+        TCacheProducer,
     };
     use silver_config::ScoreParams;
 
@@ -574,6 +574,158 @@ mod tests {
         use std::io::Write as _;
         reservation.write_all(&[0u8; 64]).unwrap();
         reservation.read()
+    }
+
+    fn new_gossip(conn: usize, topic: GossipTopic, id: u8) -> PeerEvent {
+        PeerEvent::NewGossip {
+            p2p_peer: connection_id(conn),
+            topic,
+            msg_hash: MessageId { id: [id; 20] },
+            recv_ts: Nanos::from_secs(10),
+            idontwant: None,
+        }
+    }
+
+    fn send_gossip(originator_stream_id: P2pStreamId, topic: GossipTopic, id: u8) -> PeerEvent {
+        PeerEvent::SendGossip {
+            originator_stream_id,
+            topic,
+            domain: test_domain(),
+            ssz_cache: SszCache::Gossip,
+            msg_hash: MessageId { id: [id; 20] },
+            recv_ts: Nanos::from_secs(10),
+            protobuf: mk_tcache_read(),
+            ssz: mk_tcache_read(),
+        }
+    }
+
+    fn gossip_stream(conn: usize) -> P2pStreamId {
+        P2pStreamId::new(connection_id(conn), 0, StreamProtocol::GossipSub, true)
+    }
+
+    /// Two peers meshed on `topic`.
+    fn meshed_pair(topic: GossipTopic, now: Instant) -> PeerManager {
+        let (mut mgr, mut cap) = fixture(vec![topic], ScoreParams::default());
+        for conn in 1..=2 {
+            connect(&mut mgr, &mut cap, connection_id(conn), conn as u8, now);
+            let digest = mgr.current_digest();
+            mgr.do_graft(
+                connection_id(conn),
+                peer_id(conn as u8),
+                topic,
+                digest,
+                now,
+                false,
+                &mut |_| {},
+            );
+        }
+        mgr
+    }
+
+    fn first_deliveries(mgr: &PeerManager, conn: usize, topic: GossipTopic) -> f64 {
+        mgr.peers[&connection_id(conn)]
+            .topic_stats
+            .get(&topic)
+            .map_or(0.0, |stats| stats.first_deliveries)
+    }
+
+    #[test]
+    fn ignored_gossip_earns_no_first_delivery_credit() {
+        let now = Instant::now();
+        let topic = GossipTopic::BeaconBlock;
+        let mut mgr = meshed_pair(topic, now);
+        for id in 0..50 {
+            mgr.handle_event(new_gossip(1, topic, id), now, &mut |_| {});
+        }
+        assert_eq!(first_deliveries(&mgr, 1, topic), 0.0);
+        assert_eq!(mgr.peers[&connection_id(1)].topic_stats[&topic].mesh_deliveries, 50.0);
+    }
+
+    #[test]
+    fn relayed_gossip_credits_only_its_first_sender() {
+        let now = Instant::now();
+        let topic = GossipTopic::BeaconBlock;
+        let mut mgr = meshed_pair(topic, now);
+
+        mgr.handle_event(new_gossip(1, topic, 7), now, &mut |_| {});
+        let duplicate = PeerEvent::GossipDuplicate {
+            p2p_peer: connection_id(2),
+            topic,
+            hash: MessageId { id: [7; 20] },
+            recv_ts: Nanos::from_secs(10),
+        };
+        mgr.handle_event(duplicate, now, &mut |_| {});
+        assert_eq!(first_deliveries(&mgr, 1, topic), 0.0, "not validated yet");
+
+        mgr.handle_event(send_gossip(gossip_stream(1), topic, 7), now, &mut |_| {});
+        assert_eq!(first_deliveries(&mgr, 1, topic), 1.0);
+        assert_eq!(first_deliveries(&mgr, 2, topic), 0.0);
+    }
+
+    #[test]
+    fn relayed_column_is_credited_by_its_verdict_only() {
+        let now = Instant::now();
+        let topic = GossipTopic::DataColumnSidecar(3);
+        let mut mgr = meshed_pair(topic, now);
+        mgr.handle_event(new_gossip(1, topic, 7), now, &mut |_| {});
+        let verdict = PeerEvent::ColumnVerdict {
+            p2p_peer: connection_id(1),
+            block_root: [7; 32],
+            column: 3,
+            recv_ts: Nanos::from_secs(10),
+            accepted: true,
+        };
+        mgr.handle_event(verdict, now, &mut |_| {});
+        mgr.handle_event(send_gossip(gossip_stream(1), topic, 7), now, &mut |_| {});
+        assert_eq!(first_deliveries(&mgr, 1, topic), 1.0);
+    }
+
+    #[test]
+    fn local_publish_credits_no_peer() {
+        let now = Instant::now();
+        let topic = GossipTopic::BeaconBlock;
+        let mut mgr = meshed_pair(topic, now);
+        mgr.handle_event(send_gossip(LOCAL_GOSSIP_STREAM_ID, topic, 7), now, &mut |_| {});
+        assert_eq!(mgr.peers.len(), 2);
+        assert_eq!(first_deliveries(&mgr, 1, topic), 0.0);
+        assert_eq!(first_deliveries(&mgr, 2, topic), 0.0);
+    }
+
+    #[test]
+    fn out_of_range_gossip_keeps_credit_earned_earlier() {
+        let now = Instant::now();
+        let topic = GossipTopic::BeaconBlock;
+        let mut mgr = meshed_pair(topic, now);
+        mgr.handle_event(new_gossip(1, topic, 0), now, &mut |_| {});
+        mgr.handle_event(send_gossip(gossip_stream(1), topic, 0), now, &mut |_| {});
+        for id in 1..=5 {
+            mgr.handle_event(new_gossip(1, topic, id), now, &mut |_| {});
+            let out_of_range = PeerEvent::P2pGossipOutOfRange { p2p_peer: connection_id(1), topic };
+            mgr.handle_event(out_of_range, now, &mut |_| {});
+        }
+        assert_eq!(first_deliveries(&mgr, 1, topic), 1.0);
+        assert_eq!(mgr.peers[&connection_id(1)].topic_stats[&topic].mesh_deliveries, 1.0);
+    }
+
+    #[test]
+    fn mesh_survives_a_sync_that_ignores_all_gossip() {
+        let start = Instant::now();
+        let topic = GossipTopic::BeaconBlock;
+        let mut mgr = meshed_pair(topic, start);
+        let slot = mgr.params.score_decay_interval;
+        let slots_past_grace = 40;
+        assert!(
+            (slot * slots_past_grace).as_secs_f64() >
+                mgr.params.mesh_message_deliveries_activation_s
+        );
+
+        for elapsed in 1..=slots_past_grace {
+            let now = start + slot * elapsed;
+            mgr.handle_event(new_gossip(1, topic, elapsed as u8), now, &mut |_| {});
+            mgr.run_tick(now, &mut |_| {});
+        }
+        assert!(mgr.score(connection_id(1)).unwrap() >= 0.0);
+        assert_eq!(mgr.test_mesh(topic), [connection_id(1)], "only the silent peer is pruned");
     }
 
     #[test]
@@ -1019,11 +1171,13 @@ mod tests {
     }
 
     #[test]
-    fn new_inbound_fulfils_promise_and_credits_p2() {
+    fn new_inbound_fulfils_promise() {
         let mut now = Instant::now();
         let mut params = ScoreParams::default();
         params.iwant_followup = Duration::from_secs(3);
         params.heartbeat_interval = Duration::from_millis(100);
+        // Zero free budget so a single broken promise shows in the score.
+        params.behaviour_penalty_threshold = 0.0;
         let (mut mgr, mut cap) = fixture(vec![], params);
         connect(&mut mgr, &mut cap, connection_id(1), 1, now);
 
