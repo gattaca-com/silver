@@ -559,6 +559,7 @@ impl GossipHandler {
                     );
                 }
 
+                let mut invalid_publish = false;
                 for gossip_msg in &gossip_proto.publish {
                     if gossip_msg.key.is_some() ||
                         gossip_msg.signature.is_some() ||
@@ -566,9 +567,7 @@ impl GossipHandler {
                         gossip_msg.from.is_some()
                     {
                         // Spec violation
-                        out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidFrame {
-                            p2p_peer: stream_id.peer(),
-                        }));
+                        invalid_publish = true;
                         continue;
                     }
                     if let Some(snappy_data) = gossip_msg.data {
@@ -598,7 +597,14 @@ impl GossipHandler {
                                 "error handling incoming gossip message"
                             );
                         }
+                    } else {
+                        invalid_publish = true;
                     }
+                }
+                if invalid_publish {
+                    out.emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidFrame {
+                        p2p_peer: stream_id.peer(),
+                    }));
                 }
             }
             GossipTrafficBytes::Recv.add(GossipTraffic::CONTROL, buffer.len() - counted);
@@ -751,7 +757,9 @@ mod tests {
     use crate::{
         control::MAX_WANT_IDS,
         field_budget::MAX_RPC_FIELDS,
-        generated::{ControlGraft, ControlIHave, ControlIWant, ControlMessage, RPC},
+        generated::{
+            ControlGraft, ControlIHave, ControlIWant, ControlMessage, Message as Publish, RPC,
+        },
     };
 
     const PEER: PeerConnectionId = PeerConnectionId::new(1, 2);
@@ -1081,6 +1089,27 @@ mod tests {
         }
         let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
         assert_eq!(logs.lines().count(), 1, "{logs}");
+    }
+
+    #[test]
+    fn unusable_publishes_are_reported_once_and_spare_their_siblings() {
+        let valid = Publish {
+            topic: WIRE.into(),
+            data: Some(snap::raw::Encoder::new().compress_vec(&[0; SINGLE_ATT_SIZE]).unwrap()),
+            ..Default::default()
+        };
+        let signed = Publish { signature: Some(vec![1]), ..valid.clone() };
+        let empty = Publish { data: None, ..valid.clone() };
+        let frame = |publish| RPC { publish, ..Default::default() }.encode_to_vec();
+        let mut fixture = Fixture::new();
+
+        let invalid = Received { invalid_frames: 1, ..Default::default() };
+        assert_eq!(fixture.receive(PEER, &frame(vec![empty.clone(); 100])), invalid);
+        assert_eq!(fixture.receive(PEER, &frame(vec![signed.clone(); 100])), invalid);
+        assert_eq!(
+            fixture.receive(PEER, &frame(vec![empty.clone(), signed.clone(), valid, signed])),
+            Received { gossip: 1, invalid_frames: 1, ..Default::default() }
+        );
     }
 
     #[test]
