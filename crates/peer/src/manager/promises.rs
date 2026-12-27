@@ -102,26 +102,28 @@ impl PeerManager {
         let Some(peer) = self.peers.get_mut(&conn) else {
             return;
         };
+        let below_threshold = peer.gossip_gate_score() < self.params.gossip_threshold;
+        let counters = &mut peer.heartbeat_counters;
         let max_ids = self.params.max_ihave_length;
-        let ihaves_before = peer.ihaves_received;
-        peer.ihave_frames_received = peer.ihave_frames_received.saturating_add(1);
-        peer.ihaves_received =
-            peer.ihaves_received.saturating_add(u16::try_from(received).unwrap_or(u16::MAX));
+        let ihaves_before = counters.ihaves_received;
+        counters.ihave_frames_received = counters.ihave_frames_received.saturating_add(1);
+        counters.ihaves_received =
+            counters.ihaves_received.saturating_add(u16::try_from(received).unwrap_or(u16::MAX));
 
-        let budget = match peer.ihave_frames_received > self.params.max_ihave_messages ||
-            peer.gossip_gate_score() < self.params.gossip_threshold
+        let budget = match counters.ihave_frames_received > self.params.max_ihave_messages ||
+            below_threshold
         {
             true => 0,
             false => max_ids
                 .saturating_sub(ihaves_before)
-                .min(max_ids.saturating_sub(peer.iwant_ids_sent)),
+                .min(max_ids.saturating_sub(counters.iwant_ids_sent)),
         };
         let wanted = &wanted[..wanted.len().min(usize::from(budget))];
         if wanted.is_empty() {
             return;
         }
         let Some(seq) = queue_iwant(wanted) else { return };
-        peer.iwant_ids_sent = peer.iwant_ids_sent.saturating_add(wanted.len() as u16);
+        counters.iwant_ids_sent = counters.iwant_ids_sent.saturating_add(wanted.len() as u16);
 
         let mut offers = Vec::with_capacity(wanted.len());
         for &offer in wanted {
@@ -202,7 +204,7 @@ impl PeerManager {
             return;
         };
         // A compliant peer asks for at most `max_ihave_length` ids per heartbeat.
-        if peer.iwant_ids_served >= self.params.max_ihave_length {
+        if peer.heartbeat_counters.iwant_ids_served >= self.params.max_ihave_length {
             return;
         }
         if peer.msg_cache_insert(hash) > 2 {
@@ -212,7 +214,7 @@ impl PeerManager {
         if peer.gossip_gate_score() < self.params.gossip_threshold {
             return;
         }
-        peer.iwant_ids_served += 1;
+        peer.heartbeat_counters.iwant_ids_served += 1;
         if let Some(slot) = traffic.topic_slot() {
             GossipFlowCounters::iwant_served(slot);
         }
@@ -229,10 +231,10 @@ impl PeerManager {
         let Some(peer) = self.peers.get_mut(&conn) else {
             return;
         };
-        if peer.idontwant_ids_received >= MAX_IDONTWANT_IDS_PER_HEARTBEAT {
+        if peer.heartbeat_counters.idontwant_ids_received >= MAX_IDONTWANT_IDS_PER_HEARTBEAT {
             return;
         }
-        peer.idontwant_ids_received += 1;
+        peer.heartbeat_counters.idontwant_ids_received += 1;
         peer.msg_cache_insert(hash);
     }
 
@@ -1416,6 +1418,87 @@ mod tests {
         mgr.run_tick(next_heartbeat, &mut |c| cap.0.push(c));
         dont_want(&mut mgr, &mut cap, over_cap, next_heartbeat);
         assert!(mgr.peers[&connection_id(1)].msg_cache_contains(&over_cap));
+    }
+
+    /// Whether one more IHAVE, IWANT and IDONTWANT from the peer take effect.
+    fn control_honoured(
+        mgr: &mut PeerManager,
+        conn: PeerConnectionId,
+        id: MessageId,
+        now: Instant,
+    ) -> [bool; 3] {
+        let mut asked = false;
+        mgr.offer(conn, 1, &[id], now, |_| {
+            asked = true;
+            Some(1)
+        });
+        mgr.on_idontwant_received(conn, id);
+        let recorded = mgr.peers[&conn].msg_cache_contains(&id);
+        let mut served = false;
+        mgr.on_iwant_received(conn, id, mk_tcache_read(), GossipTraffic::CONTROL, &mut |_| {
+            served = true;
+        });
+        [asked, served, recorded]
+    }
+
+    fn spend_heartbeat_allowance(mgr: &mut PeerManager, conn: PeerConnectionId, now: Instant) {
+        for index in 0..=u32::from(MAX_IDONTWANT_IDS_PER_HEARTBEAT) {
+            control_honoured(mgr, conn, sprayed_id(0, index), now);
+        }
+        assert_eq!(control_honoured(mgr, conn, sprayed_id(1, 0), now), [false; 3]);
+    }
+
+    #[test]
+    fn reconnecting_keeps_the_heartbeat_allowance() {
+        let mut params = ScoreParams::default();
+        params.max_ihave_length = 10;
+        let (mut mgr, mut cap) = fixture(vec![], params);
+        let now = mgr.last_heartbeat;
+        let next_heartbeat = now + mgr.params.heartbeat_interval;
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
+        let mut reconnect = |mgr: &mut PeerManager, from, to| {
+            mgr.on_disconnected(connection_id(from), now, "test", &mut |_| {});
+            connect(mgr, &mut cap, connection_id(to), 1, now);
+        };
+        control_honoured(&mut mgr, connection_id(1), sprayed_id(2, 0), now);
+
+        reconnect(&mut mgr, 1, 2);
+        let unspent = control_honoured(&mut mgr, connection_id(2), sprayed_id(3, 0), now);
+        assert_eq!(unspent, [true; 3], "the rest of the allowance is still there");
+        spend_heartbeat_allowance(&mut mgr, connection_id(2), now);
+
+        reconnect(&mut mgr, 2, 3);
+        let spent = control_honoured(&mut mgr, connection_id(3), sprayed_id(4, 0), now);
+        assert_eq!(spent, [false; 3], "[IHAVE, IWANT, IDONTWANT]");
+
+        mgr.run_tick(next_heartbeat, &mut |_| {});
+        let renewed =
+            control_honoured(&mut mgr, connection_id(3), sprayed_id(5, 0), next_heartbeat);
+        assert_eq!(renewed, [true; 3], "[IHAVE, IWANT, IDONTWANT]");
+    }
+
+    /// One pass handles its disconnects before the heartbeat due in it, so both
+    /// carry the same time.
+    #[test]
+    fn disconnect_just_before_a_due_heartbeat_belongs_to_the_old_one() {
+        let mut params = ScoreParams::default();
+        params.max_ihave_length = 10;
+        let (mut mgr, mut cap) = fixture(vec![], params);
+        let now = mgr.last_heartbeat;
+        let due = now + mgr.params.heartbeat_interval;
+        connect(&mut mgr, &mut cap, connection_id(1), 1, now);
+        spend_heartbeat_allowance(&mut mgr, connection_id(1), now);
+
+        mgr.on_disconnected(connection_id(1), due, "test", &mut |_| {});
+        connect(&mut mgr, &mut cap, connection_id(2), 1, due);
+        let before = control_honoured(&mut mgr, connection_id(2), sprayed_id(2, 0), due);
+        assert_eq!(before, [false; 3], "[IHAVE, IWANT, IDONTWANT]");
+
+        mgr.on_disconnected(connection_id(2), due, "test", &mut |_| {});
+        mgr.run_tick(due, &mut |_| {});
+        connect(&mut mgr, &mut cap, connection_id(3), 1, due);
+        let after = control_honoured(&mut mgr, connection_id(3), sprayed_id(3, 0), due);
+        assert_eq!(after, [true; 3], "[IHAVE, IWANT, IDONTWANT]");
     }
 
     #[test]
