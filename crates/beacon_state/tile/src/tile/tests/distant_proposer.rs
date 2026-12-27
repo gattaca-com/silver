@@ -198,6 +198,20 @@ fn gossip_and_rpc_pace_distant_checks_apart() {
 }
 
 #[test]
+fn a_block_ignored_while_syncing_does_not_delay_the_next_check() {
+    let slot = 3 * SLOTS_PER_EPOCH;
+    let mut rig = Rig::new(slot);
+    let parent = rig.cold_parent(0xA0);
+    let block = misproposed_block(slot, parent);
+
+    rig.tile.sync_target = SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] };
+    assert_eq!(rig.deliver(BlockSource::Gossip, &block), Outcome::Ignored);
+
+    rig.tile.sync_target = SyncUpdate::Following;
+    assert_eq!(rig.deliver(BlockSource::Gossip, &block), Outcome::Rejected);
+}
+
+#[test]
 fn a_known_schedule_needs_no_distant_check() {
     let slot = 3 * SLOTS_PER_EPOCH;
     let mut rig = Rig::new(slot + 2);

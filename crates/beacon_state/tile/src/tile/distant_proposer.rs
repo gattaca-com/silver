@@ -121,7 +121,8 @@ impl BeaconStateTile {
             });
             if let Some(source) = paced {
                 let wall_slot = self.ticker.current_slot();
-                let admitted = self.distant_checks.admit(source, &block_root, wall_slot, epochs);
+                let admitted = !self.sync_target.is_syncing() &&
+                    self.distant_checks.admit(source, &block_root, wall_slot, epochs);
                 return Err(if admitted {
                     PrecheckError::AwaitingProposer { block_root }
                 } else {

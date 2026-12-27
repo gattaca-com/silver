@@ -73,7 +73,6 @@ impl<C: TreeSpec> HashingWriter<C> {
         self.loaded = Some(Committed::Entry(id));
     }
 
-    /// The last commit is now `id`.
     pub(super) fn moved(&mut self, id: Id<TreeGroup<C>>) {
         self.loaded = Some(Committed::Entry(id));
     }
