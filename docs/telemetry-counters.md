@@ -95,6 +95,9 @@ Query the same host, e.g. over its HTTP interface (port 8123 by default).
    sed 's/\x1b\[[0-9;]*m//g' "$LOG_PATH/silver.<date>" | grep '<template words>' | grep '<HH:MM>'
    ```
 
+   A file that reaches 1 GiB moves to `silver.old`, so search that too for
+   earlier lines of the same day.
+
 4. Correlate with `counters` and `block_events` for the same slots.
 
 ## Cluster alerts
