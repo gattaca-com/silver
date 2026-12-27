@@ -954,7 +954,7 @@ impl PeerManager {
         backoff: Duration,
     ) {
         let Some(deadline) = now.checked_add(backoff) else {
-            silver_log::warn!(
+            silver_log::debug!(
                 p2p_peer = ?conn,
                 ?key,
                 ?backoff,

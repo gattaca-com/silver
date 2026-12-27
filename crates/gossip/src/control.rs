@@ -166,10 +166,10 @@ pub(super) fn handle_iwants<'a>(
             } else {
                 match mcache.history(&hash) {
                     Some(ts) => {
-                        silver_log::info!(?stream_id, ?hash, elapsed=?ts.elapsed(),  "IWANT for message > 8.4s old");
+                        silver_log::debug!(?stream_id, ?hash, elapsed=?ts.elapsed(),  "IWANT for message > 8.4s old");
                     }
                     None => {
-                        silver_log::warn!(?stream_id, ?hash, "WANT message not in cache");
+                        silver_log::debug!(?stream_id, ?hash, "WANT message not in cache");
                     }
                 }
             }
@@ -570,7 +570,7 @@ fn gossip_topic(
     parsed: Result<(GossipTopic, GossipDomain), Error>,
 ) -> Result<(GossipTopic, [u8; 4]), Error> {
     parsed.map(|(topic, domain)| (topic, domain.digest())).inspect_err(|_| {
-        silver_log::warn!(
+        silver_log::debug!(
             topic = topic_preview(topic),
             topic_len = topic.len(),
             "invalid gossipsub topic"
@@ -586,7 +586,7 @@ fn message_id(
     match (bytes).try_into() {
         Ok(hash) => Some(MessageId { id: hash }),
         Err(_) => {
-            silver_log::warn!(message_id_len = bytes.len(), ?stream_id, "invalid message hash");
+            silver_log::debug!(message_id_len = bytes.len(), ?stream_id, "invalid message hash");
             emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidControl {
                 p2p_peer: stream_id.peer(),
             }));
@@ -610,10 +610,11 @@ mod tests {
         use std::sync::Mutex;
 
         use silver_common::LOCAL_GOSSIP_STREAM_ID;
-        use tracing_subscriber::{fmt::MakeWriter, util::SubscriberInitExt};
+        use tracing_subscriber::{filter::LevelFilter, fmt::MakeWriter, util::SubscriberInitExt};
 
         static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
         let _guard = tracing_subscriber::fmt()
+            .with_max_level(LevelFilter::DEBUG)
             .without_time()
             .with_ansi(false)
             .with_writer(|| LOGS.make_writer())

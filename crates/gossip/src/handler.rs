@@ -465,7 +465,7 @@ impl GossipHandler {
                 match RPCView::decode_view(buffer) {
                     Ok(p) => Some(p),
                     Err(e) => {
-                        silver_log::warn!(?stream_id, len = buffer.len(), ?e, "RPC decode failed");
+                        silver_log::debug!(?stream_id, len = buffer.len(), ?e, "RPC decode failed");
                         None
                     }
                 }
@@ -750,15 +750,24 @@ impl ExtensionTracker {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use buffa::{Message, MessageField};
     use flux::tile::Tile;
     use silver_common::{
-        ForkName, GossipMsgOut, IngestionTime, PeerControl, TCache, TCacheId, TCacheProducer,
-        TCacheTable, TReadMode,
+        ForkName, GossipMsgOut, IngestionTime, MESSAGE_ID_LEN, PeerControl, TCache, TCacheId,
+        TCacheProducer, TCacheTable, TReadMode,
         ssz_view::SINGLE_ATT_SIZE,
         test_util::{ShmemDir, TestReader},
     };
+    use tracing_subscriber::{fmt::MakeWriter, util::SubscriberInitExt};
 
     use super::*;
+    use crate::{
+        control::MAX_WANT_IDS,
+        field_budget::MAX_RPC_FIELDS,
+        generated::{ControlGraft, ControlIWant, ControlMessage, RPC},
+    };
 
     const PEER: PeerConnectionId = PeerConnectionId::new(1, 2);
 
@@ -848,6 +857,93 @@ mod tests {
         assert!(handler.disconnected.is_empty());
         assert!(handler.disconnect_order.is_empty());
         assert!(handler.extensions.streams.is_empty());
+    }
+
+    #[test]
+    fn unusable_frames_log_nothing_at_info() {
+        struct Receiver;
+        impl Tile<SilverSpine> for Receiver {
+            fn loop_body(&mut self, _: &mut SpineAdapter<SilverSpine>) {}
+        }
+
+        let control_frame = |control| {
+            RPC { control: MessageField::some(control), ..Default::default() }.encode_to_vec()
+        };
+        let iwant_frame = |id_len: usize| {
+            let message_ids = (0..MAX_WANT_IDS as u32)
+                .map(|i| {
+                    let mut id = i.to_le_bytes().to_vec();
+                    id.resize(id_len, 0);
+                    id
+                })
+                .collect();
+            control_frame(ControlMessage {
+                iwant: vec![ControlIWant { message_ids, ..Default::default() }],
+                ..Default::default()
+            })
+        };
+        let invalid_grafts = control_frame(ControlMessage {
+            graft: vec![
+                ControlGraft { topic_id: Some(String::new()), ..Default::default() };
+                (MAX_RPC_FIELDS as usize - 1) / 2
+            ],
+            ..Default::default()
+        });
+        let undecodable = vec![0x0a, 0x0a, 0x00];
+
+        let dir = ShmemDir::new().unwrap();
+        let mut spine = Box::new(SilverSpine::new_with_base_dir(dir.path(), None));
+        let mut adapter = SpineAdapter::connect_tile(&Receiver, &mut spine);
+        adapter.subscribe_broadcast::<GossipMsgIn>();
+        let mut incoming = TCache::producer(TCacheId::NetworkIngress, 4 << 20);
+        let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 16);
+        let mut handler = GossipHandler::new(
+            TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
+            TCache::producer(TCacheId::ControlProcessing, 1 << 16),
+            protobuf,
+            None,
+            Duration::from_secs(12),
+            128,
+        )
+        .unwrap();
+        handler.open_tcaches().unwrap();
+
+        static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        let _guard =
+            tracing_subscriber::fmt().with_writer(|| LOGS.make_writer()).finish().set_default();
+
+        let stream = v13_stream(PEER, 1);
+        for (name, frame, penalties) in [
+            ("invalid grafts", invalid_grafts, 0),
+            ("unknown ids", iwant_frame(MESSAGE_ID_LEN), 0),
+            ("malformed ids", iwant_frame(MESSAGE_ID_LEN + 1), MAX_WANT_IDS),
+            ("undecodable", undecodable, 0),
+        ] {
+            let tcache = incoming
+                .write_with(size_of::<P2pStreamId>() + frame.len(), |buf| {
+                    let (id, body) = buf.split_at_mut(size_of::<P2pStreamId>());
+                    id.copy_from_slice(stream.as_ref());
+                    body.copy_from_slice(&frame);
+                })
+                .unwrap();
+            adapter.produce(GossipMsgIn { p2p_id: stream, tcache });
+
+            let mut invalid_controls = 0;
+            handler.spin(&mut adapter, None::<&mut TProducer>, &mut |event, _, _, _| match event {
+                SpinEvent::Event(GossipHandlerEvent::PeerEvent(
+                    PeerEvent::P2pGossipInvalidControl { p2p_peer: PEER },
+                )) => invalid_controls += 1,
+                SpinEvent::Event(GossipHandlerEvent::PeerEvent(
+                    PeerEvent::P2pGossipExtensions { .. },
+                )) => {}
+                _ => panic!("{name}: unexpected event"),
+            });
+            assert_eq!(invalid_controls, penalties, "{name}");
+
+            let logs = std::mem::take(&mut *LOGS.lock().unwrap());
+            let lines = logs.iter().filter(|&&byte| byte == b'\n').count();
+            assert_eq!(lines, 0, "{name}");
+        }
     }
 
     #[test]
