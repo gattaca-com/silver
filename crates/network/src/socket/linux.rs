@@ -124,6 +124,11 @@ impl RxBatch {
         let packet = self.bufs[i].split_to(len);
         (packet, addr)
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_remote(&mut self, i: usize, remote: SocketAddr) {
+        self.addrs[i] = sockaddr_from(remote);
+    }
 }
 
 // --- TxBatch ----------------------------------------------------------------
