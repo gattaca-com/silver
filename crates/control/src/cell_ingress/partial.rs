@@ -4,7 +4,7 @@ use flux::spine::SpineProducers;
 use fxhash::FxHashMap;
 use silver_common::{
     ForkName, GossipTopic, Nanos, PeerConnectionId, PeerEvent, SilverSpineProducers,
-    TCacheProducer, TCacheRead, TProducer,
+    TCacheProducer, TProducer,
     cell_store::{
         CellKey, CellOrigin, CellStoreConfig, CellStoreEvent, CellValidationRequest,
         CommitmentContext, DataColumnCounters, HeaderValidationRequest, MAX_CONTEXT_BYTES,
@@ -177,23 +177,18 @@ impl CellIngress {
             topic: GossipTopic::DataColumnSidecar(group.column),
             received: message.received,
         };
-        let header = match parsed.header {
-            Some(bytes) => {
-                let Some(read) = self.queue_header(peer, bytes, group, origin, deadline, producers)
-                else {
-                    return;
-                };
-                Some(read)
-            }
-            None => None,
-        };
+        if let Some(bytes) = parsed.header &&
+            !self.queue_header(peer, bytes, group, origin, deadline, producers)
+        {
+            return;
+        }
         let context = CommitmentContext {
             block_root: group.block_root,
             slot,
             format: group.domain.format(),
             blob_count: count,
         };
-        if self.allocator.optimistic(context, group.domain, header, peer).is_err() {
+        if self.allocator.optimistic(context, group.domain, peer).is_err() {
             return;
         }
         if self.allocator.trusted_context(&group.block_root).is_none() {
@@ -230,22 +225,23 @@ impl CellIngress {
         origin: CellOrigin,
         deadline: Instant,
         producers: &SilverSpineProducers,
-    ) -> Option<TCacheRead> {
+    ) -> bool {
         if !self.partial_budget.header(peer) {
-            return None;
+            return false;
         }
-        let mut write = self.producer_mut().reserve(bytes.len(), false)?;
-        write.write_all(bytes).and_then(|_| write.flush()).ok()?;
-        let read = write.read();
+        let Some(mut write) = self.producer_mut().reserve(bytes.len(), false) else { return false };
+        if write.write_all(bytes).and_then(|_| write.flush()).is_err() {
+            return false;
+        }
         DataColumnCounters::PartialHeadersQueued.inc();
         producers.produce(CellStoreEvent::Header(HeaderValidationRequest {
             block_root: group.block_root,
-            ssz: read,
+            ssz: write.read(),
             domain: group.domain,
             origin,
             deadline,
         }));
-        Some(read)
+        true
     }
 
     #[allow(clippy::too_many_arguments)]

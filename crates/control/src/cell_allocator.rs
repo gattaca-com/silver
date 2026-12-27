@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use fxhash::{FxHashMap, FxHashSet};
 use silver_common::{
     Custody, ForkName, GossipDomain, PeerConnectionId, SLOTS_PER_EPOCH, SubLayout,
-    SubReservationError, SubReservationList, TCacheProducer, TCacheRead, TProducer,
+    SubReservationError, SubReservationList, TCacheProducer, TProducer,
     cell_store::{
         AssemblyRequest, AssemblySet, CellKey, CellStoreConfig, ColumnRef, CommitmentContext,
         PendingCell, RetentionEvent, StoreError,
@@ -32,9 +32,7 @@ pub struct CellAllocator {
 #[derive(Clone, Copy)]
 struct Allocation {
     set: AssemblySet,
-    first_header: Option<TCacheRead>,
     provisional: bool,
-    conflicted: bool,
 }
 
 impl CellAllocator {
@@ -143,7 +141,6 @@ impl CellAllocator {
         &mut self,
         context: CommitmentContext,
         domain: GossipDomain,
-        header: Option<TCacheRead>,
         peer: PeerConnectionId,
     ) -> Result<AssemblySet, StoreError> {
         if context.slot != self.slot {
@@ -152,24 +149,10 @@ impl CellAllocator {
         let request =
             AssemblyRequest { id: 0, context, domain, columns: self.custody.at(context.slot) };
         self.check_request(request)?;
-        if let Some(allocation) = self.allocations.get_mut(&context.block_root) {
-            let matches = allocation.set.request.context == context &&
-                allocation.set.request.domain == domain &&
-                match (allocation.first_header, header) {
-                    (Some(first), Some(next)) => self
-                        .producer
-                        .read_buffer(first)
-                        .ok()
-                        .zip(self.producer.read_buffer(next).ok())
-                        .is_some_and(|(a, b)| a == b),
-                    _ => true,
-                };
-            if allocation.conflicted || !matches {
-                allocation.conflicted |= allocation.provisional;
+        if let Some(allocation) = self.allocations.get(&context.block_root) {
+            if allocation.set.request.context != context || allocation.set.request.domain != domain
+            {
                 return Err(StoreError::ConflictingContext);
-            }
-            if allocation.provisional && allocation.first_header.is_none() {
-                allocation.first_header = header;
             }
             return Ok(allocation.set);
         }
@@ -182,12 +165,7 @@ impl CellAllocator {
         self.provisional_count += 1;
         self.provisional_peers.insert(peer);
         let set = self.reserve_set(request)?;
-        self.allocations.insert(context.block_root, Allocation {
-            set,
-            first_header: header,
-            provisional: true,
-            conflicted: false,
-        });
+        self.allocations.insert(context.block_root, Allocation { set, provisional: true });
         Ok(set)
     }
 
@@ -206,12 +184,7 @@ impl CellAllocator {
             });
             if matches && live {
                 let set = AssemblySet { request, ..allocation.set };
-                self.allocations.insert(context.block_root, Allocation {
-                    set,
-                    first_header: None,
-                    provisional: false,
-                    conflicted: false,
-                });
+                self.allocations.insert(context.block_root, Allocation { set, provisional: false });
                 return Ok(set);
             }
             if !matches && !allocation.provisional {
@@ -225,12 +198,7 @@ impl CellAllocator {
             return Err(StoreError::Full);
         }
         let set = self.reserve_set(request)?;
-        self.allocations.insert(context.block_root, Allocation {
-            set,
-            first_header: None,
-            provisional: false,
-            conflicted: false,
-        });
+        self.allocations.insert(context.block_root, Allocation { set, provisional: false });
         Ok(set)
     }
 
@@ -289,9 +257,6 @@ impl CellAllocator {
 
     pub fn column(&self, key: CellKey) -> Option<ColumnRef> {
         let allocation = self.allocations.get(&key.block_root)?;
-        if allocation.conflicted {
-            return None;
-        }
         let set = &allocation.set;
         if key.row >= set.request.context.blob_count || set.request.context.slot < self.min_slot {
             return None;
