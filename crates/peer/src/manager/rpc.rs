@@ -213,10 +213,20 @@ impl PeerManager {
         })
     }
 
-    pub(super) fn can_hand_over(&self, attempt: &OutboundAttempt) -> bool {
-        self.column_candidates_for(&attempt.request).any(|candidate| {
+    pub(super) fn can_hand_over(&self, attempt: &OutboundAttempt, now: Instant) -> bool {
+        let request = &attempt.request;
+        self.column_candidates_for(request).any(|candidate| {
             let (responsive, _) = candidate.priority;
-            candidate.peer != attempt.peer_id && responsive
+            let tokens = SyncRequest { columns: candidate.custody, ..*request }.tokens();
+            candidate.peer != attempt.peer_id &&
+                responsive &&
+                self.outbound_has_capacity(
+                    candidate.peer,
+                    request.protocol(),
+                    tokens,
+                    now,
+                    MAX_RPC_PROTOCOL_IN_FLIGHT,
+                )
         })
     }
 
@@ -1866,6 +1876,12 @@ mod tests {
         peers.place(Origin::Live, 1, now);
         peers.mgr.peers.get_mut(&narrow).unwrap().rpc_stalled = true;
         assert_eq!(peers.trickle(now, Duration::from_secs(60)), None);
+
+        let mut peers = ColumnPeers::new(now);
+        peers.place(Origin::Live, 1, now);
+        peers.mgr.peers.get_mut(&narrow).unwrap().outbound_in_flight
+            [COLUMN_RANGE.ordinal() as usize] = MAX_RPC_PROTOCOL_IN_FLIGHT;
+        assert_eq!(peers.trickle(now, Duration::from_secs(60)), None, "the other has no room");
 
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         connect_column_peer(&mut mgr, &mut cap, wide, 128, 0, now);

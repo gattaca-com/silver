@@ -168,8 +168,8 @@ impl PeerManager {
                 attempt.request.is_live_range() &&
                 now.saturating_duration_since(attempt.started_at) >=
                     timeout * COLUMN_RANGE_TIMEOUTS;
-            let handed_over = outlived && self.can_hand_over(&attempt);
-            if !stalled && !handed_over {
+            let expired = stalled || (outlived && self.can_hand_over(&attempt, now));
+            if !expired {
                 continue;
             }
             self.outbound_attempts[pos].cancelling = true;
