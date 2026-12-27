@@ -118,10 +118,15 @@ impl PeerView {
         !self.claims.is_empty()
     }
 
-    pub(super) fn any_peer_ahead_of(&self, our_head_slot: u64, cfg: &SyncingConfig) -> bool {
-        self.claims
-            .values()
-            .any(|c| c.head_slot > our_head_slot.saturating_add(cfg.head_lag_threshold_slots))
+    /// A claim past the wall clock shows a lead only up to the clock.
+    pub(super) fn any_peer_ahead_of(
+        &self,
+        our_head_slot: u64,
+        wall_slot: u64,
+        cfg: &SyncingConfig,
+    ) -> bool {
+        let level_up_to = our_head_slot.saturating_add(cfg.head_lag_threshold_slots);
+        self.claims.values().any(|c| c.head_slot.min(wall_slot) > level_up_to)
     }
 
     /// Whether a peer claims a head at most the configured lag behind ours, or

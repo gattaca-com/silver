@@ -2809,7 +2809,24 @@ fn implausible_status_drops_the_peers_earlier_claim() {
 
     peer_status(&mut e, PEER, HEAD_ROOT, u64::MAX);
     assert_eq!(e.ctx.peers.backers(target), 0);
-    assert!(!e.ctx.peers.any_peer_ahead_of(1, &SyncingConfig::default()));
+    assert!(!e.ctx.peers.any_peer_ahead_of(1, 100, &SyncingConfig::default()));
+}
+
+/// The clock tolerance lets a claim run two slots past the wall clock. Those
+/// slots are no evidence that we are behind.
+#[test]
+fn a_lone_claim_past_the_clock_does_not_stall() {
+    let wall_slot = 10 * SLOTS_PER_EPOCH;
+    let local_head = wall_slot - head_lag() + 1;
+    let divisor = SyncingConfig::default().target_backing_divisor as usize;
+    let mut e = engine();
+    e.set_clock_slot(wall_slot);
+    local_status(&mut e, local_head, wall_slot);
+    for index in 0..2 * divisor - 1 {
+        peer_status(&mut e, PeerConnectionId::new(index, 1), HEAD_ROOT, local_head);
+    }
+    peer_status(&mut e, PeerConnectionId::new(1_000, 1), [9; 32], wall_slot + 2);
+    assert_eq!(e.advance(), Some(SyncUpdate::Following));
 }
 
 /// A node fresh from a checkpoint reports its head at the finalized slot.
@@ -2879,7 +2896,7 @@ fn hostile_peer_head_slot_does_not_overflow_level_check() {
     peer_status(&mut e, PEER, HEAD_ROOT, u64::MAX);
 
     assert!(e.ctx.peers.any_peer_level_with(1, &SyncingConfig::default()));
-    assert!(e.ctx.peers.any_peer_ahead_of(1, &SyncingConfig::default()));
+    assert!(e.ctx.peers.any_peer_ahead_of(1, u64::MAX, &SyncingConfig::default()));
 }
 
 /// Status fields come from a checkpoint before the chain is trusted, so a

@@ -22,7 +22,7 @@ use silver_common::{
     SyncingStrategy,
     ssz_view::{STATUS_V2_SIZE, StatusView},
 };
-use silver_peer::SyncingConfig;
+use silver_peer::{PeerManager, SyncingConfig};
 use sync_window::{FETCH_CEILING, SyncWindow, column_ceiling};
 use syncing::Syncing;
 
@@ -146,6 +146,13 @@ struct Ctx {
     peers: PeerView,
     backfill: Backfill,
     root_requests: ByRootRequests,
+}
+
+impl Ctx {
+    /// `None` until a clock or a local Status gives one.
+    fn wall_slot(&self) -> Option<u64> {
+        self.local.have_status.then_some(self.local.wall_slot).max(self.clock_slot)
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -363,7 +370,7 @@ impl SyncEngine {
         }
     }
 
-    pub fn rpc_event(&mut self, rpc: &RpcInbound, fork_digest: Option<[u8; 4]>) {
+    pub fn rpc_event(&mut self, rpc: &RpcInbound, peer_manager: &PeerManager) {
         match rpc {
             RpcInbound::Response(RpcResponseInbound {
                 application_id,
@@ -381,12 +388,7 @@ impl SyncEngine {
                 stream_id,
                 response: RpcResponse::StatusV2(status),
                 ..
-            }) => {
-                let status_ssz = PeerStatus::V2(*status);
-                if let Some(status) = checked_status(&status_ssz, fork_digest) {
-                    self.on_peer_status(stream_id.peer(), status);
-                }
-            }
+            }) => self.on_rpc_status(stream_id.peer(), PeerStatus::V2(*status), peer_manager),
             RpcInbound::Request(RpcRequestInbound {
                 stream_id,
                 request: RpcRequest::StatusV1(status),
@@ -395,13 +397,23 @@ impl SyncEngine {
                 stream_id,
                 response: RpcResponse::StatusV1(status),
                 ..
-            }) => {
-                let status_ssz = PeerStatus::V1(*status);
-                if let Some(status) = checked_status(&status_ssz, fork_digest) {
-                    self.on_peer_status(stream_id.peer(), status);
-                }
-            }
+            }) => self.on_rpc_status(stream_id.peer(), PeerStatus::V1(*status), peer_manager),
             _ => {}
+        }
+    }
+
+    /// A Status can be read after its connection's disconnect. Nothing would
+    /// withdraw that claim.
+    fn on_rpc_status(
+        &mut self,
+        peer: PeerConnectionId,
+        status: PeerStatus,
+        peer_manager: &PeerManager,
+    ) {
+        if peer_manager.is_connected(peer) &&
+            let Some(status) = checked_status(&status, peer_manager.our_fork_digest())
+        {
+            self.on_peer_status(peer, status);
         }
     }
 
@@ -489,8 +501,7 @@ impl SyncEngine {
         if self.ctx.peers.is_rejected(&finalized_root) {
             return;
         }
-        let wall_slot =
-            self.ctx.local.have_status.then_some(self.ctx.local.wall_slot).max(self.ctx.clock_slot);
+        let wall_slot = self.ctx.wall_slot();
         let block_request = match &self.phase {
             Phase::Syncing(s) => s.ranges.block_request(),
             _ => None,

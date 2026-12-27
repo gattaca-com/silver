@@ -923,7 +923,7 @@ impl Tile<SilverSpine> for Controller {
         self.local_gossip.expire(now, &mut adapter.producers);
 
         adapter.consume(|rpc: RpcInbound, producers| {
-            self.sync_engine.rpc_event(&rpc, self.peer_manager.our_fork_digest());
+            self.sync_engine.rpc_event(&rpc, &self.peer_manager);
             self.peer_manager.on_rpc_inbound(rpc, now, &mut |evt| {
                 handle_peer_control(
                     &mut self.gossip_handler.tx,

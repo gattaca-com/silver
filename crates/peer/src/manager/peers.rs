@@ -103,6 +103,10 @@ impl PeerManager {
         self.scheduled_gossip_domains.extend(domains);
     }
 
+    pub fn is_connected(&self, conn: PeerConnectionId) -> bool {
+        self.peers.contains_key(&conn)
+    }
+
     /// Current cached score. Recomputed on `tick`.
     pub fn score(&self, conn: PeerConnectionId) -> Option<f64> {
         self.peers.get(&conn).map(|p| p.cached_score)
