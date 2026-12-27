@@ -1,8 +1,9 @@
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BeaconBlockHeader, BodyFork, BodyOffsets, Checkpoint, Epoch, ForkWriter, SLOTS_PER_EPOCH,
-    ShufflingId, Slot, StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
+    B256, BeaconBlockHeader, BodyFork, BodyOffsets, Checkpoint, Epoch, FAR_FUTURE_EPOCH,
+    ForkWriter, SLOTS_PER_EPOCH, ShufflingId, Slot, StateId, StateReadView, StateView, bls,
+    hash_tree_root_block_header,
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
@@ -30,6 +31,24 @@ pub(super) fn lookahead_proposer(rv: &StateView<'_>, block_slot: Slot) -> Option
     let state_epoch = rv.slot.slot_number() / SLOTS_PER_EPOCH;
     let lookahead_idx = block_slot.checked_sub(state_epoch * SLOTS_PER_EPOCH)?;
     rv.epoch.proposer_at(lookahead_idx as usize)
+}
+
+/// Whether some descendant of `base` lets validator `index` propose at `epoch`.
+/// An activation `base` has not assigned yet waits out `max_seed_lookahead`.
+fn can_propose_at(base: &StateView<'_>, max_seed_lookahead: u64, index: u64, epoch: Epoch) -> bool {
+    let index = index as usize;
+    let validators = &base.validators;
+    let mut activation_epoch = FAR_FUTURE_EPOCH;
+    if index < validators.count() {
+        if validators.is_slashed(index) || validators.exit_epoch(index) <= epoch {
+            return false;
+        }
+        activation_epoch = validators.activation_epoch(index);
+    }
+    if activation_epoch == FAR_FUTURE_EPOCH {
+        activation_epoch = base.slot.current_epoch() + 1 + max_seed_lookahead;
+    }
+    activation_epoch <= epoch
 }
 
 pub(super) struct ParsedBlock {
@@ -994,6 +1013,8 @@ impl BeaconStateTile {
     /// the registry, which is the same up to recent deposits. Its lookahead is
     /// not: a block on another branch has the seed of that branch, so a
     /// mismatch there would drop the very block that leads to the other head.
+    /// Nor are its exits, slashings and newest keys, so without the parent
+    /// only the finalized state tells who can propose.
     fn check_parking_proposer(&self, data: &[u8], mut err: PrecheckError) -> PrecheckError {
         let (PrecheckError::ParentMissing { block_root, ref mut scheduled, .. } |
         PrecheckError::UnverifiedParentPayload { block_root, ref mut scheduled, .. }) = err
@@ -1020,8 +1041,18 @@ impl BeaconStateTile {
             return unconfirmed;
         }
 
+        let finalized_state_id = self.fork_choice.node(0).state_id;
+        let base = self.state.read_view(parent_state_id.unwrap_or(finalized_state_id));
         if !self.verify_block_signature(data, state_id, &block_root) {
+            // On the block's branch the index may hold another key.
+            if proposer_index as usize >= base.validators.count() {
+                return unconfirmed;
+            }
             return PrecheckError::InvalidSignature { block_root };
+        }
+        let block_epoch = block_slot / SLOTS_PER_EPOCH;
+        if !can_propose_at(&base, self.spec.max_seed_lookahead, proposer_index, block_epoch) {
+            return unconfirmed;
         }
         *scheduled = expected == Some(proposer_index);
         err
