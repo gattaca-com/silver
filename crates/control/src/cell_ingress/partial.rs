@@ -4,7 +4,7 @@ use flux::spine::SpineProducers;
 use fxhash::FxHashMap;
 use silver_common::{
     ForkName, GossipTopic, Nanos, PeerConnectionId, PeerEvent, SilverSpineProducers,
-    TCacheProducer, TCacheRead, TProducer,
+    TCacheProducer, TProducer,
     cell_store::{
         CellKey, CellOrigin, CellStoreConfig, CellStoreEvent, CellValidationRequest,
         CommitmentContext, DataColumnCounters, HeaderValidationRequest, MAX_CONTEXT_BYTES,
@@ -36,9 +36,13 @@ pub(super) struct PartialBudget {
 }
 
 impl PartialBudget {
+    /// Above the default 600 inbound connections, leaving room for dials and
+    /// for peers that reconnect within the slot.
+    const MAX_PEERS: usize = 1024;
+
     pub(super) fn new(config: &CellStoreConfig, custody: u128) -> Self {
         let mut budget = Self {
-            peers: FxHashMap::with_capacity_and_hasher(256, Default::default()),
+            peers: FxHashMap::with_capacity_and_hasher(Self::MAX_PEERS, Default::default()),
             cells: 0,
             headers: 0,
             max_cells: 0,
@@ -60,7 +64,7 @@ impl PartialBudget {
     }
 
     fn admit_peer(&mut self, peer: PeerConnectionId) -> bool {
-        if self.peers.len() >= 256 && !self.peers.contains_key(&peer) {
+        if self.peers.len() >= Self::MAX_PEERS && !self.peers.contains_key(&peer) {
             return false;
         }
         self.peers.entry(peer).or_default();
@@ -177,23 +181,16 @@ impl CellIngress {
             topic: GossipTopic::DataColumnSidecar(group.column),
             received: message.received,
         };
-        let header = match parsed.header {
-            Some(bytes) => {
-                let Some(read) = self.queue_header(peer, bytes, group, origin, deadline, producers)
-                else {
-                    return;
-                };
-                Some(read)
-            }
-            None => None,
-        };
+        if let Some(bytes) = parsed.header {
+            self.queue_header(peer, bytes, group, origin, deadline, producers);
+        }
         let context = CommitmentContext {
             block_root: group.block_root,
             slot,
             format: group.domain.format(),
             blob_count: count,
         };
-        if self.allocator.optimistic(context, group.domain, header, peer).is_err() {
+        if self.allocator.optimistic(context, group.domain, peer).is_err() {
             return;
         }
         if self.allocator.trusted_context(&group.block_root).is_none() {
@@ -230,22 +227,22 @@ impl CellIngress {
         origin: CellOrigin,
         deadline: Instant,
         producers: &SilverSpineProducers,
-    ) -> Option<TCacheRead> {
+    ) {
         if !self.partial_budget.header(peer) {
-            return None;
+            return;
         }
-        let mut write = self.producer_mut().reserve(bytes.len(), false)?;
-        write.write_all(bytes).and_then(|_| write.flush()).ok()?;
-        let read = write.read();
+        let Some(mut write) = self.producer_mut().reserve(bytes.len(), false) else { return };
+        if write.write_all(bytes).and_then(|_| write.flush()).is_err() {
+            return;
+        }
         DataColumnCounters::PartialHeadersQueued.inc();
         producers.produce(CellStoreEvent::Header(HeaderValidationRequest {
             block_root: group.block_root,
-            ssz: read,
+            ssz: write.read(),
             domain: group.domain,
             origin,
             deadline,
         }));
-        Some(read)
     }
 
     #[allow(clippy::too_many_arguments)]
