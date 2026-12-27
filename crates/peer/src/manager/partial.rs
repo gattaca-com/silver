@@ -114,6 +114,27 @@ impl PeerManager {
         })
     }
 
+    /// A remote GRAFT joins the mesh for free until the heartbeat trims the
+    /// excess, so above `d_high` only peers that outlived a heartbeat count.
+    pub fn settled_in_mesh(
+        &self,
+        connection: PeerConnectionId,
+        topic: GossipTopic,
+        digest: [u8; 4],
+        now: Instant,
+    ) -> bool {
+        let Some(mesh) = self.mesh.get(&topic).and_then(|m| m.get(digest)) else { return false };
+        mesh.peers.contains(&connection) &&
+            (mesh.peers.len() <= self.mesh_limit() ||
+                self.peers
+                    .get(&connection)
+                    .and_then(|peer| peer.topic_stats.get(&topic))
+                    .and_then(|stats| stats.meshed_since)
+                    .is_some_and(|since| {
+                        now.saturating_duration_since(since) >= self.params.heartbeat_interval
+                    }))
+    }
+
     pub fn partial_peers(
         &self,
         topic: GossipTopic,
@@ -131,6 +152,10 @@ impl PeerManager {
         self.add_behaviour_penalty(conn, 1.0, "partial offer not delivered");
     }
 
+    pub fn mesh_limit(&self) -> usize {
+        self.params.d_high as usize
+    }
+
     pub fn lazy_gossip_limit(&self) -> usize {
         self.params.d_lazy as usize
     }
@@ -139,6 +164,7 @@ impl PeerManager {
 #[cfg(test)]
 mod tests {
     use silver_common::{MessageId, TCache, TCacheId, TCacheProducer};
+    use silver_config::ScoreParams;
 
     use super::*;
     use crate::manager::fixture::{connect, connection_id, fixture};
@@ -172,6 +198,34 @@ mod tests {
         assert_eq!(manager.peers[&connection_id(1)].topic_stats[&topic].first_deliveries, 2.0);
         manager.column_deliveries.expire(now + manager.params.score_decay_interval * 2);
         assert!(manager.column_deliveries.entries.is_empty());
+    }
+
+    #[test]
+    fn above_d_high_only_peers_that_outlived_a_heartbeat_are_settled() {
+        let topic = GossipTopic::DataColumnSidecar(3);
+        let now = Instant::now();
+        let params = ScoreParams { d_high: 1, ..Default::default() };
+        let heartbeat = params.heartbeat_interval;
+        let (mut manager, mut captured) = fixture(vec![topic], params);
+        let graft = |manager: &mut PeerManager, index, now| {
+            let peer = manager.peers[&connection_id(index)].peer_id;
+            manager.do_graft(connection_id(index), peer, topic, [0; 4], now, false, &mut |_| {});
+        };
+        let settled = |manager: &PeerManager, index, now| {
+            manager.settled_in_mesh(connection_id(index), topic, [0; 4], now)
+        };
+        connect(&mut manager, &mut captured, connection_id(1), 1, now);
+        connect(&mut manager, &mut captured, connection_id(2), 2, now);
+        assert!(!settled(&manager, 1, now));
+
+        graft(&mut manager, 1, now);
+        assert!(settled(&manager, 1, now));
+
+        let later = now + heartbeat;
+        graft(&mut manager, 2, later);
+        assert!(settled(&manager, 1, later));
+        assert!(!settled(&manager, 2, later));
+        assert!(settled(&manager, 2, later + heartbeat));
     }
 
     #[test]

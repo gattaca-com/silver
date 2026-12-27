@@ -393,9 +393,10 @@ impl Controller {
         slot_start: Instant,
         mode: PartialColumnsMode,
     ) -> Result<Self, StoreError> {
+        let mesh_limit = self.peer_manager.mesh_limit();
         self.partial_exchange = mode
             .supports_sending()
-            .then(|| PartialExchange::new(&config, custody, slot, slot_start, mode));
+            .then(|| PartialExchange::new(&config, custody, slot, slot_start, mode, mesh_limit));
         self.gossip_handler.set_partial_columns_mode(mode);
         self.cell_ingress = Some(CellIngress::new(config, custody, producer, slot, slot_start)?);
         Ok(self)
@@ -420,7 +421,7 @@ impl Controller {
         if let Some(ingress) = &mut self.cell_ingress {
             ingress.grow_custody(from_slot, columns);
             if let Some(exchange) = &mut self.partial_exchange {
-                exchange.grow_custody(ingress.config(), columns);
+                exchange.grow_custody(ingress.config(), columns, self.peer_manager.mesh_limit());
             }
         }
     }

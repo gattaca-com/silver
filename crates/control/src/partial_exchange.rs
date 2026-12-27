@@ -13,7 +13,7 @@ use silver_gossip::{ColumnGroupKey, PartialMetadataReceived, PartsMetadata};
 use silver_peer::PeerManager;
 
 use self::{
-    acquisition::Acquisition,
+    acquisition::{Acquisition, MAX_ATTEMPTS},
     headers::HeaderTracker,
     peer_column::{ExchangeKey, PeerColumnExchange},
     peer_exchange::PeerExchange,
@@ -34,15 +34,38 @@ const MAX_FRAMES_PER_GROUP: u8 = 32;
 const HEARTBEAT: Duration = Duration::from_millis(500);
 const RETRY: Duration = Duration::from_millis(100);
 
+struct Capacity {
+    open: usize,
+    /// Extra seats for mesh peers and peers we request cells from, so others
+    /// filling the open ones cannot shut them out.
+    reserved: usize,
+    per_peer: usize,
+}
+
+impl Capacity {
+    fn new(config: &CellStoreConfig, custody: u128, mesh_limit: usize) -> Self {
+        let columns = config.column_capacity(custody);
+        let per_peer = columns.max(16);
+        Self {
+            open: (per_peer * 32).min(8192),
+            reserved: columns * (mesh_limit + MAX_ATTEMPTS as usize),
+            per_peer,
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.open + self.reserved
+    }
+}
+
 pub(crate) struct PartialExchange {
     exchanges: FxHashMap<ExchangeKey, PeerColumnExchange>,
     peer_exchanges: FxHashMap<PeerConnectionId, PeerExchange>,
     headers: HeaderTracker,
     ready: VecDeque<ExchangeKey>,
-    capacity: usize,
-    peer_capacity: usize,
+    capacity: Capacity,
     /// Exchanges for roots without a trusted context. Metadata often precedes
-    /// the block, so they are admitted, but only into half the map.
+    /// the block, so they are admitted, but only into half the open seats.
     untrusted: usize,
     trusted_roots: Vec<[u8; 32]>,
     max_rows: usize,
@@ -59,15 +82,16 @@ impl PartialExchange {
         slot: u64,
         now: Instant,
         mode: PartialColumnsMode,
+        mesh_limit: usize,
     ) -> Self {
-        let (capacity, peer_capacity) = Self::capacities(config, custody);
+        let capacity = Capacity::new(config, custody, mesh_limit);
+        let total = capacity.total();
         Self {
-            exchanges: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
-            peer_exchanges: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
-            headers: HeaderTracker::new(capacity),
-            ready: VecDeque::with_capacity(capacity),
+            exchanges: FxHashMap::with_capacity_and_hasher(total, Default::default()),
+            peer_exchanges: FxHashMap::with_capacity_and_hasher(total, Default::default()),
+            headers: HeaderTracker::new(total),
+            ready: VecDeque::with_capacity(total),
             capacity,
-            peer_capacity,
             untrusted: 0,
             trusted_roots: Vec::with_capacity(config.live_blocks()),
             max_rows: config.max_blobs(),
@@ -78,14 +102,9 @@ impl PartialExchange {
         }
     }
 
-    fn capacities(config: &CellStoreConfig, custody: u128) -> (usize, usize) {
-        let peer_capacity = config.column_capacity(custody).max(16);
-        ((peer_capacity * 32).min(8192), peer_capacity)
-    }
-
-    pub fn grow_custody(&mut self, config: &CellStoreConfig, columns: u128) {
-        (self.capacity, self.peer_capacity) = Self::capacities(config, columns);
-        self.headers.grow_capacity(self.capacity);
+    pub fn grow_custody(&mut self, config: &CellStoreConfig, columns: u128, mesh_limit: usize) {
+        self.capacity = Capacity::new(config, columns, mesh_limit);
+        self.headers.grow_capacity(self.capacity.total());
         self.columns = columns;
         if let Some(acquisition) = &mut self.acquisition {
             acquisition.grow_custody(columns);
@@ -120,7 +139,8 @@ impl PartialExchange {
             else {
                 continue
             };
-            if self.admit(key, column.slot, column.blob_count, column.expires, now).is_some() {
+            if self.admit(key, column.slot, column.blob_count, column.expires, peers, now).is_some()
+            {
                 self.schedule(key);
             }
         }
@@ -136,27 +156,55 @@ impl PartialExchange {
         slot: u64,
         rows: usize,
         expires: Instant,
+        peers: &PeerManager,
         now: Instant,
     ) -> Option<&mut PeerColumnExchange> {
-        let trusted = self.trusted_roots.contains(&key.group.block_root);
-        let full = self.exchanges.len() >= self.capacity ||
-            (!trusted && self.untrusted >= self.capacity / 2);
+        let len = self.exchanges.len();
         match self.exchanges.entry(key) {
             Entry::Occupied(entry) => Some(entry.into_mut()),
             Entry::Vacant(entry) => {
+                let trusted = self.trusted_roots.contains(&key.group.block_root);
                 let peer = self.peer_exchanges.get(&key.peer);
-                if full ||
-                    peer.is_some_and(|p| p.columns >= self.peer_capacity) ||
-                    (peer.is_none() && self.peer_exchanges.len() >= self.capacity)
-                {
+                let Capacity { open, reserved, per_peer } = self.capacity;
+                let fits = |extra: usize| {
+                    len < open + extra &&
+                        (trusted || self.untrusted < open / 2 + extra) &&
+                        match peer {
+                            Some(peer) => peer.columns < per_peer,
+                            None => self.peer_exchanges.len() < open + extra,
+                        }
+                };
+                let fits_open = fits(0);
+                let admitted = fits_open ||
+                    (fits(reserved) &&
+                        Self::has_priority(self.acquisition.as_ref(), peers, key, now));
+                if !admitted {
                     ControlCounters::PartialStateLimited.inc();
                     return None;
                 }
                 self.peer_exchanges.entry(key.peer).or_default().add(key.group.column);
                 self.untrusted += usize::from(!trusted);
-                Some(entry.insert(PeerColumnExchange::new(slot, rows, expires, now, trusted)))
+                let exchange =
+                    entry.insert(PeerColumnExchange::new(slot, rows, expires, now, trusted));
+                exchange.reserved = !fits_open;
+                Some(exchange)
             }
         }
+    }
+
+    fn has_priority(
+        acquisition: Option<&Acquisition>,
+        peers: &PeerManager,
+        key: ExchangeKey,
+        now: Instant,
+    ) -> bool {
+        acquisition.is_some_and(|acquisition| acquisition.requests(key) != 0) ||
+            peers.settled_in_mesh(
+                key.peer,
+                GossipTopic::DataColumnSidecar(key.group.column),
+                key.group.domain.digest(),
+                now,
+            )
     }
 
     fn trust(&mut self, root: [u8; 32]) {
@@ -206,7 +254,7 @@ impl PartialExchange {
                 lazy_remaining -= 1;
             }
             let Some(exchange) =
-                self.admit(key, column.slot, column.blob_count, column.expires, now)
+                self.admit(key, column.slot, column.blob_count, column.expires, peers, now)
             else {
                 continue;
             };
@@ -262,7 +310,8 @@ impl PartialExchange {
             return;
         }
         let key = ExchangeKey { peer: message.stream_id.peer(), group };
-        let Some(exchange) = self.admit(key, slot, message.metadata.n_rows, expires, now) else {
+        let Some(exchange) = self.admit(key, slot, message.metadata.n_rows, expires, peers, now)
+        else {
             return;
         };
         if exchange.remote.is_some() {
@@ -302,7 +351,7 @@ impl PartialExchange {
             }
             PeerEvent::P2pDisconnect { p2p_peer, .. } => self.remove_peer(p2p_peer),
             PeerEvent::P2pGossipExtensions { p2p_peer, .. } => {
-                self.remove_where(|key| key.peer == p2p_peer);
+                self.remove_where(|key, _| key.peer == p2p_peer);
                 self.headers.remove_peer(p2p_peer);
             }
             PeerEvent::P2pNewConnection { p2p_peer_id, .. } => self.remove_peer(p2p_peer_id),
@@ -317,7 +366,7 @@ impl PartialExchange {
                 if self.peer_exchanges.get(&p2p_peer).is_some_and(|peer| {
                     peer.per_column.get(column as usize).is_some_and(|&n| n != 0)
                 }) {
-                    self.remove_where(|key| {
+                    self.remove_where(|key, _| {
                         key.peer == p2p_peer &&
                             key.group.column == column &&
                             key.group.domain.digest() == digest
@@ -353,9 +402,12 @@ impl PartialExchange {
         }
     }
 
-    fn remove_where(&mut self, mut predicate: impl FnMut(&ExchangeKey) -> bool) {
+    fn remove_where(
+        &mut self,
+        mut predicate: impl FnMut(&ExchangeKey, &PeerColumnExchange) -> bool,
+    ) {
         self.exchanges.retain(|key, exchange| {
-            if !predicate(key) {
+            if !predicate(key, exchange) {
                 return true;
             }
             // Keep the spent per-peer budget until the next heartbeat, even
@@ -373,7 +425,7 @@ impl PartialExchange {
     }
 
     fn remove_peer(&mut self, peer: PeerConnectionId) {
-        self.remove_where(|key| key.peer == peer);
+        self.remove_where(|key, _| key.peer == peer);
         self.headers.remove_peer(peer);
         self.peer_exchanges.remove(&peer);
     }
@@ -382,7 +434,7 @@ impl PartialExchange {
         if let Some(acquisition) = &mut self.acquisition {
             acquisition.reject(root);
         }
-        self.remove_where(|key| &key.group.block_root == root);
+        self.remove_where(|key, _| &key.group.block_root == root);
         self.headers.remove_root(root);
     }
 
@@ -534,14 +586,21 @@ impl PartialExchange {
             self.expire(slot, peers, producer, now, emit);
         }
         if heartbeat {
-            self.remove_where(|key| {
-                peers
-                    .partial_peer(
-                        key.peer,
-                        GossipTopic::DataColumnSidecar(key.group.column),
-                        key.group.domain.digest(),
-                    )
-                    .is_none()
+            for (key, exchange) in self.exchanges.iter_mut().filter(|(_, e)| e.reserved) {
+                if !Self::has_priority(self.acquisition.as_ref(), peers, *key, now) {
+                    exchange.expires = now;
+                }
+            }
+            self.withdraw(peers, producer, now, emit, |exchange| now >= exchange.expires);
+            self.remove_where(|key, exchange| {
+                now >= exchange.expires ||
+                    peers
+                        .partial_peer(
+                            key.peer,
+                            GossipTopic::DataColumnSidecar(key.group.column),
+                            key.group.domain.digest(),
+                        )
+                        .is_none()
             });
             for column in ingress.columns(now) {
                 self.available(column, peers, now, true);
@@ -557,10 +616,33 @@ impl PartialExchange {
         now: Instant,
         emit: &mut impl FnMut(P2pSend),
     ) {
+        self.withdraw(peers, producer, now, emit, |_| true);
+        self.exchanges.clear();
+        self.untrusted = 0;
+        self.trusted_roots.clear();
+        for peer in self.peer_exchanges.values_mut() {
+            peer.clear_columns();
+            peer.reset_sends();
+        }
+        self.headers.clear();
+        self.ready.clear();
+        self.slot = slot;
+    }
+
+    fn withdraw(
+        &mut self,
+        peers: &PeerManager,
+        producer: &mut TProducer,
+        now: Instant,
+        emit: &mut impl FnMut(P2pSend),
+        leaving: impl Fn(&PeerColumnExchange) -> bool,
+    ) {
         for (key, exchange) in self
             .exchanges
             .iter()
-            .filter(|(_, e)| e.advertised.is_some_and(|a| a != 0) || e.advertised_requests != 0)
+            .filter(|(_, e)| {
+                (e.advertised.is_some_and(|a| a != 0) || e.advertised_requests != 0) && leaving(e)
+            })
             .take(WORK_PER_SPIN)
         {
             if peers
@@ -601,15 +683,5 @@ impl PartialExchange {
                 ControlCounters::PartialWithdrawals.inc();
             }
         }
-        self.exchanges.clear();
-        self.untrusted = 0;
-        self.trusted_roots.clear();
-        for peer in self.peer_exchanges.values_mut() {
-            peer.clear_columns();
-            peer.reset_sends();
-        }
-        self.headers.clear();
-        self.ready.clear();
-        self.slot = slot;
     }
 }
