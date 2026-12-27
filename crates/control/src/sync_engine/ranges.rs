@@ -414,7 +414,14 @@ impl Ranges {
             };
             let cap = limit.min(start.saturating_add(batch.saturating_sub(1)));
             let owed = |&slot: &Slot| window.coverage(slot).owes(kind, slot, needs);
-            let end = if live_block {
+            // The mask covers the whole range, so one slot that holds none of our
+            // columns would have the rest send theirs again.
+            let resumes_slot = self.origin == Origin::Live &&
+                kind == DataKind::Columns &&
+                window.coverage(start).columns_received & self.columns != 0;
+            let end = if resumes_slot {
+                Some(start)
+            } else if live_block {
                 (start..=cap).take_while(owed).last()
             } else {
                 (start..=cap).rev().find(owed)

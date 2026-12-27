@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use fxhash::FxHashSet;
 use silver_common::{
-    AvoidedPeers, BlockSource, GossipTopic, P2pStreamId, PeerConnectionId, PeerStatus, RpcSeverity,
+    AvoidedPeers, BlockSource, GossipTopic, PeerConnectionId, PeerStatus, RpcSeverity,
     StreamProtocol, SyncUpdate,
     ssz_view::{METADATA_SIZE, STATUS_V2_SIZE, StatusView},
 };
@@ -119,15 +119,9 @@ impl PeerManager {
         self.metadata = metadata;
     }
 
-    // shortcut: one stream is remembered, so two ranges whose columns arrive in
-    // turn earn one credit per column. Keep a set of streams if that ranks a
-    // peer too well.
-    pub(super) fn column_range_answered(&mut self, stream: P2pStreamId) {
-        if let Some(state) = self.peers.get_mut(&stream.peer()) &&
-            state.column_range_credited != Some(stream)
-        {
-            state.column_range_credited = Some(stream);
-            state.column_ranges_unanswered = state.column_ranges_unanswered.saturating_sub(1);
+    pub(super) fn column_range_answered(&mut self, peer: PeerConnectionId) {
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.columns_owed = state.columns_owed.saturating_sub(1);
         }
     }
 

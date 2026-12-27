@@ -2949,8 +2949,8 @@ fn syncing_with_custody(custody: u128) -> SyncEngine {
     e
 }
 
-/// A range asks only for the custody columns its slots have not received.
-/// A later loss is chased by root and leaves its slot covered.
+/// A slot that holds some of our columns is asked for alone, and only for the
+/// rest. A later loss is chased by root and leaves its slot covered.
 #[test]
 fn column_range_skips_received_columns() {
     let now = Instant::now();
@@ -2961,9 +2961,14 @@ fn column_range_skips_received_columns() {
         columns_waiting(&mut e, slot, 0b111);
     }
     let issued = drive_all(&mut e, now);
+    let (request_id, start, count, columns) = issued.columns.expect("a column range");
+    assert_eq!((start, count, columns), (1, 1, 0b110));
+
+    e.on_terminator(request_id, PEER, true, now);
+    columns_waiting(&mut e, 1, 0b110);
+    let issued = drive_all(&mut e, now);
     let (_, start, count, columns) = issued.columns.expect("a column range");
-    assert_eq!((start, count), (1, 2), "trimmed to the slots still short");
-    assert_eq!(columns, 0b110, "column 0 is held for both");
+    assert_eq!((start, count, columns), (2, 1, 0b100));
 
     e.on_sync_need(SyncNeed::missing_columns([3; 32], 3, 0b001), now);
     assert_eq!(e.window.coverage(3).columns_received, 0b111, "a loss keeps the slot covered");

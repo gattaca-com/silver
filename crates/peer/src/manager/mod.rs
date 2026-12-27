@@ -500,7 +500,9 @@ impl PeerManager {
             PeerEvent::ColumnVerdict { p2p_peer, block_root, column, recv_ts, accepted } => {
                 self.on_column_verdict(p2p_peer, block_root, column, recv_ts, accepted, now);
             }
-            PeerEvent::ColumnRangeAnswered { stream_id } => self.column_range_answered(stream_id),
+            PeerEvent::ColumnRangeAnswered { stream_id } => {
+                self.column_range_answered(stream_id.peer());
+            }
             PeerEvent::P2pGossipInvalidControl { p2p_peer } => {
                 crate::PeerCounters::GossipInvalidControl.inc();
                 self.add_behaviour_penalty(p2p_peer, 1.0, "invalid gossip control message");
