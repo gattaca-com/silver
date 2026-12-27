@@ -93,13 +93,35 @@ struct BlockBuild {
     local: Option<Result<BoundaryPin, ProduceBlockFailure>>,
     payload_deadline: Option<Instant>,
     parent_hash: B256,
-    bid: SidecarBid,
+    bid: SidecarBid<SidecarBidRequest>,
 }
 
-enum SidecarBid {
+enum SidecarBid<R> {
     NotAsked,
+    /// Goes out at the configured time into the slot.
+    Held(R),
     Awaiting,
     Answered(Option<BoundaryPin>),
+}
+
+impl<R> SidecarBid<R> {
+    fn is_held(&self) -> bool {
+        matches!(self, Self::Held(_))
+    }
+
+    fn is_unanswered(&self) -> bool {
+        matches!(self, Self::Held(_) | Self::Awaiting)
+    }
+
+    fn release(&mut self) -> Option<R> {
+        match mem::replace(self, Self::Awaiting) {
+            Self::Held(request) => Some(request),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
 }
 
 impl BlockBuild {
@@ -119,7 +141,7 @@ impl BlockBuild {
     }
 
     fn is_complete(&self) -> bool {
-        self.local.is_some() && !matches!(self.bid, SidecarBid::Awaiting)
+        self.local.is_some() && !self.bid.is_unanswered()
     }
 }
 
@@ -229,7 +251,7 @@ struct BuiltBlock {
 struct PendingGloas {
     request_id: u64,
     proposal: Proposal,
-    bids: SidecarBid,
+    bids: SidecarBid<BuilderBidsRequest>,
     deadline: Instant,
 }
 
@@ -575,14 +597,13 @@ impl BeaconStateTile {
         }
         let bids = if proposal.builder_config_hash.is_some() {
             let view = self.state.read_view(parent);
-            producers.produce(BuilderBidsRequest {
+            SidecarBid::Held(BuilderBidsRequest {
                 request_id,
                 slot: proposal.slot,
                 parent_hash: branch.parent_hash,
                 parent_root: proposal.parent_root,
                 proposer_pubkey: *view.validators.pubkey(proposer as usize),
-            });
-            SidecarBid::Awaiting
+            })
         } else {
             SidecarBid::NotAsked
         };
@@ -592,7 +613,45 @@ impl BeaconStateTile {
             bids,
             deadline,
         });
+        self.ask_due_bids(producers);
         self.serve_complete(producers);
+    }
+
+    /// When the held bid requests go out. They are all for the one build.
+    pub(super) fn next_bid_ask(&self) -> Option<Instant> {
+        let BlockProduction { building, pending_gloas, .. } = &self.block_production;
+        let build = building.as_ref()?;
+        if !build.bid.is_held() && !pending_gloas.iter().any(|pending| pending.bids.is_held()) {
+            return None;
+        }
+        Some(match self.builder_bid_delay {
+            Some(delay) => self.ticker.slot_instant(build.slot, delay),
+            None => Instant::now(),
+        })
+    }
+
+    pub(super) fn ask_due_bids(&mut self, producers: &mut Producers) {
+        if self.next_bid_ask().is_none_or(|at| at > Instant::now()) {
+            return;
+        }
+        let build = self.block_production.building.as_mut().expect("holds a request");
+        if let Some(request) = build.bid.release() {
+            producers.produce(request);
+        }
+
+        // The parent's payload may have been verified while the request was held.
+        let (slot, parent_root) = (build.slot, build.parent_root);
+        let parent = self.execution_parent(slot, parent_root);
+        let deadline = Instant::now() + self.block_production.payload_timeout;
+        for pending in &mut self.block_production.pending_gloas {
+            if let Some(mut request) = pending.bids.release() {
+                if let Ok((parent_hash, _)) = parent {
+                    request.parent_hash = parent_hash;
+                }
+                pending.deadline = deadline;
+                producers.produce(request);
+            }
+        }
     }
 
     pub(super) fn on_builder_bids(
@@ -642,8 +701,8 @@ impl BeaconStateTile {
         };
         let build = self.block_production.build(proposal.slot, proposal.parent_root, producers);
         build.parent_hash = request.parent_hash;
-        build.bid = SidecarBid::Awaiting;
-        producers.produce(request);
+        build.bid = SidecarBid::Held(request);
+        self.ask_due_bids(producers);
         true
     }
 
@@ -819,7 +878,7 @@ impl BeaconStateTile {
             .pending_gloas
             .extract_if(.., |pending| {
                 pending.proposal.builds_on(build.slot, build.parent_root) &&
-                    !matches!(pending.bids, SidecarBid::Awaiting)
+                    !pending.bids.is_unanswered()
             })
             .collect();
         for pending in pending {
@@ -855,7 +914,7 @@ impl BeaconStateTile {
         let local_terms = local.as_ref().ok().and_then(local_payload);
         let signed_bid = match &build.bid {
             SidecarBid::Answered(Some(read)) => read.buffer().ok().map(|(bytes, _)| bytes),
-            SidecarBid::NotAsked | SidecarBid::Awaiting | SidecarBid::Answered(None) => None,
+            _ => None,
         };
         let on_bid = signed_bid
             .filter(|signed_bid| self.sidecar_bid_wins(&proposal, signed_bid, local_terms))

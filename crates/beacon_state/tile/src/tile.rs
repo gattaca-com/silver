@@ -251,6 +251,8 @@ pub struct BeaconStateTile {
     proposer_preparations: ProposerPreparations,
     validator_custody: ValidatorCustody,
     default_fee_recipient: Option<ExecutionAddress>,
+    /// Into the slot; `None` asks as soon as a block is requested.
+    builder_bid_delay: Option<Duration>,
     payload_attributes: PayloadAttributes,
     block_production: BlockProduction,
     seen_contribution_aggregators: [SeenValidators; silver_common::SYNC_COMMITTEE_SUBNETS],
@@ -353,6 +355,7 @@ impl BeaconStateTile {
         checkpoint: CheckpointState,
         default_fee_recipient: Option<ExecutionAddress>,
         payload_timeout: Duration,
+        builder_bid_delay: Option<Duration>,
         validator_custody: ValidatorCustody,
         surround_epochs: u8,
     ) -> Self {
@@ -395,6 +398,7 @@ impl BeaconStateTile {
             proposer_preparations: ProposerPreparations::default(),
             validator_custody,
             default_fee_recipient,
+            builder_bid_delay,
             payload_attributes: PayloadAttributes::default(),
             block_production: BlockProduction::new(payload_timeout),
             seen_contribution_aggregators: std::array::from_fn(|_| SeenValidators::new(val_cap)),
@@ -1091,6 +1095,7 @@ impl BeaconStateTile {
             }
             TickEvent::None => {}
         }
+        self.ask_due_bids(&mut adapter.producers);
         self.expire_payload_waits(&mut adapter.producers);
 
         adapter.consume(|request: BeaconApiRequest, producers| match request {
@@ -1556,7 +1561,8 @@ impl Tile<SilverSpine> for BeaconStateTile {
 
     fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
         if !self.sync_target.is_syncing() {
-            return Some(self.ticker.next_tick_at());
+            let next_tick = self.ticker.next_tick_at();
+            return Some(self.next_bid_ask().map_or(next_tick, |ask| ask.min(next_tick)));
         }
         // Only following_loop advances the ticker; unanswered envelopes are
         // still resent each slot.

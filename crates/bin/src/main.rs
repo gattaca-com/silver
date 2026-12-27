@@ -382,6 +382,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         checkpoint,
         config.suggested_fee_recipient(),
         config.engine_config().get_payload_timeout(),
+        config.builder_bid_delay(),
         ValidatorCustody::new(local_enr.node_id(), custody_group_count),
         config.surround_epochs(),
     );

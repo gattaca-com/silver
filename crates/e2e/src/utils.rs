@@ -155,6 +155,7 @@ impl PmBsHarness {
             anchor,
             None,
             EngineConfig::default().get_payload_timeout(),
+            None,
             ValidatorCustody::new(NodeId::new(&[0; 32]), 8),
             0,
         );
