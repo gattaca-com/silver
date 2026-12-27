@@ -596,6 +596,46 @@ fn a_reply_behind_the_frame_limit_clears_only_its_own_iwant() {
 }
 
 #[test]
+fn a_peer_over_its_field_allowance_keeps_its_score() {
+    let topic = GossipTopic::BeaconBlock;
+    let params = ScoreParams { behaviour_penalty_threshold: 0.0, ..Default::default() };
+    let followup = params.iwant_followup;
+    let mut capture = GossipPublications::with_peers(topic, &[], params);
+    let wire = topic.to_wire("00000000");
+    queue_ihave(&mut capture, PEER_2, &wire, vec![vec![1; MESSAGE_ID_LEN]], false);
+    capture.crank();
+    let mut asked = None;
+    capture.observer.consume(|event: P2pSend, _| {
+        if let P2pSend::Gossip(frame) = event &&
+            frame.traffic == GossipTraffic::IWANT
+        {
+            asked = Some(frame.tcache.seq());
+        }
+    });
+    capture.observer.produce(PeerEvent::P2pIWantWritten { p2p_peer: PEER_2, seq: asked.unwrap() });
+    capture.crank();
+
+    // Well-formed messages of three fields each, on a topic we do not follow.
+    let publish =
+        protobuf::Message { data: Some(vec![]), topic: "t".to_owned(), ..Default::default() };
+    let flood =
+        protobuf::RPC { publish: vec![publish; 2000], ..Default::default() }.encode_to_vec();
+    let stream = P2pStreamId::new(PEER_2, 0, StreamProtocol::GossipSub, true);
+    for _ in 0..200 {
+        capture.incoming.loop_start();
+        queue_gossip(&mut capture, stream, &flood);
+        capture.crank();
+    }
+
+    let due = Instant::now() + followup;
+    let manager = &mut capture.controller.peer_manager;
+    manager.tick(due, due);
+    manager.sweep(due, &mut |_| {});
+    let score = manager.score(PEER_2).expect("the peer stays connected");
+    assert!(score >= 0.0, "neither the flood nor the reply it may hide costs score: {score}");
+}
+
+#[test]
 fn iwant_cache_failure_preserves_only_the_promise_for_the_written_frame() {
     let topic = GossipTopic::BeaconBlock;
     let followup = Duration::from_secs(3);

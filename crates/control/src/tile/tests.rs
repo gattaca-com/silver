@@ -5,8 +5,8 @@ use silver_common::{
     BeaconApiResponse, BroadcastValidation, ColumnOrigin, ForkName, GossipBlock, GossipKind,
     GossipMsgOut, GossipTraffic, GossipTrafficBytes, HeadChange, IpBytes, Keypair,
     LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, P2pStreamId, PayloadResolution, PeerConnectionId,
-    PeerId, RpcOffence, RpcSeverity, SlashingKind, SszCache, StreamProtocol, TCache, TCacheId,
-    TCacheProducer, TCacheRead, TCacheTable, TProducer, TReadMode, TileId, routes,
+    PeerId, SlashingKind, SszCache, StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheRead,
+    TCacheTable, TProducer, TReadMode, TileId, routes,
     ssz_view::{
         PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_SLASHING_SIZE, SIGNED_PROPOSER_PREFERENCES_SIZE,
     },
@@ -900,50 +900,4 @@ fn local_execution_envelope_is_copied_into_gossip_and_waits_for_validation() {
         }
     });
     assert!(completed);
-}
-
-#[test]
-fn publish_spam_is_dropped_and_reported_once() {
-    let mut capture = GossipPublications::new(GossipTopic::BeaconAttestation(0), &[]);
-    let mut incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 20);
-    let decoded = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
-    let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 16);
-    let mut receiver = GossipHandler::new(
-        TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
-        decoded,
-        protobuf,
-        Some(test_domain()),
-        Duration::from_secs(12),
-        128,
-    )
-    .unwrap();
-    receiver.open_tcaches().unwrap();
-    let mut receiver_adapter = SpineAdapter::connect_tile(&Observer, &mut capture._spine);
-    receiver.spin(&mut receiver_adapter, None::<&mut TProducer>, &mut |_, _, _, _| {});
-
-    // Empty publish entries: one field each, so a frame stays in the field
-    // budget. Four frames fit a slot's 64 Ki entries; the fifth does not.
-    let stream = P2pStreamId::new(PEER_2, 0, StreamProtocol::GossipSub, true);
-    let mut packet = stream.as_ref().to_vec();
-    packet.extend_from_slice(&[0x12, 0x00].repeat(16_000));
-    let mut spam = Vec::new();
-    for _ in 0..6 {
-        let tcache = write_bytes(&mut incoming, &packet);
-        capture.observer.produce(GossipMsgIn { p2p_id: stream, tcache });
-        let mut reported = 0;
-        receiver.spin(&mut receiver_adapter, None::<&mut TProducer>, &mut |action, _, _, _| {
-            let SpinEvent::Event(event) = action else { return };
-            if let GossipHandlerEvent::PeerEvent(PeerEvent::RpcMisbehaviour {
-                p2p_peer,
-                severity: RpcSeverity::Fatal,
-                offence: RpcOffence::GossipPublishSpam,
-            }) = event
-            {
-                assert_eq!(*p2p_peer, PEER_2);
-                reported += 1;
-            }
-        });
-        spam.push(reported);
-    }
-    assert_eq!(spam, [0, 0, 0, 0, 1, 0], "reported once, when the budget runs out");
 }

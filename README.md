@@ -51,7 +51,8 @@ curl -s localhost:5051/eth/v1/node/syncing     # synced: "sync_distance":"0", "i
 curl -s localhost:5051/eth/v1/node/peer_count  # "connected" well above zero
 ```
 
-Logs go to `/tmp/logs/silver.<date>`.
+Logs go to `/tmp/logs/silver.<date>`. A file that reaches 1 GiB moves to
+`/tmp/logs/silver.old`, in place of the one before.
 
 ### Verify the download
 

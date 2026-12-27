@@ -269,7 +269,8 @@ impl SnappyDecoder {
             CHUNK_STREAM_ID => {
                 if payload != STREAM_ID_BODY {
                     silver_log::error!(
-                        ?payload,
+                        payload_len = payload.len(),
+                        payload_prefix = ?&payload[..payload.len().min(STREAM_ID_BODY.len())],
                         consumed = self.consumed,
                         frames = self.frames,
                         "snappy bad stream id"
@@ -657,10 +658,11 @@ impl SnappyEncoder {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
+    use std::{io::Read, sync::Mutex};
 
     use rand::RngCore;
     use snap::read::FrameEncoder;
+    use tracing_subscriber::{fmt::MakeWriter, util::SubscriberInitExt};
 
     use super::*;
 
@@ -697,6 +699,30 @@ mod tests {
             decoder.decompress(&[CHUNK_STREAM_ID, 0, 0, 0, 0], &mut out),
             Err(SnappyError::BadStreamId)
         ));
+    }
+
+    #[test]
+    fn bad_stream_id_logs_a_bounded_line() {
+        static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        let _guard = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(|| LOGS.make_writer())
+            .finish()
+            .set_default();
+
+        let payload_len = BUF_CAP - FRAME_HDR_LEN;
+        let mut framed = vec![CHUNK_STREAM_ID];
+        framed.extend_from_slice(&(payload_len as u32).to_le_bytes()[..3]);
+        framed.resize(BUF_CAP, 0xab);
+
+        let mut decoder = SnappyDecoder::default();
+        decoder.expect_payload_len(MAX_UNCOMPRESSED_BLOCK);
+        assert!(matches!(decoder.decompress(&framed, &mut [0; 1]), Err(SnappyError::BadStreamId)));
+
+        let logs = String::from_utf8(std::mem::take(&mut *LOGS.lock().unwrap())).unwrap();
+        assert!(logs.len() < 512, "{} bytes", logs.len());
+        assert!(logs.contains(&format!("payload_len={payload_len}")), "{logs}");
+        assert!(logs.contains("payload_prefix=[171, 171, 171, 171, 171, 171]"), "{logs}");
     }
 
     fn padded_one_byte_payload(padding: usize) -> Vec<u8> {
