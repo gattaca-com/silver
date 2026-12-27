@@ -180,6 +180,27 @@ fn an_altered_header_signature_does_not_block_honest_cells() {
 }
 
 #[test]
+fn a_spent_header_budget_does_not_drop_cells() {
+    for trusted in [false, true] {
+        let mut rig = Rig::new(ForkName::Fulu);
+        let header = fulu_header(0x33);
+        let queued: usize = (0..16 * 9)
+            .map(|n| {
+                let peer = PeerConnectionId::new(100 + n % 16, 1);
+                rig.partial(2, 0, Some(&header), peer).1.len()
+            })
+            .sum();
+        assert_eq!(queued, 16 * 8);
+        if trusted {
+            rig.admit();
+            rig.reservations();
+        }
+        let (cells, headers) = rig.partial(2, 1, Some(&header), PEER_1);
+        assert_eq!((cells.len(), headers.len()), (1, 0), "trusted: {trusted}");
+    }
+}
+
+#[test]
 fn trusted_context_replaces_the_first_contacts_header_without_losing_cells() {
     let mut rig = Rig::new(ForkName::Fulu);
     let first = rig.partial(2, 1, Some(&fulu_header(0x99)), PEER_1).0[0].pending;
@@ -189,7 +210,8 @@ fn trusted_context_replaces_the_first_contacts_header_without_losing_cells() {
     first.data.acquire(&mut rig.columns).unwrap().accept().unwrap();
     let trusted_header = rig.store.availability(&ROOT, 0).unwrap().header.unwrap();
     assert_eq!(rig.control.producer_mut().read_buffer(trusted_header).unwrap(), fulu_header(0x33));
-    assert_eq!(rig.partial(2, 2, Some(&fulu_header(0x33)), PEER_2).0.len(), 1);
+    let (cells, headers) = rig.partial(2, 2, Some(&fulu_header(0x33)), PEER_2);
+    assert_eq!((cells.len(), headers.len()), (1, 1));
 }
 
 #[test]

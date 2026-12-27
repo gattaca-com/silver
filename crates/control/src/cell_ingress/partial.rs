@@ -177,10 +177,8 @@ impl CellIngress {
             topic: GossipTopic::DataColumnSidecar(group.column),
             received: message.received,
         };
-        if let Some(bytes) = parsed.header &&
-            !self.queue_header(peer, bytes, group, origin, deadline, producers)
-        {
-            return;
+        if let Some(bytes) = parsed.header {
+            self.queue_header(peer, bytes, group, origin, deadline, producers);
         }
         let context = CommitmentContext {
             block_root: group.block_root,
@@ -225,13 +223,13 @@ impl CellIngress {
         origin: CellOrigin,
         deadline: Instant,
         producers: &SilverSpineProducers,
-    ) -> bool {
+    ) {
         if !self.partial_budget.header(peer) {
-            return false;
+            return;
         }
-        let Some(mut write) = self.producer_mut().reserve(bytes.len(), false) else { return false };
+        let Some(mut write) = self.producer_mut().reserve(bytes.len(), false) else { return };
         if write.write_all(bytes).and_then(|_| write.flush()).is_err() {
-            return false;
+            return;
         }
         DataColumnCounters::PartialHeadersQueued.inc();
         producers.produce(CellStoreEvent::Header(HeaderValidationRequest {
@@ -241,7 +239,6 @@ impl CellIngress {
             origin,
             deadline,
         }));
-        true
     }
 
     #[allow(clippy::too_many_arguments)]
