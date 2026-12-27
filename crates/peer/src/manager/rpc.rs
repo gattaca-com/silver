@@ -178,15 +178,18 @@ impl PeerManager {
     /// Peers that advertise the protocol, hold the slots asked for, and custody
     /// some of `request.columns`. These do not change while one request is
     /// placed, so they are gathered once.
-    fn collect_column_candidates(&self, request: &SyncRequest, out: &mut Vec<ColumnCandidate>) {
+    fn column_candidates_for(
+        &self,
+        request: &SyncRequest,
+    ) -> impl Iterator<Item = ColumnCandidate> + '_ {
         // By-range only: a peer whose claimed head is below the range start
         // could not cover one requested slot, so its `Complete` proves nothing.
         let (first_slot, min_head) = match request.scope {
             Scope::Range { start, .. } => (start, start),
             Scope::Root { slot, .. } => (slot, 0),
         };
-        out.clear();
-        out.extend(self.database.live_peers_supporting(request.protocol()).filter_map(|p| {
+        let columns = request.columns;
+        self.database.live_peers_supporting(request.protocol()).filter_map(move |p| {
             if min_head > 0 &&
                 self.database.peer_status_bytes(p).map(StatusView::head_slot).unwrap_or(0) <
                     min_head
@@ -196,7 +199,7 @@ impl PeerManager {
             if !self.holds_slots_from(p, first_slot) {
                 return None;
             }
-            let custody = self.database.data_column_custody_groups_intersection(p, request.columns);
+            let custody = self.database.data_column_custody_groups_intersection(p, columns);
             if custody == 0 {
                 return None;
             }
@@ -207,7 +210,14 @@ impl PeerManager {
                 columns_owed: state.columns_owed,
                 priority: state.rpc_priority(),
             })
-        }));
+        })
+    }
+
+    pub(super) fn can_hand_over(&self, attempt: &OutboundAttempt) -> bool {
+        self.column_candidates_for(&attempt.request).any(|candidate| {
+            let (responsive, _) = candidate.priority;
+            candidate.peer != attempt.peer_id && responsive
+        })
     }
 
     /// Prefer peers without a stall, then those that owe the fewest columns,
@@ -573,6 +583,7 @@ impl PeerManager {
             request_id,
             peer_id: peer,
             request,
+            started_at: now,
             last_progress_at: now,
             cancelling: false,
             siblings_clean: true,
@@ -714,7 +725,8 @@ impl PeerManager {
         let mut remaining = request.columns;
         let mut placed = false;
         let mut candidates = mem::take(&mut self.column_candidates);
-        self.collect_column_candidates(&request, &mut candidates);
+        candidates.clear();
+        candidates.extend(self.column_candidates_for(&request));
 
         while remaining != 0 {
             let Some((index, overlap)) =
@@ -1126,6 +1138,7 @@ mod tests {
                 request_id: id,
                 peer_id: connection_id(1),
                 request: column_root([seq as u8; 32]),
+                started_at: now,
                 last_progress_at: now,
                 cancelling: false,
                 siblings_clean: true,
@@ -1156,6 +1169,7 @@ mod tests {
             request_id: first,
             peer_id: connection_id(1),
             request: column_root(ROOT),
+            started_at: now,
             last_progress_at: now,
             cancelling: false,
             siblings_clean: true,
@@ -1800,6 +1814,78 @@ mod tests {
                 &mut |c| self.cap.0.push(c),
             );
         }
+
+        /// Sends one sidecar every 1.9 s for `span`. Returns how long the first
+        /// attempt lasted, if it was cancelled.
+        fn trickle(&mut self, placed_at: Instant, span: Duration) -> Option<Duration> {
+            let step = Duration::from_millis(100);
+            let steps = (span.as_millis() / step.as_millis()) as u32;
+            (1..=steps).find_map(|n| {
+                let now = placed_at + step * n;
+                if n % 19 == 0 {
+                    let peer = self.mgr.outbound_attempts[0].peer_id;
+                    self.mgr.progress_outbound_attempt(1, peer, COLUMN_RANGE, now);
+                }
+                self.mgr.sweep_stalled_attempts(now, &mut |c| self.cap.0.push(c));
+                self.mgr.outbound_attempts[0].cancelling.then_some(step * n)
+            })
+        }
+    }
+
+    #[test]
+    fn trickled_column_range_is_cancelled_unscored_when_another_peer_has_a_column() {
+        let now = Instant::now();
+        let mut peers = ColumnPeers::new(now);
+        let (wide, narrow) = (peers.wide, peers.narrow);
+        let everything = peers.shared | peers.exclusive;
+        assert_eq!(peers.place(Origin::Live, 1, now), [(wide, everything)]);
+
+        let lasted = peers.trickle(now, Duration::from_secs(60));
+        assert_eq!(lasted, Some(Duration::from_secs(8)));
+        assert!(peers.cap.0.iter().any(|control| matches!(
+            control,
+            PeerControl::P2pSend(P2pSend::CancelRpc { peer, application_id: 1, .. })
+                if *peer == wide
+        )));
+        assert_eq!(peers.mgr.peers[&wide].application_score, 0.0);
+        assert!(!peers.mgr.peers[&wide].rpc_stalled);
+
+        let later = now + Duration::from_secs(9);
+        peers.mgr.finish_rpc_cancellation(1, wide, COLUMN_RANGE);
+        assert_eq!(peers.place(Origin::Live, 1, later), [
+            (narrow, peers.shared),
+            (wide, peers.exclusive)
+        ]);
+    }
+
+    #[test]
+    fn slow_column_range_is_kept_when_no_other_peer_can_take_it() {
+        let now = Instant::now();
+        let mut peers = ColumnPeers::new(now);
+        let (wide, narrow) = (peers.wide, peers.narrow);
+        peers.place(Origin::Live, 1, now);
+        peers.mgr.peers.get_mut(&narrow).unwrap().rpc_stalled = true;
+        assert_eq!(peers.trickle(now, Duration::from_secs(60)), None);
+
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        connect_column_peer(&mut mgr, &mut cap, wide, 128, 0, now);
+        connect_column_peer(&mut mgr, &mut cap, narrow, 8, 100, now);
+        let mut peers = ColumnPeers { mgr, cap, ..peers };
+        peers.place(Origin::Live, 1, now);
+        assert_eq!(peers.trickle(now, Duration::from_secs(60)), None, "the other pruned the slot");
+        assert_eq!(peers.mgr.peers[&wide].application_score, 0.0);
+    }
+
+    #[test]
+    fn silent_column_range_still_costs_score() {
+        let now = Instant::now();
+        let mut peers = ColumnPeers::new(now);
+        peers.place(Origin::Live, 1, now);
+        let later = now + Duration::from_secs(2);
+        peers.mgr.sweep_stalled_attempts(later, &mut |c| peers.cap.0.push(c));
+        let wide = &peers.mgr.peers[&peers.wide];
+        assert!(peers.mgr.outbound_attempts[0].cancelling);
+        assert_eq!((wide.application_score, wide.rpc_stalled), (-10.0, true));
     }
 
     #[test]
@@ -2053,6 +2139,7 @@ mod tests {
                 request_id: id,
                 peer_id: connection_id(peer),
                 request,
+                started_at: now,
                 last_progress_at: now,
                 cancelling: false,
                 siblings_clean: true,
@@ -2091,6 +2178,7 @@ mod tests {
                 request_id: id,
                 peer_id: connection_id(peer),
                 request,
+                started_at: now,
                 last_progress_at: now,
                 cancelling: false,
                 siblings_clean: true,
@@ -2133,6 +2221,7 @@ mod tests {
                     scope: Scope::Range { start: 0, count: 1 },
                     columns: 0,
                 },
+                started_at: now,
                 last_progress_at: now,
                 cancelling: false,
                 siblings_clean: true,

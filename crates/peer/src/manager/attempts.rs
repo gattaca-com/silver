@@ -1,10 +1,14 @@
 use std::time::{Duration, Instant};
 
 use silver_common::{
-    P2pSend, PeerConnectionId, PeerControl, RpcSeverity, StreamProtocol, SyncRequest,
+    DataKind, P2pSend, PeerConnectionId, PeerControl, RpcSeverity, StreamProtocol, SyncRequest,
 };
 
 use crate::PeerManager;
+
+/// How many progress timeouts a live column range may run while another peer
+/// could take it over.
+const COLUMN_RANGE_TIMEOUTS: u32 = 4;
 
 impl PeerManager {
     pub(crate) fn track_outbound_attempt(&mut self, attempt: OutboundAttempt) {
@@ -155,19 +159,29 @@ impl PeerManager {
     ) {
         let timeout = self.progress_timeout();
         for pos in 0..self.outbound_attempts.len() {
-            let attempt = &mut self.outbound_attempts[pos];
-            if attempt.cancelling ||
-                now.saturating_duration_since(attempt.last_progress_at) < timeout
-            {
+            let attempt = self.outbound_attempts[pos];
+            if attempt.cancelling {
                 continue;
             }
-            attempt.cancelling = true;
+            let stalled = now.saturating_duration_since(attempt.last_progress_at) >= timeout;
+            let outlived = attempt.request.kind == DataKind::Columns &&
+                attempt.request.is_live_range() &&
+                now.saturating_duration_since(attempt.started_at) >=
+                    timeout * COLUMN_RANGE_TIMEOUTS;
+            let handed_over = outlived && self.can_hand_over(&attempt);
+            if !stalled && !handed_over {
+                continue;
+            }
+            self.outbound_attempts[pos].cancelling = true;
             let peer_id = attempt.peer_id;
             emit(PeerControl::P2pSend(P2pSend::CancelRpc {
                 peer: peer_id,
                 protocol: attempt.request.protocol(),
                 application_id: attempt.request_id,
             }));
+            if !stalled {
+                continue;
+            }
             if let Some(peer) = self.peers.get_mut(&peer_id) {
                 peer.rpc_stalled = true;
             }
@@ -205,6 +219,7 @@ pub(crate) struct OutboundAttempt {
     /// What was asked for. `protocol` is derived, and the scope is what lets
     /// the by-root column cap tell one root from another.
     pub request: SyncRequest,
+    pub started_at: Instant,
     pub last_progress_at: Instant,
     /// The network still owns this stream until it acknowledges cancellation.
     pub cancelling: bool,
