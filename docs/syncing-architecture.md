@@ -67,11 +67,11 @@ Network attaches the original slot span to each by-range response in `RpcRespons
 `select_target` (`sync_engine/select.rs`) is a pure function of the local status, the peer statuses, and the block gap of the window. It gives one `SyncUpdate`:
 
 - `SyncingFinalized { target_epoch, target_root }`: a finalized checkpoint of a peer in front of us
-- `SyncingHead { head_root, head_slot }`: the head of a peer, if no checkpoint is applicable
+- `SyncingHead { head_root, head_slot }`: the head of a peer in front of us
 - `Following`: there is nothing better to get
 - `Stalled`: we are behind, but no peer offers a usable target
 
-Peer votes count towards the exact target, including its height and root. Control checks a head target against fork choice at the advertised slot. For a finalized target it accepts a matching finalized checkpoint or the matching block at the epoch boundary on the selected chain. If that slot was skipped, the preceding block can be the checkpoint. A head always needs an actual block at its slot. Beacon State republishes status if it has already passed a newly selected target, so a batch that crosses the target can settle it.
+Peer votes count towards the exact target, including its height and root. The target with the most votes wins, and a checkpoint wins a tie. A claimed head past the wall clock counts only up to the clock. Control checks a head target against fork choice at the advertised slot. For a finalized target it accepts a matching finalized checkpoint or the matching block at the epoch boundary on the selected chain. If that slot was skipped, the preceding block can be the checkpoint. A head always needs an actual block at its slot. Beacon State republishes status if it has already passed a newly selected target, so a batch that crosses the target can settle it.
 
 When a sibling fills the target slot, Control asks for the advertised block by root. Among responsive peers the peer manager prefers those that actually advertised that root. Receiving the block ends that request. Fork choice still has to select its branch for the target to be reached. A target change cancels the request unless a child independently needs the same parent. Once following, the node handles competing blocks at the same height through gossip and fork choice.
 
