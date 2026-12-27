@@ -148,7 +148,7 @@ impl ApplicationBoundaryTile {
         local_enr: Enr,
         identify: &Identify,
         spec: &SpecConfig,
-        ticker: SlotTicker,
+        prewarm_ticker: Option<SlotTicker>,
         state: BeaconStateReader,
         engine_config: EngineConfig,
         pbs: Option<&PbsConfig>,
@@ -216,7 +216,7 @@ impl ApplicationBoundaryTile {
             BUILDER_TOKENS,
             builder_bid_timeout,
             spec,
-            ticker,
+            prewarm_ticker,
         );
         Self {
             #[cfg(feature = "metrics")]

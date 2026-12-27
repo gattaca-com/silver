@@ -421,7 +421,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         local_enr,
         &identify,
         &spec,
-        ticker,
+        config.prewarm_builder_connections().then_some(ticker),
         beacon_state_tile.reader(),
         config.engine_config(),
         config.pbs(),

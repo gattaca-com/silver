@@ -47,7 +47,8 @@ pub struct BuilderBids {
     pools: BuilderPools,
     bid_rounds: Rounds<BidEntries>,
     preference_rounds: Rounds<PreferenceEntries>,
-    warmups: Warmups,
+    /// `None` when connections are not opened ahead.
+    warmups: Option<Warmups>,
     next_submission: u64,
     /// The bid requests' `X-Timeout-Ms`.
     timeout_ms: String,
@@ -118,14 +119,14 @@ impl BuilderBids {
         tokens: TokenRange,
         bid_timeout: Duration,
         spec: &SpecConfig,
-        ticker: SlotTicker,
+        prewarm_ticker: Option<SlotTicker>,
     ) -> Self {
         Self {
             registry: registry.try_clone().expect("mio Registry::try_clone failed"),
             pools: BuilderPools::new(tokens, bid_timeout),
             bid_rounds: Rounds::default(),
             preference_rounds: Rounds::default(),
-            warmups: Warmups::new(ticker),
+            warmups: prewarm_ticker.map(Warmups::new),
             next_submission: 0,
             timeout_ms: bid_timeout.as_millis().to_string(),
             buffers: RequestBuffers::default(),
@@ -213,7 +214,9 @@ impl BuilderBids {
         let Self { registry, pools, warmups, buffers, json_entry, spec, .. } = self;
         body.for_each_entry(json_entry, |index, entry| {
             round.entries.push(entry);
-            if let Some(url) = plain_http_url(entry.url()) {
+            if let Some(warmups) = warmups &&
+                let Some(url) = plain_http_url(entry.url())
+            {
                 warmups.schedule(entry.slot(), url);
             }
             let id = round.entry_id(index);
@@ -257,6 +260,7 @@ impl BuilderBids {
     /// TLS handshakes.
     fn open_due_connections(&mut self) {
         let Self { registry, pools, warmups, buffers: RequestBuffers { path, .. }, .. } = self;
+        let Some(warmups) = warmups else { return };
         while let Some(url) = warmups.pop_due() {
             write_base_path(path, &url);
             path.push_str("/eth/v1/builder/status");
@@ -605,9 +609,7 @@ mod tests {
 
     fn builder_bids(readiness: &Readiness, bid_timeout: Duration) -> BuilderBids {
         let spec = SpecConfig { gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
-        let mut ticker = SlotTicker::new(0, &spec, Duration::from_secs(4));
-        ticker.set_current_slot(SLOT);
-        BuilderBids::new(readiness.registry(), TokenRange::whole(), bid_timeout, &spec, ticker)
+        BuilderBids::new(readiness.registry(), TokenRange::whole(), bid_timeout, &spec, None)
     }
 
     /// [`SLOT`] is the next slot, and its connections are due.
@@ -616,7 +618,7 @@ mod tests {
         let mut ticker = SlotTicker::new(0, &spec, Duration::from_secs(4));
         ticker.set_since_genesis_ms(SLOT * spec.slot_duration_ms() - 1);
         let timeout = Duration::from_secs(2);
-        BuilderBids::new(readiness.registry(), TokenRange::whole(), timeout, &spec, ticker)
+        BuilderBids::new(readiness.registry(), TokenRange::whole(), timeout, &spec, Some(ticker))
     }
 
     fn signed_bid() -> Vec<u8> {
@@ -1099,7 +1101,7 @@ mod tests {
         let mut readiness = Readiness::new(64);
         let mut bids = builder_bids_before_slot(&readiness);
 
-        bids.warmups.schedule(SLOT, &url);
+        bids.warmups.as_mut().unwrap().schedule(SLOT, &url);
         spin_until_idle(&mut bids, &mut readiness);
         assert!(received.recv().unwrap().starts_with(b"GET "));
 

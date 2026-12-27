@@ -250,6 +250,10 @@ pub struct Config {
     /// The `X-Timeout-Ms` a proposal gives each builder it asks for a bid.
     #[serde(default = "default_u64::<600>")]
     builder_bid_timeout_ms: u64,
+    /// Calls each builder's status endpoint shortly before a proposal its
+    /// preferences were for, so the bid request finds a connection open.
+    #[serde(default = "default_bool::<true>")]
+    prewarm_builder_connections: bool,
     #[serde(default)]
     disable_weak_subjectivity_check: bool,
     /// Surround detection requires ~ 0.5GB of memory per epoch for 2.3M
@@ -581,6 +585,10 @@ impl Config {
         Duration::from_millis(self.builder_bid_timeout_ms)
     }
 
+    pub fn prewarm_builder_connections(&self) -> bool {
+        self.prewarm_builder_connections
+    }
+
     pub fn disable_weak_subjectivity_check(&self) -> bool {
         self.disable_weak_subjectivity_check
     }
@@ -671,6 +679,7 @@ mod tests {
         assert!(cfg.beacon_api_allowed_hosts().is_empty());
         assert_eq!(cfg.beacon_api_max_connections(), 1024);
         assert_eq!(cfg.beacon_api_idle_timeout(), Duration::from_secs(75));
+        assert!(cfg.prewarm_builder_connections());
         assert_eq!(cfg.partial_columns(), PartialColumnsMode::Off);
         assert_eq!(cfg.gossip_max_bytes_per_second(), 50_000_000);
         assert_eq!(cfg.max_inbound_streams_per_second(), 50);

@@ -90,7 +90,7 @@ fn boundary_tile_with_spec(
         local_enr,
         &Identify::default(),
         spec,
-        SlotTicker::new(0, spec, Duration::from_secs(4)),
+        Some(SlotTicker::new(0, spec, Duration::from_secs(4))),
         BeaconStateOwner::published_empty_test(0).reader(),
         engine_config,
         None,
