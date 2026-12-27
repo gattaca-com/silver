@@ -10,7 +10,7 @@ use silver_common::{
     ssz_view::{MetadataView, StatusView},
 };
 
-use crate::{PeerManager, manager::attempts::OutboundAttempt};
+use crate::{PeerManager, manager::attempts::OutboundAttempt, state::ColumnRange};
 
 /// Per-peer cap on outstanding RPC requests per protocol. Bounds load on any
 /// single peer and keeps fan-out useful when many ranges are pending.
@@ -23,7 +23,7 @@ pub(super) struct ColumnCandidate {
     custody: u128,
     /// A custody claim costs nothing to make, so what the peer has served
     /// ranks ahead of it.
-    column_ranges_unanswered: u32,
+    columns_owed: u32,
     priority: (bool, f64),
 }
 
@@ -204,14 +204,14 @@ impl PeerManager {
             Some(ColumnCandidate {
                 peer: p,
                 custody,
-                column_ranges_unanswered: state.column_ranges_unanswered,
+                columns_owed: state.columns_owed,
                 priority: state.rpc_priority(),
             })
         }));
     }
 
-    /// Prefer peers without a stall, then those whose last live column ranges
-    /// brought columns, then custody overlap and score.
+    /// Prefer peers without a stall, then those that owe the fewest columns,
+    /// then custody overlap and score.
     fn best_column_candidate(
         &self,
         candidates: &[ColumnCandidate],
@@ -246,15 +246,14 @@ impl PeerManager {
                     return None;
                 }
                 // Only a live range moves the count, so only one is ranked on it.
-                let unanswered =
-                    if request.is_live_range() { candidate.column_ranges_unanswered } else { 0 };
-                Some((index, overlap, unanswered, candidate.priority))
+                let owed = if request.is_live_range() { candidate.columns_owed } else { 0 };
+                Some((index, overlap, owed, candidate.priority))
             })
-            .max_by(|(_, a_columns, a_unanswered, a), (_, b_columns, b_unanswered, b)| {
+            .max_by(|(_, a_columns, a_owed, a), (_, b_columns, b_owed, b)| {
                 let ((a_preferred, a_score), (b_preferred, b_score)) = (a, b);
                 a_preferred
                     .cmp(b_preferred)
-                    .then_with(|| b_unanswered.cmp(a_unanswered))
+                    .then_with(|| b_owed.cmp(a_owed))
                     .then_with(|| a_columns.count_ones().cmp(&b_columns.count_ones()))
                     .then_with(|| a_score.partial_cmp(b_score).unwrap_or(std::cmp::Ordering::Equal))
             })
@@ -699,6 +698,19 @@ impl PeerManager {
             Scope::Root { slot, .. } if slot < retention_start => return false,
             _ => {}
         }
+        let live_range = match request.scope {
+            Scope::Range { start, .. } if request.origin == Origin::Live => {
+                Some(ColumnRange { start, columns: request.columns, placed_at: now })
+            }
+            _ => None,
+        };
+        if let Some(next) = live_range {
+            let slot_time = self.progress_timeout();
+            for (_, state) in self.peers.iter_mut() {
+                state.settle_column_range(next, slot_time);
+            }
+        }
+
         let mut remaining = request.columns;
         let mut placed = false;
         let mut candidates = mem::take(&mut self.column_candidates);
@@ -714,10 +726,10 @@ impl PeerManager {
             let sent =
                 self.send(peer, SyncRequest { columns: overlap, ..request }, request_id, now, emit);
             if sent &&
-                request.is_live_range() &&
+                let Some(range) = live_range &&
                 let Some(state) = self.peers.get_mut(&peer)
             {
-                state.column_ranges_unanswered = state.column_ranges_unanswered.saturating_add(1);
+                state.column_range = Some(ColumnRange { columns: overlap, ..range });
             }
             placed |= sent;
             remaining &= !overlap;
@@ -1178,14 +1190,26 @@ mod tests {
         earliest: u64,
         now: Instant,
     ) {
-        let kp = Keypair::from_secret(&[9u8; 32]).unwrap();
-        mgr.database.add_enr(Enr::builder().cgc(128).build(kp.secret_key()).unwrap());
+        connect_column_peer(mgr, cap, connection_id(1), 128, earliest, now);
+    }
+
+    fn connect_column_peer(
+        mgr: &mut PeerManager,
+        cap: &mut Captured,
+        peer: PeerConnectionId,
+        cgc: u64,
+        earliest: u64,
+        now: Instant,
+    ) {
+        let seed = peer.index() as u8;
+        let kp = Keypair::from_secret(&[seed; 32]).unwrap();
+        mgr.database.add_enr(Enr::builder().cgc(cgc).build(kp.secret_key()).unwrap());
         mgr.handle_event(
             PeerEvent::P2pNewConnection {
-                p2p_peer_id: connection_id(1),
+                p2p_peer_id: peer,
                 peer_id_full: kp.peer_id(),
-                ip: IpBytes::V4([10, 0, 0, 9]),
-                port: 4009,
+                ip: IpBytes::V4([10, 0, 0, seed]),
+                port: 4000 + u16::from(seed),
                 local_dial: false,
             },
             now,
@@ -1193,16 +1217,14 @@ mod tests {
         );
         let mut identify = Identify::default();
         identify.protocols |= 1 << StreamProtocol::DataColumnSidecarsByRange.ordinal();
-        mgr.handle_event(
-            PeerEvent::P2pPeerIdentity { p2p_peer: connection_id(1), identify },
-            now,
-            &mut |c| cap.0.push(c),
-        );
+        mgr.handle_event(PeerEvent::P2pPeerIdentity { p2p_peer: peer, identify }, now, &mut |c| {
+            cap.0.push(c)
+        });
 
         let mut ssz = status_v2_ssz([0u8; 4], [0u8; 32], 0, [7u8; 32], 10_000);
         ssz[84..92].copy_from_slice(&earliest.to_le_bytes());
-        send_status(mgr, cap, connection_id(1), PeerStatus::V2(ssz));
-        assert_eq!(mgr.database.earliest_available_slot(connection_id(1)), Some(earliest));
+        send_status(mgr, cap, peer, PeerStatus::V2(ssz));
+        assert_eq!(mgr.database.earliest_available_slot(peer), Some(earliest));
     }
 
     fn backfill_column_range(start: u64) -> SyncRequest {
@@ -1686,42 +1708,7 @@ mod tests {
     }
 
     #[test]
-    fn live_column_range_counts_against_a_peer_until_one_brings_a_column() {
-        let now = Instant::now();
-        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect_column_peer_pruned_below(&mut mgr, &mut cap, 100, now);
-        let peer = connection_id(1);
-        let unanswered = |mgr: &PeerManager| mgr.peers[&peer].column_ranges_unanswered;
-        let mut place = |mgr: &mut PeerManager, request, request_id| {
-            mgr.place(request, request_id, None, AvoidedPeers::default(), now, &mut |c| {
-                cap.0.push(c)
-            })
-        };
-
-        assert!(place(&mut mgr, backfill_column_range(200), 1));
-        assert_eq!(unanswered(&mgr), 0, "storage judges backfill columns");
-
-        let live = SyncRequest { origin: Origin::Live, ..backfill_column_range(200) };
-        assert!(place(&mut mgr, live, 2));
-        assert_eq!(unanswered(&mgr), 1);
-
-        mgr.progress_outbound_attempt(2, peer, StreamProtocol::DataColumnSidecarsByRange, now);
-        assert_eq!(unanswered(&mgr), 1, "a chunk on the wire proves nothing");
-
-        let a_second_range_went_out = 2;
-        mgr.peers.get_mut(&peer).unwrap().column_ranges_unanswered = a_second_range_went_out;
-        let stream =
-            |n| P2pStreamId::new(peer, n, StreamProtocol::DataColumnSidecarsByRange, false);
-        mgr.column_range_answered(stream(1));
-        assert_eq!(unanswered(&mgr), 1, "the other range is still unanswered");
-        mgr.column_range_answered(stream(1));
-        assert_eq!(unanswered(&mgr), 1, "a range answers once, however many columns it brings");
-        mgr.column_range_answered(stream(2));
-        assert_eq!(unanswered(&mgr), 0);
-    }
-
-    #[test]
-    fn column_peer_that_serves_nothing_ranks_behind_a_narrower_one_that_does() {
+    fn column_peer_that_owes_columns_ranks_behind_a_narrower_one() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
         let (claimant, server) = (connection_id(1), connection_id(2));
@@ -1733,7 +1720,7 @@ mod tests {
                 ColumnCandidate {
                     peer,
                     custody,
-                    column_ranges_unanswered: state.column_ranges_unanswered,
+                    columns_owed: state.columns_owed,
                     priority: state.rpc_priority(),
                 }
             });
@@ -1741,11 +1728,145 @@ mod tests {
             Some(candidates[index].peer)
         };
         let range = column_range();
-        assert_eq!(best(&mgr, range), Some(claimant), "the wider claim wins while both serve");
+        assert_eq!(best(&mgr, range), Some(claimant), "the wider claim wins a tie");
 
-        mgr.peers.get_mut(&claimant).unwrap().column_ranges_unanswered = 1;
+        mgr.peers.get_mut(&claimant).unwrap().columns_owed = 2;
         assert_eq!(best(&mgr, range), Some(server));
         assert_eq!(best(&mgr, column_root([1; 32])), Some(claimant), "by-root is not ranked on it");
+    }
+
+    const COLUMN_RANGE: StreamProtocol = StreamProtocol::DataColumnSidecarsByRange;
+
+    /// Two peers that serve column ranges: one custodies every column, the
+    /// other only some.
+    struct ColumnPeers {
+        mgr: PeerManager,
+        cap: Captured,
+        wide: PeerConnectionId,
+        narrow: PeerConnectionId,
+        /// Columns both peers custody.
+        shared: u128,
+        /// A column only `wide` custodies.
+        exclusive: u128,
+    }
+
+    impl ColumnPeers {
+        fn new(now: Instant) -> Self {
+            let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+            let (wide, narrow) = (connection_id(1), connection_id(2));
+            connect_column_peer(&mut mgr, &mut cap, wide, 128, 0, now);
+            connect_column_peer(&mut mgr, &mut cap, narrow, 8, 0, now);
+            let shared = mgr.database.data_column_custody_groups_intersection(narrow, u128::MAX);
+            let exclusive = 1 << shared.trailing_ones();
+            Self { mgr, cap, wide, narrow, shared, exclusive }
+        }
+
+        /// Asks for every column from `start` on. Returns the columns asked of
+        /// each peer.
+        fn place(
+            &mut self,
+            origin: Origin,
+            start: u64,
+            now: Instant,
+        ) -> Vec<(PeerConnectionId, u128)> {
+            let request = SyncRequest {
+                kind: DataKind::Columns,
+                origin,
+                scope: Scope::Range { start, count: 64 },
+                columns: self.shared | self.exclusive,
+            };
+            assert!(self.mgr.place(request, 1, None, AvoidedPeers::default(), now, &mut |c| {
+                self.cap.0.push(c)
+            }));
+            self.mgr.outbound_attempts.iter().map(|a| (a.peer_id, a.request.columns)).collect()
+        }
+
+        fn validate_sidecar_from(&mut self, peer: PeerConnectionId, now: Instant) {
+            let stream_id = P2pStreamId::new(peer, 1, COLUMN_RANGE, false);
+            self.mgr.handle_event(PeerEvent::ColumnRangeAnswered { stream_id }, now, &mut |c| {
+                self.cap.0.push(c)
+            });
+        }
+
+        fn complete(&mut self, peer: PeerConnectionId, now: Instant) {
+            self.mgr.on_rpc_inbound(
+                RpcInbound::Response(RpcResponseInbound {
+                    application_id: 1,
+                    stream_id: P2pStreamId::new(peer, 1, COLUMN_RANGE, false),
+                    requested_range: None,
+                    response: RpcResponse::Complete,
+                }),
+                now,
+                &mut |c| self.cap.0.push(c),
+            );
+        }
+    }
+
+    #[test]
+    fn one_sidecar_does_not_clear_a_slow_column_range() {
+        let now = Instant::now();
+        let mut peers = ColumnPeers::new(now);
+        let (wide, narrow) = (peers.wide, peers.narrow);
+        peers.place(Origin::Live, 1, now);
+        peers.validate_sidecar_from(wide, now);
+        peers.complete(wide, now);
+
+        let later = now + Duration::from_secs(3);
+        let placed = peers.place(Origin::Live, 1, later);
+        assert_eq!(placed, [(narrow, peers.shared), (wide, peers.exclusive)]);
+    }
+
+    #[test]
+    fn time_does_not_clear_an_unanswered_column_range() {
+        let now = Instant::now();
+        let mut peers = ColumnPeers::new(now);
+        let (wide, narrow) = (peers.wide, peers.narrow);
+        peers.place(Origin::Live, 1, now);
+        peers.complete(wide, now);
+
+        let later = now + Duration::from_secs(60);
+        for seconds in [12, 24, 36, 48, 60] {
+            let at = now + Duration::from_secs(seconds);
+            peers.mgr.run_tick(at, &mut |c| peers.cap.0.push(c));
+        }
+        let placed = peers.place(Origin::Live, 1, later);
+        assert_eq!(placed, [(narrow, peers.shared), (wide, peers.exclusive)]);
+    }
+
+    #[test]
+    fn peer_whose_sidecars_await_validation_keeps_its_rank() {
+        let now = Instant::now();
+        let mut peers = ColumnPeers::new(now);
+        let wide = peers.wide;
+        let everything = peers.shared | peers.exclusive;
+        peers.place(Origin::Live, 1, now);
+        peers.validate_sidecar_from(wide, now);
+        peers.complete(wide, now);
+        let second_at = now + Duration::from_secs(10);
+        assert_eq!(peers.place(Origin::Live, 65, second_at), [(wide, everything)]);
+        peers.complete(wide, second_at);
+
+        let newcomer = connection_id(3);
+        connect_column_peer(&mut peers.mgr, &mut peers.cap, newcomer, 128, 0, second_at);
+        peers.mgr.peers.get_mut(&newcomer).unwrap().cached_score = 100.0;
+        let third_at = second_at + Duration::from_secs(10);
+        assert_eq!(peers.place(Origin::Live, 129, third_at), [(wide, everything)]);
+    }
+
+    #[test]
+    fn backfill_ignores_slow_live_column_ranges() {
+        let now = Instant::now();
+        let mut peers = ColumnPeers::new(now);
+        let wide = peers.wide;
+        let everything = peers.shared | peers.exclusive;
+        for seconds in [0, 10, 20] {
+            let at = now + Duration::from_secs(seconds);
+            assert_eq!(peers.place(Origin::Backfill, 1, at), [(wide, everything)]);
+            peers.complete(wide, at);
+            for (peer, _) in peers.place(Origin::Live, 1, at) {
+                peers.complete(peer, at);
+            }
+        }
     }
 
     /// Setup shared by the backfill-range tests: one identified peer and one

@@ -144,12 +144,16 @@ impl PeerManager {
         self.finish_attempts_where(false, |attempt| attempt.peer_id == peer_id);
     }
 
+    pub(super) fn progress_timeout(&self) -> Duration {
+        Duration::from_millis(self.syncing.inflight_progress_timeout_ms)
+    }
+
     pub(crate) fn sweep_stalled_attempts(
         &mut self,
         now: Instant,
         emit: &mut impl FnMut(PeerControl),
     ) {
-        let timeout = Duration::from_millis(self.syncing.inflight_progress_timeout_ms);
+        let timeout = self.progress_timeout();
         for pos in 0..self.outbound_attempts.len() {
             let attempt = &mut self.outbound_attempts[pos];
             if attempt.cancelling ||

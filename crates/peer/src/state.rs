@@ -7,13 +7,13 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use fxhash::FxHashMap;
 use silver_common::{
     AgentString, CountingWitherFilter, GossipOffer, GossipTopic, MessageId, MessageIdHashState,
-    P2pStreamId, PeerConnectionId, PeerId, PeerScores, PeerTopicScores, StreamProtocol,
+    PeerConnectionId, PeerId, PeerScores, PeerTopicScores, StreamProtocol,
     rpc_rate_limit::{N_STREAM_PROTOCOLS, RpcRateLimit, RpcRateLimitSet},
 };
 
@@ -38,6 +38,25 @@ pub(crate) struct Iwant {
     pub offers: Vec<GossipOffer>,
     pub written: bool,
     pub deadline: Instant,
+}
+
+/// A live column range as it was placed.
+#[derive(Clone, Copy)]
+pub(crate) struct ColumnRange {
+    pub start: u64,
+    pub columns: u128,
+    pub placed_at: Instant,
+}
+
+impl ColumnRange {
+    /// Whether `next`, the following range, still wants these columns after
+    /// moving on by less than one slot per `slot_time`.
+    fn held_back(self, next: Self, slot_time: Duration) -> bool {
+        let Some(slots) = next.start.checked_sub(self.start) else { return false };
+        let expected = slot_time.saturating_mul(u32::try_from(slots).unwrap_or(u32::MAX));
+        self.columns & next.columns != 0 &&
+            expected < next.placed_at.saturating_duration_since(self.placed_at)
+    }
 }
 
 /// One live peer's state.
@@ -95,13 +114,11 @@ pub(crate) struct PeerState {
     pub outbound_in_flight: [u32; N_STREAM_PROTOCOLS],
     /// A stalled peer is a fallback until a tracked RPC delivers a data chunk.
     pub rpc_stalled: bool,
-    /// Live column ranges sent to the peer that brought no valid custody
-    /// column the node did not hold. Each score decay takes one off, so a
-    /// peer with nothing new to give is asked again.
-    pub column_ranges_unanswered: u32,
-    /// The stream that last took one off `column_ranges_unanswered`: a range
-    /// answers for itself once, however many columns it brings.
-    pub column_range_credited: Option<P2pStreamId>,
+    /// Validated range sidecars that would clear the peer's slow ranges. Costs
+    /// it rank for live column ranges, never score. A new peer owes one, so it
+    /// ranks behind a peer that has served.
+    pub columns_owed: u32,
+    pub column_range: Option<ColumnRange>,
 
     // Prune backoff deadlines per wire topic
     pub backoffs: FxHashMap<TopicKey, Instant>,
@@ -161,8 +178,8 @@ impl Default for PeerState {
             outbound_rpc_limits: RpcRateLimitSet::default(),
             outbound_in_flight: [0; N_STREAM_PROTOCOLS],
             rpc_stalled: false,
-            column_ranges_unanswered: 0,
-            column_range_credited: None,
+            columns_owed: 1,
+            column_range: None,
             backoffs: FxHashMap::default(),
             advertised_backoffs: FxHashMap::default(),
             cached_score: 0.0,
@@ -207,8 +224,8 @@ impl PeerState {
         self.outbound_rpc_limits = RpcRateLimitSet::default();
         self.outbound_in_flight = [0; N_STREAM_PROTOCOLS];
         self.rpc_stalled = false;
-        self.column_ranges_unanswered = 0;
-        self.column_range_credited = None;
+        self.columns_owed = 1;
+        self.column_range = None;
         self.backoffs.clear();
         self.advertised_backoffs.clear();
         self.cached_score = 0.0;
@@ -216,6 +233,14 @@ impl PeerState {
         self.goodbye_sent = false;
         self.evict_spared = false;
         self.is_trusted = false;
+    }
+
+    pub(crate) fn settle_column_range(&mut self, next: ColumnRange, slot_time: Duration) {
+        if let Some(last) = self.column_range.take() &&
+            last.held_back(next, slot_time)
+        {
+            self.columns_owed = self.columns_owed.saturating_add(last.columns.count_ones());
+        }
     }
 
     pub(crate) fn rpc_priority(&self) -> (bool, f64) {
