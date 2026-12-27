@@ -36,9 +36,13 @@ pub(super) struct PartialBudget {
 }
 
 impl PartialBudget {
+    /// Above the default 600 inbound connections, leaving room for dials and
+    /// for peers that reconnect within the slot.
+    const MAX_PEERS: usize = 1024;
+
     pub(super) fn new(config: &CellStoreConfig, custody: u128) -> Self {
         let mut budget = Self {
-            peers: FxHashMap::with_capacity_and_hasher(256, Default::default()),
+            peers: FxHashMap::with_capacity_and_hasher(Self::MAX_PEERS, Default::default()),
             cells: 0,
             headers: 0,
             max_cells: 0,
@@ -60,7 +64,7 @@ impl PartialBudget {
     }
 
     fn admit_peer(&mut self, peer: PeerConnectionId) -> bool {
-        if self.peers.len() >= 256 && !self.peers.contains_key(&peer) {
+        if self.peers.len() >= Self::MAX_PEERS && !self.peers.contains_key(&peer) {
             return false;
         }
         self.peers.entry(peer).or_default();

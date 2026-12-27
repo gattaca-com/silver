@@ -201,6 +201,15 @@ fn a_spent_header_budget_does_not_drop_cells() {
 }
 
 #[test]
+fn the_257th_peer_of_a_slot_is_admitted() {
+    let mut rig = Rig::new(ForkName::Gloas);
+    for index in 0..256 {
+        rig.partial(2, 1, None, PeerConnectionId::new(100 + index, 1));
+    }
+    assert_eq!(rig.partial(2, 2, None, PEER_1).0.len(), 1);
+}
+
+#[test]
 fn trusted_context_replaces_the_first_contacts_header_without_losing_cells() {
     let mut rig = Rig::new(ForkName::Fulu);
     let first = rig.partial(2, 1, Some(&fulu_header(0x99)), PEER_1).0[0].pending;
