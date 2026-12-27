@@ -981,7 +981,7 @@ impl BeaconStateTile {
             |slot| self.ticker.is_current_slot_with_disparity(slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY);
         let current_or_next = is_current(bid.slot) || (bid.slot > 0 && is_current(bid.slot - 1));
         if !current_or_next {
-            return Feedback::Ignore;
+            return self.slot_window_miss(bid.slot);
         }
         if self.ticker.is_before_payload_attestation_due(bid.slot.saturating_sub(1)) {
             return Feedback::Ignore;
@@ -1230,11 +1230,11 @@ impl BeaconStateTile {
             return Feedback::Ignore;
         }
         if self.ticker.is_past_slot(proposal_slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
-            return Feedback::Ignore;
+            return Feedback::TooOld;
         }
         let lookahead_start = compute_shuffling_lookahead_start_slot(proposal_epoch);
         if self.ticker.is_future_slot(lookahead_start, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
-            return Feedback::Ignore;
+            return Feedback::Future;
         }
 
         let Some(idx) = self.fork_choice.find_node_idx(&dependent_root) else {
@@ -2290,7 +2290,7 @@ impl BeaconStateTile {
         }
         let exit_start = exit_epoch.saturating_mul(SLOTS_PER_EPOCH);
         if self.ticker.is_future_slot(exit_start, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
-            return Feedback::Ignore;
+            return Feedback::Future;
         }
         let canon_id = self.canonical_state_id();
         let view = self.state.read_view(canon_id);
