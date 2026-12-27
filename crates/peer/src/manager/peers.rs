@@ -174,7 +174,7 @@ impl PeerManager {
 
         // Inherit counters if we remember this PeerId.
         if let Some(archive) = self.archived.remove(&peer_id) {
-            state.restore_from_archive(archive);
+            state.restore_from_archive(archive, self.last_heartbeat);
         }
 
         // Index by /24 or /64 prefix for P6.
@@ -323,6 +323,8 @@ impl PeerManager {
             // Drained, not taken: the slot keeps its capacity for the next
             // connection.
             topic_stats: state.topic_stats.drain().collect(),
+            heartbeat_counters: state.heartbeat_counters,
+            heartbeat_start: self.last_heartbeat,
             archived_at: now,
         });
 

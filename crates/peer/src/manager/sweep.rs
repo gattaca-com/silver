@@ -14,7 +14,7 @@ use super::{
 use crate::{
     counters::GossipTopicCounters,
     scoring,
-    state::{IpPrefix, PeerState, TopicKey},
+    state::{HeartbeatCounters, IpPrefix, PeerState, TopicKey},
 };
 
 /// Per-peer work recorded by its triggers since the last pass, so that one
@@ -189,11 +189,7 @@ impl PeerManager {
                 peer.advertised_backoffs.retain(|key, _| is_active(key));
             }
             if work.reset_heartbeat {
-                peer.ihave_frames_received = 0;
-                peer.ihaves_received = 0;
-                peer.iwant_ids_sent = 0;
-                peer.iwant_ids_served = 0;
-                peer.idontwant_ids_received = 0;
+                peer.heartbeat_counters = HeartbeatCounters::default();
             }
             if work.decay {
                 scoring::decay(peer, params);

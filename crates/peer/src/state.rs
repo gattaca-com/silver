@@ -40,6 +40,18 @@ pub(crate) struct Iwant {
     pub deadline: Instant,
 }
 
+/// Rate-limit counters, reset every `heartbeat_interval`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HeartbeatCounters {
+    pub ihave_frames_received: u16, // caps IWANT issuance via max_ihave_messages
+    pub ihaves_received: u16,       // caps IWANT issuance via max_ihave_length
+    pub iwant_ids_sent: u16,        // caps the per-heartbeat IWANT budget
+    // `msg_cache` slots are shared, so serve counts can be evicted; these
+    // bound re-serving after an eviction.
+    pub iwant_ids_served: u16,
+    pub idontwant_ids_received: u16,
+}
+
 /// One live peer's state.
 pub(crate) struct PeerState {
     // Identity — `PeerId` + connection handle are both needed to emit any
@@ -79,14 +91,7 @@ pub(crate) struct PeerState {
     // Each key is the frame's sequence in ControlGossip.
     pub iwants: FxHashMap<u64, Iwant>,
 
-    // Per-heartbeat rate-limit counters; reset every `heartbeat_interval`.
-    pub ihave_frames_received: u16, // caps IWANT issuance via max_ihave_messages
-    pub ihaves_received: u16,       // caps IWANT issuance via max_ihave_length
-    pub iwant_ids_sent: u16,        // caps the per-heartbeat IWANT budget
-    // `msg_cache` slots are shared, so serve counts can be evicted; these
-    // bound re-serving after an eviction.
-    pub iwant_ids_served: u16,
-    pub idontwant_ids_received: u16,
+    pub heartbeat_counters: HeartbeatCounters,
 
     // Outbound protocol rate-limit state.
     pub outbound_rpc_limits: RpcRateLimitSet,
@@ -152,12 +157,8 @@ impl Default for PeerState {
             msg_cache: CountingWitherFilter::default(),
             application_score: 0.0,
             behaviour_penalty: 0.0,
-            ihave_frames_received: 0,
-            ihaves_received: 0,
             iwants: FxHashMap::default(),
-            iwant_ids_sent: 0,
-            iwant_ids_served: 0,
-            idontwant_ids_received: 0,
+            heartbeat_counters: HeartbeatCounters::default(),
             outbound_rpc_limits: RpcRateLimitSet::default(),
             outbound_in_flight: [0; N_STREAM_PROTOCOLS],
             rpc_stalled: false,
@@ -199,11 +200,7 @@ impl PeerState {
         self.topic_stats.clear();
         self.application_score = 0.0;
         self.behaviour_penalty = 0.0;
-        self.ihave_frames_received = 0;
-        self.ihaves_received = 0;
-        self.iwant_ids_sent = 0;
-        self.iwant_ids_served = 0;
-        self.idontwant_ids_received = 0;
+        self.heartbeat_counters = HeartbeatCounters::default();
         self.outbound_rpc_limits = RpcRateLimitSet::default();
         self.outbound_in_flight = [0; N_STREAM_PROTOCOLS];
         self.rpc_stalled = false;
@@ -301,7 +298,10 @@ impl PeerState {
 
     /// Restore counters from a previously-archived entry. Identity/address
     /// fields are NOT touched — they come from the fresh connection.
-    pub fn restore_from_archive(&mut self, archive: ArchivedState) {
+    pub fn restore_from_archive(&mut self, archive: ArchivedState, heartbeat_start: Instant) {
+        if archive.heartbeat_start == heartbeat_start {
+            self.heartbeat_counters = archive.heartbeat_counters;
+        }
         self.application_score = archive.application_score;
         self.behaviour_penalty = archive.behaviour_penalty;
         self.topic_stats.extend(archive.topic_stats);
@@ -391,6 +391,9 @@ pub(crate) struct ArchivedState {
     pub application_score: f64,
     pub behaviour_penalty: f64,
     pub topic_stats: FxHashMap<GossipTopic, TopicScore>,
+    pub heartbeat_counters: HeartbeatCounters,
+    /// Start of the heartbeat that `heartbeat_counters` belong to.
+    pub heartbeat_start: Instant,
     pub archived_at: Instant,
 }
 
