@@ -130,6 +130,8 @@ pub(super) struct Ranges {
     settle: Duration,
     ranges: [RangeState; 3],
     unhelpful: [Unhelpful; 3],
+    /// Kept as `start` moves, or silent peers could lead every backfill window.
+    silent_backfill_peers: AvoidedPeers,
     search: BlockSearch,
 }
 
@@ -142,6 +144,7 @@ impl Ranges {
             settle,
             ranges: [RangeState::Idle; 3],
             unhelpful: [Unhelpful::default(); 3],
+            silent_backfill_peers: AvoidedPeers::default(),
             search: BlockSearch::default(),
         }
     }
@@ -226,6 +229,13 @@ impl Ranges {
         }
     }
 
+    fn note_unhelpful(&mut self, kind: DataKind, peer: PeerConnectionId, silent: bool) {
+        self.unhelpful[kind.index()].peers.push(peer);
+        if silent && kind == DataKind::Block && self.origin == Origin::Backfill {
+            self.silent_backfill_peers.push(peer);
+        }
+    }
+
     /// Live block silence is reported per answer. Envelopes and backfill
     /// still need two witnesses. The head's payload may not be revealed yet.
     pub(super) fn on_terminator(
@@ -263,7 +273,7 @@ impl Ranges {
             r.silent_from.get_or_insert(peer);
             r.placement = Placement::AwaitingPeer { retry_at: now };
             if delivered && !range.probe {
-                self.unhelpful[kind.index()].peers.push(peer);
+                self.note_unhelpful(kind, peer, silent);
             }
             if live_block {
                 self.search.through = self.search.through.max(range.end());
@@ -275,7 +285,7 @@ impl Ranges {
 
         // Columns come from several peers, each holding a part.
         if delivered && kind != DataKind::Columns && !range.probe {
-            self.unhelpful[kind.index()].peers.push(peer);
+            self.note_unhelpful(kind, peer, silent);
         }
         if range.probe && received != 0 {
             self.search = BlockSearch::default();
@@ -397,7 +407,11 @@ impl Ranges {
             }
             let unhelpful = &mut self.unhelpful[kind.index()];
             if unhelpful.start != first {
-                *unhelpful = Unhelpful { start: first, peers: AvoidedPeers::default() };
+                let peers = match kind {
+                    DataKind::Block => self.silent_backfill_peers,
+                    DataKind::Columns | DataKind::Envelope => AvoidedPeers::default(),
+                };
+                *unhelpful = Unhelpful { start: first, peers };
                 if live_block {
                     self.search = BlockSearch::default();
                 }

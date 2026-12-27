@@ -2331,6 +2331,100 @@ fn new_prefill_range_replaces_the_old_one() {
     assert_eq!((start, count), (below, BACKFILL_BATCH), "and the tail moved down with it");
 }
 
+fn empty_prefill_at(start: u64) -> SyncNeed {
+    SyncNeed::BackfillPrefill(Prefill {
+        start,
+        have_block: 0,
+        known_empty: 0,
+        columns_covered: ALL,
+        envelopes: ALL,
+        columns_missing: 0,
+        wanted_parent: WANTED,
+    })
+}
+
+/// `peer` answers backfill range `rid` with every block from `start` up.
+fn backfilled(e: &mut SyncEngine, rid: u64, start: u64, peer: PeerConnectionId, now: Instant) {
+    for slot in (start..start + BACKFILL_BATCH).rev() {
+        e.on_chunk_received(rid);
+        e.on_sync_need(persisted(DataKind::Block, slot, None), now);
+    }
+    e.on_terminator(rid, peer, true, now);
+}
+
+#[test]
+fn silent_backfill_peer_is_avoided_in_the_next_window() {
+    let now = Instant::now();
+    let mut e = following_at(100, 120);
+    e.on_sync_need(empty_prefill_at(RANGE), now);
+    let (rid, start, _) = drive(&mut e, now).expect("blocks owed");
+
+    e.on_terminator(rid, PEER, true, now);
+    backfilled(&mut e, rid, start, WITNESS, now);
+
+    e.on_sync_need(empty_prefill_at(RANGE - BACKFILL_BATCH), now);
+    let avoid = avoided(&mut e, now);
+    assert!(avoid.contains(PEER));
+    assert!(!avoid.contains(WITNESS), "it served the last window");
+}
+
+/// Two silent peers make a window look empty until it is started over. Only
+/// the first window may pay for that.
+#[test]
+fn two_silent_peers_cost_one_window() {
+    let now = Instant::now();
+    const HONEST: PeerConnectionId = PeerConnectionId::new(2, 1);
+    let mut e = following_at(100, 120);
+    e.on_sync_need(empty_prefill_at(RANGE), now);
+    let (rid, ..) = drive(&mut e, now).expect("blocks owed");
+    silent(&mut e, rid, 100, now);
+    assert!(drive(&mut e, now).is_none(), "the window looks empty");
+
+    let later = now + BACKFILL_SETTLE_TIMEOUT + Duration::from_secs(1);
+    let (rid, start, _) = drive(&mut e, later).expect("window started over");
+    backfilled(&mut e, rid, start, HONEST, later);
+
+    e.on_sync_need(empty_prefill_at(RANGE - BACKFILL_BATCH), later);
+    let avoid = avoided(&mut e, later);
+    assert!(avoid.contains(PEER) && avoid.contains(WITNESS));
+    assert!(!avoid.contains(HONEST));
+}
+
+#[test]
+fn lone_silent_peer_is_still_asked() {
+    let now = Instant::now();
+    let mut e = following_at(100, 120);
+    e.on_sync_need(empty_prefill_at(RANGE), now);
+    let (rid, ..) = drive(&mut e, now).expect("blocks owed");
+    e.on_terminator(rid, PEER, true, now);
+    assert!(drive_unplaced(&mut e, now).is_some(), "nobody else can confirm");
+
+    e.on_sync_need(empty_prefill_at(RANGE - BACKFILL_BATCH), now);
+    let exclude = actions(&mut e, now, true).into_iter().find_map(|a| match a {
+        SyncAction::Request { request, exclude, .. } if request.kind == DataKind::Block => {
+            Some(exclude)
+        }
+        _ => None,
+    });
+    assert_eq!(exclude, Some(None), "the next window rules nobody out");
+}
+
+#[test]
+fn silent_live_peer_is_not_avoided_in_the_next_range() {
+    let now = Instant::now();
+    let mut e = engine();
+    let (rid, start, count) = issue_one(&mut e, 200, 0, now);
+    e.on_terminator(rid, PEER, true, now);
+
+    for slot in start..start + count {
+        served(&mut e, rid, slot, Some(slot - 1));
+    }
+    e.on_terminator(rid, WITNESS, true, now);
+
+    assert!(!avoided(&mut e, now).contains(PEER));
+    assert_eq!(tail(&e), start + count - 1, "the range moved on");
+}
+
 #[test]
 fn reorg_drops_coverage_above_the_ancestor() {
     let now = Instant::now();
