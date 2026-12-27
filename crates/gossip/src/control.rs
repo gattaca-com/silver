@@ -144,15 +144,18 @@ const MAX_IHAVE_IDS: usize = MAX_RPC_FIELDS as usize - 3;
 // control, then iwant or idontwant.
 pub(super) const MAX_WANT_IDS: usize = MAX_RPC_FIELDS as usize - 2;
 
+/// Returns the number of malformed ids.
 pub(super) fn handle_iwants<'a>(
     stream_id: &P2pStreamId,
     wants: &RepeatedView<'a, ControlIWantView<'a>>,
     mcache: &mut MessageCache,
     emit: &mut impl FnMut(GossipHandlerEvent),
-) {
+) -> usize {
+    let mut malformed = 0;
     for iwant in wants {
         for want in &iwant.message_ids {
-            let Some(hash) = message_id(want, stream_id, emit) else {
+            let Some(hash) = message_id(want) else {
+                malformed += 1;
                 continue;
             };
 
@@ -175,16 +178,20 @@ pub(super) fn handle_iwants<'a>(
             }
         }
     }
+    malformed
 }
 
+/// Returns the number of malformed ids.
 pub(super) fn handle_idontwants<'a>(
     stream_id: &P2pStreamId,
     wants: &RepeatedView<'a, ControlIDontWantView<'a>>,
     emit: &mut impl FnMut(GossipHandlerEvent),
-) {
+) -> usize {
+    let mut malformed = 0;
     for idontwant in wants {
         for dontwant in &idontwant.message_ids {
-            let Some(hash) = message_id(dontwant, stream_id, emit) else {
+            let Some(hash) = message_id(dontwant) else {
+                malformed += 1;
                 continue;
             };
             emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipDontWant {
@@ -193,9 +200,11 @@ pub(super) fn handle_idontwants<'a>(
             }));
         }
     }
+    malformed
 }
 
 /// Count all advertised IDs and offer the unseen ones to the peer manager.
+/// Returns the number of malformed ids.
 pub(super) fn handle_ihaves<'a, I, F>(
     stream_id: &P2pStreamId,
     haves: &RepeatedView<'a, ControlIHaveView<'a>>,
@@ -204,14 +213,16 @@ pub(super) fn handle_ihaves<'a, I, F>(
     dedup: &DedupCache,
     out: &mut Dispatch<'_, I, F>,
     scratch_buffer: &mut Vec<GossipOffer>,
-) where
+) -> usize
+where
     F: FnMut(SpinEvent<'_>, &mut GossipTx, Option<&mut I>),
 {
     if haves.is_empty() {
-        return;
+        return 0;
     }
     scratch_buffer.clear();
     let mut received = 0;
+    let mut malformed = 0;
     for ihave in haves {
         if let Some(topic) = ihave.topic_id {
             let Ok((topic, digest)) = gossip_topic(topic, domains.parse(topic)) else {
@@ -219,7 +230,8 @@ pub(super) fn handle_ihaves<'a, I, F>(
             };
             let observable = topic.kind().is_some() && out.tx.subscribed(topic, digest);
             for have in &ihave.message_ids {
-                let Some(hash) = message_id(have, stream_id, &mut |e| out.emit(e)) else {
+                let Some(hash) = message_id(have) else {
+                    malformed += 1;
                     continue;
                 };
                 received += 1;
@@ -230,6 +242,7 @@ pub(super) fn handle_ihaves<'a, I, F>(
         }
     }
     out.dispatch(SpinEvent::IHave { peer: stream_id.peer(), received, wanted: scratch_buffer });
+    malformed
 }
 
 /// Encode an `RPC { control: ControlMessage { ihave: [ ControlIHave { topic_id,
@@ -578,21 +591,8 @@ fn gossip_topic(
     })
 }
 
-fn message_id(
-    bytes: &[u8],
-    stream_id: &P2pStreamId,
-    emit: &mut impl FnMut(GossipHandlerEvent),
-) -> Option<MessageId> {
-    match (bytes).try_into() {
-        Ok(hash) => Some(MessageId { id: hash }),
-        Err(_) => {
-            silver_log::debug!(message_id_len = bytes.len(), ?stream_id, "invalid message hash");
-            emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidControl {
-                p2p_peer: stream_id.peer(),
-            }));
-            None
-        }
-    }
+fn message_id(bytes: &[u8]) -> Option<MessageId> {
+    Some(MessageId { id: bytes.try_into().ok()? })
 }
 
 #[cfg(test)]
@@ -606,10 +606,9 @@ mod tests {
     use crate::generated::RPCView;
 
     #[test]
-    fn invalid_control_logs_bound_peer_fields() {
+    fn invalid_topic_logs_bound_peer_fields() {
         use std::sync::Mutex;
 
-        use silver_common::LOCAL_GOSSIP_STREAM_ID;
         use tracing_subscriber::{filter::LevelFilter, fmt::MakeWriter, util::SubscriberInitExt};
 
         static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
@@ -626,15 +625,12 @@ mod tests {
         let prefix = "a".repeat(63);
         let topic = format!("{prefix}é{}", "z".repeat(4096));
         assert!(gossip_topic(&topic, Err(Error::ParseTopicError)).is_err());
-        assert!(message_id(&[42; 4096], &LOCAL_GOSSIP_STREAM_ID, &mut |_| {}).is_none());
 
         let logs = String::from_utf8(std::mem::take(&mut *LOGS.lock().unwrap())).unwrap();
         assert!(logs.len() < 1024);
         assert!(logs.contains("topic=\"short\""));
         assert!(logs.contains(&format!("topic=\"{prefix}\"")));
         assert!(logs.contains(&format!("topic_len={}", topic.len())));
-        assert!(logs.contains("message_id_len=4096"));
-        assert!(!logs.contains("[42,"));
     }
 
     fn read_bytes(tc: TCacheRead, producer: &silver_common::TProducer) -> Vec<u8> {

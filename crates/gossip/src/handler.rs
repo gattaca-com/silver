@@ -544,11 +544,13 @@ impl GossipHandler {
                     counted += ihave + iwant + idontwant;
                     handle_grafts(stream_id, &control.graft, &self.domains, &mut |e| out.emit(e));
                     handle_prunes(stream_id, &control.prune, &self.domains, &mut |e| out.emit(e));
-                    handle_iwants(stream_id, &control.iwant, &mut self.mcache, &mut |e| {
-                        out.emit(e)
-                    });
-                    handle_idontwants(stream_id, &control.idontwant, &mut |e| out.emit(e));
-                    handle_ihaves(
+                    let mut malformed_ids =
+                        handle_iwants(stream_id, &control.iwant, &mut self.mcache, &mut |e| {
+                            out.emit(e)
+                        });
+                    malformed_ids +=
+                        handle_idontwants(stream_id, &control.idontwant, &mut |e| out.emit(e));
+                    malformed_ids += handle_ihaves(
                         stream_id,
                         &control.ihave,
                         &self.domains,
@@ -557,6 +559,12 @@ impl GossipHandler {
                         &mut out,
                         &mut self.iwant_buffer,
                     );
+                    if malformed_ids > 0 {
+                        silver_log::debug!(?stream_id, malformed_ids, "invalid message hashes");
+                        out.emit(GossipHandlerEvent::PeerEvent(
+                            PeerEvent::P2pGossipInvalidControl { p2p_peer: stream_id.peer() },
+                        ));
+                    }
                 }
 
                 let mut invalid_publish = false;
@@ -758,7 +766,8 @@ mod tests {
         control::MAX_WANT_IDS,
         field_budget::MAX_RPC_FIELDS,
         generated::{
-            ControlGraft, ControlIHave, ControlIWant, ControlMessage, Message as Publish, RPC,
+            ControlGraft, ControlIDontWant, ControlIHave, ControlIWant, ControlMessage,
+            Message as Publish, RPC,
         },
     };
 
@@ -909,7 +918,7 @@ mod tests {
         for (name, frame, penalties) in [
             ("invalid grafts", invalid_grafts, 0),
             ("unknown ids", iwant_frame(MESSAGE_ID_LEN), 0),
-            ("malformed ids", iwant_frame(MESSAGE_ID_LEN + 1), MAX_WANT_IDS),
+            ("malformed ids", iwant_frame(MESSAGE_ID_LEN + 1), 1),
             ("undecodable", undecodable, 0),
         ] {
             let tcache = incoming
@@ -1110,6 +1119,29 @@ mod tests {
             fixture.receive(PEER, &frame(vec![empty.clone(), signed.clone(), valid, signed])),
             Received { gossip: 1, invalid_frames: 1, ..Default::default() }
         );
+    }
+
+    #[test]
+    fn malformed_ids_are_reported_once_and_spare_their_siblings() {
+        let mut message_ids = vec![vec![0; MESSAGE_ID_LEN + 1]; 100];
+        message_ids.push(vec![1; MESSAGE_ID_LEN]);
+        let control = ControlMessage {
+            ihave: vec![ControlIHave {
+                topic_id: Some(WIRE.into()),
+                message_ids: message_ids.clone(),
+                ..Default::default()
+            }],
+            iwant: vec![ControlIWant { message_ids: message_ids.clone(), ..Default::default() }],
+            idontwant: vec![ControlIDontWant { message_ids, ..Default::default() }],
+            ..Default::default()
+        };
+        let frame = RPC { control: control.into(), ..Default::default() }.encode_to_vec();
+        assert_eq!(Fixture::new().receive(PEER, &frame), Received {
+            ihave_ids: Some(1),
+            dont_wants: 1,
+            invalid_controls: 1,
+            ..Default::default()
+        });
     }
 
     #[test]
