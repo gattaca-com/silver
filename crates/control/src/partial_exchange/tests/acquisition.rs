@@ -49,7 +49,7 @@ impl Rig {
         recovered
     }
 
-    fn requests(&mut self) -> Vec<(PeerConnectionId, u64, u128, u128)> {
+    pub(super) fn requests(&mut self) -> Vec<(PeerConnectionId, u64, u128, u128)> {
         self.spin()
             .into_iter()
             .map(|(peer, frame)| {

@@ -30,6 +30,7 @@ mod protobuf;
 
 mod acquisition;
 mod allocations;
+mod reserved_seats;
 
 const PEER_1: PeerConnectionId = PeerConnectionId::new(1, 1);
 const PEER_2: PeerConnectionId = PeerConnectionId::new(2, 1);
@@ -85,7 +86,6 @@ impl Rig {
         ])));
         network.dynamic().open(TCacheId::ControlSlot, "", TReadMode::Strict).unwrap();
         network.dynamic().open(TCacheId::ControlGossip, "", TReadMode::Strict).unwrap();
-        let exchange = PartialExchange::new(&config, custody, 0, now, PartialColumnsMode::SendOnly);
         let mut ingress = CellIngress::new(config.clone(), custody, producer, 0, now).unwrap();
         let mut store = CellStore::new(config.clone(), custody, 0, now).unwrap();
         let domain = GossipDomain::new([0; 4], format);
@@ -142,6 +142,14 @@ impl Rig {
             [0; METADATA_SIZE],
             custody,
         );
+        let exchange = PartialExchange::new(
+            &config,
+            custody,
+            0,
+            now,
+            PartialColumnsMode::SendOnly,
+            peers.mesh_limit(),
+        );
         // Only the completion identity is observed. Build the descriptor
         // outside the allocation-sensitive path.
         let mut rpc = TCache::producer(TCacheId::RpcColumns, 1 << 12);
@@ -171,7 +179,7 @@ impl Rig {
             PeerEvent::P2pNewConnection {
                 p2p_peer_id: peer,
                 peer_id_full: peer_id,
-                ip: "127.0.0.1".parse::<IpAddr>().unwrap().into(),
+                ip: IpAddr::from([10, 0, peer.index() as u8, 1]).into(),
                 port: 9000,
                 local_dial: false,
             },
@@ -488,9 +496,9 @@ fn malformed_context_metadata_and_floods_do_not_allocate_cell_storage() {
         message.group.block_root = [i; 32];
         rig.exchange.metadata(message, &rig.ingress, &rig.peers, rig.now);
     }
-    assert_eq!(rig.exchange.exchanges.len(), rig.exchange.peer_capacity);
+    assert_eq!(rig.exchange.exchanges.len(), rig.exchange.capacity.per_peer);
     assert_eq!(rig.ingress.producer_mut().next_seq(), seq);
-    assert!(rig.exchange.ready.len() <= rig.exchange.peer_capacity);
+    assert!(rig.exchange.ready.len() <= rig.exchange.capacity.per_peer);
 }
 
 #[test]
@@ -772,7 +780,8 @@ fn subscription_changes_and_slot_expiry_cannot_reset_the_heartbeat_budget() {
     assert_eq!(rig.exchange.peer_exchanges[&PEER_1].remaining_bytes(), 0);
     // Old-slot drops must not reset new exchange state or schedule a retry.
     let key = ExchangeKey { peer: PEER_1, group: rig.message(PEER_1, 0, 0).group };
-    assert!(rig.exchange.admit(key, 1, ROWS, rig.now + Duration::from_secs(12), rig.now).is_some());
+    let expires = rig.now + Duration::from_secs(12);
+    assert!(rig.exchange.admit(key, 1, ROWS, expires, &rig.peers, rig.now).is_some());
     rig.dropped(PEER_1, frame);
     assert_eq!(rig.exchange.exchanges[&key].retry_at, rig.now);
     assert!(rig.exchange.ready.is_empty());
@@ -783,7 +792,7 @@ fn subscription_changes_and_slot_expiry_cannot_reset_the_heartbeat_budget() {
 #[test]
 fn untrusted_roots_cannot_crowd_out_trusted_exchanges() {
     let mut rig = Rig::new(ForkName::Gloas);
-    let (half, per_peer) = (rig.exchange.capacity / 2, rig.exchange.peer_capacity);
+    let (half, per_peer) = (rig.exchange.capacity.open / 2, rig.exchange.capacity.per_peer);
     let flooders = half.div_ceil(per_peer) + 1;
     for peer in 1..=flooders + 1 {
         let peer = PeerConnectionId::new(peer, 1);

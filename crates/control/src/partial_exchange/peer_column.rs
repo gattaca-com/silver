@@ -23,6 +23,8 @@ pub(super) struct PeerColumnExchange {
     pub n_rows: usize,
     pub frames_sent: u8,
     pub trusted: bool,
+    /// Admitted above the open seats, for as long as the peer has priority.
+    pub reserved: bool,
 }
 
 impl PeerColumnExchange {
@@ -41,6 +43,7 @@ impl PeerColumnExchange {
             n_rows,
             frames_sent: 0,
             trusted,
+            reserved: false,
         }
     }
 

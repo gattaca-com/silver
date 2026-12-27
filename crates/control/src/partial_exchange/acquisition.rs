@@ -17,7 +17,7 @@ use crate::{ControlCounters, cell_ingress::CellIngress};
 const POLL: Duration = Duration::from_millis(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
 const ACQUISITION_TIMEOUT: Duration = Duration::from_millis(750);
-const MAX_ATTEMPTS: u8 = 2;
+pub(super) const MAX_ATTEMPTS: u8 = 2;
 
 enum OfferOutcome {
     Pending,
