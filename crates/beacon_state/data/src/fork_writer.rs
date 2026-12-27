@@ -30,6 +30,16 @@ impl ForkWriter<'_> {
     pub fn commit(self) -> StateId {
         self.view.commit(self.epoch_idx, self.longtail_idx)
     }
+
+    /// Drops this child of `parent`. Its newest epoch entry holds megabytes on
+    /// mainnet, so that one does not wait for finality to be reused.
+    pub fn discard(self, parent: StateId) {
+        if self.epoch_idx != parent.epoch_idx &&
+            let Some(rolled) = self.epoch_idx
+        {
+            self.epoch.give_back(rolled);
+        }
+    }
 }
 
 impl BeaconState {

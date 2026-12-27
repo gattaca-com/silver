@@ -206,6 +206,12 @@ impl<G: RingGroup> Ring<G> {
         (Id::new(new_head), new_head_pos)
     }
 
+    /// Free the newest slot. No copy of `id` may be in use.
+    pub(crate) fn give_back(&mut self, id: Id<G>) {
+        assert_eq!(id.index() + 1, self.next_seq, "only the newest slot can be given back");
+        self.next_seq = id.index();
+    }
+
     /// Advance the tail past everything older than the oldest live id.
     pub fn free_outdated(&mut self, live: &[Id<G>]) {
         if let Some(oldest) = live.iter().min() {

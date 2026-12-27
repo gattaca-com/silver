@@ -81,6 +81,10 @@ impl EpochGroup {
         }
     }
 
+    pub(crate) fn give_back(&mut self, id: EpochId) {
+        self.deltas.give_back(id);
+    }
+
     #[timed]
     pub fn finalize(&mut self, winner: EpochId, survivors: &[EpochId]) -> Vec<EpochId> {
         let Self { finalized, deltas } = self;
