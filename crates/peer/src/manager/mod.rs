@@ -135,7 +135,7 @@ pub struct PeerManager {
     pub(crate) syncing: SyncingConfig,
 
     /// The `SyncEngine`-selected sync target, fed in via `set_sync_target`.
-    /// Read by `pick_sync_peer` to match candidate peers; `Following` until the
+    /// Read by `pick_sync_peer` to rank candidate peers; `Following` until the
     /// engine selects one.
     current_target: SyncUpdate,
 
