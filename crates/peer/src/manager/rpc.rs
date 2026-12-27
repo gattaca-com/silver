@@ -166,12 +166,17 @@ impl PeerManager {
             });
         }
 
-        if attempt.request.origin == Origin::Live {
-            return true;
-        }
+        let live = attempt.request.origin == Origin::Live;
         // A historical root may be from another fork even within the peer's advertised
         // range.
-        let Scope::Range { start, .. } = attempt.request.scope else { return false };
+        let Scope::Range { start, count } = attempt.request.scope else { return live };
+        if live {
+            let last = start.saturating_add(count.saturating_sub(1));
+            return self
+                .database
+                .peer_status_bytes(peer)
+                .is_some_and(|status| StatusView::head_slot(status) >= last);
+        }
         self.database.earliest_available_slot(peer).is_some_and(|earliest| start >= earliest)
     }
 
@@ -654,7 +659,7 @@ impl PeerManager {
             }
             _ => None,
         };
-        // A forward range has to come from a peer claiming the chain we are
+        // A forward range goes first to a peer claiming the chain we are
         // chasing; backfill and by-root only need a peer that can serve it.
         let peer = match request.scope {
             Scope::Range { start, count } if request.origin == Origin::Live => {
@@ -731,7 +736,8 @@ impl PeerManager {
         placed
     }
 
-    /// Rank peers backing the sync target with capacity for a `protocol` range.
+    /// Rank peers with a head at or past `start` and capacity for a `protocol`
+    /// range. A peer below the target can still serve the slots up to its head.
     pub(crate) fn pick_sync_peer(
         &self,
         protocol: StreamProtocol,
@@ -751,19 +757,21 @@ impl PeerManager {
             if Some(peer) == exclude || !self.holds_slots_from(peer, start) {
                 continue;
             }
-            if !target.is_served_by(ssz) {
+            if StatusView::head_slot(ssz) < start {
                 silver_log::debug!(
                     ?peer,
                     ?target,
                     peer_finalized_epoch = StatusView::finalized_epoch(ssz),
                     peer_head_slot = StatusView::head_slot(ssz),
-                    "pick_sync_peer peer cannot serve sync target range"
+                    start,
+                    "pick_sync_peer peer cannot serve range"
                 );
                 continue;
             }
-            let Some(rank) = self.placement_rank(peer, avoid) else {
+            let Some((responsive, helpful, score)) = self.placement_rank(peer, avoid) else {
                 continue;
             };
+            let rank = (responsive, helpful, target.is_served_by(ssz), score);
             if !self.outbound_has_capacity(peer, protocol, count, now, MAX_RPC_PROTOCOL_IN_FLIGHT) {
                 silver_log::debug!(?peer, ?protocol, "sync peer lacks outbound capacity");
                 continue;
@@ -1438,6 +1446,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn resource_unavailable_for_a_live_range_costs_only_a_peer_that_claims_its_end() {
+        let now = Instant::now();
+        let peer = connection_id(1);
+        let (start, end) = (90, 100);
+        for (head_slot, penalty) in [(end - 1, 0.0), (end, -200.0)] {
+            let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+            connect(&mut mgr, &mut cap, peer, 1, now);
+            let status = make_status_v2([0; 4], [0; 32], 0, [7; 32], head_slot);
+            send_status(&mut mgr, &mut cap, peer, status);
+            mgr.set_sync_target(SyncUpdate::SyncingHead { head_slot, head_root: [7; 32] });
+            let request = SyncRequest {
+                kind: DataKind::Block,
+                origin: Origin::Live,
+                scope: Scope::Range { start, count: end - start + 1 },
+                columns: 0,
+            };
+            let id = u64::from(RequestId { kind: DataKind::Block, origin: Origin::Live, seq: 5 });
+            assert!(
+                mgr.place(request, id, None, AvoidedPeers::default(), now, &mut |c| cap.0.push(c))
+            );
+            let before = mgr.peers[&peer].application_score;
+            mgr.on_rpc_inbound(
+                RpcInbound::Response(RpcResponseInbound {
+                    application_id: id,
+                    stream_id: P2pStreamId::new(
+                        peer,
+                        13,
+                        StreamProtocol::BeaconBlocksByRange,
+                        false,
+                    ),
+                    requested_range: None,
+                    response: RpcResponse::Error {
+                        error: RPC_ERR_RESOURCE_UNAVAILABLE,
+                        msg: [0; 256],
+                        len: 0,
+                    },
+                }),
+                now,
+                &mut |c| cap.0.push(c),
+            );
+            assert_eq!(mgr.peers[&peer].application_score, before + penalty, "head {head_slot}");
+            assert!(mgr.outbound_attempts.is_empty());
+        }
+    }
+
     /// The engine holds an in-flight slot per by-root chase and releases it on
     /// the terminator. A peer that abandons the stream sends none — the
     /// network tile has no recv-EOF hook to synthesise one — so PM reporting
@@ -1659,6 +1713,29 @@ mod tests {
 
         mgr.peers.get_mut(&other).unwrap().rpc_stalled = true;
         assert_eq!(pick(&mgr, blocks, None), Some(unhelpful), "a stalled peer ranks below it");
+    }
+
+    #[test]
+    fn a_range_goes_below_the_target_before_an_avoided_claimant() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        let (claimant, below) = (connection_id(1), connection_id(2));
+        for (peer, seed, head_slot) in [(claimant, 1, 42), (below, 2, 40)] {
+            connect(&mut mgr, &mut cap, peer, seed, now);
+            let status = make_status_v2([0; 4], [0; 32], 0, [seed; 32], head_slot);
+            send_status(&mut mgr, &mut cap, peer, status);
+        }
+        mgr.set_sync_target(SyncUpdate::SyncingHead { head_slot: 42, head_root: [1; 32] });
+        mgr.peers.get_mut(&below).unwrap().cached_score = 100.0;
+        let pick = |start, avoid| {
+            mgr.pick_sync_peer(StreamProtocol::BeaconBlocksByRange, start, 1, None, avoid, now)
+        };
+        assert_eq!(pick(40, AvoidedPeers::default()), Some(claimant));
+
+        let mut avoid = AvoidedPeers::default();
+        avoid.push(claimant);
+        assert_eq!(pick(40, avoid), Some(below));
+        assert_eq!(pick(41, avoid), Some(claimant), "past the other peer's head");
     }
 
     #[test]

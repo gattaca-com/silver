@@ -5,8 +5,9 @@ use silver_common::{
     BeaconApiResponse, BroadcastValidation, ColumnOrigin, ForkName, GossipBlock, GossipKind,
     GossipMsgOut, GossipTraffic, GossipTrafficBytes, HeadChange, IpBytes, Keypair,
     LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, P2pStreamId, PayloadResolution, PeerConnectionId,
-    PeerId, RpcOffence, RpcSeverity, SlashingKind, SszCache, StreamProtocol, TCache, TCacheId,
-    TCacheProducer, TCacheRead, TCacheTable, TProducer, TReadMode, TileId, routes,
+    PeerId, RpcOffence, RpcRequest, RpcRequestInbound, RpcSeverity, SlashingKind, SszCache,
+    StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer,
+    TReadMode, TileId, routes,
     ssz_view::{
         PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_SLASHING_SIZE, SIGNED_PROPOSER_PREFERENCES_SIZE,
     },
@@ -462,6 +463,71 @@ fn status_published_before_the_first_loop_is_received() {
     capture.crank();
 
     assert!(capture.controller.peer_manager.status().is_some());
+}
+
+fn status_request(peer: PeerConnectionId, head_slot: u64) -> RpcInbound {
+    let mut status = [0; STATUS_V2_SIZE];
+    status[44..76].fill(9);
+    status[76..84].copy_from_slice(&head_slot.to_le_bytes());
+    RpcInbound::Request(RpcRequestInbound {
+        stream_id: P2pStreamId::new(peer, 0, StreamProtocol::StatusV2, true),
+        request: RpcRequest::StatusV2(status),
+    })
+}
+
+/// Peer events are drained before RPCs, so a Status can be read after the
+/// disconnect that followed it.
+#[test]
+fn a_status_read_after_its_disconnect_leaves_no_claim() {
+    let mut capture = GossipPublications::new(GossipTopic::BeaconBlock, &[]);
+    capture.controller.sync_engine.on_local_status(&[0; STATUS_V2_SIZE], None, 100);
+
+    capture.observer.produce(status_request(PEER_1, 100));
+    capture.observer.produce(PeerEvent::P2pDisconnect {
+        p2p_peer: PEER_1,
+        peer_id: Keypair::from_secret(&[1; 32]).unwrap().peer_id(),
+    });
+    capture.crank();
+    assert_eq!(capture.controller.sync_engine.current_target(), None);
+
+    capture.observer.produce(status_request(PEER_2, 100));
+    capture.crank();
+    let target = SyncUpdate::SyncingHead { head_slot: 100, head_root: [9; 32] };
+    assert_eq!(capture.controller.sync_engine.current_target(), Some(target));
+}
+
+#[test]
+fn a_status_read_before_its_connection_is_asked_for_again() {
+    let mut capture = GossipPublications::attach(GossipTopic::BeaconBlock, &[]);
+    capture.crank();
+    capture.controller.set_status([0; STATUS_V2_SIZE]);
+    capture.controller.sync_engine.on_local_status(&[0; STATUS_V2_SIZE], None, 100);
+
+    capture.observer.produce(status_request(PEER_1, 100));
+    capture.crank();
+    assert_eq!(capture.controller.sync_engine.current_target(), None);
+
+    capture.observer.produce(PeerEvent::P2pNewConnection {
+        p2p_peer_id: PEER_1,
+        peer_id_full: Keypair::from_secret(&[1; 32]).unwrap().peer_id(),
+        ip: IpBytes::V4([10, 0, 0, 1]),
+        port: 4001,
+        local_dial: false,
+    });
+    capture.controller.last_status -= Duration::from_secs(31);
+    capture.crank();
+    let mut asked = false;
+    capture.observer.consume(|event: P2pSend, _| {
+        asked |= matches!(
+            event,
+            P2pSend::Rpc(RpcOutbound::Request(RpcRequestOutbound {
+                peer: PEER_1,
+                request: RpcRequest::StatusV2(_),
+                ..
+            }))
+        );
+    });
+    assert!(asked);
 }
 
 #[test]

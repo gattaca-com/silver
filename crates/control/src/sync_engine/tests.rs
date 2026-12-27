@@ -743,6 +743,18 @@ fn a_finalized_anchor_can_lie_before_its_boundary() {
 }
 
 #[test]
+fn an_empty_range_past_a_peers_head_never_costs_it() {
+    let now = Instant::now();
+    let mut e = engine();
+    let (id, _, count) = issue_one(&mut e, 100, 0, now);
+    assert!(count > 40);
+    peer_status(&mut e, WITNESS, [8; 32], 40);
+    e.on_terminator(id, WITNESS, true, now);
+    assert!(linked_block(&mut e, 1, 1, 0, BlockStage::Applied).is_empty());
+    assert!(linked_block(&mut e, 40, 8, 1, BlockStage::Applied).is_empty());
+}
+
+#[test]
 fn stale_or_incomplete_evidence_never_costs_a_peer() {
     for scenario in
         ["new head", "in flight", "disconnect", "reorg", "retarget", "error", "chunk", "parked"]
@@ -2809,7 +2821,42 @@ fn implausible_status_drops_the_peers_earlier_claim() {
 
     peer_status(&mut e, PEER, HEAD_ROOT, u64::MAX);
     assert_eq!(e.ctx.peers.backers(target), 0);
-    assert!(!e.ctx.peers.any_peer_ahead_of(1, &SyncingConfig::default()));
+    assert!(!e.ctx.peers.any_peer_ahead_of(1, 100, &SyncingConfig::default()));
+}
+
+/// The clock tolerance lets a claim run two slots past the wall clock. Those
+/// slots are no evidence that we are behind.
+#[test]
+fn a_lone_claim_past_the_clock_neither_sets_the_target_nor_stalls() {
+    let wall_slot = 10 * SLOTS_PER_EPOCH;
+    let local_head = wall_slot - head_lag() + 1;
+    let divisor = SyncingConfig::default().target_backing_divisor as usize;
+    for level_peers in [1, 2 * divisor - 1] {
+        let mut e = engine();
+        e.set_clock_slot(wall_slot);
+        local_status(&mut e, local_head, wall_slot);
+        for index in 0..level_peers {
+            peer_status(&mut e, PeerConnectionId::new(index, 1), HEAD_ROOT, local_head);
+        }
+        peer_status(&mut e, PeerConnectionId::new(1_000, 1), [9; 32], wall_slot + 2);
+        assert_eq!(e.advance(), Some(SyncUpdate::Following), "{level_peers} level peers");
+    }
+}
+
+#[test]
+fn two_claims_of_one_head_outrank_a_lone_checkpoint() {
+    let wall_slot = 12 * SLOTS_PER_EPOCH;
+    let mut e = engine();
+    e.set_clock_slot(wall_slot);
+    local_status(&mut e, 100, wall_slot);
+    peer_finalized(&mut e, PeerConnectionId::new(1_000, 1), ([9; 32], wall_slot), 10);
+    for index in 0..2 {
+        peer_status(&mut e, PeerConnectionId::new(index, 1), [8; 32], wall_slot);
+    }
+    assert_eq!(
+        e.advance(),
+        Some(SyncUpdate::SyncingHead { head_slot: wall_slot, head_root: [8; 32] })
+    );
 }
 
 /// A node fresh from a checkpoint reports its head at the finalized slot.
@@ -2879,7 +2926,7 @@ fn hostile_peer_head_slot_does_not_overflow_level_check() {
     peer_status(&mut e, PEER, HEAD_ROOT, u64::MAX);
 
     assert!(e.ctx.peers.any_peer_level_with(1, &SyncingConfig::default()));
-    assert!(e.ctx.peers.any_peer_ahead_of(1, &SyncingConfig::default()));
+    assert!(e.ctx.peers.any_peer_ahead_of(1, u64::MAX, &SyncingConfig::default()));
 }
 
 /// Status fields come from a checkpoint before the chain is trusted, so a

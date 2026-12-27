@@ -35,6 +35,7 @@ pub(super) fn select_target(
     if !local.have_status || (current.is_none() && !peers.received_statuses()) {
         return None;
     }
+    let wall_slot = ctx.wall_slot()?;
 
     let unfinished = current.filter(|t| t.is_syncing() && !local.reached(*t));
     let backed = unfinished.filter(|&t| peers.backers(t) != 0);
@@ -53,8 +54,8 @@ pub(super) fn select_target(
         peers.backers(SyncUpdate::SyncingHead { head_slot: local.head_slot, head_root })
     });
 
-    // Prefer a usable checkpoint, then the best-backed head. Keep an
-    // unavailable candidate as evidence that we are still behind.
+    // Prefer a usable target, then the best-backed one, then a checkpoint. Keep
+    // an unavailable candidate as evidence that we are still behind.
     let best = peers
         .candidates(cfg)
         .filter_map(|(target, backers)| {
@@ -77,7 +78,8 @@ pub(super) fn select_target(
                         current != Some(SyncUpdate::Following) &&
                         backers > local_backers;
                     if slot <= local.finalized_slot() ||
-                        (!competing && slot <= local.head_slot.saturating_add(head_lag))
+                        (!competing &&
+                            slot.min(wall_slot) <= local.head_slot.saturating_add(head_lag))
                     {
                         return None;
                     }
@@ -86,14 +88,14 @@ pub(super) fn select_target(
                 SyncUpdate::Stalled | SyncUpdate::Following => return None,
             };
             let usable = !peers.is_excluded(&root);
-            Some(((usable, checkpoint, backers, slot, root), target))
+            Some(((usable, backers, checkpoint, slot, root), target))
         })
         .max_by_key(|(rank, _)| *rank);
     if let Some(((usable, ..), target)) = best {
         return Some(if usable { target } else { SyncUpdate::Stalled });
     }
 
-    let peers_ahead = peers.any_peer_ahead_of(local.head_slot, cfg);
+    let peers_ahead = peers.any_peer_ahead_of(local.head_slot, wall_slot, cfg);
     let stalled = block_gap && !peers.any_peer_level_with(local.head_slot, cfg);
     if backed.is_some() || peers_ahead || stalled {
         Some(SyncUpdate::Stalled)
