@@ -1,8 +1,10 @@
 use silver_beacon_state_data::{
-    B256, BeaconStateOwner, Epoch, SLOTS_PER_EPOCH, ShufflingId, SpecConfig, StateId,
+    B256, BeaconStateOwner, Epoch, SLOTS_PER_EPOCH, ShufflingId, SpecConfig, StateId, SteppedState,
 };
 
-use super::{BeaconStateTile, shuffling_cache::ShufflingRequest};
+use super::{
+    BeaconStateTile, precomputed_epochs::PrecomputedEpochs, shuffling_cache::ShufflingRequest,
+};
 use crate::{
     fork_choice::ForkChoice,
     stf::{EpochTransition, StfScratch},
@@ -82,8 +84,8 @@ impl BeaconStateTile {
         if epoch <= from_epoch || self.precomputed_epochs.find(root, epoch).is_some() {
             return false;
         }
-        // A sync batch imports in one turn, and a job crosses one boundary.
-        if self.sync_target.is_syncing() || from_epoch + 1 != epoch {
+        // A sync batch imports in one turn.
+        if self.sync_target.is_syncing() {
             self.epoch_start_state(from, epoch * SLOTS_PER_EPOCH);
             return false;
         }
@@ -95,9 +97,8 @@ impl BeaconStateTile {
         if job.run_piece(&mut self.state, &self.spec, &mut self.stf_scratch) {
             return true;
         }
-        let start = job.state;
+        job.store_in(&mut self.precomputed_epochs);
         self.epoch_transition_job = None;
-        self.precomputed_epochs.insert(root, epoch, start);
         false
     }
 
@@ -109,21 +110,29 @@ impl BeaconStateTile {
 /// ~2.2 M mainnet validators make five ranges of ~5 ms each.
 const VALIDATORS_PER_PIECE: usize = 1 << 19;
 
-/// An epoch transition under way, one piece per turn. `state` is the latest
+/// An advance to `epoch` under way, one piece per turn. `state` is the latest
 /// piece's commit: an ordinary fork that is no spec state until the last
 /// piece, so it stays here, unpublished and off `precomputed_epochs`.
 pub(super) struct EpochTransitionJob {
     root: B256,
     epoch: Epoch,
-    state: StateId,
+    state: SteppedState,
     transition: EpochTransition,
 }
 
 impl EpochTransitionJob {
-    /// Advances `from`, a state of epoch `epoch - 1` whose latest block is
-    /// `root`.
-    fn new(root: B256, epoch: Epoch, from: StateId) -> Self {
-        Self { root, epoch, state: from, transition: EpochTransition::new(VALIDATORS_PER_PIECE) }
+    /// Advances `from`, a state before `epoch` whose latest block is `root`.
+    pub(super) fn new(root: B256, epoch: Epoch, from: StateId) -> Self {
+        let transition = EpochTransition::new(VALIDATORS_PER_PIECE);
+        Self { root, epoch, state: SteppedState::new(from), transition }
+    }
+
+    pub(super) fn root(&self) -> B256 {
+        self.root
+    }
+
+    pub(super) fn state(&self) -> StateId {
+        self.state.current
     }
 
     pub(super) fn is_for(&self, root: B256, epoch: Epoch) -> bool {
@@ -136,21 +145,34 @@ impl EpochTransitionJob {
             fork_choice.find_node_idx(&self.root).is_none()
     }
 
-    pub(super) fn state_id_mut(&mut self) -> &mut StateId {
-        &mut self.state
+    pub(super) fn state_ids_mut(&mut self) -> [&mut StateId; 2] {
+        [&mut self.state.from, &mut self.state.current]
     }
 
     /// `false` once `state` is the epoch start state.
-    fn run_piece(
+    pub(super) fn run_piece(
         &mut self,
         state: &mut BeaconStateOwner,
         spec: &SpecConfig,
         scratch: &mut StfScratch,
     ) -> bool {
-        let mut fork = state.apply_block_view(self.state);
-        let more = self.transition.run_piece(spec, &mut fork, scratch);
-        self.state = fork.commit();
-        more
+        let mut fork = state.apply_block_view(self.state.current);
+        let in_transition = self.transition.run_piece(spec, &mut fork, scratch);
+        let advanced = fork.commit();
+        state.advance_stepped(&mut self.state, advanced);
+        if in_transition {
+            return true;
+        }
+        self.transition = EpochTransition::new(VALIDATORS_PER_PIECE);
+        state.read_view(self.state.current).slot.current_epoch() < self.epoch
+    }
+
+    pub(super) fn discard(&self, state: &mut BeaconStateOwner) {
+        state.discard_stepped(self.state);
+    }
+
+    pub(super) fn store_in(&self, precomputed: &mut PrecomputedEpochs) {
+        precomputed.insert(self.root, self.epoch, self.state.current);
     }
 
     /// The remaining pieces in one turn, for a consumer that cannot wait.
@@ -161,6 +183,6 @@ impl EpochTransitionJob {
         scratch: &mut StfScratch,
     ) -> StateId {
         while self.run_piece(state, spec, scratch) {}
-        self.state
+        self.state.current
     }
 }

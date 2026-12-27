@@ -81,8 +81,12 @@ impl EpochGroup {
         }
     }
 
-    pub(crate) fn give_back(&mut self, id: EpochId) {
-        self.deltas.give_back(id);
+    pub(crate) fn replace(&mut self, old: EpochId, new: EpochId) {
+        self.deltas.replace(old, new);
+    }
+
+    pub(crate) fn discard(&mut self, id: EpochId) {
+        self.deltas.discard(id);
     }
 
     #[timed]

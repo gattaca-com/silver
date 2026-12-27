@@ -55,6 +55,14 @@ impl Eth1Group {
         Eth1WriteView::derived(finalized, deltas.roll_from(parent))
     }
 
+    pub(crate) fn replace(&mut self, old: Eth1Id, new: Eth1Id) {
+        self.deltas.replace(old, new);
+    }
+
+    pub(crate) fn discard(&mut self, id: Eth1Id) {
+        self.deltas.discard(id);
+    }
+
     /// Copy a survivor into a fresh slot and re-base it against the promoted
     /// `winner` (pre-promotion). The survivor stays frozen — append-only.
     fn reanchor(&mut self, survivor: Eth1Id, winner: Eth1Id) -> Eth1WriteView<'_> {

@@ -84,6 +84,16 @@ impl ValidatorsGroup {
         )
     }
 
+    pub(crate) fn replace(&mut self, old: ValidatorsId, new: ValidatorsId) {
+        self.deltas.replace(old.data, new.data);
+        self.hash.replace(old.hash, new.hash);
+    }
+
+    pub(crate) fn discard(&mut self, id: ValidatorsId) {
+        self.deltas.discard(id.data);
+        self.hash.discard(id.hash);
+    }
+
     /// Runs before `winner` is promoted.
     fn reanchor(&mut self, survivor: Id<Self>, winner: Id<Self>) -> Id<Self> {
         let Self { finalized, deltas, .. } = self;

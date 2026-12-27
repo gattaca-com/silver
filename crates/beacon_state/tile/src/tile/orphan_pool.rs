@@ -99,7 +99,7 @@ impl BeaconStateTile {
         });
     }
 
-    fn pending_block(
+    pub(super) fn pending_block(
         &self,
         root: B256,
         proposer_slot: ProposerSlot,
@@ -129,9 +129,10 @@ impl BeaconStateTile {
     }
 
     pub(super) fn replay_blocked(&mut self, blocker: BlockBlocker, producers: &mut Producers) {
+        let pre_verified = matches!(blocker, BlockBlocker::ParentPayloadVerified(_));
         let mut children = self.pending_blocks.unblock(blocker);
         for child in &mut children {
-            self.replay_pending_block(blocker, child, producers);
+            self.replay_pending_block(pre_verified, child, producers);
         }
         self.pending_blocks.recycle(blocker, children);
     }
@@ -141,13 +142,12 @@ impl BeaconStateTile {
     /// signature was checked against the head's registry and lookahead, not
     /// the parent's. A block that waited on its parent's payload was parsed,
     /// and checked against the same parent state, at the park.
-    fn replay_pending_block(
+    pub(super) fn replay_pending_block(
         &mut self,
-        blocker: BlockBlocker,
+        pre_verified: bool,
         child: Unblocked<BlockMeta, BlockPin>,
         producers: &mut Producers,
     ) {
-        let pre_verified = matches!(blocker, BlockBlocker::ParentPayloadVerified(_));
         let meta = match child {
             Unblocked::Ready(Pending { read, meta }) => {
                 let replayed = match meta.arrival {
@@ -275,11 +275,7 @@ impl BeaconStateTile {
         let feedback =
             self.apply_block(data, &acquired, BlockSource::Rpc, pre_verified, producers, |_, _| {});
         match feedback {
-            Feedback::Reject { .. } => producers.produce(PeerEvent::RpcMisbehaviour {
-                p2p_peer: sender.peer(),
-                severity: RpcSeverity::Fatal,
-                offence: RpcOffence::InvalidBlock,
-            }),
+            Feedback::Reject { .. } => Self::reject_rpc_block(sender, producers),
             Feedback::BlockImported(_) |
             Feedback::AwaitData(_) |
             Feedback::BlockKnown(_) |
@@ -288,6 +284,12 @@ impl BeaconStateTile {
             Feedback::AlreadySeen |
             Feedback::TooOld |
             Feedback::Future => {}
+            Feedback::AwaitProposer(block_root) => self.start_distant_check(
+                block_root,
+                Pending { read: acquired.clone(), meta: BlockArrival::Rpc(sender) },
+                data,
+                producers,
+            ),
             _ => self.park_block(
                 feedback,
                 Pending { read: acquired.clone(), meta: BlockArrival::Rpc(sender) },
@@ -296,5 +298,12 @@ impl BeaconStateTile {
             ),
         }
         true
+    }
+    pub(super) fn reject_rpc_block(sender: P2pStreamId, producers: &mut Producers) {
+        producers.produce(PeerEvent::RpcMisbehaviour {
+            p2p_peer: sender.peer(),
+            severity: RpcSeverity::Fatal,
+            offence: RpcOffence::InvalidBlock,
+        });
     }
 }

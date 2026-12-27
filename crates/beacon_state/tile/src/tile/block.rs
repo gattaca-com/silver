@@ -145,31 +145,6 @@ impl StagedBlock {
     }
 }
 
-/// The first wall slot at which a remote source may have another distant
-/// proposer computed, whatever its keys and peers.
-#[derive(Default)]
-pub(super) struct DistantPace {
-    gossip: Slot,
-    rpc: Slot,
-}
-
-impl DistantPace {
-    /// Charges `source` for crossing `epochs` boundaries, if it may.
-    fn admit(&mut self, source: BlockSource, wall_slot: Slot, epochs: u64) -> bool {
-        const EPOCHS_PER_EXTRA_SLOT: u64 = 8;
-        let next_slot = match source {
-            BlockSource::Gossip => &mut self.gossip,
-            BlockSource::Rpc => &mut self.rpc,
-            BlockSource::LocalGossip => return true,
-        };
-        if wall_slot < *next_slot {
-            return false;
-        }
-        *next_slot = wall_slot + 1 + epochs / EPOCHS_PER_EXTRA_SLOT;
-        true
-    }
-}
-
 impl BeaconStateTile {
     pub fn try_apply_block(&mut self, data: &[u8], emit: impl FnMut(BeaconStateEvent)) -> Feedback {
         match self.admit_block(data, None, false) {
@@ -503,80 +478,6 @@ impl BeaconStateTile {
         }
 
         Ok(parsed)
-    }
-
-    /// The parent's lookahead ends with the epoch after it. Further out the
-    /// proposer takes a state advanced from the parent, which costs one epoch
-    /// transition or more, so remote sources are paced.
-    pub(super) fn check_distant_proposer(
-        &mut self,
-        parsed: &ParsedBlock,
-        source: Option<BlockSource>,
-    ) -> Result<(), PrecheckError> {
-        let BeaconBlockHeader { slot, parent_root, proposer_index: got, .. } = parsed.header;
-        let parent = self.state.read_view(parsed.parent_state_id);
-        if lookahead_proposer(&parent, slot).is_some() {
-            return Ok(());
-        }
-        let epoch = slot / SLOTS_PER_EPOCH;
-        let epochs = epoch - parent.slot.current_epoch();
-
-        let expected = if let Some(known) = self.advanced_proposer(parent_root, slot) {
-            known
-        } else {
-            let wall_slot = self.ticker.current_slot();
-            let range_sync = source == Some(BlockSource::Rpc) && self.sync_target.is_syncing();
-            if !range_sync && source.is_some_and(|s| !self.distant_pace.admit(s, wall_slot, epochs))
-            {
-                return Err(PrecheckError::UnconfirmedProposer {
-                    proposer_index: got,
-                    block_root: parsed.block_root,
-                });
-            }
-            self.advance_to_distant_proposer(parsed)
-        };
-
-        if got != expected {
-            return Err(PrecheckError::ProposerLookaheadMismatch {
-                expected,
-                got,
-                block_root: parsed.block_root,
-            });
-        }
-        Ok(())
-    }
-
-    /// The proposer at `slot` on `parent_root`, if a state already advanced
-    /// from that block covers it.
-    fn advanced_proposer(&self, parent_root: B256, slot: Slot) -> Option<u64> {
-        let head = Some(self.last_applied)
-            .filter(|&head| self.slot_state_at(head).latest_block_root == parent_root);
-        let epoch_start = self.precomputed_epochs.find(parent_root, slot / SLOTS_PER_EPOCH);
-        [head, epoch_start]
-            .into_iter()
-            .flatten()
-            .find_map(|id| lookahead_proposer(&self.state.read_view(id), slot))
-    }
-
-    /// The proposer at the block's slot, read one epoch early: the lookahead is
-    /// final by then. Only the right proposer's block pays for the last
-    /// boundary and keeps its epoch start state.
-    fn advance_to_distant_proposer(&mut self, parsed: &ParsedBlock) -> u64 {
-        let BeaconBlockHeader { slot, parent_root, proposer_index, .. } = parsed.header;
-        let epoch = slot / SLOTS_PER_EPOCH;
-        let (spec, scratch) = (&self.spec, &mut self.stf_scratch);
-        let mut fork = self.state.apply_block_view(parsed.parent_state_id);
-        stf::process_slots(spec, &mut fork, (epoch - 1) * SLOTS_PER_EPOCH, scratch);
-        let expected = lookahead_proposer(&fork.read(), slot)
-            .expect("a state's lookahead covers its next epoch");
-        if proposer_index != expected {
-            fork.discard(parsed.parent_state_id);
-            return expected;
-        }
-        stf::process_slots(spec, &mut fork, epoch * SLOTS_PER_EPOCH, scratch);
-        let epoch_start = fork.commit();
-        self.precomputed_epochs.insert(parent_root, epoch, epoch_start);
-        expected
     }
 
     /// The STF, then the fork-choice import, unless the block still waits for

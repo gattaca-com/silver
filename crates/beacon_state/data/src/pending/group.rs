@@ -71,6 +71,14 @@ impl<Q: QueueItem> QueueGroup<Q> {
         QueueWriteView::new(finalized, deltas.roll_from(parent))
     }
 
+    pub(super) fn replace(&mut self, old: Id<Self>, new: Id<Self>) {
+        self.deltas.replace(old, new);
+    }
+
+    pub(super) fn discard(&mut self, id: Id<Self>) {
+        self.deltas.discard(id);
+    }
+
     /// Re-anchor a survivor against the promoted `winner` into a fresh slot,
     /// pre-promote (so lock-free readers stay unblocked). `old_base_len` is the
     /// still-old base length, snapshotted before any promote.

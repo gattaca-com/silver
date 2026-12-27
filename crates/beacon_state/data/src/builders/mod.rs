@@ -82,6 +82,16 @@ impl BuildersGroup {
         )
     }
 
+    pub(crate) fn replace(&mut self, old: BuildersId, new: BuildersId) {
+        self.deltas.replace(old.data, new.data);
+        self.hash.replace(old.hash, new.hash);
+    }
+
+    pub(crate) fn discard(&mut self, id: BuildersId) {
+        self.deltas.discard(id.data);
+        self.hash.discard(id.hash);
+    }
+
     fn reanchor(&mut self, survivor: Id<Self>, winner: Id<Self>) -> Id<Self> {
         let Self { finalized, deltas, .. } = self;
         let (mut fork, old, winner_delta) = deltas.roll_fresh_deriving(survivor, winner);

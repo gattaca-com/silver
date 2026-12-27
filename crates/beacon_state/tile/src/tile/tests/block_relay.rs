@@ -709,14 +709,13 @@ fn block_beyond_the_lookahead_takes_the_place() {
 
     rig.on_gossip(&unrelayable);
     rig.on_gossip_from(1, &equivocation);
+    while rig.tile.distant_check_step(&mut rig.adapter.producers) {}
 
     let published = rig.drain();
     assert!(published.relays().is_empty());
-    assert_eq!(published.invalid_msgs, 1, "the wrong proposer is refused before the STF");
-    assert!(
-        published.rejected(&unrelayable).is_empty() && published.rejected(&equivocation).is_empty(),
-        "no STF ran"
-    );
+    assert_eq!(published.invalid_msgs, 1, "the wrong proposer is refused");
+    assert_eq!(published.rejected(&unrelayable), [BlockSource::Gossip]);
+    assert!(published.rejected(&equivocation).is_empty(), "one check per source");
     assert!(matches!(&published.originated[..], [(GossipTopic::ProposerSlashing, _)]));
 }
 
