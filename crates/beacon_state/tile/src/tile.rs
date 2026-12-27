@@ -1052,6 +1052,8 @@ impl BeaconStateTile {
 
     fn syncing_loop(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         self.consume_shared(adapter);
+        let wall_slot = self.ticker.current_slot();
+        self.import_blocks_in_started_slots(wall_slot, &mut adapter.producers);
 
         self.consume_gossip(adapter, |tile, m, producers| {
             silver_log::trace!(
@@ -1071,6 +1073,9 @@ impl BeaconStateTile {
 
         match self.ticker.tick() {
             TickEvent::SlotStart(slot) => {
+                // Before `slot_tick`, which would advance the old head across
+                // the slot the block fills.
+                self.import_blocks_in_started_slots(slot, &mut adapter.producers);
                 self.expire_orphans(slot, &mut adapter.producers);
                 self.pending_envelopes
                     .drop_signed_before((slot + 1).saturating_sub(BLOCK_WAIT_SLOTS));
