@@ -103,6 +103,14 @@ impl LongtailGroup {
         }
     }
 
+    pub(crate) fn replace(&mut self, old: LongtailId, new: LongtailId) {
+        self.deltas.replace(old, new);
+    }
+
+    pub(crate) fn discard(&mut self, id: LongtailId) {
+        self.deltas.discard(id);
+    }
+
     /// Copy a survivor into a fresh slot and drop the promoted
     /// `historical_summaries` prefix (pre-promotion). The survivor stays
     /// frozen — append-only.

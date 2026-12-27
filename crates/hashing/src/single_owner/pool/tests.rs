@@ -118,6 +118,33 @@ fn a_released_winner_frees_nothing_the_base_holds() {
     assert_eq!(pool.live_pages(), pages_of(&w2_vals));
 }
 
+/// base ← a ← b ← c, each taking over the one before: the pool holds what `c`
+/// alone would, however many steps led there.
+#[test]
+fn a_replaced_fork_leaves_only_its_successors_pages() {
+    let mut pool = Pool::default();
+    let vals = values(CAP, 1);
+    let base = base(&mut pool, &vals);
+    let mut stepped = fork(&mut pool, &base, &[(0, 7), (60, 8)], &[]);
+    for edits in [[(0, 9), (32, 5)], [(32, 6), (4, 3)]] {
+        let mut child = fork(&mut pool, &stepped, &edits, &[]);
+        stepped.replace_with::<P4>(&mut pool, &mut child);
+        assert!(!child.owns_pages());
+    }
+
+    let end = [(0, 9), (32, 6), (4, 3), (60, 8)];
+    let end_vals = with(&vals, &end, &[]);
+    assert_holds(&pool, &stepped, &end_vals);
+    assert_holds(&pool, &base, &vals);
+    let mut direct_pool = Pool::default();
+    let direct_base = self::base(&mut direct_pool, &vals);
+    fork(&mut direct_pool, &direct_base, &end, &[]);
+    assert_eq!(pool.live_pages(), direct_pool.live_pages());
+
+    stepped.release::<P4>(&mut pool, &base);
+    assert_eq!(pool.live_pages(), pages_of(&vals));
+}
+
 /// A fork that grows into padding without writing it shares the zero page;
 /// promoting past it, and past a later write there, keeps the zero page.
 #[test]

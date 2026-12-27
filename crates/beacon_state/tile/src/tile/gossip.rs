@@ -2590,6 +2590,12 @@ impl BeaconStateTile {
                 Self::relay_gossip(&m, relay, None, producers);
                 self.publish_status(producers);
             }
+            Feedback::AwaitProposer(block_root) => self.start_distant_check(
+                block_root,
+                Pending { read: acquired.clone(), meta: BlockArrival::Gossip(m) },
+                data,
+                producers,
+            ),
             Feedback::RequestParent { .. } | Feedback::AwaitParentPayload { .. } => self
                 .park_block(
                     feedback,
@@ -2708,7 +2714,7 @@ impl BeaconStateTile {
         }
     }
 
-    fn reject_gossip(
+    pub(super) fn reject_gossip(
         &mut self,
         m: &NewGossipMsg,
         data: &[u8],

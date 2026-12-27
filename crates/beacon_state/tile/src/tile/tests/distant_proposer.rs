@@ -46,8 +46,9 @@ fn is_mismatch(feedback: Feedback) -> bool {
 
 impl Rig {
     fn new(wall_slot: Slot) -> Self {
-        let (mut tile, gossip, rpc, spine, adapter) = tile_with_producers(wall_slot);
+        let (mut tile, gossip, rpc, spine, mut adapter) = tile_with_producers(wall_slot);
         seed_tile_with_keys(&mut tile, VALIDATORS, PARENT_SLOT);
+        adapter.consume(|_: PeerEvent, _| {});
         Self { tile, gossip, adapter, _rpc: rpc, _spine: spine }
     }
 
@@ -64,19 +65,73 @@ impl Rig {
         root
     }
 
-    fn deliver(&mut self, source: BlockSource, block: &[u8]) -> Feedback {
-        self.deliver_watching_relay(source, block).0
+    fn state_of(&self, block_root: &B256) -> StateId {
+        let idx = self.tile.fork_choice.find_node_idx(block_root).unwrap();
+        self.tile.fork_choice.node(idx).state_id
     }
 
-    fn deliver_watching_relay(&mut self, source: BlockSource, block: &[u8]) -> (Feedback, bool) {
+    fn apply(&mut self, source: BlockSource, block: &[u8]) -> Feedback {
         let (data, read) = publish_block_bytes(&mut self.gossip, block);
         let pin = self.tile.reader.acquire_in::<routes::PersistCaches>(read);
-        let producers = &mut self.adapter.producers;
-        let mut relayed = false;
-        let feedback =
-            self.tile.apply_block(&data, &pin, source, false, producers, |_, _| relayed = true);
-        (feedback, relayed)
+        self.tile.apply_block(&data, &pin, source, false, &mut self.adapter.producers, |_, _| {})
     }
+
+    fn receive(&mut self, source: BlockSource, block: &[u8]) {
+        let producers = &mut self.adapter.producers;
+        let handled = if source == BlockSource::Rpc {
+            let (_, read) = publish_block_bytes(&mut self.gossip, block);
+            let pin = self.tile.reader.acquire_in::<routes::PersistCaches>(read);
+            self.tile.handle_rpc_block(TEST_STREAM_ID, pin, false, producers)
+        } else {
+            let msg = gossip_msg(&mut self.gossip, block, GossipTopic::BeaconBlock);
+            self.tile.handle_gossip(msg.ssz, msg, false, producers)
+        };
+        assert!(handled);
+    }
+
+    fn step(&mut self) -> bool {
+        self.tile.distant_check_step(&mut self.adapter.producers)
+    }
+
+    fn outcome(&mut self) -> Outcome {
+        let mut outcome = Outcome::Ignored;
+        self.adapter.consume(|event: PeerEvent, _| match event {
+            PeerEvent::SendGossip { .. } => outcome = Outcome::Relayed,
+            PeerEvent::P2pGossipInvalidMsg { .. } | PeerEvent::RpcMisbehaviour { .. } => {
+                outcome = Outcome::Rejected
+            }
+            _ => {}
+        });
+        outcome
+    }
+
+    fn deliver(&mut self, source: BlockSource, block: &[u8]) -> Outcome {
+        self.receive(source, block);
+        while self.step() {}
+        self.outcome()
+    }
+
+    fn root_of(&self, id: StateId) -> B256 {
+        ssz_hash::hash_tree_root_state(&self.tile.state.read_view(id))
+    }
+
+    fn one_shot(&mut self, from: StateId, epoch: Epoch) -> StateId {
+        let BeaconStateTile { state, spec, stf_scratch, .. } = &mut self.tile;
+        BeaconStateTile::process_slots_advance(
+            state,
+            spec,
+            stf_scratch,
+            from,
+            epoch * SLOTS_PER_EPOCH,
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Outcome {
+    Relayed,
+    Rejected,
+    Ignored,
 }
 
 #[test]
@@ -89,9 +144,9 @@ fn a_rejected_distant_block_leaves_no_state() {
         rig.tile.epoch_start_state(head, epoch * SLOTS_PER_EPOCH);
     }
 
-    let feedback = rig.deliver(BlockSource::Gossip, &misproposed_block(slot, ANCHOR_ROOT));
+    let outcome = rig.deliver(BlockSource::Gossip, &misproposed_block(slot, ANCHOR_ROOT));
 
-    assert!(is_mismatch(feedback), "{feedback:?}");
+    assert_eq!(outcome, Outcome::Rejected);
     assert!(rig.tile.precomputed_epochs.find(ANCHOR_ROOT, 3).is_none());
     for epoch in cached.clone() {
         assert!(rig.tile.precomputed_epochs.find(ANCHOR_ROOT, epoch).is_some(), "epoch {epoch}");
@@ -113,18 +168,18 @@ fn distant_checks_wait_longer_after_more_epochs() {
         let mut rig = Rig::new(slot + 1);
         let (first, second) = (rig.cold_parent(0xA0), rig.cold_parent(0xB0));
 
-        let feedback = rig.deliver(BlockSource::Gossip, &misproposed_block(slot, first));
-        assert!(is_mismatch(feedback), "{epochs} epochs: {feedback:?}");
+        let outcome = rig.deliver(BlockSource::Gossip, &misproposed_block(slot, first));
+        assert_eq!(outcome, Outcome::Rejected, "{epochs} epochs");
 
         let refused = misproposed_block(slot + 1, second);
         for waited in 0..wait {
             rig.tile.ticker.set_since_genesis_ms((slot + 1 + waited) * 12_000);
-            let feedback = rig.deliver(BlockSource::Gossip, &refused);
-            assert!(matches!(feedback, Feedback::Ignore), "{epochs} epochs: {feedback:?}");
+            let outcome = rig.deliver(BlockSource::Gossip, &refused);
+            assert_eq!(outcome, Outcome::Ignored, "{epochs} epochs");
         }
         rig.tile.ticker.set_since_genesis_ms((slot + 1 + wait) * 12_000);
-        let feedback = rig.deliver(BlockSource::Gossip, &refused);
-        assert!(is_mismatch(feedback), "{epochs} epochs: {feedback:?}");
+        let outcome = rig.deliver(BlockSource::Gossip, &refused);
+        assert_eq!(outcome, Outcome::Rejected, "{epochs} epochs");
     }
 }
 
@@ -135,10 +190,10 @@ fn gossip_and_rpc_pace_distant_checks_apart() {
     for (i, source) in [BlockSource::Gossip, BlockSource::Rpc].into_iter().enumerate() {
         let i = i as u64;
         let (first, second) = (rig.cold_parent(0xA0 + i as u8), rig.cold_parent(0xB0 + i as u8));
-        let feedback = rig.deliver(source, &misproposed_block(slot + i, first));
-        assert!(is_mismatch(feedback), "{source:?}: {feedback:?}");
-        let feedback = rig.deliver(source, &misproposed_block(slot + 2 + i, second));
-        assert!(matches!(feedback, Feedback::Ignore), "{source:?}: {feedback:?}");
+        let outcome = rig.deliver(source, &misproposed_block(slot + i, first));
+        assert_eq!(outcome, Outcome::Rejected, "{source:?}");
+        let outcome = rig.deliver(source, &misproposed_block(slot + 2 + i, second));
+        assert_eq!(outcome, Outcome::Ignored, "{source:?}");
     }
 }
 
@@ -148,11 +203,12 @@ fn a_known_schedule_needs_no_distant_check() {
     let mut rig = Rig::new(slot + 2);
     rig.tile.on_slot_start(slot + 1, |_| {});
     let other = rig.cold_parent(0xA0);
-    assert!(is_mismatch(rig.deliver(BlockSource::Gossip, &misproposed_block(slot, other))));
+    let outcome = rig.deliver(BlockSource::Gossip, &misproposed_block(slot, other));
+    assert_eq!(outcome, Outcome::Rejected);
 
     let first_after_gap = signed_block(slot + 1, scheduled_proposer(slot + 1), ANCHOR_ROOT);
-    let (feedback, relayed) = rig.deliver_watching_relay(BlockSource::Gossip, &first_after_gap);
-    assert!(relayed, "{feedback:?}");
+    rig.receive(BlockSource::Gossip, &first_after_gap);
+    assert_eq!(rig.outcome(), Outcome::Relayed);
 }
 
 #[test]
@@ -162,8 +218,8 @@ fn replay_range_sync_and_local_blocks_are_not_paced() {
     type Deliver = fn(&mut Rig, &[u8]) -> Feedback;
     let sources: [(&str, SyncUpdate, Deliver); 3] = [
         ("replay", SyncUpdate::Following, |rig, block| rig.tile.try_apply_block(block, |_| {})),
-        ("range sync", syncing, |rig, block| rig.deliver(BlockSource::Rpc, block)),
-        ("local", SyncUpdate::Following, |rig, block| rig.deliver(BlockSource::LocalGossip, block)),
+        ("range sync", syncing, |rig, block| rig.apply(BlockSource::Rpc, block)),
+        ("local", SyncUpdate::Following, |rig, block| rig.apply(BlockSource::LocalGossip, block)),
     ];
     for (name, target, deliver) in sources {
         let mut rig = Rig::new(slot + 1);
@@ -181,23 +237,123 @@ fn a_correct_distant_block_is_relayed_and_keeps_its_epoch_start_state() {
     let slot = 3 * SLOTS_PER_EPOCH + 5;
     let mut rig = Rig::new(slot);
     let parent = rig.cold_parent(0xA0);
-    let parent_state =
-        rig.tile.fork_choice.node(rig.tile.fork_choice.find_node_idx(&parent).unwrap()).state_id;
+    let parent_state = rig.state_of(&parent);
     let block = signed_block(slot, scheduled_proposer(slot), parent);
 
-    let (feedback, relayed) = rig.deliver_watching_relay(BlockSource::Gossip, &block);
+    assert_eq!(rig.deliver(BlockSource::Gossip, &block), Outcome::Relayed);
 
-    assert!(relayed, "{feedback:?}");
     let kept = rig.tile.precomputed_epochs.find(parent, 3).expect("the state at the epoch start");
-    let one_shot = BeaconStateTile::process_slots_advance(
-        &mut rig.tile.state,
-        &rig.tile.spec,
-        &mut rig.tile.stf_scratch,
-        parent_state,
-        3 * SLOTS_PER_EPOCH,
+    let one_shot = rig.one_shot(parent_state, 3);
+    assert_eq!(rig.root_of(kept), rig.root_of(one_shot));
+}
+
+/// Other forks commit between two pieces, as a block import does.
+#[test]
+fn a_distant_advance_shares_the_tile_with_other_work() {
+    const EPOCHS: Epoch = 20;
+    let slot = EPOCHS * SLOTS_PER_EPOCH;
+    let mut rig = Rig::new(slot);
+    let (parent, other) = (rig.cold_parent(0xA0), rig.cold_parent(0xB0));
+    let (parent_state, other_state) = (rig.state_of(&parent), rig.state_of(&other));
+
+    rig.receive(BlockSource::Rpc, &signed_block(slot, scheduled_proposer(slot), parent));
+    assert_eq!(rig.outcome(), Outcome::Ignored);
+
+    let mut advances = Vec::new();
+    let mut pieces = 0;
+    while rig.tile.precomputed_epochs.find(parent, EPOCHS).is_none() {
+        assert!(rig.step(), "stopped after {pieces} pieces");
+        pieces += 1;
+        if pieces % 7 == 0 {
+            advances.push(rig.one_shot(other_state, 2));
+        }
+    }
+    assert!(pieces >= 3 * EPOCHS, "{pieces} pieces");
+    assert!(!rig.step());
+
+    let kept = rig.tile.precomputed_epochs.find(parent, EPOCHS).unwrap();
+    let one_shot = rig.one_shot(parent_state, EPOCHS);
+    assert_eq!(rig.root_of(kept), rig.root_of(one_shot));
+    let other_one_shot = rig.one_shot(other_state, 2);
+    for advance in advances {
+        assert_eq!(rig.root_of(advance), rig.root_of(other_one_shot));
+    }
+}
+
+#[test]
+fn a_long_advance_keeps_one_state() {
+    let entries_after = |epochs: Epoch| {
+        let slot = epochs * SLOTS_PER_EPOCH;
+        let mut rig = Rig::new(slot);
+        let outcome = rig.deliver(BlockSource::Gossip, &misproposed_block(slot, ANCHOR_ROOT));
+        assert_eq!(outcome, Outcome::Rejected);
+        let head = rig.tile.last_applied;
+        rig.one_shot(head, 1)
+    };
+    assert_eq!(entries_after(3), entries_after(40));
+}
+
+#[test]
+fn a_block_under_check_is_not_checked_again() {
+    let slot = 3 * SLOTS_PER_EPOCH;
+    let mut rig = Rig::new(slot);
+    let parent = rig.cold_parent(0xA0);
+    let block = signed_block(slot, scheduled_proposer(slot), parent);
+    rig.receive(BlockSource::Gossip, &block);
+
+    let one_check = rig.tile.distant_checks.state_ids_mut().count();
+    rig.receive(BlockSource::Rpc, &block);
+
+    assert_eq!(rig.tile.distant_checks.state_ids_mut().count(), one_check);
+    while rig.step() {}
+    assert_eq!(rig.outcome(), Outcome::Relayed);
+}
+
+/// Another source's block on the same parent and epoch finds the answer there.
+#[test]
+fn a_check_answered_elsewhere_ends() {
+    let slot = 3 * SLOTS_PER_EPOCH;
+    let mut rig = Rig::new(slot + 1);
+    let parent = rig.cold_parent(0xA0);
+    rig.receive(BlockSource::Gossip, &misproposed_block(slot, parent));
+    assert!(rig.step());
+    let from = rig.state_of(&parent);
+    rig.tile.epoch_start_state(from, slot);
+
+    assert!(rig.step());
+
+    assert!(!rig.step());
+    assert_eq!(rig.outcome(), Outcome::Rejected);
+}
+
+#[test]
+fn a_distant_check_survives_finalization() {
+    let slot = 3 * SLOTS_PER_EPOCH;
+    let mut rig = Rig::new(slot);
+    let parent = rig.cold_parent(0xA0);
+    rig.receive(BlockSource::Rpc, &signed_block(slot, scheduled_proposer(slot), parent));
+    for _ in 0..3 {
+        assert!(rig.step());
+    }
+
+    let ids = rig.tile.fork_choice.live_state_ids_mut().map(|id| *id).collect::<Vec<_>>();
+    let winner = ids[0];
+    let mut state = rig.tile.state.write();
+    state.finalize(
+        winner,
+        rig.tile
+            .fork_choice
+            .live_state_ids_mut()
+            .chain(std::iter::once(&mut rig.tile.last_applied))
+            .chain(rig.tile.distant_checks.state_ids_mut()),
     );
-    let root = |id| ssz_hash::hash_tree_root_state(&rig.tile.state.read_view(id));
-    assert_eq!(root(kept), root(one_shot));
+    drop(state);
+
+    while rig.step() {}
+    let kept = rig.tile.precomputed_epochs.find(parent, 3).unwrap();
+    let from = rig.state_of(&parent);
+    let one_shot = rig.one_shot(from, 3);
+    assert_eq!(rig.root_of(kept), rig.root_of(one_shot));
 }
 
 /// Whether the last boundary before the block's epoch, the one before it, or

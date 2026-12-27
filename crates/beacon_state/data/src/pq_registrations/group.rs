@@ -61,6 +61,16 @@ impl<R: PqRegistration> RegistryGroup<R> {
         PqRegistryWriteView::new(finalized, deltas.roll_from(parent), index, Some(parent))
     }
 
+    pub(crate) fn replace(&mut self, old: Id<Self>, new: Id<Self>) {
+        self.deltas.replace(old, new);
+        self.index.moved(old, new);
+    }
+
+    pub(crate) fn discard(&mut self, id: Id<Self>) {
+        self.deltas.discard(id);
+        self.index.forget(id);
+    }
+
     fn reanchor(&mut self, survivor: Id<Self>, winner: Id<Self>) -> Id<Self> {
         let Self { finalized, deltas, .. } = self;
         let (mut fork, old, winner_delta) = deltas.roll_fresh_deriving(survivor, winner);

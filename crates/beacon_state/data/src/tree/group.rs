@@ -144,6 +144,19 @@ impl<C: TreeSpec> TreeGroup<C> {
         writer.forget_dead(winner, base_kept, |id| survivors.iter().any(|s| idx(s) == id));
     }
 
+    /// `old` becomes `new`, the newest commit and the only one built on it.
+    pub(crate) fn replace(&mut self, old: Id<Self>, new: Id<Self>) {
+        let Self { pool, ring, writer, .. } = self;
+        ring.replace_with(old, new, |old, new| old.replace_with::<C>(pool, new));
+        writer.moved(old);
+    }
+
+    pub(crate) fn discard(&mut self, id: Id<Self>) {
+        let Self { pool, finalized, ring, writer, .. } = self;
+        ring.give_back(id, |snapshot| snapshot.release::<C>(pool, finalized));
+        writer.forget(id);
+    }
+
     #[inline]
     pub fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
         self.finalized.table().write_ssz::<C, W>(&self.pool, w)

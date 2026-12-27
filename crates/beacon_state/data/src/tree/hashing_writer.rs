@@ -8,8 +8,8 @@ use crate::ring::{Id, Ring};
 /// uncommitted chunks, if any. A load diffs against that table, so it copies
 /// only the pages that differ.
 ///
-/// Equal page ids prove equal content only while those pages are live. Pages
-/// are freed only at finalize, which forgets a table that did not survive.
+/// Equal page ids prove equal content only while those pages are live, so a
+/// table is forgotten when its pages may be freed.
 pub(super) struct HashingWriter<C: TreeSpec> {
     tree: FlatTree<C>,
     loaded: Option<Committed<C>>,
@@ -71,6 +71,15 @@ impl<C: TreeSpec> HashingWriter<C> {
     ) {
         dst.commit(&mut self.tree, pool, parent);
         self.loaded = Some(Committed::Entry(id));
+    }
+
+    /// The last commit is now `id`.
+    pub(super) fn moved(&mut self, id: Id<TreeGroup<C>>) {
+        self.loaded = Some(Committed::Entry(id));
+    }
+
+    pub(super) fn forget(&mut self, dead: Id<TreeGroup<C>>) {
+        self.loaded.take_if(|loaded| matches!(loaded, Committed::Entry(id) if *id == dead));
     }
 
     /// `winner` now names the base; `base_kept` says the promotion left the

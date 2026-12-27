@@ -69,6 +69,14 @@ impl SlotStateGroup {
         SlotStateWriteView::new(finalized, deltas.roll_from(parent))
     }
 
+    pub(crate) fn replace(&mut self, old: SlotStateId, new: SlotStateId) {
+        self.deltas.replace(old, new);
+    }
+
+    pub(crate) fn discard(&mut self, id: SlotStateId) {
+        self.deltas.discard(id);
+    }
+
     #[timed]
     pub fn finalize(&mut self, winner: SlotStateId, survivors: &[SlotStateId]) -> Vec<SlotStateId> {
         let Self { finalized, deltas } = self;

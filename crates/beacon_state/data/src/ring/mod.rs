@@ -206,9 +206,33 @@ impl<G: RingGroup> Ring<G> {
         (Id::new(new_head), new_head_pos)
     }
 
-    /// Free the newest slot. No copy of `id` may be in use.
-    pub(crate) fn give_back(&mut self, id: Id<G>) {
-        assert_eq!(id.index() + 1, self.next_seq, "only the newest slot can be given back");
+    /// `old` takes over the entry of `new`, the newest slot, which is freed.
+    /// `replace` gets both entries. No copy of either id may be in use.
+    pub(crate) fn replace_with(
+        &mut self,
+        old: Id<G>,
+        new: Id<G>,
+        replace: impl FnOnce(&mut G::Entry, &mut G::Entry),
+    ) {
+        let slots = [self.pos(old), self.pos(new)];
+        let [old, newest] =
+            self.buf_mut().entries.get_disjoint_mut(slots).expect("two ids name one slot");
+        replace(old, newest);
+        self.free_newest(new);
+    }
+
+    /// Empties the slot through `release`. Only the newest is free at once; an
+    /// older one waits for the tail. No copy of `id` may be in use.
+    pub(crate) fn give_back(&mut self, id: Id<G>, release: impl FnOnce(&mut G::Entry)) {
+        let pos = self.pos(id);
+        release(&mut self.buf_mut().entries[pos]);
+        if id.index() + 1 == self.next_seq {
+            self.free_newest(id);
+        }
+    }
+
+    fn free_newest(&mut self, id: Id<G>) {
+        assert_eq!(id.index() + 1, self.next_seq, "only the newest slot is free at once");
         self.next_seq = id.index();
     }
 
@@ -239,6 +263,15 @@ impl<G: RingGroup> Ring<G>
 where
     G::Entry: Reset + Default,
 {
+    pub(crate) fn replace(&mut self, old: Id<G>, new: Id<G>) {
+        self.replace_with(old, new, std::mem::swap);
+    }
+
+    /// Frees the entry's buffers too, which may hold megabytes.
+    pub(crate) fn discard(&mut self, id: Id<G>) {
+        self.give_back(id, |entry| *entry = Default::default());
+    }
+
     fn grow_if_full(&mut self) {
         self.grow_if_full_with(<G::Entry as Default>::default, |src, dst| dst.reset_from(src));
     }

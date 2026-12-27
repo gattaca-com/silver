@@ -7,7 +7,7 @@ use std::{
 use flux::communication::Seqlock;
 use flux_profiler::timed;
 
-use crate::{BeaconState, ForkWriter, StateId, StateReadView, StateView};
+use crate::{BeaconState, ForkWriter, StateId, StateReadView, StateView, SteppedState};
 
 struct StateCell(UnsafeCell<BeaconState>);
 
@@ -76,6 +76,15 @@ impl BeaconStateOwner {
             "apply_block_view: operating on empty finalized state",
         );
         s.fork_writer(parent)
+    }
+
+    /// `child` is the newest commit, off `stepped`'s current state.
+    pub fn advance_stepped(&mut self, stepped: &mut SteppedState, child: StateId) {
+        stepped.advance(self.state.get_mut(), child);
+    }
+
+    pub fn discard_stepped(&mut self, stepped: SteppedState) {
+        stepped.discard(self.state.get_mut());
     }
 
     pub fn read_view(&self, state_id: StateId) -> StateView<'_> {

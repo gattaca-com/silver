@@ -96,6 +96,8 @@ pub enum PrecheckError {
         b256_hex(block_root)
     )]
     UnconfirmedProposer { proposer_index: u64, block_root: B256 },
+    #[error("block waits for its proposer's epoch: block_root=0x{}", b256_hex(block_root))]
+    AwaitingProposer { block_root: B256 },
     #[error(
         "bid parent_block_root is not the block's parent: block_root=0x{}",
         b256_hex(block_root)
@@ -133,6 +135,7 @@ impl PrecheckError {
             Self::PastSlot { .. } => Feedback::reject("block slot not after parent"),
             Self::BlockKnown { block_root } => Feedback::BlockKnown(block_root),
             Self::SlashableProposal { .. } => Feedback::Slashable(Offence::DoubleProposal),
+            Self::AwaitingProposer { block_root } => Feedback::AwaitProposer(block_root),
             Self::UnverifiedParentPayload { parent_root, block_root, scheduled } => {
                 Feedback::AwaitParentPayload { parent_root, block_root, scheduled }
             }

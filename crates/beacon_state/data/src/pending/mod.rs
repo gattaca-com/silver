@@ -100,6 +100,20 @@ impl PendingGroup {
         }
     }
 
+    pub(crate) fn replace(&mut self, old: PendingId, new: PendingId) {
+        self.deposits.replace(old.deposits, new.deposits);
+        self.partial_withdrawals.replace(old.partial_withdrawals, new.partial_withdrawals);
+        self.consolidations.replace(old.consolidations, new.consolidations);
+        self.builder_withdrawals.replace(old.builder_withdrawals, new.builder_withdrawals);
+    }
+
+    pub(crate) fn discard(&mut self, id: PendingId) {
+        self.deposits.discard(id.deposits);
+        self.partial_withdrawals.discard(id.partial_withdrawals);
+        self.consolidations.discard(id.consolidations);
+        self.builder_withdrawals.discard(id.builder_withdrawals);
+    }
+
     /// Finalize all four queues against the promoted `winner` and bundle the
     /// re-anchored ids 1:1 with `survivors` (each queue's `finalize` preserves
     /// order, so the zip stays aligned).

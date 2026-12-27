@@ -38,9 +38,9 @@ use crate::{
         attestation_pool::{AttestationPool, UnknownRootVotes},
         attestation_root_memo::AttestationRootMemo,
         bid_pool::BidPool,
-        block::DistantPace,
         block_production::{BlockProduction, Proposal},
         bls_change_pool::BlsChangePool,
+        distant_proposer::DistantChecks,
         envelope_arrivals::EnvelopeArrivals,
         epoch_boundary_precompute::{EpochBoundaryPrecompute, EpochTransitionJob},
         exit_pool::ExitPool,
@@ -71,6 +71,7 @@ mod bid_pool;
 mod block;
 mod block_production;
 mod bls_change_pool;
+mod distant_proposer;
 mod envelope_arrivals;
 mod epoch_boundary_precompute;
 mod exit_pool;
@@ -121,6 +122,7 @@ pub enum Feedback {
         block_root: B256,
         scheduled: bool,
     },
+    AwaitProposer(B256),
     Request(SyncNeed),
     Ignore,
     /// Ignored: a local message slashable against one seen on public gossip.
@@ -153,6 +155,7 @@ impl Debug for Feedback {
                 hex32(block_root)
             ),
             Self::AwaitData(r) => write!(f, "AwaitData(0x{})", hex32(r)),
+            Self::AwaitProposer(r) => write!(f, "AwaitProposer(0x{})", hex32(r)),
             Self::AwaitParentPayload { parent_root, block_root, .. } => write!(
                 f,
                 "AwaitPayload(parent=0x{}, block=0x{})",
@@ -276,7 +279,7 @@ pub struct BeaconStateTile {
     last_applied: StateId,
 
     precomputed_epochs: PrecomputedEpochs,
-    distant_pace: DistantPace,
+    distant_checks: DistantChecks,
     boundary_precompute: EpochBoundaryPrecompute,
     epoch_transition_job: Option<EpochTransitionJob>,
     justified_balances_pending: bool,
@@ -415,7 +418,7 @@ impl BeaconStateTile {
             fork_data_roots: ForkDataRoots::default(),
             last_applied: anchor,
             precomputed_epochs: PrecomputedEpochs::default(),
-            distant_pace: DistantPace::default(),
+            distant_checks: DistantChecks::default(),
             boundary_precompute: EpochBoundaryPrecompute::Idle,
             epoch_transition_job: None,
             justified_balances_pending: false,
@@ -1606,7 +1609,10 @@ impl Tile<SilverSpine> for BeaconStateTile {
             }
         }
 
-        if self.boundary_precompute_step() || self.justified_balances_step() {
+        if self.boundary_precompute_step() ||
+            self.justified_balances_step() ||
+            self.distant_check_step(&mut adapter.producers)
+        {
             adapter.mark_work();
         }
     }

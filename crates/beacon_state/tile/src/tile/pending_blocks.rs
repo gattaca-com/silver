@@ -47,7 +47,7 @@ struct Rank {
 pub(super) struct BlockMeta {
     pub(super) root: B256,
     pub(super) slot: Slot,
-    proposer_index: u64,
+    pub(super) proposer_index: u64,
     rank: Rank,
     pub(super) arrival: BlockArrival,
     pub(super) parked_at: Slot,

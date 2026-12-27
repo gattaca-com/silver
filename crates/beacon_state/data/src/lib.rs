@@ -42,6 +42,7 @@ pub use ssz::{
     CheckpointChunk, CheckpointCursor, DecomposeError, FULU_CHECKPOINT_SECTIONS, SszRecord,
 };
 pub use state_read_view::StateReadView;
+pub use stepped_state::SteppedState;
 pub use tree::*;
 pub use types::*;
 pub use validators::{
@@ -73,6 +74,7 @@ mod slot_state;
 pub(crate) mod sparse;
 mod ssz;
 mod state_read_view;
+mod stepped_state;
 mod tree;
 pub mod types;
 mod validators;

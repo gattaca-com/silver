@@ -73,4 +73,18 @@ impl PageSnapshot {
         }
         self.allocated.clear();
     }
+
+    /// Become `child`, the one fork built on this one, and free the pages it
+    /// does not share. `child` is left owning nothing.
+    pub fn replace_with<C: TreeSpec>(&mut self, pool: &mut PagePool<C::Page>, child: &mut Self) {
+        let same_format = self.table.format() == child.table.format();
+        for (n, id) in self.allocated.drain(..) {
+            if same_format && child.table.page_of::<C>(pool, n as usize).0 == id {
+                child.allocated.push((n, id));
+            } else {
+                pool.free(id);
+            }
+        }
+        std::mem::swap(self, child);
+    }
 }

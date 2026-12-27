@@ -217,6 +217,18 @@ impl<R: PqRegistration> DeltaIndex<R> {
         self.indexed = Some(committed);
     }
 
+    /// `old` now names the fork that was `new`.
+    pub(super) fn moved(&mut self, old: Id<RegistryGroup<R>>, new: Id<RegistryGroup<R>>) {
+        self.forget(old);
+        if self.indexed == Some(new) {
+            self.indexed = Some(old);
+        }
+    }
+
+    pub(super) fn forget(&mut self, dead: Id<RegistryGroup<R>>) {
+        self.indexed.take_if(|indexed| *indexed == dead);
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.indexed = None;
     }

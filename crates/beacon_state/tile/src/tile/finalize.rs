@@ -46,6 +46,7 @@ impl BeaconStateTile {
             .drop_outdated(finalized_slot, |parent| fork_choice.find_node_idx(parent).is_some());
         self.precomputed_epochs.drop_outdated(fork_choice);
         self.epoch_transition_job.take_if(|job| job.is_outdated(fork_choice));
+        self.distant_checks.drop_outdated(fork_choice);
         self.block_production.drop_outdated(|parent| fork_choice.find_node_idx(parent).is_some());
         self.payload_execution_requests
             .drop_outdated(|root| fork_choice.find_node_idx(root).is_some());
@@ -67,7 +68,12 @@ impl BeaconStateTile {
                     .live_state_ids_mut()
                     .chain(iter::once(&mut self.last_applied))
                     .chain(self.precomputed_epochs.state_ids_mut())
-                    .chain(self.epoch_transition_job.as_mut().map(EpochTransitionJob::state_id_mut))
+                    .chain(
+                        self.epoch_transition_job
+                            .iter_mut()
+                            .flat_map(EpochTransitionJob::state_ids_mut),
+                    )
+                    .chain(self.distant_checks.state_ids_mut())
                     .chain(self.pending_blocks.state_ids_mut())
                     .chain(self.block_production.state_ids_mut()),
             );
