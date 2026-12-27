@@ -6,7 +6,7 @@ mod streams;
 pub(crate) mod tls;
 
 use std::{
-    io::Error,
+    io::{Error, ErrorKind},
     net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
@@ -293,6 +293,12 @@ impl P2p {
         addr: SocketAddr,
         now: Instant,
     ) -> Result<(), Error> {
+        let ip = addr.ip().to_canonical();
+        let is_broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+        if ip.is_unspecified() || ip.is_multicast() || is_broadcast {
+            return Err(Error::new(ErrorKind::InvalidInput, "peer address is not unicast"));
+        }
+
         let client_config = create_client_config(&self.keypair, Some(peer_id), &self.congestion)?;
         let (handle, connection) =
             self.endpoint.connect(now, client_config, addr, "x").map_err(Error::other)?;
@@ -868,6 +874,36 @@ mod tests {
         handshake.receive_response(&mut client);
         handshake.send_initial(&mut client, client_addr);
         assert_eq!(handshake.server.peers.len(), 2);
+    }
+
+    #[test]
+    fn connect_refuses_non_unicast_addresses() {
+        let mut handshake = Handshake::new(100, FxHashMap::default());
+        let dialled = Keypair::from_secret(&[3; 32]).unwrap().peer_id();
+
+        for addr in [
+            "0.0.0.0:9000",
+            "[::]:9000",
+            "224.0.0.1:9000",
+            "[ff02::1]:9000",
+            "255.255.255.255:9000",
+            "[::ffff:255.255.255.255]:9000",
+        ] {
+            let result = handshake.server.connect(dialled, addr.parse().unwrap(), handshake.now);
+            assert_eq!(result.map_err(|e| e.kind()), Err(ErrorKind::InvalidInput), "{addr}");
+        }
+        assert!(handshake.server.peers.is_empty());
+    }
+
+    #[test]
+    fn connect_accepts_loopback_private_and_link_local_addresses() {
+        let mut handshake = Handshake::new(100, FxHashMap::default());
+        let dialled = Keypair::from_secret(&[3; 32]).unwrap().peer_id();
+
+        for addr in ["127.0.0.1:9000", "[::1]:9000", "10.0.0.1:9000", "[fe80::1%1]:9000"] {
+            handshake.server.connect(dialled, addr.parse().unwrap(), handshake.now).unwrap();
+        }
+        assert_eq!(handshake.server.peers.len(), 4);
     }
 
     #[test]

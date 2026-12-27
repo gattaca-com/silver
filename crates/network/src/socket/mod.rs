@@ -147,14 +147,7 @@ impl Socket {
                 return;
             }
 
-            for i in 0..n {
-                let (data, remote) = self.rx_batch.take(i);
-
-                if !self.banned_ips.contains(&remote.ip()) {
-                    self.scratch_buffer.clear();
-                    f(data, remote, &mut self.scratch_buffer, &self.socket);
-                }
-            }
+            self.deliver_batch(n, &mut f);
 
             if n < RX_BATCH_MAX {
                 return;
@@ -163,6 +156,20 @@ impl Socket {
         // Readiness is edge-triggered: it will not fire again for datagrams
         // left queued.
         self.rx_pending = true;
+    }
+
+    fn deliver_batch<F>(&mut self, n: usize, f: &mut F)
+    where
+        F: FnMut(bytes::BytesMut, SocketAddr, &mut Vec<u8>, &UdpSocket) -> bool,
+    {
+        for i in 0..n {
+            let (data, remote) = self.rx_batch.take(i);
+
+            if remote.port() != 0 && !self.banned_ips.contains(&remote.ip()) {
+                self.scratch_buffer.clear();
+                f(data, remote, &mut self.scratch_buffer, &self.socket);
+            }
+        }
     }
 
     pub(crate) fn rx_pending(&self) -> bool {
@@ -209,5 +216,30 @@ mod tests {
         });
         assert_eq!(received, sent);
         assert!(!socket.rx_pending());
+    }
+
+    #[test]
+    fn datagrams_from_port_zero_are_dropped() {
+        let poll = Poll::new().unwrap();
+        let mut socket = Socket::new("127.0.0.1:0".parse().unwrap(), &poll, Token(0)).unwrap();
+        let port = socket.socket.local_addr().unwrap().port();
+        let sender = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let remotes: [SocketAddr; 4] = ["127.0.0.1:0", "127.0.0.1:40000", "[::1]:0", "[::1]:40000"]
+            .map(|a| a.parse().unwrap());
+        for i in 0..remotes.len() {
+            sender.send_to(&[i as u8], ("127.0.0.1", port)).unwrap();
+        }
+
+        assert_eq!(socket.rx_batch.recv(&socket.socket), remotes.len());
+        for (i, remote) in remotes.into_iter().enumerate() {
+            socket.rx_batch.set_remote(i, remote);
+        }
+        let mut delivered = Vec::new();
+        socket.deliver_batch(remotes.len(), &mut |data, remote, _, _| {
+            delivered.push((data[0], remote));
+            true
+        });
+
+        assert_eq!(delivered, [(1, remotes[1]), (3, remotes[3])]);
     }
 }
