@@ -160,15 +160,10 @@ impl Storage for RaftStorage {
 
 pub(super) fn validate_snapshot(snapshot: &Snapshot) -> io::Result<()> {
     let metadata = snapshot.get_metadata();
-    if snapshot.data.len() > MAX_SNAPSHOT_BYTES ||
-        metadata.index == 0 ||
-        metadata.index == u64::MAX ||
-        metadata.term == 0 ||
-        !is_consistent(metadata.get_conf_state())
-    {
+    if snapshot.data.len() > MAX_SNAPSHOT_BYTES || !is_consistent(metadata.get_conf_state()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "invalid Raft snapshot size, metadata or membership",
+            "invalid Raft snapshot size or membership",
         ));
     }
     Ok(())

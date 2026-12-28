@@ -1716,6 +1716,7 @@ fn lock_failure_code(failure: LocalGossipFailure) -> u16 {
         LocalGossipFailure::NotSynced => 503,
         LocalGossipFailure::TimedOut |
         LocalGossipFailure::LockPending |
+        LocalGossipFailure::LocksFull |
         LocalGossipFailure::Internal => 500,
         _ => 400,
     }

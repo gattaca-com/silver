@@ -156,9 +156,31 @@ WHERE component = 'cluster'
 GROUP BY meta_client_name, name
 ```
 
-The lock snapshot no longer fits one cluster message, so compaction is
-skipped and the journal grows. The cap holds about 150k validators signing
-through the cluster:
+The lock store is full, so locks for validators it does not yet hold are
+refused. The cap holds about 150k validators signing through the cluster:
+
+```sql
+SELECT meta_client_name, name, sum(delta) AS refused
+FROM counters
+WHERE component = 'cluster' AND name IN ('AttestationLockFull', 'BlockLockFull')
+  AND delta > 0 AND slot_start_date_time > now() - INTERVAL 1 HOUR
+GROUP BY meta_client_name, name
+```
+
+The lock store holds over 120k validators, an early warning for the alert
+above:
+
+```sql
+SELECT meta_client_name, argMax(value, slot) AS validators
+FROM counters
+WHERE component = 'cluster' AND name = 'HeldValidators'
+GROUP BY meta_client_name
+HAVING validators > 120000
+```
+
+Compaction is skipped, so the journal grows. Either the locks were restored
+from before the caps and do not fit one cluster message, or the leader appends
+entries that never commit:
 
 ```sql
 SELECT meta_client_name, sum(delta) AS skipped
@@ -168,15 +190,16 @@ WHERE component = 'cluster' AND name = 'CompactionsSkipped'
 GROUP BY meta_client_name
 ```
 
-The lock snapshot is past 12 MiB of its 16 MiB cap, an early warning for the
-alert above:
+The journal is over 64 MiB, though compaction is due every 16 MiB. While
+nothing commits, a skip is counted only once, so this alert outlasts the one
+above:
 
 ```sql
 SELECT meta_client_name, argMax(value, slot) AS bytes
 FROM counters
-WHERE component = 'cluster' AND name = 'SnapshotBytes'
+WHERE component = 'cluster' AND name = 'JournalBytes'
 GROUP BY meta_client_name
-HAVING bytes > 12 * 1024 * 1024
+HAVING bytes > 64 * 1024 * 1024
 ```
 
 A snapshot transfer to a lagging follower failed or timed out more than twice

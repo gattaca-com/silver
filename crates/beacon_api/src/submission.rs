@@ -291,7 +291,7 @@ pub(crate) fn failure_message(failure: LocalGossipFailure) -> &'static str {
     match failure {
         LocalGossipFailure::NotSynced => "the node is not synced",
         LocalGossipFailure::BeforeStartupFloor => "older than the node's startup floor",
-        LocalGossipFailure::TooOld => "too old to publish",
+        LocalGossipFailure::TooOld => "too old to publish, or its source epoch is too far behind",
         LocalGossipFailure::Future => "too far in the future to publish",
         LocalGossipFailure::ConflictingAttestation => {
             "this validator already attested to another block for the slot"
@@ -306,6 +306,9 @@ pub(crate) fn failure_message(failure: LocalGossipFailure) -> &'static str {
         LocalGossipFailure::LockPending => {
             "the slashing protection cluster has not agreed on it yet; it is published if it \
              agrees later"
+        }
+        LocalGossipFailure::LocksFull => {
+            "slashing protection holds as many validators or block locks as it can"
         }
         LocalGossipFailure::Invalid => "rejected as invalid",
         LocalGossipFailure::Unverifiable => {

@@ -8,6 +8,10 @@ use silver_common::{
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"SLVMEMB\x01";
 const MEMBER_LEN: usize = 8 + MEMBER_ADDRESS_LEN;
+/// Voters, outgoing voters and learners each hold up to `MAX_CLUSTER_VOTERS`
+/// ids in a snapshot's conf state, and may be disjoint.
+const MAX_MEMBERS: usize = 3 * MAX_CLUSTER_VOTERS;
+pub(super) const MAX_MEMBERSHIP_SNAPSHOT_LEN: usize = snapshot_len_for(MAX_MEMBERS);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Member {
@@ -205,7 +209,8 @@ impl ClusterMembership {
     }
 
     pub(super) fn snapshot_len(&self) -> usize {
-        SNAPSHOT_MAGIC.len() + 8 + 4 + self.addresses.len() * MEMBER_LEN
+        debug_assert!(self.addresses.len() <= MAX_MEMBERS);
+        snapshot_len_for(self.addresses.len())
     }
 
     pub(super) fn encode_snapshot(&self, bytes: &mut BytesMut) {
@@ -243,6 +248,10 @@ impl ClusterMembership {
             ids().all(|id| self.is_member(id)) &&
             self.member_ids().all(|id| id <= self.highest_node_id)
     }
+}
+
+const fn snapshot_len_for(members: usize) -> usize {
+    SNAPSHOT_MAGIC.len() + 8 + 4 + members * MEMBER_LEN
 }
 
 /// Splits a counted list of members from the bytes that follow it.

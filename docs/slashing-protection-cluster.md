@@ -11,10 +11,20 @@ and one block per proposer and slot, before anything is published.
   without tolerating more failures.
 - A new leader is elected within 2 to 4 s. Meanwhile duties get `LockPending`
   and are published if they commit later.
+- The locks hold about 150k distinct validators, so a snapshot always fits
+  one message. Past that, duties of validators not yet held get `LocksFull`.
+  `HeldValidators` shows how close the cluster is.
+- A journal from before these caps may hold more. The node still starts. It
+  refuses new validators and skips compaction until the locks shrink.
+- Run every member on a version with these caps. A member without them can
+  accept a lock that the others refuse, and their locks then differ.
+- A vote whose source is about 4096 epochs behind the current epoch is
+  refused. That is about 18 days without justification.
 
 Without a `cluster` config, a node locks in memory only. A restart forgets the
 locks, so the startup floor refuses every slot up to the moment it synced.
-Older conflicting votes are then caught only by the validator client.
+Older conflicting votes are then caught only by the validator client. The
+same caps apply: about 150k validators, and the source lag.
 
 ## Bootstrap and the journal
 
@@ -47,7 +57,8 @@ The leader refuses:
 - a second change before the first applied;
 - `add` with any id but the next free one (ids are never reused), an ENR
   without a QUIC address, or a key already in use;
-- `add` once the locks no longer fit one snapshot (about 150k validators);
+- `add` while the locks do not fit one snapshot, which only a journal from
+  before the caps allows;
 - `promote`/`replace` until every member has caught up, except one `replace`
   removes;
 - removing itself: `transfer-leader` first.
@@ -63,6 +74,12 @@ once it has caught up.
 
 **Replace a lost voter:** add the new node as above without promoting it, then
 `silver replace <old> <new>`. A cluster of three keeps signing throughout.
+
+**A member locked out by its term:** a member refuses messages whose term is
+over 2^20 above its own, and logs `TermTooFar`. Only a faulty or compromised
+member raises terms that fast. A member that was offline meanwhile cannot
+rejoin with its journal, so replace it as a lost voter. Replace the member at
+fault too.
 
 **Lost majority:** changes need a quorum, so stop every node, delete every
 journal and bootstrap again. This drops the lock history; safety then rests on
@@ -99,5 +116,15 @@ protection spin failed` has the detail.
 | 3 snapshot | Invalid snapshot. | Corruption: restore the journal or reset the cluster. |
 | 4 raft | raft-rs error. | Restart and report it. |
 | 5 other | Invalid config or refused member message. | Read the log line, then restart. |
+
+## Journal growth
+
+A node compacts its journal every 16 MiB or 4096 entries. It skips that while
+the locks do not fit one message, or the uncommitted entries do not fit one
+journal record. A leader that keeps appending but never commits causes the
+second. The node keeps running, but its journal and memory grow without limit.
+
+Alert on `JournalBytes`. If the leader never commits, run `silver
+transfer-leader` on its host, or stop it so that another member leads.
 
 Alert queries are in `telemetry-counters.md`.

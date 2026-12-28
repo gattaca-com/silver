@@ -421,6 +421,7 @@ pub enum LocalGossipFailure {
     ConflictingProposal,
     TimedOut,
     LockPending,
+    LocksFull,
     Invalid,
     Unverifiable,
     Internal,
@@ -2133,6 +2134,7 @@ pub enum ClusterOutcome {
     TooOld,
     Invalid,
     TimedOut,
+    Full,
 }
 
 /// One locally proposed lock, once committed or timed out. The stages split

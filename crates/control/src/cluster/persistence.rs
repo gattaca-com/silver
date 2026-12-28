@@ -4,6 +4,7 @@ use raft::{
     Ready,
     eraftpb::{Entry, HardState, Message, Snapshot},
 };
+use silver_common::MAX_CLUSTER_MESSAGE_BYTES;
 
 #[cfg(target_os = "linux")]
 use super::storage::{ClusterStorage, ClusterStorageEvent, StorageIdentity};
@@ -11,6 +12,14 @@ use super::{
     command::DecodedEntry, node::SlashingProtectionConfig, replicated_state::ReplicatedState,
     voters::Voters,
 };
+
+/// One Ready or checkpoint persists as one journal record of at most this
+/// size.
+pub(super) const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+/// A record holds a Ready's entries, or a checkpoint's uncommitted ones,
+/// beside a snapshot of up to one message. It holds an entry in at most four
+/// times raft-rs's approximate size of it.
+pub(super) const MAX_RECORD_ENTRY_BYTES: usize = (MAX_RECORD_BYTES - MAX_CLUSTER_MESSAGE_BYTES) / 4;
 
 #[derive(Debug, Clone)]
 pub enum ClusterStorageConfig {
@@ -131,6 +140,10 @@ impl Persistence {
             Some(PersistenceEvent::Persisted(ready)) => Some(ready),
             _ => None,
         }
+    }
+
+    pub fn is_restoring_snapshot(&self) -> bool {
+        self.pending_ready().is_some_and(|ready| ready.snapshot.is_some())
     }
 
     pub fn compaction_due(&self) -> bool {

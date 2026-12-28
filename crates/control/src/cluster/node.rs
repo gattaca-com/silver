@@ -7,10 +7,12 @@ use std::{
 use raft::{
     Config, RawNode, StateRole,
     eraftpb::{ConfChangeType, ConfChangeV2, Entry, Message, MessageType, Snapshot},
+    util::entry_approximate_size,
 };
 use silver_common::{
     ClusterAdminCommand, ClusterAdminResult, ClusterDuty, ClusterMemberRow, ClusterMembers,
-    ClusterOutcome, ClusterPeerStats, MemberAddress, MembershipError, MembershipOperation,
+    ClusterOutcome, ClusterPeerStats, MAX_CLUSTER_MESSAGE_BYTES, MemberAddress, MembershipError,
+    MembershipOperation,
 };
 
 use super::{
@@ -28,13 +30,13 @@ use super::{
     peers::ClusterPeers,
     pending::{PendingProposal, PendingProposals},
     persistence::{
-        ClusterStorageConfig, PersistedReady, Persistence, PersistenceEvent, RecoveredStorage,
+        ClusterStorageConfig, MAX_RECORD_ENTRY_BYTES, PersistedReady, Persistence,
+        PersistenceEvent, RecoveredStorage,
     },
     raft_storage::{RaftStorage, SnapshotBuffers},
     replicated_state::ReplicatedState,
     snapshot_transfers::SnapshotTransfers,
     voters::Voters,
-    wire::MAX_ENTRIES_PER_MESSAGE,
 };
 
 const DEFAULT_TICK_INTERVAL: Duration = Duration::from_millis(100);
@@ -46,6 +48,9 @@ const DEFAULT_PROPOSAL_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_ELAPSED_TICKS_PER_SPIN: usize = 32;
 const PROPOSAL_CONTEXT_LEN: usize = 32;
 const MAX_APPEND_BYTES: u64 = 1024 * 1024;
+/// A leader without quorum otherwise keeps accepting proposals. This holds
+/// over an epoch of locks for every validator the lock store can hold.
+const MAX_UNCOMMITTED_BYTES: u64 = MAX_CLUSTER_MESSAGE_BYTES as u64;
 // Below the 128-message cluster stream queue, which overwrites its oldest
 // message when full.
 const MAX_INFLIGHT_APPENDS: usize = 64;
@@ -136,6 +141,7 @@ impl SlashingProtectionConfig {
             pre_vote: true,
             max_size_per_msg: MAX_APPEND_BYTES,
             max_inflight_msgs: MAX_INFLIGHT_APPENDS,
+            max_uncommitted_size: MAX_UNCOMMITTED_BYTES,
             batch_append: true,
             ..Config::default()
         }
@@ -358,8 +364,8 @@ pub struct SlashingProtectionCluster {
     pending_proposals: PendingProposals,
     resolved: Vec<ResolvedProposal>,
     persistence_started: Option<Instant>,
-    /// Applied index before which compaction is not retried after an
-    /// oversized snapshot, so the skip is not logged and counted every loop.
+    /// Applied index before which a skipped compaction is not retried, so the
+    /// skip is not logged and counted every loop.
     compaction_retry_at: u64,
     /// Set when a learner is added: it can only start from a snapshot whose
     /// membership includes it.
@@ -517,6 +523,10 @@ impl SlashingProtectionCluster {
         if self.ignores(&message, wall_slot) {
             return Ok(());
         }
+        if self.defers_append(&message) {
+            ClusterCounters::AppendsDeferred.inc();
+            return Ok(());
+        }
         self.check_member_message(&message, wall_slot)?;
         self.peers.heard(&message, now);
         match self.node.step(message) {
@@ -529,7 +539,29 @@ impl SlashingProtectionCluster {
     fn ignores(&self, message: &Message, wall_slot: u64) -> bool {
         self.is_removed() ||
             self.leader_boycott.covers(message, wall_slot) ||
-            self.drops_append_before_snapshot(message)
+            self.drops_append_before_snapshot(message) ||
+            (message.get_msg_type() == MessageType::MsgTimeoutNow && !self.can_campaign())
+    }
+
+    /// raft-rs panics if it campaigns before a restored snapshot applies: it
+    /// reads the unapplied entries, which the snapshot replaced.
+    fn can_campaign(&self) -> bool {
+        !self.persistence.is_restoring_snapshot()
+    }
+
+    /// Entries not yet written wait in raft-rs, then persist as one journal
+    /// record. The first append is always taken, as one message fits a record
+    /// alone.
+    fn defers_append(&self, message: &Message) -> bool {
+        let unstable = &self.node.raft.raft_log.unstable;
+        if message.get_msg_type() != MessageType::MsgAppend ||
+            message.entries.is_empty() ||
+            unstable.entries.is_empty()
+        {
+            return false;
+        }
+        let incoming: usize = message.entries.iter().map(entry_approximate_size).sum();
+        unstable.entries_size + incoming > MAX_RECORD_ENTRY_BYTES
     }
 
     fn check_member_message(
@@ -879,13 +911,20 @@ impl SlashingProtectionCluster {
         if !self.is_compaction_due(applied) {
             return Ok(());
         }
-        // Too many locks to ship in one message. The journal keeps every entry
-        // since the last snapshot, so skipping costs disk, not safety.
         let len = self.state.snapshot_len();
-        if len > MAX_SNAPSHOT_BYTES {
-            self.compaction_retry_at = applied.saturating_add(self.config.snapshot_interval);
+        let entries = self.node.store().suffix(applied)?;
+        let entry_bytes: usize = entries.iter().map(entry_approximate_size).sum();
+        // Only a store restored from before the caps can outgrow one message.
+        // The uncommitted entries outgrow one record only while commits stall.
+        // The journal keeps every entry since the last snapshot, so skipping
+        // costs disk, not safety.
+        let is_oversized = len > MAX_SNAPSHOT_BYTES;
+        if is_oversized || entry_bytes > MAX_RECORD_ENTRY_BYTES {
+            let retry_after =
+                if is_oversized { self.config.snapshot_interval } else { entries.len() as u64 };
+            self.compaction_retry_at = applied.saturating_add(retry_after);
             ClusterCounters::CompactionsSkipped.inc();
-            silver_log::warn!(len, applied, "lock snapshot compaction skipped");
+            silver_log::warn!(len, entry_bytes, applied, "lock snapshot compaction skipped");
             return Ok(());
         }
         let data = self
@@ -894,9 +933,7 @@ impl SlashingProtectionCluster {
             .map_err(ClusterError::Snapshot)?;
         ClusterCounters::SnapshotBytes.set(data.len() as u64);
 
-        let store = self.node.store();
-        let (snapshot, hard_state) = store.checkpoint(applied, data)?;
-        let entries = store.suffix(applied)?;
+        let (snapshot, hard_state) = self.node.store().checkpoint(applied, data)?;
         self.persistence.compact(snapshot, &entries, &hard_state).map_err(ClusterError::Storage)?;
         self.compaction_requested = false;
         self.persistence_started = Some(now);
@@ -921,9 +958,12 @@ impl SlashingProtectionCluster {
     }
 
     fn tick_elapsed(&mut self, now: Instant) -> bool {
+        let can_campaign = self.can_campaign();
         let mut ticks = 0;
         while now >= self.next_tick && ticks < MAX_ELAPSED_TICKS_PER_SPIN {
-            self.node.tick();
+            if can_campaign {
+                self.node.tick();
+            }
             ticks += 1;
             self.next_tick = self.next_tick.checked_add(self.config.tick_interval).unwrap_or(now);
         }
@@ -936,32 +976,29 @@ impl SlashingProtectionCluster {
         ticks > 0
     }
 
-    /// As few proposal messages as the entry cap allows, so a burst of local
-    /// requests costs a follower one forwarded message and the leader one
-    /// append per peer.
+    /// One proposal message per spin, so a burst of local requests costs a
+    /// follower one forwarded message and the leader one append per peer.
     fn submit_entries(
         &mut self,
         now: Instant,
         emit: &mut impl FnMut(ClusterEvent),
     ) -> Result<(), ClusterError> {
-        let mut entries = mem::take(&mut self.unsubmitted_entries);
-        while !entries.is_empty() {
-            let later = entries.split_off(entries.len().min(MAX_ENTRIES_PER_MESSAGE));
-            let unsubmitted = entries.len() + later.len();
-            let mut message = Message::default();
-            message.set_msg_type(MessageType::MsgPropose);
-            message.from = self.config.node_id;
-            message.set_entries(entries.into());
-            match self.node.step(message) {
-                Ok(()) => entries = later,
-                Err(raft::Error::ProposalDropped) => {
-                    self.time_out_newest_proposals(unsubmitted, now, emit);
-                    return Ok(());
-                }
-                Err(error) => return Err(ClusterError::Raft(error)),
-            }
+        if self.unsubmitted_entries.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let count = self.unsubmitted_entries.len();
+        let mut message = Message::default();
+        message.set_msg_type(MessageType::MsgPropose);
+        message.from = self.config.node_id;
+        message.set_entries(mem::take(&mut self.unsubmitted_entries).into());
+        match self.node.step(message) {
+            Ok(()) => Ok(()),
+            Err(raft::Error::ProposalDropped) => {
+                self.time_out_newest_proposals(count, now, emit);
+                Ok(())
+            }
+            Err(error) => Err(ClusterError::Raft(error)),
+        }
     }
 
     fn time_out_newest_proposals(
@@ -1069,12 +1106,7 @@ impl SlashingProtectionCluster {
         }
         let restored =
             ReplicatedState::decode_snapshot(snapshot).map_err(ClusterError::Snapshot)?;
-        if restored.locks.minimum_slot() < self.state.locks.minimum_slot() {
-            return Err(ClusterError::Snapshot(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "snapshot retention floor regressed",
-            )));
-        }
+        debug_assert!(restored.locks.minimum_slot() >= self.state.locks.minimum_slot());
         ClusterCounters::SnapshotsRestored.inc();
         Ok(Some(restored))
     }
@@ -1408,7 +1440,7 @@ mod tests {
     }
 
     fn unexpected_message(msg_type: MessageType) -> Message {
-        Message { msg_type, from: 2, to: 1, ..Message::default() }
+        Message { msg_type, from: 2, to: 1, term: 1, ..Message::default() }
     }
 
     fn forwarded(command: ReplicatedCommand, origin_node_id: u64) -> Entry {
@@ -1485,6 +1517,15 @@ mod tests {
                 "expected {expected:?}, got {result:?}"
             );
         }
+        let wall_slot = 10 + SLOTS_PER_EPOCH + 2;
+        let result = cluster.step(propose_message(2, vec![forwarded(lock, 2)]), now, wall_slot);
+        assert!(matches!(
+            result,
+            Err(ClusterError::MemberMessage(MemberMessageError::ProposalTooOld {
+                slot: 10,
+                minimum: 11
+            }))
+        ));
         cluster.step(propose_message(2, vec![forwarded(lock, 2)]), now, 10).unwrap();
         cluster.spin(now, 10, |_| {}).unwrap();
         assert!(!cluster.is_failed());
@@ -1522,6 +1563,56 @@ mod tests {
         let node = cluster.node;
         assert_eq!(node.store().snapshot_index(), snapshot_index, "no snapshot was cut");
         assert_eq!(cluster.compaction_retry_at, node.raft.raft_log.applied + 1);
+    }
+
+    /// A follower whose journal write stalls drops appends past one record.
+    /// The leader resends them once the write completes.
+    #[test]
+    fn a_stalled_follower_catches_up_on_appends_it_deferred() {
+        let mut now = Instant::now();
+        let voters = vec![1, 2, 3];
+        let mut clusters: Vec<_> = voters
+            .iter()
+            .map(|node_id| initialized_cluster(test_config(*node_id, voters.clone()), 9, now))
+            .collect();
+        clusters[0].campaign().unwrap();
+        let mut decisions = Vec::new();
+        for _ in 0..10 {
+            pump(&mut clusters, now, 40, &mut decisions);
+        }
+        assert!(clusters[0].is_leader());
+
+        let propose_one_mib = |leader: &mut SlashingProtectionCluster| {
+            let data = ReplicatedCommand::AdvanceMinimumSlot(0).encode();
+            leader.node.propose(vec![0; 1024 * 1024], data).unwrap();
+        };
+        clusters[1].persistence.paused = true;
+        propose_one_mib(&mut clusters[0]);
+        for _ in 0..3 {
+            pump(&mut clusters, now, 40, &mut decisions);
+        }
+        assert!(clusters[1].persistence.is_pending());
+
+        let proposed = 2 * MAX_RECORD_ENTRY_BYTES / (1024 * 1024);
+        for _ in 0..proposed {
+            propose_one_mib(&mut clusters[0]);
+            now += Duration::from_millis(1);
+            pump(&mut clusters, now, 40, &mut decisions);
+        }
+        let leader_last = clusters[0].node.raft.raft_log.last_index();
+        let follower = &clusters[1].node.raft.raft_log;
+        assert!(follower.last_index() < leader_last, "the follower deferred appends");
+        assert!(follower.unstable.entries_size <= MAX_RECORD_ENTRY_BYTES + 1024 * 1024 + 64);
+
+        clusters[1].persistence.paused = false;
+        let mut rounds = 0;
+        while clusters[1].node.raft.raft_log.persisted < leader_last {
+            rounds += 1;
+            assert!(rounds < 1_000, "the follower never caught up");
+            now += Duration::from_millis(1);
+            pump(&mut clusters, now, 40, &mut decisions);
+        }
+        assert!(clusters.iter().all(|cluster| !cluster.is_failed()));
     }
 
     #[test]

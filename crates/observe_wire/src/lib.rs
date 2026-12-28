@@ -45,7 +45,8 @@
 //! - `gloas_fork_epoch`: u64::MAX when Gloas is not scheduled.
 //! - `progress`: 0 follower, 1 probe, 2 replicate, 3 snapshot.
 //! - `duty`: 0 attestation, 1 block. `outcome`: 0 accepted, 1 same, 2
-//!   conflicting, 3 surrounding, 4 too old, 5 invalid, 6 timed out.
+//!   conflicting, 3 surrounding, 4 too old, 5 invalid, 6 timed out, 7 store
+//!   full.
 //!
 //! `CounterChanges` carries only the slots that moved since the source's
 //! previous datagram; every source re-sends all its values as

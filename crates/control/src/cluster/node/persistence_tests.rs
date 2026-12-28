@@ -1,8 +1,11 @@
+use buffa::Message as _;
 use raft::eraftpb::MessageType;
-use silver_common::SLOTS_PER_EPOCH;
+use silver_common::{MAX_CLUSTER_MESSAGE_BYTES, SLOTS_PER_EPOCH};
 
 use super::*;
-use crate::cluster::{AttestationKey, test_address};
+use crate::cluster::{
+    AttestationKey, persistence::MAX_RECORD_BYTES, test_address, wire::to_wire_entry,
+};
 
 fn config(node_id: u64, voters: Vec<u64>) -> SlashingProtectionConfig {
     SlashingProtectionConfig::new(
@@ -187,6 +190,33 @@ fn proposal_contexts_round_trip_and_legacy_contexts_cannot_match_new_requests() 
     }
 }
 
+/// A leader's own proposals wait in raft-rs while its journal write is
+/// pending. The uncommitted limit keeps them within one record.
+#[test]
+fn a_stalled_leader_keeps_its_proposals_within_one_record() {
+    let now = Instant::now();
+    let mut cluster = leader(now);
+    cluster.persistence.paused = true;
+    cluster.propose_attestation(command(10, 1), 10, now).unwrap();
+    cluster.spin(now, 10, |_| {}).unwrap();
+    assert!(cluster.persistence.is_pending());
+
+    let mut dropped = false;
+    while !dropped {
+        for _ in 0..1024 {
+            cluster.propose_attestation(command(10, 1), 10, now).unwrap();
+        }
+        cluster
+            .spin(now, 10, |event| dropped |= matches!(event, ClusterEvent::ProposalTimedOut(_)))
+            .unwrap();
+    }
+
+    let unstable = &cluster.node.raft.raft_log.unstable.entries;
+    let record_len: usize =
+        unstable.iter().map(|entry| 4 + to_wire_entry(entry.clone()).compute_size() as usize).sum();
+    assert!(record_len + MAX_CLUSTER_MESSAGE_BYTES <= MAX_RECORD_BYTES);
+}
+
 #[cfg(target_os = "linux")]
 mod disk {
     use std::{path::Path, thread};
@@ -340,6 +370,59 @@ mod disk {
         assert!(drain(&mut cluster, now, 10).is_empty());
         assert_eq!(cluster.state.locks.len(), 1);
         assert_eq!(cluster.state.locks.apply(&command(10, 2)), LockResult::AlreadyAcceptedSame);
+    }
+
+    /// A leader can append without ever committing. The uncommitted suffix
+    /// goes into every checkpoint, so past one record there is none to cut.
+    #[test]
+    fn an_uncommitted_suffix_past_one_record_skips_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft.wal");
+        let now = Instant::now();
+        let voters = vec![1, 2, 3];
+        let mut cluster =
+            SlashingProtectionCluster::new(stored_config(&path, true, 1, voters.clone()), now)
+                .unwrap();
+        drain(&mut cluster, now, SLOTS_PER_EPOCH);
+
+        let append = |index: u64, context_len| Message {
+            msg_type: MessageType::MsgAppend,
+            from: 2,
+            to: 1,
+            term: 1,
+            index: index - 1,
+            log_term: u64::from(index > 1),
+            commit: 1,
+            entries: vec![Entry {
+                index,
+                term: 1,
+                data: ReplicatedCommand::AdvanceMinimumSlot(0).encode().into(),
+                context: vec![0; context_len].into(),
+                ..Entry::default()
+            }]
+            .into(),
+            ..Message::default()
+        };
+        cluster.step(append(1, 0), now, SLOTS_PER_EPOCH).unwrap();
+        drain(&mut cluster, now, SLOTS_PER_EPOCH);
+        let last_index = 1 + MAX_RECORD_BYTES as u64 / (8 * 1024 * 1024);
+        for index in 2..=last_index {
+            cluster.step(append(index, 8 * 1024 * 1024), now, SLOTS_PER_EPOCH).unwrap();
+            drain(&mut cluster, now, SLOTS_PER_EPOCH);
+        }
+        assert_eq!(cluster.node.raft.raft_log.persisted, last_index);
+        drop(cluster);
+
+        let mut cluster =
+            SlashingProtectionCluster::new(stored_config(&path, false, 1, voters), now).unwrap();
+        drain(&mut cluster, now, SLOTS_PER_EPOCH);
+        assert_eq!(cluster.node.raft.raft_log.persisted, last_index);
+
+        cluster
+            .step(Message { commit: last_index, ..append(last_index + 1, 0) }, now, SLOTS_PER_EPOCH)
+            .unwrap();
+        drain(&mut cluster, now, SLOTS_PER_EPOCH);
+        assert_eq!(cluster.node.store().snapshot_index(), last_index, "retried once committed");
     }
 
     #[test]
