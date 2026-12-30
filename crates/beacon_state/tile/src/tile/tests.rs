@@ -2955,10 +2955,97 @@ fn retained_child_requests_its_parent_again_when_the_parent_expires() {
 }
 
 #[test]
+fn a_replay_that_drops_a_parent_requests_it_for_its_child() {
+    let (mut tile, mut gp, mut rp, mut spine, mut adapter) = tile_with_producers(12);
+    seed_tile_with_keys(&mut tile, 4, 10);
+    tile.sync_target = SyncUpdate::Following;
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    sink.consume(|_: SyncNeed, _| {});
+    let parent = empty_block_at(11, 0, A_ROOT);
+    let root = block_root_fulu(&parent);
+    let msg = gossip_msg(&mut gp, &parent, GossipTopic::BeaconBlock);
+    assert!(tile.handle_gossip(msg.ssz, msg, false, &mut adapter.producers));
+    assert!(tile.pending_blocks.holds(&root));
+    let child = empty_block_at(12, 0, root);
+    let (_, ssz) = publish_block_bytes(&mut rp, &child);
+    tile.on_rpc_inbound(live_block_response(ssz), &mut adapter.producers);
+    let wait = BlockBlocker::ParentImported(root).dependency(Some(12));
+    assert!(!sync_needs(&mut sink).contains(&wait), "the parent is still held");
+
+    for tag in [0xD1, 0xD2] {
+        let other = empty_block_at(11, 0, [tag; 32]);
+        let header = silver_slashing::SignedHeader::of_block(&other, &[0; 32]);
+        tile.detection.proposals.observe(header, false);
+    }
+    tile.replay_blocked(BlockBlocker::ParentImported(A_ROOT), &mut adapter.producers);
+    assert!(!tile.pending_blocks.holds(&root), "the replay dropped it");
+    assert_eq!(sync_needs(&mut sink), [wait]);
+}
+
+#[test]
+fn a_parent_rejected_at_replay_is_not_requested_again() {
+    let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(12);
+    seed_tile_with_keys(&mut tile, 4, 10);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    let mut parent = empty_block_at(11, 0, A_ROOT);
+    parent[4..100].fill(0);
+    let root = block_root_fulu(&parent);
+    let msg = gossip_msg(&mut gp, &parent, GossipTopic::BeaconBlock);
+    let read = tile.reader.acquire_in::<routes::PersistCaches>(msg.ssz);
+    let pending = Pending { read, meta: BlockArrival::Gossip(msg) };
+    assert!(tile.buffer_orphan(A_ROOT, root, pending, unscheduled(11, 0), &mut adapter.producers));
+    let child = gossip_pending(&mut tile, &mut gp, 12);
+    assert!(tile.buffer_orphan(
+        root,
+        [0xCC; 32],
+        child,
+        unscheduled(12, 0),
+        &mut adapter.producers
+    ));
+    sync_needs(&mut sink);
+    tile.fork_choice.on_block(anchor_child(A_ROOT, tile.last_applied));
+
+    tile.replay_blocked(BlockBlocker::ParentImported(A_ROOT), &mut adapter.producers);
+    assert!(!tile.pending_blocks.holds(&root));
+    assert_eq!(sync_needs(&mut sink), []);
+}
+
+#[test]
+fn a_parent_expiring_beside_its_child_is_requested_for_the_survivor() {
+    let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(20);
+    seed_tile(&mut tile, 4, 10);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    let parent = [0xBB; 32];
+    for (wall_slot, slot, root, missing) in
+        [(20, 20, parent, A_ROOT), (20, 22, [0xCC; 32], parent), (21, 21, [0xDD; 32], parent)]
+    {
+        tile.ticker.set_current_slot(wall_slot);
+        let msg = gossip_pending(&mut tile, &mut gp, slot);
+        let proposer_slot = unscheduled(slot, 0);
+        assert!(tile.buffer_orphan(missing, root, msg, proposer_slot, &mut adapter.producers));
+    }
+    sync_needs(&mut sink);
+
+    tile.expire_orphans(21 + ORPHAN_TIMEOUT_SLOTS, &mut adapter.producers);
+    assert_eq!(sync_needs(&mut sink), [
+        SyncNeed::lookup_block(A_ROOT, 20),
+        BlockBlocker::ParentImported(A_ROOT).dependency(None),
+        BlockBlocker::ParentImported(parent).dependency(Some(21)),
+    ]);
+}
+
+#[test]
 fn a_lost_checkpoint_envelope_is_requested_by_its_live_child() {
     let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(33);
     seed_tile(&mut tile, 4, 32);
-    let root = ANCHOR_ROOT;
+    let root = A_ROOT;
+    tile.fork_choice.on_block(BlockImport {
+        slot: 32,
+        bid_block_hash: root,
+        payload_verified: false,
+        is_gloas: true,
+        ..anchor_child(root, tile.last_applied)
+    });
     tile.fork_choice.set_finalized_checkpoint(Checkpoint { epoch: 1, root });
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     sink.consume(|_: SyncNeed, _| {});

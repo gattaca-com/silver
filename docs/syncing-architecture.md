@@ -29,7 +29,7 @@ flowchart LR
   BS -->|"beacon_events: Status · BlockReceived · BlockRejected · Reorg · SyncGap · ReplayComplete"| CTL
   BS -->|"sync_needs: Lookup · Dependency · Missing · Waiting · Arrived"| CTL
   DC -->|"sync_needs: Lookup · Missing · Waiting · Arrived"| CTL
-  ST -->|"sync_needs: Missing · Persisted · BackfillPrefill"| CTL
+  ST -->|"sync_needs: Missing · LostColumn · Persisted · BackfillPrefill"| CTL
   CTL -->|"sync_target: SyncUpdate"| BS
   CTL -->|"sync_target: SyncUpdate"| ST
   CTL -->|"sync_target: SyncUpdate"| DC
@@ -43,7 +43,7 @@ flowchart LR
 Four channels carry the protocol.
 
 - **`sync_needs`**: the one "I need X" / "I have X" channel. Its variants:
-  - `Lookup` reports a temporary hint. `Dependency` reports when a buffered child starts or stops waiting. `Missing` reports data the node needs to recover (§7).
+  - `Lookup` reports a temporary hint. `Dependency` reports when a buffered child starts or stops waiting. `Missing` reports data the node needs to recover. `LostColumn` reports a column whose bytes Storage lost (§7).
   - `Waiting` reports buffered data. `Arrived` reports a received block, completed custody or an envelope.
   - `Persisted { kind, slot, columns, parent_slot }` and `BackfillPrefill(Prefill)` drive backfill.
 - **`beacon_events`** carries chain facts.
@@ -155,15 +155,15 @@ The tile that notices a gap reports why it needs the data on `sync_needs`. Contr
 | --- | --- | --- |
 | Temporary lookup | A vote, a raw block or a partial column points to unconfirmed data. An expired orphan can trigger a final lookup. | The lookup expires three slot durations after first admission on the local clock. Repeats preserve the deadline. |
 | Buffered dependency | A retained child needs a parent block or its payload envelope. | The data arrives or Beacon State releases the wait when the last child leaves. |
-| Repair | A validated block lacks custody columns or a tile loses bytes it still needs. | The data arrives, the block is rejected or the request becomes obsolete. |
+| Repair | A validated block lacks custody columns or a tile loses bytes it still needs. Each report of missing custody replaces the last. A column that Storage lost stays in the request beside it. | The data arrives, the block is rejected or the request becomes obsolete. |
 | Selected target | The sync engine needs the selected block by root (§4). | The block arrives, is rejected or the target changes. |
 | Backfill parent | Two empty replies leave Storage waiting for a parent (§5). | Storage names a different `wanted_parent` in its next prefill. |
 
 A slot hint from a vote or child can be later than the missing block. Control checks the hint against local time plus `pending.future_tolerance` (two slots by default) on both insertion and refresh. Finality bounds live work. Columns must also clear the data availability floor and lie within the local retention period. Data Columns applies Beacon State’s clock disparity check to raw gossip and live RPC blocks before reading commitments or computing the block root.
 
-A column availability marker can release a staged block and remains available for a later import. Beacon State suppresses the fetch while the block is staged or held as a readable orphan. If the orphan expires or is evicted, children still waiting on it can request it again.
+A column availability marker can release a staged block and remains available for a later import. Beacon State suppresses the fetch while the block is staged or held as a readable orphan. If the orphan expires, is evicted or is dropped at replay, children still waiting on it can request it again. A block rejected at replay is not requested again.
 
-Either block notification stops retries for the selected target. `BlockReceived` updates the sync window. `Arrived` ends the matching live fetch for a block, columns or envelope. It travels on the same queue as a later loss, so a delayed window update cannot cancel the repair. A buffered envelope can also end the fetch, while buffered columns only update range coverage. Rejection clears live work for all three kinds. In the example above, the vote can expire while the child keeps the request active. The live block can then arrive while Storage still needs the history reply.
+Either block notification stops retries for the selected target. `BlockReceived` updates the sync window. `Arrived` ends the matching live fetch for a block, columns or envelope. It travels on the same queue as a later loss, so a delayed window update cannot cancel the repair. Control can read a rejection before an older `Arrived`, so an arrival read in the same pass does not mark the target as received. A buffered envelope can also end the fetch, while buffered columns only update range coverage. Rejection clears live work for all three kinds. In the example above, the vote can expire while the child keeps the request active. The live block can then arrive while Storage still needs the history reply.
 
 Beacon State reports the highest slot among children still waiting for each parent or envelope. A child can need the envelope of a finalized checkpoint. If the envelope is lost, the child’s slot keeps its request eligible. When the last child expires, a final temporary lookup keeps the existing retry time.
 

@@ -261,6 +261,28 @@ fn either_receipt_stops_the_selected_target_before_the_next_drive() {
     }
 }
 
+/// Beacon State queues an arrival before the rejection that drops the block,
+/// but the engine reads the rejection first.
+#[test]
+fn an_arrival_older_than_a_rejection_does_not_stop_the_target() {
+    let now = Instant::now();
+    let mut e = engine();
+    issue_one(&mut e, 64, 0, now);
+    e.on_local_status(&status_ssz([8; 32], 64, (0, [0; 32])), None, 70);
+    advance(&mut e);
+    assert_eq!(by_root_chases(&mut e, now), [HEAD_ROOT]);
+
+    e.on_block_received(64, HEAD_ROOT, BlockStage::AwaitParent);
+    e.on_block_rejected([9; 32]);
+    e.on_sync_need(SyncNeed::block_arrived(HEAD_ROOT, 64), now);
+    let later = now + Duration::from_secs(1);
+    assert_eq!(by_root_chases(&mut e, later), [HEAD_ROOT]);
+
+    e.on_sync_need(SyncNeed::block_arrived(HEAD_ROOT, 64), later);
+    let later = later + Duration::from_secs(1);
+    assert!(by_root_chases(&mut e, later).is_empty(), "a new copy counts again");
+}
+
 #[test]
 fn head_sync_needs_the_advertised_block_on_the_selected_chain() {
     let now = Instant::now();
@@ -2271,13 +2293,7 @@ fn an_unverified_payload_is_chased_by_root() {
 
     let root = [9u8; 32];
     e.on_sync_need(
-        SyncNeed::Missing {
-            root,
-            slot: 201,
-            kind: DataKind::Envelope,
-            columns: 0,
-            origin: Origin::Live,
-        },
+        SyncNeed::Missing { root, slot: 201, kind: DataKind::Envelope, columns: 0 },
         now,
     );
     let emitted = actions(&mut e, now, true);

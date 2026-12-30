@@ -606,13 +606,16 @@ impl DataColumnsTile {
         column: u64,
         producers: &SilverSpineProducers,
     ) {
+        let missing = self.tracker.not_received(&root, slot);
         let columns = 1u128 << column;
-        if self.tracker.not_received(&root, slot) & columns == 0 {
+        if missing & columns == 0 {
             return;
         }
         match self.validator.validated_slot(&root) {
             Some(verified) if verified != slot => {}
-            Some(_) => producers.produce(SyncNeed::missing_column(root, slot, column)),
+            Some(_) => producers.produce(SyncNeed::missing_columns(root, slot, missing)),
+            // An unchecked sidecar can name any root, so it asks for no more
+            // than its own column.
             None => {
                 producers.produce(SyncNeed::Lookup { root, slot, kind: DataKind::Columns, columns })
             }
@@ -1385,6 +1388,7 @@ mod tests {
                 SyncNeed::Waiting { root, slot, kind: DataKind::Columns, columns } => {
                     out.waiting.push((root, slot, columns))
                 }
+                SyncNeed::LostColumn { .. } |
                 SyncNeed::Dependency { .. } |
                 SyncNeed::Arrived { .. } |
                 SyncNeed::Waiting { .. } |
@@ -1578,13 +1582,12 @@ mod tests {
         );
         let out = rig.drain();
 
-        let [SyncNeed::Missing { root, slot, kind, columns, origin }] = out.missing[..] else {
+        let [SyncNeed::Missing { root, slot, kind, columns }] = out.missing[..] else {
             panic!("expected exactly one missing-columns need, got {}", out.missing.len());
         };
         assert_eq!((root, slot), ([7u8; 32], 42));
         assert_eq!(kind, DataKind::Columns);
         assert_eq!(columns, CUSTODY_COLUMNS, "nothing held yet: the whole custody set");
-        assert_eq!(origin, Origin::Live);
     }
 
     #[test]
@@ -1877,7 +1880,7 @@ mod tests {
 
             rig.tile.tracker.receive(root, slot, 1 << 3, true);
             rig.persist(&block_bytes);
-            assert_eq!(rig.drain().missing, [SyncNeed::missing_column(root, slot, 7)]);
+            assert_eq!(rig.drain().missing, [SyncNeed::missing_columns(root, slot, 1 << 7)]);
         }
     }
 

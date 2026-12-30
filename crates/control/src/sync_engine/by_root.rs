@@ -49,6 +49,7 @@ pub(super) enum Reason {
     Lookup,
     Dependency,
     Missing(Origin),
+    LostColumn,
     Target,
 }
 
@@ -64,6 +65,7 @@ struct Need {
     dependency: Slot,
     target: Slot,
     columns: u128,
+    lost_columns: u128,
     lookup: Option<Lookup>,
     due: Instant,
     attempts: u32,
@@ -71,7 +73,16 @@ struct Need {
 
 impl Need {
     fn new(due: Instant) -> Self {
-        Self { repair: 0, dependency: 0, target: 0, columns: 0, lookup: None, due, attempts: 0 }
+        Self {
+            repair: 0,
+            dependency: 0,
+            target: 0,
+            columns: 0,
+            lost_columns: 0,
+            lookup: None,
+            due,
+            attempts: 0,
+        }
     }
 
     fn record(&mut self, reason: Reason, slot: Slot, columns: u128, expires: Instant) {
@@ -86,7 +97,11 @@ impl Need {
             Reason::Target => self.target = slot,
             Reason::Missing(_) => {
                 self.repair = self.repair.max(slot);
-                self.columns |= columns;
+                self.columns = columns;
+            }
+            Reason::LostColumn => {
+                self.repair = self.repair.max(slot);
+                self.lost_columns |= columns;
             }
         }
     }
@@ -103,9 +118,9 @@ impl Need {
 
     fn columns(&self) -> u128 {
         if self.repair != 0 {
-            self.columns
+            self.columns | self.lost_columns
         } else {
-            self.lookup.as_ref().map_or(self.columns, |hint| hint.columns)
+            self.lookup.as_ref().map_or(0, |hint| hint.columns)
         }
     }
 
@@ -120,6 +135,7 @@ impl Need {
         if self.repair <= floor {
             self.repair = 0;
             self.columns = 0;
+            self.lost_columns = 0;
         }
         if self.target <= floor {
             self.target = 0;
@@ -488,8 +504,12 @@ mod tests {
         assert_eq!(needs.needs[&NeedKey::live(ROOT, kind)].columns(), 0b111);
         let first = now + COLUMN_GOSSIP_WAIT_PERIOD;
         assert_eq!(drive(&mut needs, &mut 0, first, false).len(), 1);
-        for mask in [0b001, 0b010] {
-            needs.want(ROOT, kind, mask, Reason::Missing(Origin::Live), 10, first);
+        for (mask, reason) in [
+            (0b0111, Reason::Missing(Origin::Live)),
+            (0b1000, Reason::LostColumn),
+            (0b0011, Reason::Missing(Origin::Live)),
+        ] {
+            needs.want(ROOT, kind, mask, reason, 10, first);
         }
         needs.want(ROOT, kind, 0b100, Reason::Lookup, 12, first);
         assert!(drive(&mut needs, &mut 0, first + COLUMN_GOSSIP_WAIT_PERIOD, true).is_empty());
@@ -502,7 +522,7 @@ mod tests {
                 }
                 true
             });
-            assert_eq!(emitted, [(Scope::Root { root: ROOT, slot: 10 }, 0b011)]);
+            assert_eq!(emitted, [(Scope::Root { root: ROOT, slot: 10 }, 0b1011)]);
         }
     }
 

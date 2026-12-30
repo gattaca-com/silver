@@ -433,9 +433,11 @@ impl SyncEngine {
             SyncNeed::Dependency { root, slot: None, kind } => {
                 self.ctx.root_requests.release_dependency(root, kind);
             }
-            SyncNeed::Missing { root, slot, kind, columns, origin } => {
-                // Backfill alone owns its parent and admits it directly.
-                debug_assert_eq!(origin, Origin::Live);
+            SyncNeed::LostColumn { root, slot, column } => {
+                let columns = 1u128 << column;
+                self.want(root, slot, DataKind::Columns, columns, Reason::LostColumn, now);
+            }
+            SyncNeed::Missing { root, slot, kind, columns } => {
                 self.want(root, slot, kind, columns, Reason::Missing(Origin::Live), now);
             }
             SyncNeed::Arrived { root, slot, kind } => match kind {
@@ -444,7 +446,7 @@ impl SyncEngine {
                 DataKind::Block => {
                     // The window event may still be queued when we drive.
                     if let Phase::Syncing(s) = &mut self.phase {
-                        s.note_block(root);
+                        s.note_arrival(root);
                     }
                     self.ctx.root_requests.retire(&root, kind, Origin::Live);
                 }

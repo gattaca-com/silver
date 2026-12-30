@@ -2519,9 +2519,10 @@ impl BeaconStateTile {
         }
         let acquired = self.reader.acquire_in::<PersistCaches>(read);
         let relay = self.pin_relay(&m);
-        self.handle_pinned_gossip(acquired, m, relay.as_ref(), pre_verified, producers)
+        self.handle_pinned_gossip(acquired, m, relay.as_ref(), pre_verified, producers).is_some()
     }
 
+    /// `None` when the ring lapped `acquired` before it could be handled.
     pub(super) fn handle_pinned_gossip(
         &mut self,
         acquired: BlockPin,
@@ -2529,8 +2530,8 @@ impl BeaconStateTile {
         relay: Option<&RelayPin>,
         pre_verified: bool,
         producers: &mut Producers,
-    ) -> bool {
-        let Some(data) = acquired.buffer().ok().map(|(d, _)| d) else { return false };
+    ) -> Option<Feedback> {
+        let (data, _) = acquired.buffer().ok()?;
         let pre_verified = pre_verified || m.is_api_verified();
         let relay = relay.map(|protobuf| Relay { ssz: &acquired, protobuf });
 
@@ -2541,16 +2542,20 @@ impl BeaconStateTile {
         };
         let feedback = match m.topic {
             GossipTopic::BeaconBlock if self.sync_target.is_syncing() => {
-                match self.admit_block(data, source, pre_verified) {
-                    Ok(parsed) => Self::relay_gossip(&m, relay, Some(parsed.block_root), producers),
-                    Err(err) => match self.block_gossip_verdict(&m, err.feedback()) {
-                        Feedback::Reject { reason, .. } => {
-                            self.reject_gossip(&m, data, reason, producers)
-                        }
-                        feedback => Self::local_verdict(&m, feedback, producers),
-                    },
+                let feedback = match self.admit_block(data, source, pre_verified) {
+                    Ok(parsed) => {
+                        Self::relay_gossip(&m, relay, Some(parsed.block_root), producers);
+                        return Some(Feedback::Ignore);
+                    }
+                    Err(err) => self.block_gossip_verdict(&m, err.feedback()),
+                };
+                match feedback {
+                    Feedback::Reject { reason, .. } => {
+                        self.reject_gossip(&m, data, reason, producers)
+                    }
+                    feedback => Self::local_verdict(&m, feedback, producers),
                 }
-                return true;
+                return Some(feedback);
             }
             GossipTopic::BeaconBlock => {
                 let relay_once_parsed = m.validation == BroadcastValidation::Gossip;
@@ -2595,7 +2600,7 @@ impl BeaconStateTile {
             GossipTopic::ProposerPreferences => {
                 self.handle_proposer_preferences(data, m.stream_id == LOCAL_GOSSIP_STREAM_ID)
             }
-            _ => return true,
+            _ => return Some(Feedback::Ignore),
         };
         match feedback {
             Feedback::Reject { reason, .. } => self.reject_gossip(&m, data, reason, producers),
@@ -2622,7 +2627,7 @@ impl BeaconStateTile {
             Feedback::BlockKnown(_) => Self::local_verdict(&m, feedback, producers),
             Feedback::BlockImported(_) | Feedback::AwaitData(_) => {}
         }
-        true
+        Some(feedback)
     }
 
     /// A local block the parse did not relay, held by a `consensus` level or

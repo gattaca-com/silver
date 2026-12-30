@@ -85,34 +85,43 @@ impl BeaconStateTile {
     /// Following only: while syncing, parents arrive by range, not by root,
     /// and an orphan may legitimately wait for the range to reach it.
     pub(super) fn expire_orphans(&mut self, wall_slot: Slot, producers: &mut Producers) {
-        // A parent can itself be an orphan expiring in this pass.
-        let mut changed = Vec::new();
-        let mut dropped = Vec::new();
-        self.pending_blocks
-            .expire(wall_slot, &mut dropped, |blocker, slot| changed.push((blocker, slot)));
-        for (blocker, slot) in changed {
-            if self.pending_blocks.waiting_slot(blocker).is_some() {
-                self.request_dependency(blocker, producers);
-                continue;
-            }
-            if !self.holds_dependency(blocker) {
-                // Downgrade in place so the last retry keeps its backoff.
-                producers.produce(SyncNeed::Lookup {
-                    root: blocker.parent(),
-                    slot,
-                    kind: blocker.kind(),
-                    columns: 0,
-                });
-            }
-            producers.produce(blocker.dependency(None));
+        if !self.pending_blocks.any_expired(wall_slot) {
+            return;
         }
-        self.recheck_dropped_parents(dropped, producers);
-    }
-
-    fn recheck_dropped_parents(&self, dropped: Vec<B256>, producers: &mut Producers) {
-        for root in dropped {
-            self.request_dependency(BlockBlocker::ParentImported(root), producers);
+        // A parent can itself be an orphan expiring in this pass, so each wait
+        // is judged by what survives it.
+        for (blocker, children) in self.pending_blocks.waits() {
+            let expired = children.iter().find(|child| child.meta.expired(wall_slot));
+            let kept =
+                children.iter().filter(|c| !c.meta.expired(wall_slot)).map(|c| c.meta.slot).max();
+            let parent_held = match blocker {
+                BlockBlocker::ParentImported(parent) => {
+                    self.pending_blocks.holds_past(&parent, wall_slot)
+                }
+                BlockBlocker::ParentPayloadVerified(_) => self.holds_dependency(blocker),
+            };
+            match (expired, kept) {
+                (Some(first), None) => {
+                    if !parent_held {
+                        // Downgrade in place so the last retry keeps its backoff.
+                        producers.produce(SyncNeed::Lookup {
+                            root: blocker.parent(),
+                            slot: first.meta.slot,
+                            kind: blocker.kind(),
+                            columns: 0,
+                        });
+                    }
+                    producers.produce(blocker.dependency(None));
+                }
+                (_, Some(slot))
+                    if !parent_held && (expired.is_some() || self.holds_dependency(blocker)) =>
+                {
+                    producers.produce(blocker.dependency(Some(slot)));
+                }
+                _ => {}
+            }
         }
+        self.pending_blocks.expire(wall_slot);
     }
 
     pub(super) fn request_dependency(&self, blocker: BlockBlocker, producers: &mut Producers) {
@@ -153,7 +162,9 @@ impl BeaconStateTile {
             producers.produce(SyncNeed::Dependency { root, kind: blocker.kind(), slot: None });
         }
         self.request_dependency(blocker, producers);
-        self.recheck_dropped_parents(evicted.roots, producers);
+        for root in evicted.roots.into_iter().flatten() {
+            self.request_dependency(BlockBlocker::ParentImported(root), producers);
+        }
         true
     }
 
@@ -205,7 +216,14 @@ impl BeaconStateTile {
                         self.handle_rpc_block(stream_id, read, pre_verified, producers)
                     }
                 };
-                if replayed {
+                if let Some(feedback) = replayed {
+                    // A dropped block may still be wanted by its children. A
+                    // rejected one, or a child of an invalid payload, never imports.
+                    if !matches!(feedback, Feedback::Reject { .. }) &&
+                        !self.fork_choice.is_payload_invalid(&blocker.parent())
+                    {
+                        self.request_dependency(BlockBlocker::ParentImported(meta.root), producers);
+                    }
                     return;
                 }
                 meta
@@ -301,17 +319,15 @@ impl BeaconStateTile {
         });
     }
 
-    /// False when the ring lapped `read` before it could be handled.
+    /// `None` when the ring lapped `acquired` before it could be handled.
     pub(super) fn handle_rpc_block(
         &mut self,
         sender: P2pStreamId,
         acquired: BlockPin,
         pre_verified: bool,
         producers: &mut Producers,
-    ) -> bool {
-        let Some((data, _)) = acquired.buffer().ok() else {
-            return false;
-        };
+    ) -> Option<Feedback> {
+        let (data, _) = acquired.buffer().ok()?;
 
         if !SignedBeaconBlockView::check_size(data) {
             producers.produce(PeerEvent::RpcMisbehaviour {
@@ -319,7 +335,7 @@ impl BeaconStateTile {
                 severity: RpcSeverity::LowTolerance,
                 offence: RpcOffence::OversizedBlock,
             });
-            return true;
+            return Some(Feedback::reject("block size mismatch"));
         }
 
         let feedback =
@@ -345,6 +361,6 @@ impl BeaconStateTile {
                 producers,
             ),
         }
-        true
+        Some(feedback)
     }
 }

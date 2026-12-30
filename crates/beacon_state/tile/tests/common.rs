@@ -245,6 +245,7 @@ impl OutboundKind {
             SyncNeed::Lookup { .. } |
             SyncNeed::Dependency { .. } |
             SyncNeed::Missing { .. } |
+            SyncNeed::LostColumn { .. } |
             SyncNeed::Arrived { .. } |
             SyncNeed::Waiting { .. } |
             SyncNeed::Persisted { .. } |
