@@ -114,12 +114,14 @@ fn networking_dir(fork: &str) -> PathBuf {
     preset_tests_dir().join(fork).join("networking")
 }
 
-/// The reference config with the fork under test active from genesis, plus the
-/// EIP-8560 epoch and `BLOB_SCHEDULE` of the case's `config.yaml`. Only those
-/// are parsed: the EF file writes addresses and the terminal difficulty as bare
-/// integers wider than any YAML number type, so the whole file does not load.
+/// The reference config with the fork under test active from genesis and later
+/// forks unscheduled, plus the EIP-8560 epoch and `BLOB_SCHEDULE` of the case's
+/// `config.yaml`. Only those are parsed: the EF file writes addresses and the
+/// terminal difficulty as bare integers wider than any YAML number type, so the
+/// whole file does not load.
 fn case_spec(dir: &Path, body_fork: BodyFork) -> SpecConfig {
-    let mut spec = SpecConfig { fulu_fork_epoch: 0, ..case_reference_spec(dir) };
+    let mut spec =
+        SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: u64::MAX, ..case_reference_spec(dir) };
     if body_fork.since_gloas() {
         spec.gloas_fork_epoch = 0;
     }
