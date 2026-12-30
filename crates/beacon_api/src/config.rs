@@ -641,7 +641,7 @@ mod tests {
             mainnet["DEPOSIT_CONTRACT_ADDRESS"],
             "0x00000000219ab540356cbb839cbe05303d7705fa"
         );
-        assert_eq!(mainnet["GLOAS_FORK_EPOCH"], "18446744073709551615", "unscheduled");
+        assert_eq!(mainnet["GLOAS_FORK_EPOCH"], "505600");
         assert_eq!(mainnet["ATTESTER_SLASHINGS_DISABLED_EPOCH"], "501248");
         assert_eq!(mainnet["MAX_BLOBS_PER_BLOCK_ELECTRA"], "9");
         assert_eq!(mainnet["MIN_GENESIS_TIME"], "1606824000");
@@ -729,10 +729,11 @@ mod tests {
     /// `FAR_FUTURE_EPOCH` describes a fork that may never happen.
     #[test]
     fn fork_schedule_omits_unscheduled_forks_and_lists_scheduled_ones() {
-        let mainnet = data(&fork_schedule_body(&SpecConfig::mainnet()));
-        assert_eq!(mainnet.as_array().unwrap().len(), 7, "phase0 through fulu, no gloas");
+        let unscheduled = SpecConfig { gloas_fork_epoch: u64::MAX, ..SpecConfig::mainnet() };
+        let without_gloas = data(&fork_schedule_body(&unscheduled));
+        assert_eq!(without_gloas.as_array().unwrap().len(), 7, "phase0 through fulu, no gloas");
         assert!(
-            !mainnet.as_array().unwrap().iter().any(|f| f["epoch"] == "18446744073709551615"),
+            !without_gloas.as_array().unwrap().iter().any(|f| f["epoch"] == "18446744073709551615"),
             "no FAR_FUTURE_EPOCH entry"
         );
 
