@@ -62,8 +62,8 @@ impl RelayFrame {
     }
 }
 
-/// Reject on every early return. Only Control can decide whether a ticket is
-/// still pending. Deferred validation holds no reference into a pool.
+/// Rejects its ticket when dropped before `forward`. Only Control can decide
+/// whether the ticket is still pending.
 pub struct RelayPin {
     frame: RelayFrame,
     returns: SpineProducer<RelayRejected>,
@@ -79,10 +79,6 @@ impl RelayPin {
             tile_id: producers.timestamp().tile_id(),
             pending: Cell::new(true),
         }
-    }
-
-    pub fn defer(&self) {
-        self.pending.set(false);
     }
 
     pub fn forward(&self) -> Option<RelayFrame> {

@@ -12,7 +12,7 @@ use silver_common::{
     BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn, GossipOffer,
     GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
     MAX_ROUTABLE_GOSSIP_DOMAINS, MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId,
-    PeerEvent, PeerId, RelayFrame, RelayRejected, RpcOffence, RpcSeverity, SelfBuiltGossip,
+    PeerEvent, PeerId, RelayRejected, RelayTicket, RpcOffence, RpcSeverity, SelfBuiltGossip,
     SilverSpine, SilverSpineProducers, StreamProtocol, TCacheError, TCacheProducer, TCacheRead,
     TCacheTable, TProducer, cell_store::PartialColumnsMode, msg_id_valid_snappy, routes, typed,
 };
@@ -111,7 +111,7 @@ impl GossipHandler {
     pub fn new(
         tcaches: TCacheTable,
         ssz_gossip_publish: TProducer,
-        protobuf_gossip_publish: GossipWriter,
+        gossip_writer: GossipWriter,
         domain: Option<GossipDomain>,
         slot_duration: Duration,
         validator_count: usize,
@@ -123,7 +123,7 @@ impl GossipHandler {
             domains: ActiveDomains::new(domain),
             dedup_cache: DedupCache::default(),
             admission: GossipAdmission::new(validator_count),
-            tx: GossipTx::new(protobuf_gossip_publish),
+            tx: GossipTx::new(gossip_writer),
             mcache,
             extensions: ExtensionTracker::default(),
             publish_budget: PublishBudget::new(slot_duration),
@@ -251,7 +251,7 @@ impl GossipHandler {
                 return None;
             }
         };
-        self.mcache_insert(msg_id, topic, domain, read).expect("fresh local publication");
+        assert!(self.mcache_insert(msg_id, topic, domain, read.ticket), "fresh local publication");
         Some(SelfBuiltGossip { msg_id, domain, protobuf: read })
     }
 
@@ -385,18 +385,19 @@ impl GossipHandler {
         self.domains.current_domain()
     }
 
+    /// False if the ticket is no longer pending.
     pub fn mcache_insert(
         &mut self,
         id: MessageId,
         topic: GossipTopic,
         domain: GossipDomain,
-        protobuf: RelayFrame,
-    ) -> Option<RelayFrame> {
-        let retained = self.tx.writer.approve(protobuf.ticket)?;
+        ticket: RelayTicket,
+    ) -> bool {
+        let Some(retained) = self.tx.writer.approve(ticket) else { return false };
         if let Some(previous) = self.mcache.remember(id, topic, domain, retained) {
             self.tx.writer.retire(previous);
         }
-        Some(protobuf)
+        true
     }
 
     pub fn set_partial_columns_mode(&mut self, mode: PartialColumnsMode) {
@@ -426,10 +427,10 @@ impl GossipHandler {
         let now = Instant::now();
         self.dedup_cache.maybe_rotate(now);
         self.mcache.maybe_rotate(now, |frame| self.tx.writer.retire(frame));
-        adapter.consume_n(1024, |RelayRejected(ticket), _| {
+        adapter.consume(|RelayRejected(ticket), _| {
             self.tx.writer.reject(ticket);
         });
-        self.tx.writer.expire_pending(Nanos::now().0);
+        self.tx.writer.expire_pending(now);
         {
             let mut out =
                 Dispatch::new(&mut self.tx, data_columns.as_deref_mut(), |event, tx, columns| {
@@ -798,9 +799,9 @@ mod tests {
         )
         .unwrap();
         handler.open_tcaches().unwrap();
-        let full = handler.tx.writer.stage_inbound(CAPACITY, u64::MAX, |_| {}).unwrap();
+        let full = handler.tx.writer.stage_inbound(CAPACITY, |_| {}).unwrap();
         handler.loop_start();
-        assert!(handler.tx.writer.stage_inbound(1, u64::MAX, |_| {}).is_err());
+        assert!(handler.tx.writer.stage_inbound(1, |_| {}).is_err());
         adapter.produce(RelayRejected(full.ticket));
 
         // Each closed connection's final frame follows a pass of live traffic.
@@ -846,7 +847,7 @@ mod tests {
         assert!(handler.disconnected.contains(&next));
         // Negative verdicts return the entire inbound budget while gossip_in is
         // backlogged.
-        let replacement = handler.tx.writer.stage_inbound(CAPACITY, u64::MAX, |_| {}).unwrap();
+        let replacement = handler.tx.writer.stage_inbound(CAPACITY, |_| {}).unwrap();
         assert!(!handler.tx.writer.reject(full.ticket));
         assert!(handler.tx.writer.reject(replacement.ticket));
         let before_drain = Instant::now();
@@ -1042,8 +1043,8 @@ mod tests {
         const CAPACITY: usize = 1 << 12;
         let incoming = TCache::producer(TCacheId::NetworkIngress, CAPACITY);
         let mut writer = GossipWriter::new(CAPACITY);
-        let inbound = writer.stage_inbound(CAPACITY, u64::MAX, |_| {}).unwrap();
-        let local = writer.stage_local(7 * CAPACITY / 8, u64::MAX, |_| {}).unwrap();
+        let inbound = writer.stage_inbound(CAPACITY, |_| {}).unwrap();
+        let local = writer.stage_local(7 * CAPACITY / 8, |_| {}).unwrap();
         let ssz = TCache::producer(TCacheId::ControlProcessing, CAPACITY);
         let mut handler = local_handler(&incoming, ssz, writer);
         let domain = handler.current_domain().unwrap();
@@ -1095,8 +1096,8 @@ mod tests {
         assert!(!handler.dedup_cache.has(&id));
         let writer = &mut handler.tx.writer;
         writer.reclaim();
-        let inbound = writer.stage_inbound(CAPACITY, u64::MAX, |_| {}).unwrap();
-        let local = writer.stage_local(7 * CAPACITY / 8, u64::MAX, |_| {}).unwrap();
+        let inbound = writer.stage_inbound(CAPACITY, |_| {}).unwrap();
+        let local = writer.stage_local(7 * CAPACITY / 8, |_| {}).unwrap();
         assert!(writer.reject(local.ticket));
         assert!(writer.reject(inbound.ticket));
 
@@ -1148,10 +1149,10 @@ mod tests {
         let other = duplicate.protobuf.expect("independent duplicate submission");
         assert_ne!(other.ticket, protobuf.ticket);
         assert!(handler.tx.writer.reject(other.ticket));
-        assert_eq!(handler.mcache_insert(msg_id, topic, message.domain, protobuf), Some(protobuf));
+        assert!(handler.mcache_insert(msg_id, topic, message.domain, protobuf.ticket));
         assert!(handler.mcache.has(&msg_id));
         assert!(!output.claim(protobuf.ticket).expect("approved local frame").is_empty());
-        assert!(handler.mcache_insert(msg_id, topic, message.domain, other).is_none());
+        assert!(!handler.mcache_insert(msg_id, topic, message.domain, other.ticket));
         assert!(output.claim(protobuf.ticket).is_some());
     }
 }

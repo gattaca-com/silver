@@ -1118,8 +1118,9 @@ mod tests {
     use silver_common::{
         BlockSource, BlockStage, EngineGetBlobsResp, EngineReq, HeadChange, IngestionTime,
         LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, P2pStreamId, PayloadResolution, PeerConnectionId,
-        RpcResponseInbound, SlotRange, StreamProtocol, TCache, TCacheId, TCacheProducer,
-        TCacheRead, TProducer, TReadMode, TileId, block_root_fulu,
+        RelayFrame, RelayRejected, RelayTicket, RpcResponseInbound, SlotRange, StreamProtocol,
+        TCache, TCacheId, TCacheProducer, TCacheRead, TProducer, TReadMode, TileId,
+        block_root_fulu,
         column_util::SidecarIdentity,
         ssz_view::{
             BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_PROOF, DATA_COLUMN_SIDECAR_GLOAS_MIN,
@@ -1254,10 +1255,10 @@ mod tests {
             self.tile.sync_state.update(ssz);
         }
 
-        fn relay_frame(&mut self) -> silver_common::RelayFrame {
+        fn relay_frame(&mut self) -> RelayFrame {
             let serial = self.next_serial;
             self.next_serial += 1;
-            silver_common::RelayTicket { instance: 1, serial, index: 0 }.into()
+            RelayTicket { instance: 1, serial, index: 0 }.into()
         }
 
         fn gossip_sidecar(&mut self, index: u64, bytes: &[u8]) {
@@ -1832,7 +1833,7 @@ mod tests {
         for relay_eligible in [true, false] {
             let mut rig = Rig::new(CUSTODY_COLUMNS);
             let read = rig.rpc_pin(&blob_block_bytes(7));
-            rig.inj.consume(|_: silver_common::RelayRejected, _| {});
+            rig.inj.consume(|_: RelayRejected, _| {});
             let frame = rig.relay_frame();
             let stream_id =
                 P2pStreamId::new(PEER_B, 2, StreamProtocol::DataColumnSidecarsByRange, true);
@@ -1857,14 +1858,14 @@ mod tests {
             let queued = rig.tile.kzg_batch.pending.first().expect("batched");
             assert_eq!(queued.frame.is_some(), relay_eligible, "relay_eligible={relay_eligible}");
             let mut rejected = vec![];
-            rig.inj.consume(|silver_common::RelayRejected(ticket), _| rejected.push(ticket));
+            rig.inj.consume(|RelayRejected(ticket), _| rejected.push(ticket));
             if relay_eligible {
                 assert!(rejected.is_empty(), "still awaiting KZG");
             } else {
                 assert_eq!(rejected, [frame.ticket]);
             }
             rig.tile.kzg_batch.pending.clear();
-            rig.inj.consume(|silver_common::RelayRejected(ticket), _| rejected.push(ticket));
+            rig.inj.consume(|RelayRejected(ticket), _| rejected.push(ticket));
             assert_eq!(rejected, [frame.ticket], "cancelled batch releases each ticket once");
         }
     }

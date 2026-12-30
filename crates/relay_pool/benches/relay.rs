@@ -30,8 +30,7 @@ fn lifecycle(c: &mut Criterion) {
 }
 
 fn fanout(c: &mut Criterion) {
-    // Keep all peer owners live until the last acquisition and reuse the
-    // same preallocated vector for per-peer and grouped claims.
+    // Keep all peer owners live until the last acquisition.
     let mut pool = RelayPool::new(1024, 1);
     let net = pool.deliveries();
     let ticket = pool.write_with(1024, |buf| buf.fill(1)).unwrap();
@@ -43,15 +42,6 @@ fn fanout(c: &mut Criterion) {
             b.iter(|| {
                 for _ in 0..peers {
                     owners.push(net.claim_owner(black_box(ticket)).unwrap());
-                }
-                black_box(&owners);
-                owners.clear();
-            });
-        });
-        group.bench_function(BenchmarkId::new("fanout", peers), |b| {
-            b.iter(|| {
-                for owner in net.claim_fanout(black_box(ticket), peers).unwrap() {
-                    owners.push(owner);
                 }
                 black_box(&owners);
                 owners.clear();

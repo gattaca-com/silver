@@ -2,12 +2,16 @@ use std::{
     io::Error,
     net::SocketAddr,
     os::fd::{AsRawFd, RawFd},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
 use flux::{
+    Timer,
+    communication::{ReadError, ShmemData},
     spine::{FluxSpine, SpineAdapter, SpineProducers},
-    tile::Tile,
+    tile::{Tile, TileInfo},
+    utils::short_typename,
 };
 use flux_profiler::timed;
 use fxhash::{FxHashMap, FxHashSet};
@@ -92,9 +96,9 @@ impl GossipIngress {
 // Preserve its per-producer timer names and the unknown-producer slot while
 // using the epoch-aware read until Flux exposes both in one operation.
 struct SendTimers {
-    base_dir: std::path::PathBuf,
-    tile_info: flux::communication::ShmemData<flux::tile::TileInfo>,
-    timers: Box<[Option<flux::Timer>]>,
+    base_dir: PathBuf,
+    tile_info: ShmemData<TileInfo>,
+    timers: Box<[Option<Timer>]>,
 }
 
 impl SendTimers {
@@ -106,7 +110,7 @@ impl SendTimers {
         }
     }
 
-    fn start(&mut self, tile_id: u16) -> &mut flux::Timer {
+    fn start(&mut self, tile_id: u16) -> &mut Timer {
         let slot = usize::from(tile_id).min(255);
         let timer = self.timers[slot].get_or_insert_with(|| {
             let producer = if slot == 255 {
@@ -118,9 +122,9 @@ impl SendTimers {
                     .filter(|name| !name.is_empty())
                     .map_or_else(|| format!("producer-{slot}"), ToString::to_string)
             };
-            let consumer = flux::utils::short_typename::<NetworkTile>();
-            let message = flux::utils::short_typename::<P2pSend>();
-            flux::Timer::new_with_base_dir(
+            let consumer = short_typename::<NetworkTile>();
+            let message = short_typename::<P2pSend>();
+            Timer::new_with_base_dir(
                 &self.base_dir,
                 SilverSpine::app_name(),
                 format!("{consumer}-{producer}-{message}"),
@@ -416,18 +420,16 @@ impl NetworkTile {
                             adapter.producers.p2p_send.queue.count_at(pos, version) + 1,
                         )
                     }
-                    Err(flux::communication::ReadError::Empty) => {
+                    Err(ReadError::Empty) => {
                         self.inner.send_drained = true;
                         break;
                     }
-                    Err(flux::communication::ReadError::SpedPast) => {
+                    Err(ReadError::SpedPast) => {
                         // Resume at the overwritten slot, including when the last
                         // lost send has no successor from Control. Never signal a
                         // successful write for any skipped message.
                         if let Some(end) = adapter.consumers.p2p_send.inner.resync() {
-                            if let Some(deliveries) = self.inner.p2p_endpoint.gossip_deliveries() {
-                                deliveries.report_gap();
-                            }
+                            self.inner.p2p_endpoint.gossip_deliveries().report_gap();
                             silver_log::warn!(end, "Network overrun on p2p_send");
                             processed = Some(end);
                         }
@@ -516,10 +518,8 @@ impl NetworkTile {
         }
         // Claims or explicit refusals precede the release store that lets Control
         // retire owners.
-        if let Some(end) = processed &&
-            let Some(deliveries) = self.inner.p2p_endpoint.gossip_deliveries()
-        {
-            deliveries.complete_through(end);
+        if let Some(end) = processed {
+            self.inner.p2p_endpoint.gossip_deliveries().complete_through(end);
         }
     }
 }
@@ -538,7 +538,6 @@ impl NetworkTile {
 
 impl Tile<SilverSpine> for NetworkTile {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
-        adapter.subscribe_broadcast::<P2pSend>();
         adapter.subscribe_broadcast::<BeaconStateEvent>();
         adapter.subscribe_broadcast::<PeerControl>();
         adapter.subscribe_broadcast::<ClusterMsgOut>();

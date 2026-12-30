@@ -170,6 +170,7 @@ pub(super) mod tests {
         NewGossipMsg, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheTable,
         ssz_view::SIGNED_AGG_PROOF_MIN,
     };
+    use silver_relay_pool::GossipWriter;
     use tempfile::TempDir;
 
     use super::*;
@@ -203,7 +204,7 @@ pub(super) mod tests {
             let mut gossip = GossipHandler::new(
                 TCacheTable::from_iter([incoming.cache_ref()]),
                 TCache::producer(TCacheId::ControlProcessing, 1 << 12),
-                silver_relay_pool::GossipWriter::new(1 << 16),
+                GossipWriter::new(1 << 16),
                 Some(silver_common::GossipDomain::new([1, 2, 3, 4], silver_common::ForkName::Fulu)),
                 Duration::from_secs(12),
                 128,

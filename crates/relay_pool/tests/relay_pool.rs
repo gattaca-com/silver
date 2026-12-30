@@ -1,28 +1,29 @@
-use std::{panic::AssertUnwindSafe, thread};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::mpsc::sync_channel,
+    thread,
+};
 
-use silver_relay_pool::{MAX_GOSSIP_FRAME_SIZE, Refused, RelayPool};
+use bytes::Bytes;
+use silver_relay_pool::{MAX_GOSSIP_FRAME_SIZE, Refused, RelayPool, Ticket};
 
 #[test]
-fn fanout_is_admitted_once_and_partial_iteration_holds_one_descriptor() {
+fn claims_outlive_retirement_and_hold_one_descriptor() {
     let mut pool = RelayPool::new(128, 1);
     let net = pool.deliveries();
     let mut writer = pool.reserve(4).unwrap();
     writer.buffer_mut().copy_from_slice(b"data");
     let address = writer.as_ref().as_ptr();
     let ticket = pool.commit(writer).ok().unwrap();
-    assert!(net.claim_fanout(ticket, 4).is_none());
+    assert!(net.claim_owner(ticket).is_none());
     let entry = pool.approve(ticket).unwrap();
-    assert!(net.claim_fanout(ticket, 0).is_none());
-    let mut peers = net.claim_fanout(ticket, 4).unwrap();
-    let first = peers.next().unwrap();
+    let first = net.claim_owner(ticket).unwrap();
+    let second = net.claim_owner(ticket).unwrap();
     assert_eq!(first.as_ref().as_ptr(), address);
     drop((first, entry));
     pool.reclaim();
     assert_eq!(pool.outstanding(), 1);
-    assert_eq!(peers.len(), 3);
-    assert!(net.claim_fanout(ticket, 1).is_none());
-    let second = peers.next().unwrap();
-    drop(peers);
+    assert!(net.claim_owner(ticket).is_none());
     assert_eq!(second.as_ref().as_ptr(), address);
     let last = second.clone();
     drop(second);
@@ -32,12 +33,10 @@ fn fanout_is_admitted_once_and_partial_iteration_holds_one_descriptor() {
     let next = pool.write_with(1, |buf| buf[0] = 7).unwrap();
     let entry = pool.approve(next).unwrap();
     assert!(net.claim_owner(ticket).is_none());
-    let mut single = net.claim_fanout(next, 1).unwrap();
-    assert_eq!(single.next().unwrap().as_ref(), &[7]);
+    assert_eq!(net.claim_owner(next).unwrap().as_ref(), &[7]);
     drop(entry);
     pool.reclaim();
     assert_eq!(pool.used(), 0);
-    assert!(single.next().is_none());
 }
 
 #[test]
@@ -57,24 +56,6 @@ fn same_slot_and_serial_in_another_pool_never_grant_access() {
     assert!(net.claim(first).is_none());
     drop(net);
     assert_eq!(&send[..], &[1; 3]);
-}
-
-#[test]
-fn replacing_a_deadline_removes_the_old_expiry_and_verdict_wins_once() {
-    let mut pool = RelayPool::new(256, 2);
-    let first = pool.write_with(32, |_| {}).unwrap();
-    let second = pool.write_with(32, |_| {}).unwrap();
-    assert!(pool.set_deadline(first, 10));
-    assert!(pool.set_deadline(second, 10));
-    assert!(pool.set_deadline(first, 20));
-    assert_eq!(pool.expire_pending(10), 1);
-    assert!(pool.approve(second).is_none());
-    let held = pool.approve(first).unwrap();
-    assert_eq!(pool.expire_pending(20), 0);
-    assert!(!pool.reject(first));
-    drop(held);
-    pool.reclaim();
-    assert_eq!((pool.outstanding(), pool.used()), (0, 0));
 }
 
 #[test]
@@ -108,26 +89,20 @@ fn one_old_send_survives_many_laps_without_pinning_the_tail() {
 }
 
 #[test]
-fn pending_expiry_cannot_revoke_a_new_generation() {
+fn a_stale_verdict_cannot_touch_a_new_generation() {
     let mut pool = RelayPool::new(128, 1);
     let mut other = RelayPool::new(128, 1);
     let old = pool.write_with(128, |buf| buf.fill(255)).unwrap();
-    assert!(pool.set_deadline(old, 2));
-    assert!(pool.set_deadline(old, 5));
-    assert_eq!(pool.expire_pending(4), 0);
-    assert_eq!(pool.expire_pending(5), 1);
-    let new = pool.write_with(127, |buf| buf[0] = 1).unwrap();
-    assert!(!pool.reject(old) && !pool.set_deadline(old, 6));
+    assert!(pool.reject(old));
+    let new = pool.write_with(127, |buf| buf.fill(1)).unwrap();
+    assert!(!pool.reject(old));
     assert!(pool.approve(old).is_none() && other.approve(new).is_none());
-    assert!(pool.set_deadline(new, 8));
     let cache = pool.approve(new).unwrap();
-    assert_eq!(pool.expire_pending(u64::MAX), 0);
     assert!(!pool.reject(new) && pool.approve(new).is_none());
     let net = pool.deliveries();
     assert!(net.claim(old).is_none() && other.deliveries().claim(new).is_none());
     let bytes = net.claim(new).unwrap();
-    assert_eq!(bytes[0], 1);
-    assert_eq!(bytes[1..], [0; 126]);
+    assert_eq!(bytes[..], [1; 127]);
     drop((bytes, cache));
     let writer = pool.reserve(1).unwrap();
     let writer = other.commit(writer).unwrap_err();
@@ -150,7 +125,6 @@ fn in_flight_writes_and_unconsumed_tickets_drain_at_the_descriptor_limit() {
         cached.push(pool.approve(ticket).unwrap());
     }
     assert!(matches!(pool.reserve(1), Err(Refused::Descriptors)));
-    assert_eq!(pool.expire_pending(u64::MAX), 0);
     thread::scope(|scope| {
         scope.spawn(move || drop(writers));
         scope.spawn(move || drop(cached));
@@ -159,7 +133,7 @@ fn in_flight_writes_and_unconsumed_tickets_drain_at_the_descriptor_limit() {
     pool.reclaim();
     assert_eq!(pool.outstanding(), 0);
     assert!(
-        std::panic::catch_unwind(AssertUnwindSafe(|| {
+        catch_unwind(AssertUnwindSafe(|| {
             let _ = pool.write_with(4096, |_| panic!("cancel writer"));
         }))
         .is_err()
@@ -187,7 +161,7 @@ fn independently_released_holes_coalesce_without_moving_the_middle() {
 fn claim_racing_expiry_gets_the_right_bytes_or_nothing() {
     let mut pool = RelayPool::new(256, 2);
     let network = pool.deliveries();
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (tx, rx) = sync_channel(1);
     let worker = thread::spawn(move || {
         for (ticket, tag) in rx {
             if let Some(bytes) = network.claim(ticket) {
@@ -215,13 +189,12 @@ fn invalid_tickets_have_no_effect_and_the_final_slice_outlives_the_table_handles
         let mut pool = RelayPool::new(128, 1);
         let net = pool.deliveries();
         let ticket = pool.write_with(7, |buf| buf.copy_from_slice(b"message")).unwrap();
-        let invalid = [
-            silver_relay_pool::Ticket { index: usize::MAX, ..ticket },
-            silver_relay_pool::Ticket { serial: 0, ..ticket },
-            silver_relay_pool::Ticket { instance: ticket.instance ^ 1, ..ticket },
-        ];
+        let invalid =
+            [Ticket { index: usize::MAX, ..ticket }, Ticket { serial: 0, ..ticket }, Ticket {
+                instance: ticket.instance ^ 1,
+                ..ticket
+            }];
         for wrong in invalid {
-            assert!(!pool.set_deadline(wrong, 0));
             assert!(!pool.reject(wrong));
             assert!(pool.approve(wrong).is_none());
         }
@@ -230,7 +203,7 @@ fn invalid_tickets_have_no_effect_and_the_final_slice_outlives_the_table_handles
             assert!(net.claim_owner(wrong).is_none());
         }
         let owner = net.claim_owner(ticket).unwrap();
-        let bytes = bytes::Bytes::from_owner(owner);
+        let bytes = Bytes::from_owner(owner);
         drop(pool);
         drop(retained);
         assert!(net.claim(ticket).is_none());
@@ -260,7 +233,6 @@ fn fragmented_arena_switches_indexes_without_losing_holes_or_moving_neighbors() 
     for &(ptr, _) in frames.iter().step_by(2) {
         let writer = pool.reserve(128).unwrap();
         assert_eq!(writer.as_ref().as_ptr(), ptr, "equal holes prefer the lower address");
-        assert_eq!(writer.as_ref(), &[0; 128]);
         replacements.push(writer);
     }
     for (index, &(ptr, ticket)) in frames.iter().enumerate().skip(1).step_by(2) {

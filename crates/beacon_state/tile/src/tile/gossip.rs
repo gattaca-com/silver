@@ -285,6 +285,12 @@ pub(super) struct BatchedVote {
     relay: Option<RelayPin>,
 }
 
+/// Gossip waiting on a block. Dropping it returns the relay ticket.
+pub(super) struct ParkedGossip {
+    pub message: NewGossipMsg,
+    pub relay: Option<RelayPin>,
+}
+
 impl BatchedVote {
     fn relay(&self) -> Option<Relay<'_>> {
         Some(Relay { ssz: &self.pin, protobuf: self.relay.as_ref()? })
@@ -1417,8 +1423,7 @@ impl BeaconStateTile {
 
     pub(super) fn retry_pending_aggregates(&mut self, root: &B256, producers: &mut Producers) {
         let Some(messages) = self.pending_aggregates.take(root) else { return };
-        for vote in messages {
-            let relay = Self::pin_relay(&vote, producers);
+        for ParkedGossip { message: vote, relay } in messages {
             if self.gossip_bans.contains(&vote) {
                 continue;
             }
@@ -1456,7 +1461,7 @@ impl BeaconStateTile {
     fn verify_and_commit_aggregates(&mut self, producers: &mut Producers) {
         let mut batch = mem::take(&mut self.aggregates.batch);
         let mut pending = mem::take(&mut self.aggregates.pending);
-        self.push_batched_aggregates(&batch, &mut pending, producers);
+        self.push_batched_aggregates(&mut batch, &mut pending, producers);
 
         let batch_ok = self.sig_batch.verify_all();
         if !batch_ok && !pending.is_empty() {
@@ -1491,16 +1496,17 @@ impl BeaconStateTile {
     /// signatures of the rest into `sig_batch`.
     fn push_batched_aggregates(
         &mut self,
-        batch: &[BatchedVote],
+        batch: &mut [BatchedVote],
         pending: &mut Vec<(usize, Signature)>,
         producers: &mut Producers,
     ) {
         self.sig_batch.clear();
-        for (index, BatchedVote { vote, pin, .. }) in batch.iter().enumerate() {
+        for (index, batched) in batch.iter_mut().enumerate() {
+            let vote = &batched.vote;
             if self.gossip_bans.blocked_in_batch(vote) {
                 continue;
             }
-            let Some(data) = pin.buffer().ok().map(|(d, _)| d) else {
+            let Some(data) = batched.pin.buffer().ok().map(|(d, _)| d) else {
                 Self::local_verdict(vote, Feedback::Ignore, producers);
                 continue;
             };
@@ -1508,10 +1514,10 @@ impl BeaconStateTile {
                 self.reject_gossip(vote, data, "aggregate malformed", producers);
                 continue;
             };
-            let checked = match self.check_aggregate(&parsed, Some(&batch[index])) {
+            let checked = match self.check_aggregate(&parsed, Some((vote, &mut batched.relay))) {
                 Ok(checked) => checked,
                 Err(feedback) => {
-                    self.gossip_verdict(&batch[index], data, feedback, producers);
+                    self.gossip_verdict(batched, data, feedback, producers);
                     continue;
                 }
             };
@@ -1519,7 +1525,7 @@ impl BeaconStateTile {
                 Some(signature) => pending.push((index, signature)),
                 None => {
                     let feedback = checked.attested.committee_reject("aggregate bad signature");
-                    self.gossip_verdict(&batch[index], data, feedback, producers);
+                    self.gossip_verdict(batched, data, feedback, producers);
                 }
             }
         }
@@ -1562,7 +1568,7 @@ impl BeaconStateTile {
     fn check_aggregate(
         &mut self,
         parsed: &ParsedAggregateAndProof<'_>,
-        incoming: Option<&BatchedVote>,
+        incoming: Option<(&NewGossipMsg, &mut Option<RelayPin>)>,
     ) -> Result<CheckedAggregate, Feedback> {
         // Gossip-rule checks (no state access). Pre-Gloas requires index 0;
         // Gloas widens it to the payload-status bit (`index < 2`).
@@ -1610,14 +1616,12 @@ impl BeaconStateTile {
         let attested = self.check_attested_block(parsed.agg_data, shuffling_id)?;
         if attested == AttestedBlock::Unknown {
             let root = *parsed.agg_data.beacon_block_root();
-            if let Some(message) = incoming &&
-                message.vote.stream_id != LOCAL_GOSSIP_STREAM_ID
+            if let Some((&message, relay)) = incoming &&
+                message.stream_id != LOCAL_GOSSIP_STREAM_ID
             {
-                // Every insert parks the message. Only the third reporter triggers sync.
-                if let Some(relay) = &message.relay {
-                    relay.defer();
-                }
-                if self.pending_aggregates.insert(root, self.ticker.current_slot(), message.vote) &&
+                let parked = ParkedGossip { message, relay: relay.take() };
+                // Only the third reporter triggers sync.
+                if self.pending_aggregates.insert(root, self.ticker.current_slot(), parked) &&
                     !self.pending_blocks.holds(&root)
                 {
                     return Err(Feedback::Request(SyncNeed::missing_block(root, parsed.agg_slot)));
@@ -2486,8 +2490,6 @@ impl BeaconStateTile {
         }
     }
 
-    /// Parked votes and blocks replay the same ticket. Control checks that
-    /// the frame is still pending when it receives the verdict.
     pub(super) fn pin_relay(m: &NewGossipMsg, producers: &Producers) -> Option<RelayPin> {
         m.protobuf.map(|frame| RelayPin::acquire(frame, producers))
     }
@@ -2506,20 +2508,25 @@ impl BeaconStateTile {
         }
         let acquired = self.reader.acquire_in::<PersistCaches>(read);
         let relay = Self::pin_relay(&m, producers);
-        self.handle_pinned_gossip(acquired, m, relay.as_ref(), pre_verified, producers)
+        self.handle_pinned_gossip(
+            acquired,
+            ParkedGossip { message: m, relay },
+            pre_verified,
+            producers,
+        )
     }
 
     pub(super) fn handle_pinned_gossip(
         &mut self,
         acquired: BlockPin,
-        m: NewGossipMsg,
-        relay: Option<&RelayPin>,
+        gossip: ParkedGossip,
         pre_verified: bool,
         producers: &mut Producers,
     ) -> bool {
         let Some(data) = acquired.buffer().ok().map(|(d, _)| d) else { return false };
+        let m = gossip.message;
         let pre_verified = pre_verified || m.is_api_verified();
-        let relay = relay.map(|protobuf| Relay { ssz: &acquired, protobuf });
+        let relay = gossip.relay.as_ref().map(|protobuf| Relay { ssz: &acquired, protobuf });
 
         let source = if m.stream_id == LOCAL_GOSSIP_STREAM_ID {
             BlockSource::LocalGossip
@@ -2591,15 +2598,12 @@ impl BeaconStateTile {
                 self.publish_status(producers);
             }
             Feedback::RequestParent { .. } | Feedback::AwaitParentPayload { .. } => {
-                if self.park_block(
+                self.park_block(
                     feedback,
-                    Pending { read: acquired.clone(), meta: BlockArrival::Gossip(m) },
+                    Pending { read: acquired.clone(), meta: BlockArrival::Gossip(gossip) },
                     data,
                     producers,
-                ) && let Some(relay) = relay
-                {
-                    relay.protobuf.defer();
-                }
+                );
             }
             Feedback::Request(need) => {
                 producers.produce(need);

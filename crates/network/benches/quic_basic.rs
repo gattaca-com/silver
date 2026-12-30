@@ -12,8 +12,8 @@ use pprof::criterion::{Output, PProfProfiler};
 use quinn_proto::{Endpoint, EndpointConfig};
 use rand::{Rng, RngCore, SeedableRng};
 use silver_common::{
-    GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME, Keypair, P2pStreamId, TCache, TCacheId, TCacheProducer,
-    TCacheTable, typed,
+    GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME, Keypair, MIN_GOSSIP_POOL_SIZE, P2pStreamId, TCache,
+    TCacheId, TCacheProducer, TCacheTable, typed,
 };
 use silver_discovery::Discovery;
 use silver_network::{
@@ -96,6 +96,7 @@ pub fn broadcast(c: &mut Criterion) {
                                 InboundLimits::UNLIMITED,
                                 congestion,
                                 BacklogMarks::default(),
+                                GossipWriter::new(MIN_GOSSIP_POOL_SIZE).deliveries(),
                             );
                             {
                                 let mut tile = NetworkTileInner::new(
@@ -181,8 +182,8 @@ pub fn broadcast(c: &mut Criterion) {
                                 InboundLimits::UNLIMITED,
                                 TolerantCubicConfig::default(),
                                 BacklogMarks::default(),
-                            )
-                            .with_relay_pool(go_producer.deliveries());
+                                go_producer.deliveries(),
+                            );
                             p2p.connect(
                                 server_id.clone(),
                                 "127.0.0.1:20001".parse().unwrap(),

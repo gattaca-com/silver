@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use bytes::Bytes;
 use silver_common::{
     TCache, TCacheId, TCacheProducer, TCacheRead, TProducer, TRead, TReadMode, TReservation,
@@ -119,6 +121,7 @@ pub struct Pooled {
     cap: usize,
     now: u64,
     timeout: u64,
+    staged: VecDeque<(u64, Ticket)>,
 }
 
 impl Pooled {
@@ -128,7 +131,7 @@ impl Pooled {
         let timeout = std::env::var("VERDICT_TIMEOUT_MS")
             .map_or(12000, |s| s.parse::<u64>().unwrap()) *
             super::MS;
-        Self { network: pool.deliveries(), pool, cap, now: 0, timeout }
+        Self { network: pool.deliveries(), pool, cap, now: 0, timeout, staged: VecDeque::new() }
     }
 }
 
@@ -139,13 +142,18 @@ impl Store for Pooled {
 
     fn begin(&mut self, now: u64, stats: &mut Stats) {
         self.now = now;
-        stats.timeouts += self.pool.expire_pending(now);
+        while let Some(&(deadline, ticket)) = self.staged.front() &&
+            deadline <= now
+        {
+            self.staged.pop_front();
+            stats.timeouts += usize::from(self.pool.reject(ticket));
+        }
     }
 
     fn write(&mut self, row: Row, fill: impl FnOnce(&mut [u8])) -> Result<Ticket, Refused> {
         let ticket = self.pool.write_with(row.len, fill)?;
         if row.kind != super::LOCAL {
-            assert!(self.pool.set_deadline(ticket, self.now.saturating_add(self.timeout)));
+            self.staged.push_back((self.now.saturating_add(self.timeout), ticket));
         }
         Ok(ticket)
     }

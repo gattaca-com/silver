@@ -15,6 +15,7 @@ use silver_common::{
     },
 };
 use silver_gossip::{ColumnGroupKey, PartialFrame, PartsMetadata};
+use silver_relay_pool::GossipWriter;
 
 pub(super) struct PartialResponse {
     pub group: ColumnGroupKey,
@@ -28,7 +29,7 @@ pub(super) struct PartialResponse {
 impl PartialResponse {
     pub fn write(
         &self,
-        producer: &mut silver_relay_pool::GossipWriter,
+        producer: &mut GossipWriter,
         expires: Instant,
         max_bytes: usize,
     ) -> Result<Option<(CacheFrameRef, usize)>, CacheFrameError> {

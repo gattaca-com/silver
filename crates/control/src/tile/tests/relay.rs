@@ -1,10 +1,11 @@
-use silver_common::{NewGossipMsg, RelayPin, RelayRejected, RelayTicket};
+use silver_common::{NewGossipMsg, RelayPin, RelayRejected, RelayTicket, encode_varint};
+use silver_relay_pool::{PENDING_TIMEOUT, QUANTUM};
 
 use super::*;
 
 fn field(tag: u8, body: &[u8]) -> Vec<u8> {
     let mut prefix = [0; 10];
-    let n = silver_common::encode_varint(body.len() as u64, &mut prefix).unwrap();
+    let n = encode_varint(body.len() as u64, &mut prefix).unwrap();
     [&[tag], &prefix[..n], body].concat()
 }
 
@@ -38,7 +39,7 @@ fn inbound(
     topic.kind().unwrap().consume(&mut capture.observer, 8, |msg, _| messages.push(msg));
     let [msg] = messages[..] else { panic!("expected one validation message") };
     let mut prefix = [0; 10];
-    let n = silver_common::encode_varint(rpc.len() as u64, &mut prefix).unwrap();
+    let n = encode_varint(rpc.len() as u64, &mut prefix).unwrap();
     (msg, [&prefix[..n], &rpc].concat())
 }
 
@@ -85,11 +86,17 @@ fn full_block_queue_refuses_excess_before_allocating_relay_tickets() {
     });
     assert_eq!(received, capacity);
     capture.crank();
-    assert_eq!(capture.controller.gossip_writer_mut().expire_pending(u64::MAX), 0);
+    assert_eq!(
+        capture.controller.gossip_writer_mut().expire_pending(Instant::now() + PENDING_TIMEOUT),
+        0
+    );
     let (msg, _) = inbound(&mut capture, topic, 90);
     msg.protobuf.unwrap().discard(&capture.observer.producers);
     capture.crank();
-    assert_eq!(capture.controller.gossip_writer_mut().expire_pending(u64::MAX), 0);
+    assert_eq!(
+        capture.controller.gossip_writer_mut().expire_pending(Instant::now() + PENDING_TIMEOUT),
+        0
+    );
 }
 
 fn sends(capture: &mut GossipPublications) -> Vec<(PeerConnectionId, RelayTicket)> {
@@ -125,12 +132,9 @@ fn pooled_inbound_rejection_replay_fanout_and_iwant_share_one_slot() {
     assert_eq!(old.index, ticket.index);
     assert_ne!(old, ticket);
     let guard = RelayPin::acquire(frame, &capture.observer.producers);
-    guard.defer();
-    drop(guard);
     capture.crank();
-    let replay = RelayPin::acquire(frame, &capture.observer.producers);
-    let approved = replay.forward().unwrap();
-    drop(replay);
+    let approved = guard.forward().unwrap();
+    drop(guard);
     assert!(deliveries.claim(ticket).is_none());
     let verdict = PeerEvent::SendGossip {
         originator_stream_id: msg.stream_id,
@@ -157,8 +161,8 @@ fn pooled_inbound_rejection_replay_fanout_and_iwant_share_one_slot() {
     // Hold the remaining inbound capacity in pending validations. Local
     // publication must retain its protected budget.
     let writer = capture.controller.gossip_writer_mut();
-    let remaining = GOSSIP_CAPACITY - expected.len().next_multiple_of(silver_relay_pool::QUANTUM);
-    writer.stage_inbound(remaining, u64::MAX, |_| {}).unwrap();
+    let remaining = GOSSIP_CAPACITY - expected.len().next_multiple_of(QUANTUM);
+    writer.stage_inbound(remaining, |_| {}).unwrap();
     let (overflow, _) = inbound(&mut capture, topic, 3);
     assert!(overflow.protobuf.is_none(), "full pool still dispatches SSZ");
     let built = capture.controller.gossip_handler.publish(topic, b"local").unwrap();
@@ -172,13 +176,12 @@ fn lost_verdict_expires_without_allowing_late_approval_of_a_reused_slot() {
     let topic = GossipTopic::BeaconBlock;
     let mut capture = GossipPublications::new(topic);
     topic.kind().unwrap().subscribe(&mut capture.observer);
-    let timeout = 60_000_000_000;
-    let before = Nanos::now().0;
+    let before = Instant::now();
     let (lost, _) = inbound(&mut capture, topic, 1);
-    let after = Nanos::now().0;
+    let after = Instant::now();
     let writer = capture.controller.gossip_writer_mut();
-    assert_eq!(writer.expire_pending(before + timeout - 1), 0);
-    assert_eq!(writer.expire_pending(after + timeout), 1);
+    assert_eq!(writer.expire_pending(before + PENDING_TIMEOUT - Duration::from_nanos(1)), 0);
+    assert_eq!(writer.expire_pending(after + PENDING_TIMEOUT), 1);
 
     let (fresh, expected) = inbound(&mut capture, topic, 2);
     let old = lost.protobuf.unwrap();
@@ -210,50 +213,36 @@ fn lost_verdict_expires_without_allowing_late_approval_of_a_reused_slot() {
 fn rejection_before_the_first_control_pass_releases_pending_capacity() {
     let mut capture = GossipPublications::attach(GossipTopic::BeaconBlock);
     capture.controller.on_attach(&mut capture.adapter);
-    let pending = capture
-        .controller
-        .gossip_writer_mut()
-        .stage_inbound(GOSSIP_CAPACITY, u64::MAX, |_| {})
-        .unwrap();
+    let pending =
+        capture.controller.gossip_writer_mut().stage_inbound(GOSSIP_CAPACITY, |_| {}).unwrap();
     pending.discard(&capture.observer.producers);
     capture.crank();
 
     let writer = capture.controller.gossip_writer_mut();
     assert!(writer.approve(pending.ticket).is_none());
-    assert!(writer.stage_inbound(GOSSIP_CAPACITY, u64::MAX, |_| {}).is_ok());
+    assert!(writer.stage_inbound(GOSSIP_CAPACITY, |_| {}).is_ok());
 }
 
 #[test]
-fn multicast_tracks_the_last_recipient_across_interleaved_rpc_sends() {
+fn retired_frames_stay_claimable_until_network_passes_the_whole_pass() {
     let mut capture = GossipPublications::attach(GossipTopic::BeaconBlock);
-    let writer = capture.controller.gossip_writer_mut();
-    let frame = writer.write_with(1, |buf| buf[0] = 23).unwrap();
-    let unsent = writer.write_with(1, |_| {}).unwrap();
-    let other = P2pSend::Rpc(RpcOutbound::Request(RpcRequestOutbound {
+    let frame = capture.controller.gossip_writer_mut().write_with(1, |buf| buf[0] = 23).unwrap();
+    let rpc = P2pSend::Rpc(RpcOutbound::Request(RpcRequestOutbound {
         peer: PEER_1,
         application_id: 17,
         request: RpcRequest::Ping([0; 8]),
     }));
-    let mut ends = Vec::new();
     for peer in [PEER_1, PEER_2] {
-        enqueue_send(writer, &capture.adapter.producers, frame.send(peer, GossipTraffic::CONTROL));
-        ends.push(capture.adapter.producers.p2p_send.queue.count());
-        capture.observer.produce(other);
+        capture.observer.produce(frame.send(peer, GossipTraffic::CONTROL));
+        capture.observer.produce(rpc);
     }
-    writer.finish_pass(0);
-    assert!(capture.outbound.claim(unsent.ticket).is_none());
-    for (index, end) in ends.into_iter().enumerate() {
-        let mut lease = None;
-        assert!(capture.observer.consume_one(|event: P2pSend, _| {
-            let P2pSend::Gossip(msg) = event else { panic!("expected a gossip send") };
-            lease = capture.outbound.claim(msg.frame.ticket);
-        }));
-        capture.outbound.complete_through(end);
-        writer.reclaim();
-        assert_eq!(lease.unwrap().as_ref(), &[23]);
-        assert_eq!(capture.outbound.claim(frame.ticket).is_some(), index == 0);
-        assert!(capture.observer.consume_one(|event: P2pSend, _| {
-            assert!(matches!(event, P2pSend::Rpc(_)));
-        }));
-    }
+    capture.controller.loop_body(&mut capture.adapter);
+
+    let end = capture.adapter.producers.p2p_send.queue.count();
+    capture.outbound.complete_through(end - 1);
+    capture.controller.gossip_writer_mut().reclaim();
+    assert_eq!(capture.outbound.claim(frame.ticket).unwrap().as_ref(), &[23]);
+    capture.outbound.complete_through(end);
+    capture.controller.gossip_writer_mut().reclaim();
+    assert!(capture.outbound.claim(frame.ticket).is_none());
 }

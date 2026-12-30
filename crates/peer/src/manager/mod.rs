@@ -684,7 +684,7 @@ fn build_subnet_masks(our_topics: &[GossipTopic]) -> ([u8; 8], u8) {
 /// events (`connect`, local status) that most tests open with.
 #[cfg(test)]
 pub(crate) mod fixture {
-    use silver_common::{IpBytes, Keypair, PeerStatus};
+    use silver_common::{IpBytes, Keypair, PeerStatus, RelayFrame, RelayTicket};
 
     use super::*;
 
@@ -721,11 +721,8 @@ pub(crate) mod fixture {
     }
 
     // Reuse the same descriptor so tests cannot depend on the slot as a send ID.
-    pub(crate) fn relay_frame(seq: u64) -> silver_common::RelayFrame {
-        silver_common::RelayFrame {
-            ticket: silver_common::RelayTicket { instance: 1, serial: 100 + seq, index: 0 },
-            seq,
-        }
+    pub(crate) fn relay_frame(seq: u64) -> RelayFrame {
+        RelayFrame { ticket: RelayTicket { instance: 1, serial: 100 + seq, index: 0 }, seq }
     }
 
     pub(crate) fn connection_id(index: usize) -> PeerConnectionId {

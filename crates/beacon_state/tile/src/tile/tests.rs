@@ -15,9 +15,9 @@ use silver_common::{
     EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipTopic, HeadChange,
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult, MessageId, NodeId, P2pStreamId,
     PayloadResolution, PayloadValidationStatus, PeerConnectionId, PeerEvent, Pending, PoolChange,
-    ProduceBlockFailure, ProposerPreparation, RpcOffence, RpcResponseInbound, SYNC_FETCH_CEILING,
-    SlotRange, StreamProtocol, SyncNeed, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable,
-    TProducer, block_root_fulu, routes,
+    ProduceBlockFailure, ProposerPreparation, RelayRejected, RelayTicket, RpcOffence,
+    RpcResponseInbound, SYNC_FETCH_CEILING, SlotRange, StreamProtocol, SyncNeed, TCache, TCacheId,
+    TCacheProducer, TCacheRead, TCacheTable, TProducer, block_root_fulu, routes,
     routes::BlockPin,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
@@ -45,6 +45,7 @@ use super::block_production::Operations;
 use super::{
     block::{ParsedBlock, StagedBlock, lookahead_proposer},
     block_production::Proposal,
+    gossip::ParkedGossip,
     pending_blocks::{BlockArrival, BlockBlocker, ORPHAN_TIMEOUT_SLOTS, ProposerSlot},
     pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     shuffling_cache::ShufflingRequest,
@@ -272,7 +273,7 @@ fn gossip_pending(
     let read = r.read();
     producer.loop_start();
     let pin = tile.reader.acquire_in::<routes::PersistCaches>(read);
-    let arrival = BlockArrival::Gossip(NewGossipMsg {
+    let message = NewGossipMsg {
         gossip_peer: TEST_STREAM_ID.peer(),
         stream_id: TEST_STREAM_ID,
         topic: GossipTopic::BeaconBlock,
@@ -283,8 +284,8 @@ fn gossip_pending(
         ssz: read,
         protobuf: None,
         validation: silver_common::BroadcastValidation::Gossip,
-    });
-    Pending { read: pin, meta: arrival }
+    };
+    Pending { read: pin, meta: BlockArrival::Gossip(ParkedGossip { message, relay: None }) }
 }
 
 fn placeholder_pubkey(i: usize) -> BLSPubkey {
@@ -3007,6 +3008,32 @@ fn proposer_parks_one_gossip_orphan_per_slot() {
     assert!(tile.pending_blocks.holds(&block_root_fulu(&second)), "fetched by root");
 }
 
+#[test]
+fn a_block_that_stops_waiting_returns_its_relay_ticket() {
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(81);
+    seed_tile_with_keys(&mut tile, 3, 80);
+    tile.sync_target = SyncUpdate::Following;
+    returned_tickets(&mut adapter);
+    let mut gossip = |tile: &mut BeaconStateTile, producers: &mut Producers, bytes: &[u8]| {
+        let msg = gossip_msg(&mut gp, bytes, GossipTopic::BeaconBlock);
+        assert!(tile.handle_gossip(msg.ssz, msg, false, producers));
+        msg.protobuf.unwrap().ticket
+    };
+
+    let block = empty_block_at(81, 1, [0x5A; 32]);
+    let parked = gossip(&mut tile, &mut adapter.producers, &block);
+    assert!(tile.pending_blocks.holds(&block_root_fulu(&block)));
+    assert!(returned_tickets(&mut adapter).is_empty());
+    let duplicate = gossip(&mut tile, &mut adapter.producers, &block);
+    assert_eq!(returned_tickets(&mut adapter), [duplicate]);
+    let equivocation =
+        gossip(&mut tile, &mut adapter.producers, &empty_block_at(81, 1, [0x5B; 32]));
+    assert_eq!(returned_tickets(&mut adapter), [equivocation]);
+
+    tile.expire_orphans(81 + ORPHAN_TIMEOUT_SLOTS + 1, &mut adapter.producers);
+    assert_eq!(returned_tickets(&mut adapter), [parked]);
+}
+
 /// The per-parent cap yields the same way: anyone may sign siblings under a
 /// parent the node is missing.
 #[test]
@@ -4381,8 +4408,7 @@ fn gossip_verification_resolves_shufflings_after_multiple_empty_epochs() {
 /// access to the encoded protobuf bytes.
 fn gossip_msg(producer: &mut GossipProducer, bytes: &[u8], topic: GossipTopic) -> NewGossipMsg {
     let ssz = tcache_write(producer, bytes);
-    let protobuf =
-        silver_common::RelayTicket { instance: 1, serial: producer.next_serial, index: 0 };
+    let protobuf = RelayTicket { instance: 1, serial: producer.next_serial, index: 0 };
     producer.next_serial += 1;
     NewGossipMsg {
         gossip_peer: TEST_STREAM_ID.peer(),
@@ -4396,6 +4422,12 @@ fn gossip_msg(producer: &mut GossipProducer, bytes: &[u8], topic: GossipTopic) -
         protobuf: Some(protobuf.into()),
         validation: silver_common::BroadcastValidation::Gossip,
     }
+}
+
+fn returned_tickets(adapter: &mut SpineAdapter<SilverSpine>) -> Vec<RelayTicket> {
+    let mut returned = vec![];
+    adapter.consume(|RelayRejected(ticket), _| returned.push(ticket));
+    returned
 }
 
 fn tcache_write(producer: &mut TProducer, bytes: &[u8]) -> TCacheRead {

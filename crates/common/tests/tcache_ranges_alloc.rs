@@ -9,7 +9,7 @@ use std::{
 
 use silver_common::{
     AcquiredCacheSegment, CacheFrameRef, CacheSegment, TCache, TCacheId, TCacheProducer, TReadMode,
-    test_util::{TestReader, follow_producer_floor},
+    test_util::{TestDescriptors, TestReader, follow_producer_floor},
 };
 
 thread_local! {
@@ -73,40 +73,8 @@ fn separate_wrap_padding_allocates_nothing() {
 }
 
 #[test]
-fn descriptor_construction_and_acquisition_allocate_nothing() {
-    let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 18);
-    let mut consumer = Box::new(
-        silver_common::test_util::reader::<silver_common::routes::Network>(
-            producer.cache_ref(),
-            "",
-            TReadMode::Strict,
-        )
-        .unwrap(),
-    );
-    let now = Instant::now();
-    let before = ALLOCATION_EVENTS.with(Cell::get);
-    for _ in 0..128 {
-        let frame = CacheFrameRef::write(
-            &mut producer,
-            now + Duration::from_secs(1),
-            b"framing",
-            [CacheSegment::Framing { offset: 0, length: 3 }, CacheSegment::Framing {
-                offset: 3,
-                length: 4,
-            }]
-            .into_iter(),
-        )
-        .unwrap();
-        let view = frame.acquire(&mut consumer, now).unwrap();
-        black_box(view.descriptor_range());
-        black_box(view.segments().count());
-    }
-    assert_eq!(ALLOCATION_EVENTS.with(Cell::get) - before, 0);
-}
-
-#[test]
 fn frame_acquisition_handoff_and_rollback_allocate_nothing() {
-    let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 18);
+    let mut producer = TCache::producer(TCacheId::ControlSlot, 1 << 18);
     let mut consumer = Box::new(
         silver_common::test_util::reader::<silver_common::routes::Network>(
             producer.cache_ref(),
@@ -123,23 +91,39 @@ fn frame_acquisition_handoff_and_rollback_allocate_nothing() {
     };
     let _source_pin = consumer.dynamic().acquire_strict(source).unwrap();
     let now = Instant::now();
+    let mut descriptors = TestDescriptors::default();
+    let expires = now + Duration::from_secs(1);
+    let reference = CacheFrameRef::write(
+        &mut descriptors,
+        expires,
+        b"framing",
+        [
+            CacheSegment::DataColumns { read: source, offset: 0, length: 4 },
+            CacheSegment::DataColumns { read: source, offset: 4, length: 4 },
+            CacheSegment::Framing { offset: 0, length: 7 },
+            CacheSegment::DataColumns { read: source, offset: 16, length: 4 },
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    let invalid = CacheFrameRef::write(
+        &mut descriptors,
+        expires,
+        b"",
+        [
+            CacheSegment::DataColumns { read: source, offset: 0, length: 4 },
+            CacheSegment::DataColumns { read: source, offset: 64, length: 1 },
+        ]
+        .into_iter(),
+    )
+    .unwrap();
     let before = ALLOCATION_EVENTS.with(Cell::get);
     for _ in 0..32 {
-        let reference = CacheFrameRef::write(
-            &mut producer,
-            now + Duration::from_secs(1),
-            b"framing",
-            [
-                CacheSegment::Gossip { read: source, offset: 0, length: 4 },
-                CacheSegment::Gossip { read: source, offset: 4, length: 4 },
-                CacheSegment::Framing { offset: 0, length: 7 },
-                CacheSegment::Gossip { read: source, offset: 16, length: 4 },
-            ]
-            .into_iter(),
-        )
-        .unwrap();
-        let mut frame =
-            reference.acquire(&mut consumer, now).unwrap().acquire_segments(&mut consumer).unwrap();
+        let mut frame = reference
+            .acquire(now, |ticket| descriptors.claim(ticket))
+            .unwrap()
+            .acquire_segments(&mut consumer)
+            .unwrap();
         while let Some(segment) = frame.take_next() {
             match segment {
                 AcquiredCacheSegment::Framing(range) => {
@@ -151,20 +135,12 @@ fn frame_acquisition_handoff_and_rollback_allocate_nothing() {
             }
         }
         drop(frame);
-        let invalid = CacheFrameRef::write(
-            &mut producer,
-            now + Duration::from_secs(1),
-            b"",
-            [CacheSegment::Gossip { read: source, offset: 0, length: 4 }, CacheSegment::Gossip {
-                read: source,
-                offset: 64,
-                length: 1,
-            }]
-            .into_iter(),
-        )
-        .unwrap();
         assert!(
-            invalid.acquire(&mut consumer, now).unwrap().acquire_segments(&mut consumer).is_none()
+            invalid
+                .acquire(now, |ticket| descriptors.claim(ticket))
+                .unwrap()
+                .acquire_segments(&mut consumer)
+                .is_none()
         );
     }
     assert_eq!(ALLOCATION_EVENTS.with(Cell::get) - before, 0);

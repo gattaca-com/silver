@@ -1,11 +1,12 @@
 //! First integration profile: publisher sends N synthetic gossip messages
 //! on a single topic; echo side must receive all of them with zero invalid.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::RngCore;
 use silver_common::{GossipTopic, IpBytes, P2pSend, PeerConnectionId, PeerEvent};
 use silver_e2e::TwoStackHarness;
+use silver_relay_pool::PENDING_TIMEOUT;
 use tracing_subscriber::filter::LevelFilter;
 
 const FORK_DIGEST_HEX: &str = "abcd1234";
@@ -47,7 +48,11 @@ fn publisher_echo_one_way() {
     // Control consumes the stats sink's final rejections on the next pass.
     harness.spin_once();
     assert_eq!(
-        harness.echo.controller.gossip_writer_mut().expire_pending(u64::MAX),
+        harness
+            .echo
+            .controller
+            .gossip_writer_mut()
+            .expire_pending(Instant::now() + PENDING_TIMEOUT),
         0,
         "completed echo frames must not wait for deadline reclamation"
     );

@@ -10,6 +10,7 @@ use silver_common::{
 };
 use silver_gossip::{ColumnGroupKey, PartialMetadataReceived, PartsMetadata};
 use silver_peer::PeerManager;
+use silver_relay_pool::GossipWriter;
 
 use self::{
     acquisition::Acquisition,
@@ -417,9 +418,9 @@ impl PartialExchange {
         &mut self,
         ingress: &CellIngress,
         peers: &PeerManager,
-        producer: &mut silver_relay_pool::GossipWriter,
+        producer: &mut GossipWriter,
         now: Instant,
-        emit: &mut impl FnMut(&mut silver_relay_pool::GossipWriter, P2pSend),
+        emit: &mut impl FnMut(P2pSend),
         recover: &mut impl FnMut(SyncNeed),
     ) -> bool {
         let mut did_work = false;
@@ -516,7 +517,7 @@ impl PartialExchange {
                 self.headers.sent(key.peer, key.group);
             }
             ControlCounters::PartialFramesQueued.inc();
-            emit(producer, P2pSend::SegmentedGossip {
+            emit(P2pSend::SegmentedGossip {
                 peer_id: key.peer,
                 frame,
                 traffic: key.group.traffic(),
@@ -534,9 +535,9 @@ impl PartialExchange {
         &mut self,
         ingress: &CellIngress,
         peers: &PeerManager,
-        producer: &mut silver_relay_pool::GossipWriter,
+        producer: &mut GossipWriter,
         now: Instant,
-        emit: &mut impl FnMut(&mut silver_relay_pool::GossipWriter, P2pSend),
+        emit: &mut impl FnMut(P2pSend),
         recover: &mut impl FnMut(SyncNeed),
     ) {
         let heartbeat = now >= self.next_heartbeat;
@@ -574,9 +575,9 @@ impl PartialExchange {
         &mut self,
         slot: u64,
         peers: &PeerManager,
-        producer: &mut silver_relay_pool::GossipWriter,
+        producer: &mut GossipWriter,
         now: Instant,
-        emit: &mut impl FnMut(&mut silver_relay_pool::GossipWriter, P2pSend),
+        emit: &mut impl FnMut(P2pSend),
     ) {
         for (key, exchange) in self
             .exchanges
@@ -613,7 +614,7 @@ impl PartialExchange {
                 response.write(producer, now + RETRY, budget.remaining_bytes())
             {
                 budget.record(frame.seq(), bytes);
-                emit(producer, P2pSend::SegmentedGossip {
+                emit(P2pSend::SegmentedGossip {
                     peer_id: key.peer,
                     frame,
                     traffic: key.group.traffic(),

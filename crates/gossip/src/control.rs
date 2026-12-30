@@ -280,6 +280,7 @@ pub(crate) fn copy_ihaves_to_protobuf_output<'a>(
                 Tag::new(2, WireType::LengthDelimited).encode(&mut cursor);
                 encode_bytes(&id[..], &mut cursor);
             }
+            debug_assert!(cursor.is_empty(), "frame shorter than its reservation");
         })
         .map_err(|_| Error::BufferTooSmall)
 }
@@ -327,6 +328,7 @@ fn encode_control_ids<'a>(
                 Tag::new(1, WireType::LengthDelimited).encode(&mut cursor);
                 encode_bytes(&id[..], &mut cursor);
             }
+            debug_assert!(cursor.is_empty(), "frame shorter than its reservation");
         })
         .map_err(|_| Error::BufferTooSmall)
 }
@@ -376,6 +378,7 @@ fn encode_sub_opts(
             for topic in topics {
                 write_sub_opts(&mut cursor, topic, subscribe, partial);
             }
+            debug_assert!(cursor.is_empty(), "frame shorter than its reservation");
         })
         .map_err(|_| Error::BufferTooSmall)
 }
@@ -523,6 +526,7 @@ fn encode_control_topics(
                     encode_varint(backoff, &mut cursor);
                 }
             }
+            debug_assert!(cursor.is_empty(), "frame shorter than its reservation");
         })
         .map_err(|_| Error::BufferTooSmall)
 }

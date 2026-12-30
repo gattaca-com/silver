@@ -1,11 +1,11 @@
 use fxhash::FxHashMap;
 use silver_common::{
     Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipMsgOut, GossipOffer, GossipTopic, GossipTraffic,
-    Nanos, PeerConnectionId, PeerControl, RelayFrame, cell_store::PartialColumnsMode,
+    PeerConnectionId, PeerControl, RelayFrame, cell_store::PartialColumnsMode,
 };
 use silver_relay_pool::{GossipWriter, Refused};
 
-use crate::control;
+use crate::{control, message::protobuf_frame};
 
 /// Outbound gossip state that can be reborrowed while an inbound RPC is being
 /// decoded.
@@ -36,14 +36,11 @@ impl GossipTx {
     }
 
     fn stage(&mut self, snappy: &[u8], topic: &str, local: bool) -> Result<RelayFrame, Error> {
-        let (len, encode) = crate::message::protobuf_frame(snappy, topic)?;
-        // Recover abandoned validation after 60s independently of API response
-        // timeouts.
-        let deadline = Nanos::now().0.saturating_add(60_000_000_000);
+        let (len, encode) = protobuf_frame(snappy, topic)?;
         if local {
-            self.writer.stage_local(len, deadline, encode)
+            self.writer.stage_local(len, encode)
         } else {
-            self.writer.stage_inbound(len, deadline, encode)
+            self.writer.stage_inbound(len, encode)
         }
         .map_err(|err| match err {
             Refused::InvalidLength => Error::GossipFrameTooLarge,

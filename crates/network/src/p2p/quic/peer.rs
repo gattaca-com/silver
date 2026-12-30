@@ -17,6 +17,7 @@ use silver_common::{
     GossipTraffic, P2pConnectionStats, P2pStreamId, PeerConnectionId, PeerId, RpcOffence,
     RpcSeverity, StreamProtocol, TRead,
 };
+use silver_relay_pool::{Claim, GossipDeliveries};
 
 use crate::{
     NetworkCounters, RemotePeer,
@@ -317,7 +318,7 @@ impl Peer {
 
     pub(crate) fn send_gossip(
         &mut self,
-        claim: silver_relay_pool::Claim,
+        claim: Claim,
         seq: u64,
         traffic: GossipTraffic,
         rpc_codec_pool: &mut RpcCodecPool,
@@ -336,7 +337,7 @@ impl Peer {
     pub(crate) fn send_segmented_gossip(
         &mut self,
         frame: CacheFrameRef,
-        deliveries: Option<&silver_relay_pool::GossipDeliveries>,
+        deliveries: &GossipDeliveries,
         traffic: GossipTraffic,
         partial_cells: Option<u8>,
         context: &mut Context,
@@ -350,10 +351,8 @@ impl Peer {
         if self.check_outbound_delivery_timeout(now, rpc_codec_pool) {
             return SendResult::ConnectionClosing;
         }
-        let acquired = frame
-            .acquire_with(&mut context.reader, now, |ticket| deliveries?.claim(ticket))
-            .ok()
-            .and_then(|view| {
+        let acquired =
+            frame.acquire(now, |ticket| deliveries.claim(ticket)).ok().and_then(|view| {
                 limits.acquire(view, context, &self.outbound_lease_wheel, self.id.connection, now)
             });
         let Some(mut acquired) = acquired else {
@@ -1715,10 +1714,10 @@ mod tests {
     use mio::{Poll, Token};
     use quinn_proto::{DatagramEvent, Endpoint, EndpointConfig};
     use silver_common::{
-        CacheFrameError, CacheSegment, GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME, GossipMsgOut, Keypair,
-        MAX_GOSSIP_FRAME_SIZE, P2pSend, RpcOutbound, RpcResponse, RpcResponseOutbound, TCache,
-        TCacheId, TCacheProducer, TCacheTable, TConsumer, TProducer, TReadMode, routes,
-        test_util::follow_producer_floor, typed,
+        CacheFrameError, CacheSegment, GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME, GossipMsgOut,
+        GossipTopic, Keypair, MAX_GOSSIP_FRAME_SIZE, P2pSend, RelayFrame, RpcOutbound, RpcResponse,
+        RpcResponseOutbound, TCache, TCacheId, TCacheProducer, TCacheTable, TConsumer, TProducer,
+        TReadMode, routes, test_util::follow_producer_floor, typed,
     };
     use silver_relay_pool::GossipWriter;
 
@@ -1935,7 +1934,7 @@ mod tests {
             self.context.reader.dynamic().open(id, "", mode).unwrap();
         }
 
-        fn encode_gossip(&mut self, payload: &[u8]) -> silver_common::RelayFrame {
+        fn encode_gossip(&mut self, payload: &[u8]) -> RelayFrame {
             let mut prefix = [0u8; 10];
             let prefix_len = silver_common::encode_varint(payload.len() as u64, &mut prefix)
                 .expect("varint encode");
@@ -1994,7 +1993,7 @@ mod tests {
     }
 
     impl PeerPair {
-        fn into_client(self) -> P2p {
+        fn into_client(self, relays: GossipDeliveries) -> P2p {
             let keypair = Keypair::from_secret(&[2u8; 32]).unwrap();
             let mut endpoint = P2p::new(
                 keypair,
@@ -2004,6 +2003,7 @@ mod tests {
                 InboundLimits::default(),
                 super::super::TolerantCubicConfig::default(),
                 BacklogMarks::default(),
+                relays,
             );
             endpoint.peers.insert(self.client_peer.handle, self.client_peer);
             endpoint
@@ -2528,6 +2528,7 @@ mod tests {
                 InboundLimits::default(),
                 super::super::TolerantCubicConfig::default(),
                 BacklogMarks::default(),
+                client_h.gossip_out_producer.deliveries(),
             );
             p2p.peers.insert(handle, client_peer);
             if local_close {
@@ -2573,6 +2574,7 @@ mod tests {
             InboundLimits::default(),
             super::super::TolerantCubicConfig::default(),
             BacklogMarks::default(),
+            client_h.gossip_out_producer.deliveries(),
         );
         p2p.peers.insert(handle, client_peer);
         assert_eq!(context.raft_id(PeerConnectionId::new(handle.0, 0)), None);
@@ -2621,7 +2623,7 @@ mod tests {
             pair.client_peer.send_gossip(
                 claim,
                 0,
-                GossipTraffic::of(silver_common::GossipTopic::BeaconBlock),
+                GossipTraffic::of(GossipTopic::BeaconBlock),
                 &mut client.rpc_codec_pool,
                 now,
             ),
@@ -2667,7 +2669,7 @@ mod tests {
         let deliveries = client.gossip_out_producer.deliveries();
         let local = client
             .gossip_out_producer
-            .stage_local(6, u64::MAX, |buf| buf.copy_from_slice(b"\x05local"))
+            .stage_local(6, |buf| buf.copy_from_slice(b"\x05local"))
             .unwrap();
         assert!(deliveries.claim(local.ticket).is_none());
         let retained = client.gossip_out_producer.approve(local.ticket).unwrap();
@@ -2680,7 +2682,7 @@ mod tests {
         client.gossip_out_producer.reclaim();
         let now = Instant::now();
         for (frame, traffic) in [
-            (local, GossipTraffic::of(silver_common::GossipTopic::BeaconBlock)),
+            (local, GossipTraffic::of(GossipTopic::BeaconBlock)),
             (control, GossipTraffic::CONTROL),
         ] {
             let claim = deliveries.claim_owner(frame.ticket).unwrap();
@@ -2713,16 +2715,16 @@ mod tests {
         let pair = PeerPair::new();
         let handle = pair.client_peer.handle;
         let peer_id = pair.client_peer.id.connection;
-        let mut endpoint = pair.into_client().with_relay_pool(h.gossip_out_producer.deliveries());
+        let mut endpoint = pair.into_client(h.gossip_out_producer.deliveries());
         let peer = endpoint.peers.get_mut(&handle).unwrap();
         let stream = peer.open_stream(StreamProtocol::GossipSubV13).unwrap();
         peer.outbound_gossip = Some(stream);
         peer.streams.get_mut(&stream).unwrap().out_buffer =
             OutboundBuffer::Gossip(TrackedOutBuffer::new(1));
 
-        let frame = h.gossip_out_producer.stage_local(5, u64::MAX, |buf| buf.fill(3)).unwrap();
+        let frame = h.gossip_out_producer.stage_local(5, |buf| buf.fill(3)).unwrap();
         let retained = h.gossip_out_producer.approve(frame.ticket).unwrap();
-        let traffic = GossipTraffic::of(silver_common::GossipTopic::BeaconBlock);
+        let traffic = GossipTraffic::of(GossipTopic::BeaconBlock);
         let local = GossipMsgOut { peer_id, frame, traffic };
         let now = Instant::now();
         assert!(matches!(endpoint.enqueue_gossip(local, now), SendResult::Ok));
@@ -2736,7 +2738,7 @@ mod tests {
             SendResult::Dropped(Some(P2pSend::Gossip(old)))
                 if old.frame.ticket == frame.ticket && old.traffic == traffic));
 
-        let next = h.gossip_out_producer.stage_local(5, u64::MAX, |buf| buf.fill(7)).unwrap();
+        let next = h.gossip_out_producer.stage_local(5, |buf| buf.fill(7)).unwrap();
         let _retained = h.gossip_out_producer.approve(next.ticket).unwrap();
         assert_eq!(next.ticket.index, frame.ticket.index, "exercise descriptor reuse");
         assert_ne!(next.ticket, frame.ticket);
@@ -3333,7 +3335,7 @@ mod tests {
         assert!(matches!(
             pair.client_peer.send_segmented_gossip(
                 frame,
-                Some(&client_h.gossip_out_producer.deliveries()),
+                &client_h.gossip_out_producer.deliveries(),
                 GossipTraffic::CONTROL,
                 None,
                 &mut client_h.context,
@@ -3390,7 +3392,7 @@ mod tests {
         assert!(matches!(
             peer.send_segmented_gossip(
                 frame,
-                Some(&h.gossip_out_producer.deliveries()),
+                &h.gossip_out_producer.deliveries(),
                 GossipTraffic::CONTROL,
                 None,
                 &mut h.context,
@@ -3415,7 +3417,7 @@ mod tests {
             .unwrap();
             let result = peer.send_segmented_gossip(
                 frame,
-                Some(&h.gossip_out_producer.deliveries()),
+                &h.gossip_out_producer.deliveries(),
                 GossipTraffic::CONTROL,
                 None,
                 &mut h.context,
@@ -3452,7 +3454,7 @@ mod tests {
         let remote = pair.client_peer.id().clone();
         let live = remote.connection;
         let stale = PeerConnectionId::new(live.index(), live.generation().wrapping_sub(1));
-        let mut endpoint = pair.into_client().with_relay_pool(h.gossip_out_producer.deliveries());
+        let mut endpoint = pair.into_client(h.gossip_out_producer.deliveries());
         let now = Instant::now();
         let frame = CacheFrameRef::write(
             &mut h.gossip_out_producer,
@@ -3510,7 +3512,7 @@ mod tests {
         let mut h = PeerHarness::new();
         let pair = PeerPair::new();
         let handle = pair.client_peer.handle;
-        let mut endpoint = pair.into_client().with_relay_pool(h.gossip_out_producer.deliveries());
+        let mut endpoint = pair.into_client(h.gossip_out_producer.deliveries());
         let peer = endpoint.peers.get_mut(&handle).unwrap();
         let stream = peer.open_stream(StreamProtocol::GossipSubV13).unwrap();
         peer.outbound_gossip = Some(stream);
@@ -3567,10 +3569,7 @@ mod tests {
         assert_eq!(peer_id, PeerConnectionId::new(handle.0, 0));
         assert_eq!(partial_cells, Some(7));
         assert_eq!(dropped.seq(), frame.seq());
-        assert!(matches!(
-            dropped.acquire(&mut h.context.reader, expires),
-            Err(CacheFrameError::Expired)
-        ));
+        assert!(matches!(dropped.acquire(expires, |_| None), Err(CacheFrameError::Expired)));
 
         let peer = endpoint.peers.get_mut(&handle).unwrap();
         assert_eq!(peer.outbound_lease_wheel.active_count(), 1);
@@ -3594,16 +3593,14 @@ mod tests {
         let mut h = PeerHarness::new();
         let pair = PeerPair::new();
         let handle = pair.client_peer.handle;
-        let mut endpoint = pair.into_client().with_relay_pool(h.gossip_out_producer.deliveries());
+        let mut endpoint = pair.into_client(h.gossip_out_producer.deliveries());
 
-        let pending = h
-            .gossip_out_producer
-            .stage_local(5, u64::MAX, |buf| buf.copy_from_slice(b"first"))
-            .unwrap();
+        let pending =
+            h.gossip_out_producer.stage_local(5, |buf| buf.copy_from_slice(b"first")).unwrap();
         let msg = GossipMsgOut {
             peer_id: PeerConnectionId::new(handle.0, 0),
             frame: pending,
-            traffic: GossipTraffic::of(silver_common::GossipTopic::BeaconBlock),
+            traffic: GossipTraffic::of(GossipTopic::BeaconBlock),
         };
         let SendResult::Dropped(Some(P2pSend::Gossip(dropped))) =
             endpoint.enqueue_gossip(msg, Instant::now())
@@ -3650,7 +3647,7 @@ mod tests {
         h.reopen(TCacheId::StorageDelivery, TReadMode::Strict);
         let pair = PeerPair::new();
         let handle = pair.client_peer.handle;
-        let mut endpoint = pair.into_client();
+        let mut endpoint = pair.into_client(h.gossip_out_producer.deliveries());
         let peer = endpoint.peers.get_mut(&handle).unwrap();
         let stream = peer.open_stream(StreamProtocol::BeaconBlocksByRoot).unwrap();
         peer.streams.get_mut(&stream).unwrap().out_buffer = OutboundBuffer::Rpc(OutBuffer::new(1));

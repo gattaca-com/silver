@@ -241,7 +241,7 @@ impl Rig {
 
     fn spin(&mut self) -> Vec<(PeerConnectionId, CacheFrameRef)> {
         let mut frames = Vec::new();
-        let mut emit = |_: &mut silver_relay_pool::GossipWriter, event| {
+        let mut emit = |event| {
             let P2pSend::SegmentedGossip { peer_id, frame, .. } = event else {
                 panic!("unexpected send")
             };
@@ -268,12 +268,12 @@ impl Rig {
 
     fn view(&mut self, frame: CacheFrameRef) -> silver_common::CacheFrameView {
         let deliveries = self.output.deliveries();
-        frame.acquire_with(&mut self.network, self.now, |ticket| deliveries.claim(ticket)).unwrap()
+        frame.acquire(self.now, |ticket| deliveries.claim(ticket)).unwrap()
     }
 
     fn wire(&mut self, frame: CacheFrameRef) -> Vec<u8> {
         let view = self.view(frame);
-        let descriptor = view.pooled_descriptor().expect("pooled framing");
+        let descriptor = view.descriptor();
         let mut wire = Vec::new();
         for segment in view.segments() {
             if let Some(range) = segment.framing_range() {
@@ -333,7 +333,7 @@ fn missing_peer_budget_prevents_sends_and_withdrawals() {
     assert!(rig.spin().is_empty());
     let key = ExchangeKey { peer: PEER_1, group: rig.message(PEER_1, 0, 2).group };
     assert_eq!(rig.exchange.exchanges[&key].sent, 0);
-    rig.exchange.expire(1, &rig.peers, &mut rig.output, rig.now, &mut |_, _| {
+    rig.exchange.expire(1, &rig.peers, &mut rig.output, rig.now, &mut |_| {
         panic!("missing budget must not permit a withdrawal")
     });
     assert!(rig.exchange.exchanges.is_empty());
@@ -771,7 +771,7 @@ fn subscription_changes_and_slot_expiry_cannot_reset_the_heartbeat_budget() {
         assert_eq!(rig.exchange.peer_exchanges[&PEER_1].remaining_bytes(), 0);
     }
     rig.exchange
-        .expire(1, &rig.peers, &mut rig.output, rig.now, &mut |_, _| panic!("no remaining quota"));
+        .expire(1, &rig.peers, &mut rig.output, rig.now, &mut |_| panic!("no remaining quota"));
     assert_eq!(rig.exchange.peer_exchanges[&PEER_1].remaining_bytes(), 0);
     // Old-slot drops must not reset new exchange state or schedule a retry.
     let key = ExchangeKey { peer: PEER_1, group: rig.message(PEER_1, 0, 0).group };

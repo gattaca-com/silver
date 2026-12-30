@@ -148,12 +148,11 @@ impl BeaconStateTile {
         producers: &mut Producers,
     ) {
         let pre_verified = matches!(blocker, BlockBlocker::ParentPayloadVerified(_));
-        let meta = match child {
-            Unblocked::Ready(Pending { read, meta }) => {
-                let replayed = match meta.arrival {
-                    BlockArrival::Gossip(g) => {
-                        let relay = Self::pin_relay(&g, producers);
-                        self.handle_pinned_gossip(read, g, relay.as_ref(), pre_verified, producers)
+        let (root, slot) = match child {
+            Unblocked::Ready(Pending { read, meta: BlockMeta { root, slot, arrival, .. } }) => {
+                let replayed = match arrival {
+                    BlockArrival::Gossip(gossip) => {
+                        self.handle_pinned_gossip(read, gossip, pre_verified, producers)
                     }
                     BlockArrival::Rpc(stream_id) => {
                         self.handle_rpc_block(stream_id, read, pre_verified, producers)
@@ -162,23 +161,16 @@ impl BeaconStateTile {
                 if replayed {
                     return;
                 }
-                meta
+                (root, slot)
             }
-            Unblocked::Lost(meta) => {
-                if let BlockArrival::Gossip(g) = meta.arrival &&
-                    let Some(frame) = g.protobuf
-                {
-                    frame.discard(producers);
-                }
-                meta
-            }
+            Unblocked::Lost(meta) => (meta.root, meta.slot),
         };
         silver_log::warn!(
-            block = hex32(&meta.root),
-            slot = meta.slot,
+            block = hex32(&root),
+            slot,
             "parked block lapped in the tcache before its dependency arrived; re-requesting"
         );
-        producers.produce(SyncNeed::missing_block(meta.root, meta.slot));
+        producers.produce(SyncNeed::missing_block(root, slot));
     }
 
     pub(super) fn park_block(
@@ -187,12 +179,12 @@ impl BeaconStateTile {
         block: Pending<BlockArrival, BlockPin>,
         data: &[u8],
         producers: &mut Producers,
-    ) -> bool {
+    ) {
         let (Feedback::RequestParent { parent_root, block_root, scheduled } |
         Feedback::AwaitParentPayload { parent_root, block_root, scheduled }) = feedback
         else {
             debug_assert!(false, "park_block: unexpected feedback {feedback:?}");
-            return false;
+            return;
         };
         let slot = SignedBeaconBlockView::slot(data);
         let proposer_index = SignedBeaconBlockView::proposer_index(data);
@@ -205,7 +197,7 @@ impl BeaconStateTile {
                 proposer_index,
                 "gossip orphan equivocates a held block; dropping orphan"
             );
-            return false;
+            return;
         }
 
         let block_source = block.meta.source();
@@ -225,7 +217,6 @@ impl BeaconStateTile {
                 producers,
             );
         }
-        parked
     }
 
     pub(super) fn emit_block_received(

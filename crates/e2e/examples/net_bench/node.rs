@@ -101,8 +101,8 @@ impl Node {
             InboundLimits::UNLIMITED,
             congestion,
             BacklogMarks::default(),
-        )
-        .with_relay_pool(outbound.deliveries());
+            outbound.deliveries(),
+        );
         let mut spine = SilverSpine::new_with_base_dir(base_dir, Some("_bench"));
         let mut network = NetworkTile::new(discovery_addr, discovery, listen, p2p, context, &spine)
             .map_err(io::Error::other)?;

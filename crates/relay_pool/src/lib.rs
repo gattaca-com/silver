@@ -6,11 +6,10 @@
 //!
 //! # Ownership and progress
 //!
-//! 1. [Reserve](RelayPool::reserve) one zeroed buffer. Drop cancels an
-//!    unfinished write.
+//! 1. [Reserve](RelayPool::reserve) one buffer. Drop cancels an unfinished
+//!    write.
 //! 2. [Commit](RelayPool::commit) transfers ownership to Control until a
-//!    verdict. Arm a [deadline](RelayPool::set_deadline) if the callback can be
-//!    lost.
+//!    verdict. Reject the ticket after a timeout if the verdict can be lost.
 //! 3. [Reject](RelayPool::reject) frees the frame immediately.
 //!    [Approve](RelayPool::approve) publishes it and gives the cache a
 //!    [`Retained`] owner.
@@ -20,10 +19,10 @@
 //!    next writer. A frame charges one descriptor until it is reclaimed, even
 //!    with many sends.
 //!
-//! No timer runs in the background. Control must drive expiry and reclaim
-//! during idle periods. A lost pending ticket with no deadline or a leaked
-//! owner can consume capacity indefinitely. Tickets have meaning only inside
-//! this process. Never replay them across restarts.
+//! No timer runs in the background. Control must drive reclaim during idle
+//! periods. A lost pending ticket or a leaked owner can consume capacity
+//! indefinitely. Tickets have meaning only inside this process. Never replay
+//! them across restarts.
 //!
 //! The byte budget covers rounded payloads. The preallocated table adds
 //! one cell per descriptor. Its allocation remains live while any lookup
@@ -37,7 +36,6 @@
 //! let mut pool = RelayPool::new(1024, 4);
 //! let network = pool.deliveries();
 //! let ticket = pool.write_with(4, |buf| buf.copy_from_slice(b"data")).unwrap();
-//! assert!(pool.set_deadline(ticket, 100));
 //! assert!(network.claim(ticket).is_none());
 //! let cached = pool.approve(ticket).unwrap();
 //! let sent = network.claim(cached.ticket()).unwrap();
@@ -53,10 +51,12 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 use std::{
     borrow::Borrow,
-    iter::{RepeatN, repeat_n},
+    cell::UnsafeCell,
+    fmt, process,
+    ptr::NonNull,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering, fence},
     },
 };
 
@@ -65,7 +65,7 @@ pub use silver_common::{MAX_GOSSIP_FRAME_SIZE, RelayTicket as Ticket};
 
 mod direct;
 mod gossip;
-pub use gossip::{GossipDeliveries, GossipWriter};
+pub use gossip::{GossipDeliveries, GossipWriter, PENDING_TIMEOUT, Refusals};
 mod returns;
 
 use direct::{Arena, Span};
@@ -148,8 +148,7 @@ impl<S: Borrow<Tx>> Drop for Loan<S> {
 /// Exclusive writer for an unpublished frame. [`AsRef`] reads the same buffer.
 ///
 /// Commit consumes this writer. Dropping it instead queues its storage for
-/// reclamation, including during unwinding. Pending deadlines never cancel a
-/// writer.
+/// reclamation, including during unwinding.
 #[must_use = "dropping an unfinished reservation cancels the write"]
 pub struct Reservation(Loan<Tx>);
 
@@ -158,8 +157,8 @@ impl Reservation {
         self.0.frame.as_ref().unwrap().ticket
     }
 
-    /// Returns exactly the requested length, initially zero. Padding stays
-    /// private. Any bytes left unwritten will remain zero after commit.
+    /// Returns exactly the requested length. The contents are unspecified, so
+    /// overwrite every byte before commit. Padding stays private.
     pub fn buffer_mut(&mut self) -> &mut [u8] {
         self.0.buffer_mut()
     }
@@ -183,7 +182,7 @@ struct Slot {
     state: AtomicU64,
     // Keep one strong reference for the whole publication. This intentionally
     // refers back to the table. The count, not Arc::drop, breaks that link.
-    cell: std::cell::UnsafeCell<Option<(Reservation, Deliveries)>>,
+    cell: UnsafeCell<Option<(Reservation, Deliveries)>>,
 }
 
 // SAFETY: exactly one Control publisher, no reuse until after the sole
@@ -219,7 +218,7 @@ impl Slot {
 
 /// Immutable frame owner. May be cloned even after new admission closes.
 /// One count keeps the table's publication reference and frame alive.
-pub struct Claim(std::ptr::NonNull<Slot>);
+pub struct Claim(NonNull<Slot>);
 // SAFETY: the table is immutable except for the atomic state and guarded
 // cell. The table's own reference lives until the unique last count is
 // released. Transferring a claim transfers its count. Sharing it grants only
@@ -242,8 +241,8 @@ impl Claim {
     }
 }
 
-impl std::fmt::Debug for Claim {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Claim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Claim").field("ticket", &self.ticket()).finish()
     }
 }
@@ -261,7 +260,7 @@ impl Clone for Claim {
         let old = self.slot().state.fetch_add(1, Ordering::Relaxed);
         // Do not let the owner count carry into the permission bit.
         if (old & COUNT) >= (1 << 62) {
-            std::process::abort();
+            process::abort();
         }
         Self(self.0)
     }
@@ -272,7 +271,7 @@ impl Drop for Claim {
         let slot = self.slot();
         let old = slot.state.fetch_sub(1, Ordering::Release);
         if old == 1 {
-            std::sync::atomic::fence(Ordering::Acquire);
+            fence(Ordering::Acquire);
             // SAFETY: the cache has closed admission, and the count changed
             // from one to zero. All preceding readers released their counts.
             // Finish the cell mutation *before* handing the range to Control.
@@ -303,24 +302,10 @@ impl Deliveries {
         if !slot.acquire() {
             return None;
         }
-        let c = Claim(std::ptr::NonNull::from(slot));
+        let c = Claim(NonNull::from(slot));
         // A recycled slot can have the same count. Check full identity under
         // the acquired count, so stale lookups can never expose new bytes.
         (c.frame().ticket() == ticket).then_some(c)
-    }
-
-    /// Admit one fanout and yield a separate owner per peer without copying
-    /// the payload. Returns `None` for zero peers or a failed
-    /// [`Self::claim_owner`].
-    ///
-    /// Admission happens once, before iteration. A partially consumed iterator
-    /// keeps the frame alive even after retirement. Drop it to cancel unsent
-    /// peers. Start a fresh claim for a later request such as IWANT.
-    pub fn claim_fanout(&self, ticket: Ticket, peers: usize) -> Option<RepeatN<Claim>> {
-        if peers == 0 {
-            return None;
-        }
-        Some(repeat_n(self.claim_owner(ticket)?, peers))
     }
 
     /// Like [`Self::claim_owner`], wrapped in [`Bytes`] without a payload copy.
@@ -362,97 +347,11 @@ pub struct RelayPool {
     used: usize,
     free: Vec<usize>,
     pending: Box<[Option<Frame>]>,
-    deadlines: Deadlines,
     deliveries: Deliveries,
     returns: Tx,
     returned: Rx,
     instance: u64,
     serial: u64,
-}
-
-const NO_DEADLINE: usize = usize::MAX;
-
-// One heap entry per armed descriptor, with a fixed position table so
-// replacing or clearing a deadline needs no stale nodes.
-struct Deadlines {
-    heap: Vec<(u64, usize)>,
-    positions: Vec<usize>,
-}
-
-impl Deadlines {
-    fn new(descriptors: usize) -> Self {
-        Self { heap: Vec::with_capacity(descriptors), positions: vec![NO_DEADLINE; descriptors] }
-    }
-
-    fn first(&self) -> Option<(u64, usize)> {
-        self.heap.first().copied()
-    }
-
-    fn insert(&mut self, deadline: u64, index: usize) {
-        let pos = self.heap.len();
-        assert!(pos < self.positions.len());
-        assert!(self.positions[index] == NO_DEADLINE);
-        self.heap.push((deadline, index));
-        self.positions[index] = pos;
-        self.sift_up(pos);
-    }
-
-    fn remove(&mut self, index: usize) {
-        let pos = self.positions[index];
-        if pos == NO_DEADLINE {
-            return;
-        }
-        self.heap.swap_remove(pos);
-        self.positions[index] = NO_DEADLINE;
-        if pos < self.heap.len() {
-            let last = self.heap[pos];
-            self.positions[last.1] = pos;
-            if pos > 0 && last < self.heap[(pos - 1) / 2] {
-                self.sift_up(pos);
-            } else {
-                self.sift_down(pos);
-            }
-        }
-    }
-
-    fn sift_up(&mut self, mut pos: usize) {
-        let entry = self.heap[pos];
-        while pos > 0 {
-            let parent = (pos - 1) / 2;
-            let parent_entry = self.heap[parent];
-            if parent_entry <= entry {
-                break;
-            }
-            self.heap[pos] = parent_entry;
-            self.positions[parent_entry.1] = pos;
-            pos = parent;
-        }
-        self.heap[pos] = entry;
-        self.positions[entry.1] = pos;
-    }
-
-    fn sift_down(&mut self, mut pos: usize) {
-        let len = self.heap.len();
-        let entry = self.heap[pos];
-        loop {
-            let left = 2 * pos + 1;
-            if left >= len {
-                break;
-            }
-            let right = left + 1;
-            let child =
-                if right < len && self.heap[right] < self.heap[left] { right } else { left };
-            let child_entry = self.heap[child];
-            if entry <= child_entry {
-                break;
-            }
-            self.heap[pos] = child_entry;
-            self.positions[child_entry.1] = pos;
-            pos = child;
-        }
-        self.heap[pos] = entry;
-        self.positions[entry.1] = pos;
-    }
 }
 
 impl RelayPool {
@@ -461,7 +360,7 @@ impl RelayPool {
     /// Live frames never move, so fragmentation can prevent a large allocation.
     ///
     /// `capacity` includes rounding to [`QUANTUM`]. Account separately for
-    /// descriptor storage, allocator metadata, timers and delivery owners.
+    /// descriptor storage, allocator metadata and delivery owners.
     /// A capacity below one quantum admits no frames.
     ///
     /// # Panics
@@ -470,8 +369,8 @@ impl RelayPool {
     /// or exhaustion of the process-wide pool identifier space.
     pub fn new(capacity: usize, descriptors: usize) -> Self {
         // A process restart must not make a queued ticket valid in a new pool.
-        static NEXT: std::sync::LazyLock<AtomicU64> =
-            std::sync::LazyLock::new(|| AtomicU64::new(rand::random::<u64>() >> 1));
+        static NEXT: LazyLock<AtomicU64> =
+            LazyLock::new(|| AtomicU64::new(rand::random::<u64>() >> 1));
         assert!(capacity > 0 && descriptors > 0);
         let instance = NEXT
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
@@ -483,7 +382,6 @@ impl RelayPool {
             used: 0,
             free: (0..descriptors).rev().collect(),
             pending: (0..descriptors).map(|_| None).collect(),
-            deadlines: Deadlines::new(descriptors),
             deliveries: Deliveries((0..descriptors).map(|_| Slot::default()).collect()),
             returns,
             returned,
@@ -565,14 +463,11 @@ impl RelayPool {
         self.serial = serial;
         self.free.pop();
         self.used += size;
-        let mut frame =
-            Frame { ticket: Ticket { instance: self.instance, serial, index }, len, span };
-        frame.write(&self.returns).fill(0);
-        Ok(frame)
+        Ok(Frame { ticket: Ticket { instance: self.instance, serial, index }, len, span })
     }
 
     /// Move a finished writer into pending validation without copying bytes.
-    /// No deadline is armed automatically. The ticket cannot yet be claimed.
+    /// The ticket cannot yet be claimed.
     ///
     /// # Errors
     ///
@@ -613,44 +508,12 @@ impl RelayPool {
         Ok(self.stage(frame))
     }
 
-    /// Set or replace a pending ticket's absolute deadline. Returns `false`
-    /// for any ticket outside this pool's pending set.
-    ///
-    /// Use one monotonic clock and unit with [`Self::expire_pending`]. A
-    /// deadline takes effect only when that method runs, even if already in
-    /// the past.
-    pub fn set_deadline(&mut self, ticket: Ticket, deadline: u64) -> bool {
-        let Some(Some(pending)) = self.pending.get(ticket.index) else {
-            return false;
-        };
-        if pending.ticket != ticket {
-            return false;
-        }
-        self.deadlines.remove(ticket.index);
-        self.deadlines.insert(deadline, ticket.index);
-        true
-    }
-
-    /// Reject all pending tickets with deadlines at or before `now` and return
-    /// their count. Subsequent verdicts are stale. Unfinished writes, cache
-    /// entries, sends and pending tickets without a deadline are unaffected.
-    pub fn expire_pending(&mut self, now: u64) -> usize {
-        let mut expired = 0;
-        while let Some((deadline, index)) = self.deadlines.first() {
-            if deadline > now {
-                break;
-            }
-            let ticket = self.pending[index].as_ref().unwrap().ticket;
-            assert!(self.reject(ticket));
-            expired += 1;
-        }
-        expired
+    fn is_pending(&self, ticket: Ticket) -> bool {
+        matches!(self.pending.get(ticket.index), Some(Some(frame)) if frame.ticket == ticket)
     }
 
     fn take(&mut self, ticket: Ticket) -> Option<Frame> {
-        let frame = self.pending.get_mut(ticket.index)?.take_if(|f| f.ticket == ticket)?;
-        self.deadlines.remove(ticket.index);
-        Some(frame)
+        self.pending.get_mut(ticket.index)?.take_if(|f| f.ticket == ticket)
     }
 
     /// Immediately return a pending frame's credits. A duplicate, foreign
@@ -663,7 +526,7 @@ impl RelayPool {
         true
     }
 
-    /// Publish a pending frame in place and cancel its deadline.
+    /// Publish a pending frame in place.
     ///
     /// Returns `None` for stale, foreign or already resolved tickets. A
     /// successful approval creates the sole cache owner. Drop it to stop
@@ -672,6 +535,6 @@ impl RelayPool {
         let frame = self.take(ticket)?;
         let slot = &self.deliveries.0[ticket.index];
         slot.publish(self.loan(frame), self.deliveries.clone());
-        Some(Retained(Claim(std::ptr::NonNull::from(slot))))
+        Some(Retained(Claim(NonNull::from(slot))))
     }
 }

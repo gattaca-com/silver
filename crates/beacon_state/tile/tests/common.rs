@@ -18,7 +18,7 @@ use silver_beacon_state_data::{
 use silver_common::{
     BeaconStateEvent, BlockStage, DataColumnsEvent, DataKind, EngineFcuReq, EngineNewPayloadResp,
     EngineReq, EngineResp, GossipTopic, MessageId, NewGossipMsg, NodeId, Origin, P2pStreamId,
-    PayloadValidationStatus, PeerConnectionId, PeerEvent, RequestId, RpcInbound,
+    PayloadValidationStatus, PeerConnectionId, PeerEvent, RelayTicket, RequestId, RpcInbound,
     RpcResponseInbound, SilverSpine, StreamProtocol, SyncNeed, SyncUpdate, TCache, TCacheId,
     TCacheProducer, TCacheTable, TProducer, block_root,
     body_offsets::BodyFork,
@@ -387,7 +387,7 @@ impl Harness {
             buf[..len].copy_from_slice(ssz)
         });
         // The harness observes relay requests without decoding their frames.
-        let frame = silver_common::RelayTicket { instance: 1, serial: tcache.seq() + 1, index: 0 };
+        let frame = RelayTicket { instance: 1, serial: tcache.seq() + 1, index: 0 };
         self.inj_adapter.producers.produce_gossip(NewGossipMsg {
             gossip_peer: null_stream_id().peer(),
             stream_id: null_stream_id(),

@@ -20,7 +20,7 @@ pub fn enqueue(
 ) -> bool {
     let mut prefix = [0u8; 10];
     let len = encode_varint(payload.len() as u64, &mut prefix).unwrap();
-    let frame = match writer.stage_local(len + payload.len(), u64::MAX, |buf| {
+    let frame = match writer.stage_local(len + payload.len(), |buf| {
         buf[..len].copy_from_slice(&prefix[..len]);
         buf[len..].copy_from_slice(payload);
     }) {

@@ -1,20 +1,24 @@
 //! One producer and one Network cursor per process-local send queue.
 use std::{
-    cmp::Reverse,
-    collections::BinaryHeap,
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use silver_common::{
-    CacheFrameError, CacheFrameRef, CacheFrameWriter, RelayFrame, SLOTS_PER_EPOCH,
+    CacheFrameError, CacheFrameRef, CacheFrameWriter, MIN_GOSSIP_POOL_SIZE, RelayFrame,
+    SLOTS_PER_EPOCH,
 };
 
 use crate::{Claim, Deliveries, QUANTUM, Refused, RelayPool, Retained, Ticket};
+
+/// Validators return every ticket they finish with. This recovers the ones
+/// whose verdict was lost, so it must outlast any wait for a block.
+pub const PENDING_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Progress {
@@ -55,13 +59,24 @@ impl GossipDeliveries {
     }
 }
 
-// A frame may be sent repeatedly from the cache, or never get a
-// recipient. Keep one entry per descriptor, independent of fanout.
-#[derive(Default)]
-struct Handoff {
-    serial: u64,
-    end: usize,
-    retired: Option<Retained>,
+/// Frames that found no room, by the budget that ran out.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[allow(missing_docs)]
+pub struct Refusals {
+    pub descriptors: u64,
+    pub bytes: u64,
+    pub fragmentation: u64,
+}
+
+impl Refusals {
+    fn count(&mut self, refused: Refused) {
+        match refused {
+            Refused::InvalidLength => {}
+            Refused::Descriptors => self.descriptors += 1,
+            Refused::Bytes => self.bytes += 1,
+            Refused::Fragmentation => self.fragmentation += 1,
+        }
+    }
 }
 
 /// Control-owned storage. Inbound pressure cannot consume local or control
@@ -72,10 +87,11 @@ pub struct GossipWriter {
     controls: RelayPool,
     sequence: u64,
     progress: Arc<Progress>,
-    handoffs: Box<[Handoff]>,
-    unsealed: Vec<usize>,
-    // Cache rotation order can differ from the last use of each frame.
-    waiting: BinaryHeap<Reverse<(usize, usize)>>,
+    /// Every pending ticket, oldest first, and some already resolved.
+    staged: VecDeque<(Instant, Ticket)>,
+    unsealed: Vec<Retained>,
+    waiting: VecDeque<(usize, Retained)>,
+    refusals: Refusals,
 }
 
 impl GossipWriter {
@@ -97,35 +113,47 @@ impl GossipWriter {
     /// # Panics
     /// Requires at least eight allocation quanta.
     pub fn for_validators(capacity: usize, validator_count: usize) -> Self {
-        const { assert!(silver_common::MIN_GOSSIP_POOL_SIZE == 8 * QUANTUM) }
-        assert!(capacity >= silver_common::MIN_GOSSIP_POOL_SIZE);
+        const { assert!(MIN_GOSSIP_POOL_SIZE == 8 * QUANTUM) }
+        assert!(capacity >= MIN_GOSSIP_POOL_SIZE);
         let controls = (capacity / 8 / QUANTUM) * QUANTUM;
         let arena = |bytes: usize, max: usize| RelayPool::new(bytes, max.min(bytes / QUANTUM));
         let votes_per_slot = validator_count.div_ceil(SLOTS_PER_EPOCH as usize);
         let inbound = arena(capacity, 32_768 + votes_per_slot);
         let local = arena(capacity - controls, 16384);
         let controls = arena(controls, 16384);
+        let stageable = inbound.free.len() + local.free.len();
         // A stalled Network can leave one retirement per descriptor.
-        let descriptors = inbound.free.len() + local.free.len() + controls.free.len();
+        let descriptors = stageable + controls.free.len();
         Self {
             inbound,
             local,
             controls,
             sequence: 0,
             progress: Arc::default(),
-            handoffs: (0..descriptors).map(|_| Handoff::default()).collect(),
+            staged: VecDeque::with_capacity(2 * stageable),
             unsealed: Vec::with_capacity(descriptors),
-            waiting: BinaryHeap::with_capacity(descriptors),
+            waiting: VecDeque::with_capacity(descriptors),
+            refusals: Refusals::default(),
         }
     }
 
     /// Obtain the matching Network lookup tables before attaching tiles.
     pub fn deliveries(&self) -> GossipDeliveries {
         GossipDeliveries {
-            tables: [&self.inbound, &self.local, &self.controls]
-                .map(|p| (p.instance, p.deliveries())),
+            tables: self.pools().map(|p| (p.instance, p.deliveries())),
             progress: self.progress.clone(),
         }
+    }
+
+    /// The inbound, local and control pools, in that order.
+    pub fn pools(&self) -> [&RelayPool; 3] {
+        [&self.inbound, &self.local, &self.controls]
+    }
+
+    /// Refusals since the previous call. A local publication that borrows
+    /// inbound space is not refused.
+    pub fn take_refusals(&mut self) -> Refusals {
+        std::mem::take(&mut self.refusals)
     }
 
     /// Number of successful transient encodes, independent of descriptor reuse.
@@ -133,16 +161,17 @@ impl GossipWriter {
         self.sequence
     }
 
-    /// Stage an inbound relay. Use the same monotonic clock for all deadlines
-    /// and expiry.
+    /// Stage an inbound relay.
     pub fn stage_inbound(
         &mut self,
         len: usize,
-        deadline: u64,
         encode: impl FnOnce(&mut [u8]),
     ) -> Result<RelayFrame, Refused> {
-        let ticket = self.inbound.write_with(len, encode)?;
-        assert!(self.inbound.set_deadline(ticket, deadline));
+        let ticket = self
+            .inbound
+            .write_with(len, encode)
+            .inspect_err(|&refused| self.refusals.count(refused))?;
+        self.track(ticket);
         Ok(ticket.into())
     }
 
@@ -151,16 +180,24 @@ impl GossipWriter {
     pub fn stage_local(
         &mut self,
         len: usize,
-        deadline: u64,
         encode: impl FnOnce(&mut [u8]),
     ) -> Result<RelayFrame, Refused> {
         let Ok(mut loan) = self.local.reserve(len) else {
-            return self.stage_inbound(len, deadline, encode);
+            return self.stage_inbound(len, encode);
         };
         encode(loan.buffer_mut());
         let ticket = self.local.commit(loan).ok().expect("local loan");
-        assert!(self.local.set_deadline(ticket, deadline));
+        self.track(ticket);
         Ok(ticket.into())
+    }
+
+    fn track(&mut self, ticket: Ticket) {
+        if self.staged.len() == self.staged.capacity() {
+            // At most one entry per descriptor stays, so half of the queue
+            // empties and this runs again only after as many stages.
+            self.staged.retain(|&(_, t)| self.inbound.is_pending(t) || self.local.is_pending(t));
+        }
+        self.staged.push_back((Instant::now(), ticket));
     }
 
     fn pending_pool(&mut self, ticket: Ticket) -> &mut RelayPool {
@@ -170,9 +207,7 @@ impl GossipWriter {
     /// Publish the original allocation. Duplicate and late decisions return
     /// None.
     pub fn approve(&mut self, ticket: Ticket) -> Option<Retained> {
-        let owner = self.pending_pool(ticket).approve(ticket)?;
-        self.open(ticket);
-        Some(owner)
+        self.pending_pool(ticket).approve(ticket)
     }
 
     /// Release a still-pending frame, ignoring a duplicate or foreign decision.
@@ -180,9 +215,17 @@ impl GossipWriter {
         self.pending_pool(ticket).reject(ticket)
     }
 
-    /// Recover abandoned validations. Approved frames have no deadline.
-    pub fn expire_pending(&mut self, now: u64) -> usize {
-        self.inbound.expire_pending(now) + self.local.expire_pending(now)
+    /// Reject every ticket pending for [`PENDING_TIMEOUT`] at `now` and return
+    /// their count.
+    pub fn expire_pending(&mut self, now: Instant) -> usize {
+        let mut expired = 0;
+        while let Some(&(staged, ticket)) = self.staged.front() &&
+            staged + PENDING_TIMEOUT <= now
+        {
+            self.staged.pop_front();
+            expired += usize::from(self.reject(ticket));
+        }
+        expired
     }
 
     /// Publish a transient control frame for any number of sends in this pass.
@@ -192,98 +235,51 @@ impl GossipWriter {
         len: usize,
         encode: impl FnOnce(&mut [u8]),
     ) -> Result<RelayFrame, Refused> {
-        let ticket = self.controls.write_with(len, encode)?;
+        let ticket = self
+            .controls
+            .write_with(len, encode)
+            .inspect_err(|&refused| self.refusals.count(refused))?;
         Ok(self.publish(ticket))
     }
 
     fn publish(&mut self, ticket: Ticket) -> RelayFrame {
         let owner = self.controls.approve(ticket).expect("fresh control");
-        self.open(ticket);
         self.retire(owner);
         self.sequence = self.sequence.checked_add(1).expect("send id exhausted");
         RelayFrame { ticket, seq: self.sequence }
     }
 
-    fn index(&self, ticket: Ticket) -> Option<usize> {
-        let mut base = 0;
-        for pool in [&self.inbound, &self.local, &self.controls] {
-            let slots = pool.pending.len();
-            if pool.instance == ticket.instance {
-                return (ticket.index < slots).then(|| base + ticket.index);
-            }
-            base += slots;
-        }
-        None
-    }
-
-    fn open(&mut self, ticket: Ticket) {
-        let index = self.index(ticket).expect("writer owns newly approved frame");
-        let entry = &mut self.handoffs[index];
-        debug_assert!(entry.retired.is_none());
-        entry.serial = ticket.serial;
-        entry.end = 0;
-    }
-
-    /// Record the exclusive position returned by a successful enqueue.
-    /// Call for every recipient, including IWANT replies, before sealing
-    /// the pass. Foreign and stale tickets cannot delay a replacement.
-    pub fn record_send(&mut self, ticket: Ticket, end: usize) {
-        if let Some(index) = self.index(ticket) {
-            let entry = &mut self.handoffs[index];
-            if entry.serial == ticket.serial {
-                entry.end = entry.end.max(end);
-            }
-        }
-    }
-
-    /// Stop issuing sends for this cache entry. Preserve access through
-    /// its last queued recipient, including when replacing a duplicate ID.
-    /// A foreign owner is dropped immediately.
+    /// Stop issuing sends for this cache entry. Sends already queued in this
+    /// pass can still claim it.
     pub fn retire(&mut self, owner: Retained) {
-        let Some(index) = self.index(owner.ticket()) else { return };
-        let entry = &mut self.handoffs[index];
-        debug_assert!(entry.retired.is_none());
-        entry.retired = Some(owner);
-        self.unsealed.push(index);
+        self.unsealed.push(owner);
     }
 
-    /// Seal all transient and evicted owners after the last enqueue.
-    /// Use zero when every send used [Self::record_send]. A caller without
-    /// per-send positions can supply a conservative exclusive upper bound
-    /// for all frames retiring this pass. Only Network's post-handler cursor
-    /// permits closing queued frames. Unsent frames close immediately.
-    pub fn finish_pass(&mut self, upper_bound: usize) {
+    /// Call after the last enqueue of a pass, with the exclusive end of the
+    /// send queue. Frames retired since the previous call close to new claims
+    /// once Network has passed that position.
+    pub fn finish_pass(&mut self, queue_end: usize) {
         if self.unsealed.is_empty() {
             return;
         }
-        let done = self.progress.processed.load(Ordering::Acquire);
-        for index in self.unsealed.drain(..) {
-            let entry = &mut self.handoffs[index];
-            let end = entry.end.max(upper_bound);
-            if end <= done {
-                entry.retired = None;
-            } else {
-                self.waiting.push(Reverse((end, index)));
-            }
-        }
-        self.release_completed(done);
+        debug_assert!(self.waiting.back().is_none_or(|&(end, _)| end <= queue_end));
+        self.waiting.extend(self.unsealed.drain(..).map(|owner| (queue_end, owner)));
+        self.release_completed();
     }
 
-    fn release_completed(&mut self, done: usize) {
-        while let Some(&Reverse((end, index))) = self.waiting.peek() {
-            if end > done {
-                break;
-            }
-            self.waiting.pop();
-            self.handoffs[index].retired = None;
+    fn release_completed(&mut self) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let done = self.progress.processed.load(Ordering::Acquire);
+        while self.waiting.front().is_some_and(|&(end, _)| end <= done) {
+            self.waiting.pop_front();
         }
     }
 
     /// Drain completed handoffs and final releases, including while idle.
     pub fn reclaim(&mut self) {
-        if !self.waiting.is_empty() {
-            self.release_completed(self.progress.processed.load(Ordering::Acquire));
-        }
+        self.release_completed();
         self.controls.reclaim();
         self.inbound.reclaim();
         self.local.reclaim();
@@ -302,9 +298,12 @@ impl CacheFrameWriter for GossipWriter {
         len: usize,
         encode: impl FnOnce(&mut [u8]) -> Result<(), CacheFrameError>,
     ) -> Result<CacheFrameRef, CacheFrameError> {
-        let mut loan = self.controls.reserve(len).map_err(|_| CacheFrameError::CacheFull)?;
+        let mut loan = self.controls.reserve(len).map_err(|refused| {
+            self.refusals.count(refused);
+            CacheFrameError::CacheFull
+        })?;
         encode(loan.buffer_mut())?;
         let ticket = self.controls.commit(loan).ok().expect("descriptor loan");
-        Ok(CacheFrameRef::pooled(self.publish(ticket), expires))
+        Ok(CacheFrameRef::new(self.publish(ticket), expires))
     }
 }

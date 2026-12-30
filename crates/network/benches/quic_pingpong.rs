@@ -102,8 +102,8 @@ pub fn broadcast(c: &mut Criterion) {
                             InboundLimits::UNLIMITED,
                             congestion,
                             BacklogMarks::default(),
-                        )
-                        .with_relay_pool(go_producer.deliveries());
+                            go_producer.deliveries(),
+                        );
 
                         let context = Context {
                             gossip_producer: gi_producer,
@@ -198,8 +198,8 @@ pub fn broadcast(c: &mut Criterion) {
                         InboundLimits::UNLIMITED,
                         TolerantCubicConfig::default(),
                         BacklogMarks::default(),
-                    )
-                    .with_relay_pool(go_producer.deliveries());
+                        go_producer.deliveries(),
+                    );
                     p2p.connect(
                         server_id.clone(),
                         "127.0.0.1:20001".parse().unwrap(),

@@ -45,13 +45,13 @@ A full relay pool leaves local and control capacity intact, although any pool ca
 | A full relay pool could keep a valid incoming block from reaching validation. | Beacon state still validates the decoded SSZ block, but Silver cannot relay that block without a ticket. |
 | A parked block or lost verdict could occupy a slot indefinitely. | Control frees pending bytes on rejection or at the first sweep after 60 seconds and ignores later verdicts. |
 | Another peer may request the same block after the first send finishes. | Approval keeps the original encoded bytes in the message cache for about eight seconds to answer later requests (IWANT). |
-| A ticket could be waiting in the queue when its frame leaves the cache. | Control retains evicted frames and uncached controls until Network advances past each frame’s last queued recipient. |
+| A ticket could be waiting in the queue when its frame leaves the cache. | Control retains evicted frames and uncached controls until Network reaches the end of the send queue at the pass that retired them. |
 
 **Expected outcome for goal 1**
 
-At the end of each pass, Control closes new claims on transient controls and evicted frames once they have no outstanding queue entries. Frames awaiting validation keep their own deadline.
+At the end of each pass, Control closes new claims on transient controls and evicted frames that Network has passed. Frames awaiting validation keep their own deadline.
 
-![Beacon state validates the decoded block even without a ticket. Evicted frames and uncached controls keep an owner until Network handles the last queued recipient.](./relay-pool.v2.L1-CTL.svg)
+![Beacon state validates the decoded block even without a ticket. Evicted frames and uncached controls keep an owner until Network passes the queue end of their retiring pass.](./relay-pool.v2.L1-CTL.svg)
 
 [Open L1-CTL at full size](./relay-pool.v2.L1-CTL.svg)
 
@@ -62,11 +62,11 @@ This view expands **Control** in L0 · SYSTEM.
 | **Encoder** | Control receives a block on `gossip_in` and includes a ticket only when it can store the encoded frame. |
 | **Beacon state** | Beacon state decides block relays, Columns decides sidecars and observers of the decoded data send no verdict. |
 | **Verdict** | Validators send approvals on `peer_events` and best-effort rejections on `relay_rejected` only when they have a ticket. |
-| **Pending relays** | Parking defers the verdict, and the deadline still applies if a missing parent never arrives. |
+| **Pending relays** | A parked message keeps its ticket guard. Dropping the message rejects the ticket, and the deadline still applies. |
 | **Message cache** | Local submissions enter after validation, and already validated local columns enter immediately. |
 | **Transient frames** | Control numbers requests, other controls and segmented responses with one monotonic send counter, while topic frames use zero. |
-| **Network** | With recipients queued at positions 40 and 47, progress of 48 covers both sends. |
-| **Queued owners** | Control records the position just beyond each frame’s final enqueue and compares it with Network’s published progress. |
+| **Network** | With recipients queued at positions 40 and 47 in a pass that ends at 48, progress of 48 covers both sends. |
+| **Queued owners** | Control records the queue end once per pass for the frames it retired and compares it with Network’s published progress. |
 
 </details>
 

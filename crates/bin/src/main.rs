@@ -242,6 +242,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let backlog_marks =
         BacklogMarks { high: config.gossip_backlog_high(), low: config.gossip_backlog_low() };
     let server_config = silver_network::create_server_config(&keypair, &congestion)?;
+    let checkpoint = boot_checkpoint.decompose(&chain_config.spec);
+    let validator_count = checkpoint.state().validators.finalized().validator_count();
+    let gossip_writer =
+        GossipWriter::for_validators(config.gossip_pool_budget_size(), validator_count);
     let p2p_endpoint = P2p::new(
         keypair,
         Endpoint::new(
@@ -258,6 +262,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
         congestion,
         backlog_marks,
+        gossip_writer.deliveries(),
     )
     .with_dial_reserve(config.target_dialled_peers());
     let identify = config.identify(&keypair)?;
@@ -312,11 +317,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     p2p_context.assert_ingress_capacity();
 
-    let checkpoint = boot_checkpoint.decompose(&chain_config.spec);
-    let validator_count = checkpoint.state().validators.finalized().validator_count();
     let spine_config = silver_common::SilverSpineConfig::for_validators(validator_count);
-    let gossip_writer = GossipWriter::for_validators(config.gossip_pool_size(), validator_count);
-    let p2p_endpoint = p2p_endpoint.with_relay_pool(gossip_writer.deliveries());
     let gossip_handler = GossipHandler::new(
         tcaches,
         control_processing_producer,

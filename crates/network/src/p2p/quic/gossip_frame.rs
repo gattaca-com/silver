@@ -6,6 +6,7 @@ use silver_common::{
     AcquiredCacheFrame, AcquiredCacheSegment, CacheFrameView, GossipMsgOut, GossipTraffic, P2pSend,
     PeerConnectionId, RelayFrame,
 };
+use silver_relay_pool::Claim;
 
 use super::{Leased, leased::OutboundLeaseWheel};
 use crate::{NetworkCounters, p2p::Context};
@@ -18,7 +19,7 @@ const PEER_FRAME_SHARE_DIVISOR: usize = 8;
 
 #[derive(Debug)]
 pub(crate) enum OutboundGossip {
-    Contiguous(Leased<silver_relay_pool::Claim>, u64, GossipTraffic),
+    Contiguous(Leased<Claim>, u64, GossipTraffic),
     Segmented(SegmentedFrame, GossipTraffic),
 }
 
@@ -163,10 +164,7 @@ impl SegmentedWriter {
             self.current = match segments.take_next()? {
                 AcquiredCacheSegment::Framing(range) => {
                     if self.descriptor.is_empty() {
-                        self.descriptor = match segments.pooled_descriptor() {
-                            Some(bytes) => budget.owner(segments.child(bytes)),
-                            None => budget.owner(segments.child(segments.descriptor_range()?)),
-                        };
+                        self.descriptor = budget.owner(segments.child(segments.descriptor()));
                     }
                     self.descriptor.slice(range)
                 }

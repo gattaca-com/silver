@@ -94,11 +94,7 @@ fn mode_off_allocates_assemblies_without_enabling_partial_exchange() {
             digest: [0; 4],
         })
         .unwrap();
-    enqueue_send(
-        capture.controller.gossip_writer_mut(),
-        &capture.adapter.producers,
-        P2pSend::Gossip(message),
-    );
+    capture.adapter.produce(P2pSend::Gossip(message));
     capture.crank();
     let mut subscriptions = 0;
     for (_, bytes) in capture.sent() {
@@ -161,10 +157,8 @@ fn assert_requested_gloas_cell(
         }
     });
     let (frame, ingestion) = sent.expect("metadata must reach the exchange coordinator");
-    let view = frame
-        .acquire_with(network_reader, Instant::now(), |ticket| capture.outbound.claim(ticket))
-        .unwrap();
-    let descriptor = view.pooled_descriptor().expect("pooled framing");
+    let view = frame.acquire(Instant::now(), |ticket| capture.outbound.claim(ticket)).unwrap();
+    let descriptor = view.descriptor();
     let mut wire = Vec::new();
     for segment in view.segments() {
         if let Some(range) = segment.framing_range() {
@@ -617,7 +611,7 @@ fn iwant_cache_failure_preserves_only_the_promise_for_the_written_frame() {
     let first = vec![vec![1; MESSAGE_ID_LEN], vec![2; MESSAGE_ID_LEN]];
     queue_ihave(&mut tile, PEER_1, &wire, first.clone(), false);
     tile.controller.spin_gossip(&mut tile.adapter, now);
-    tile.controller.gossip_writer_mut().finish_pass(0);
+    tile.finish_pass();
     let seq = tile.controller.gossip_writer_mut().next_seq();
     let frames = tile.sent();
     let [(PEER_1, frame)] = frames.as_slice() else { panic!("expected the first IWANT") };
@@ -638,7 +632,7 @@ fn iwant_cache_failure_preserves_only_the_promise_for_the_written_frame() {
         true,
     );
     tile.controller.spin_gossip(&mut tile.adapter, later);
-    tile.controller.gossip_writer_mut().finish_pass(0);
+    tile.finish_pass();
     let frames = tile.sent();
     let [(PEER_1, frame)] = frames.as_slice() else { panic!("only the GRAFT should fit") };
     let rpc = protobuf::RPCView::decode_view(rpc_body(frame)).unwrap();

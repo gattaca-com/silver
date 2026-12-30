@@ -6,10 +6,13 @@ use std::{
 };
 
 use silver_common::{
-    CacheFrameRef, CacheSegment, GossipTopic, GossipTraffic, GossipTrafficBytes, P2pStreamId,
-    StreamProtocol, SubLayout, SubReservationRef, TCache, TCacheId, TCacheProducer, TCacheTable,
-    TProducer, test_util::follow_producer_floor, typed,
+    CacheFrameError, CacheFrameRef, CacheSegment, GossipTopic, GossipTraffic, GossipTrafficBytes,
+    P2pStreamId, StreamProtocol, SubLayout, SubReservationRef, TCache, TCacheId, TCacheProducer,
+    TCacheTable, TProducer,
+    test_util::{TestDescriptors, follow_producer_floor},
+    typed,
 };
+use silver_relay_pool::GossipWriter;
 
 use super::*;
 use crate::p2p::streams::gossip_out::{
@@ -48,7 +51,7 @@ struct Harness {
     context: Box<Context>,
     limits: Box<SegmentedGossipLimits>,
     wheel: Box<OutboundLeaseWheel>,
-    gossip: TProducer,
+    descriptors: TestDescriptors,
     columns: TProducer,
     now: Instant,
     next_peer: usize,
@@ -60,7 +63,6 @@ impl Harness {
         // zero-allocation baselines below measure only the frame path.
         NetworkCounters::CacheSegmentedAdmitted.inc();
         GossipTrafficBytes::Sent.add(GossipTraffic::CONTROL, 0);
-        let gossip = TCache::producer(TCacheId::ControlProcessing, 1 << 18);
         let columns = TCache::producer(TCacheId::ControlSlot, 1 << 18);
         let rpc_out = TCache::producer(TCacheId::StorageDelivery, 1 << 16);
         let control_rpc = TCache::producer(TCacheId::ControlRpc, 1 << 16);
@@ -76,22 +78,15 @@ impl Harness {
             evict_ingress: None,
             partial_columns: true,
             reader: typed::Reader::new(TCacheTable::from_iter(
-                [&gossip, &columns, &rpc_out, &control_rpc, &cluster].map(|p| p.cache_ref()),
+                [&columns, &rpc_out, &control_rpc, &cluster].map(|p| p.cache_ref()),
             )),
         });
         context.open_tcaches().unwrap();
-        // Exercise the generic TCache descriptor path independently of pooled
-        // QUIC delivery. Only this fixture uses ControlProcessing as a source.
-        context
-            .reader
-            .dynamic()
-            .open(TCacheId::ControlProcessing, "frame_descriptor", silver_common::TReadMode::Strict)
-            .unwrap();
         Self {
             context,
             limits: Box::new(SegmentedGossipLimits::new(2)),
             wheel: Box::new(OutboundLeaseWheel::new(now)),
-            gossip,
+            descriptors: TestDescriptors::default(),
             columns,
             now,
             next_peer: 0,
@@ -121,7 +116,7 @@ impl Harness {
             pending.acquire(&mut validator).unwrap().accept().unwrap();
         }
         let frame = CacheFrameRef::write(
-            &mut self.gossip,
+            &mut self.descriptors,
             self.now + Duration::from_secs(1),
             b"\x4chead",
             [
@@ -147,6 +142,10 @@ impl Harness {
         (frame, reference)
     }
 
+    fn view(&self, frame: CacheFrameRef) -> Option<CacheFrameView> {
+        frame.acquire(self.now, |ticket| self.descriptors.claim(ticket)).ok()
+    }
+
     /// Each frame goes to a distinct peer, so only the global limits apply.
     fn acquire(&mut self, frame: CacheFrameRef) -> Option<SegmentedFrame> {
         self.next_peer += 1;
@@ -154,7 +153,7 @@ impl Harness {
     }
 
     fn acquire_for(&mut self, frame: CacheFrameRef, peer: usize) -> Option<SegmentedFrame> {
-        let view = frame.acquire(&mut self.context.reader, self.now).ok()?;
+        let view = self.view(frame)?;
         self.limits.acquire(
             view,
             &mut self.context,
@@ -316,7 +315,7 @@ fn fanout_has_independent_delivery_leases() {
     let (reference, _) = h.assembly(true);
     let wheel = Box::new(OutboundLeaseWheel::new(h.now));
     let mut first = h.acquire(reference).unwrap().into_writer();
-    let view = reference.acquire(&mut h.context.reader, h.now).unwrap();
+    let view = h.view(reference).unwrap();
     let mut second = h
         .limits
         .acquire(view, &mut h.context, &wheel, PeerConnectionId::new(usize::MAX, u32::MAX), h.now)
@@ -341,7 +340,7 @@ fn fanout_has_independent_delivery_leases() {
 fn byte_and_owner_limits_remain_charged_until_ack() {
     let mut h = Harness::new();
     let (reference, _) = h.assembly(true);
-    let view = reference.acquire(&mut h.context.reader, h.now).unwrap();
+    let view = h.view(reference).unwrap();
     h.limits.max_bytes = view.descriptor_len() + view.wire_len();
     h.limits.max_owners = view.segment_count() + 1;
     drop(view);
@@ -361,14 +360,14 @@ fn byte_and_owner_limits_remain_charged_until_ack() {
 #[test]
 fn adjacent_ranges_share_one_owner_without_gathering() {
     let mut h = Harness::new();
-    let mut reservation = h.gossip.reserve(64, true).unwrap();
+    let mut reservation = h.columns.reserve(64, true).unwrap();
     reservation.write_all(&[0xab; 64]).unwrap();
     let read = reservation.read();
     let reference = CacheFrameRef::write(
-        &mut h.gossip,
+        &mut h.descriptors,
         h.now + Duration::from_secs(1),
         b"",
-        [CacheSegment::Gossip { read, offset: 2, length: 4 }, CacheSegment::Gossip {
+        [CacheSegment::DataColumns { read, offset: 2, length: 4 }, CacheSegment::DataColumns {
             read,
             offset: 6,
             length: 8,
@@ -393,7 +392,7 @@ fn adjacent_ranges_share_one_owner_without_gathering() {
 fn framing_fragments_share_one_lazy_owner_until_the_last_ack() {
     let mut h = Harness::new();
     let reference = CacheFrameRef::write(
-        &mut h.gossip,
+        &mut h.descriptors,
         h.now + Duration::from_secs(1),
         b"abcdef",
         [
@@ -431,7 +430,7 @@ fn framing_fragments_share_one_lazy_owner_until_the_last_ack() {
 #[test]
 fn pooled_framing_keeps_one_delivery_owner_across_reordered_slices() {
     let mut h = Harness::new();
-    let mut pool = silver_relay_pool::GossipWriter::new(1 << 20);
+    let mut pool = GossipWriter::new(1 << 20);
     let deliveries = pool.deliveries();
     let reference = CacheFrameRef::write(
         &mut pool,
@@ -444,9 +443,7 @@ fn pooled_framing_keeps_one_delivery_owner_across_reordered_slices() {
         .into_iter(),
     )
     .unwrap();
-    let view = reference
-        .acquire_with(&mut h.context.reader, h.now, |ticket| deliveries.claim(ticket))
-        .unwrap();
+    let view = reference.acquire(h.now, |ticket| deliveries.claim(ticket)).unwrap();
     let descriptor_len = view.descriptor_len();
     let mut writer = h
         .limits
@@ -456,8 +453,8 @@ fn pooled_framing_keeps_one_delivery_owner_across_reordered_slices() {
 
     pool.finish_pass(0);
     assert!(matches!(
-        reference.acquire_with(&mut h.context.reader, h.now, |ticket| deliveries.claim(ticket)),
-        Err(silver_common::CacheFrameError::Stale)
+        reference.acquire(h.now, |ticket| deliveries.claim(ticket)),
+        Err(CacheFrameError::Stale)
     ));
     let first = writer.take_chunk();
     let last = writer.take_chunk();
@@ -509,7 +506,7 @@ fn partial_length_prefix_and_mixed_frames_preserve_boundaries() {
     let mut body = [0xab; 302];
     body[..2].copy_from_slice(&[0xac, 0x02]);
     let reference = CacheFrameRef::write(
-        &mut h.gossip,
+        &mut h.descriptors,
         h.now + Duration::from_secs(1),
         &body,
         [CacheSegment::Framing { offset: 0, length: 302 }].into_iter(),

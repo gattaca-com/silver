@@ -8,7 +8,6 @@ use std::{
 use flux::{
     spine::{SpineAdapter, SpineProducers},
     tile::Tile,
-    timing::InternalMessage,
 };
 use silver_chain_spec::SpecConfig;
 use silver_common::{
@@ -31,7 +30,7 @@ use silver_common::{
 };
 use silver_gossip::{GossipHandler, GossipHandlerEvent, GossipTx, SpinEvent};
 use silver_peer::{PeerManager, SweepOutput};
-use silver_relay_pool::GossipWriter;
+use silver_relay_pool::{GossipWriter, Refusals};
 
 use self::{
     gossip_schedule::GossipSchedule,
@@ -40,6 +39,7 @@ use self::{
     subnet_duties::{SubnetDuties, Subnets},
 };
 use crate::{
+    ControlCounters,
     cell_ingress::{CellIngress, handle_data_column_event},
     cluster::{ClusterError, SlashingProtectionConfig},
     partial_exchange::PartialExchange,
@@ -69,6 +69,8 @@ pub struct Controller {
     /// Originated messages waiting out a transient injection failure.
     originated: Vec<(GossipTopic, TCacheRead)>,
     last_tick: Instant,
+    /// The last tick saw a relay pool refuse a frame.
+    relay_refusing: bool,
     /// Set by a tick, so the redial runs on the next loop instead of beside
     /// the tick's sweep, and sees the deficits and evictions it leaves.
     redial_due: bool,
@@ -140,6 +142,7 @@ impl Controller {
             local_gossip: LocalGossipHandler::default(),
             originated: Vec::new(),
             last_tick: now,
+            relay_refusing: false,
             redial_due: false,
             last_ping: now,
             last_status: now,
@@ -443,6 +446,47 @@ impl Controller {
         self.gossip_schedule = Some(schedule);
     }
 
+    fn report_relay_pools(&mut self) {
+        let writer = &mut self.gossip_handler.tx.writer;
+        let [inbound, local, controls] = writer.pools();
+        for (pool, used, outstanding, largest_free) in [
+            (
+                inbound,
+                ControlCounters::RelayInboundUsed,
+                ControlCounters::RelayInboundOutstanding,
+                ControlCounters::RelayInboundLargestFree,
+            ),
+            (
+                local,
+                ControlCounters::RelayLocalUsed,
+                ControlCounters::RelayLocalOutstanding,
+                ControlCounters::RelayLocalLargestFree,
+            ),
+            (
+                controls,
+                ControlCounters::RelayControlUsed,
+                ControlCounters::RelayControlOutstanding,
+                ControlCounters::RelayControlLargestFree,
+            ),
+        ] {
+            used.set(pool.used() as u64);
+            outstanding.set(pool.outstanding() as u64);
+            largest_free.set(pool.largest_free() as u64);
+        }
+
+        let refusals = writer.take_refusals();
+        let refusing = refusals != Refusals::default();
+        if refusing {
+            ControlCounters::RelayRefusedDescriptors.add(refusals.descriptors);
+            ControlCounters::RelayRefusedBytes.add(refusals.bytes);
+            ControlCounters::RelayRefusedFragmentation.add(refusals.fragmentation);
+            if !self.relay_refusing {
+                silver_log::error!(?refusals, "gossip relay pool full; not relaying");
+            }
+        }
+        self.relay_refusing = refusing;
+    }
+
     fn refresh_announced_subscriptions(&mut self) {
         let generation = self.peer_manager.subscriptions_generation();
         if self.announced_subscriptions == Some(generation) {
@@ -464,7 +508,8 @@ impl Controller {
                 SpinEvent::IHave { peer, received, wanted } => {
                     peer_manager.on_ihave(peer, received, wanted, now, |ids| {
                         let iwant = tx.encode_iwant(peer, ids)?;
-                        enqueue_send(&mut tx.writer, producers, P2pSend::Gossip(iwant));
+                        producers
+                            .produce_with_ingestion(P2pSend::Gossip(iwant), IngestionTime::now());
                         Some(iwant.frame.seq())
                     });
                 }
@@ -875,7 +920,7 @@ impl Tile<SilverSpine> for Controller {
             );
         });
 
-        adapter.consume(|mut event: PeerEvent, producers| {
+        adapter.consume(|event: PeerEvent, producers| {
             if let PeerEvent::P2pGossipInvalidMsg { topic, rejection: Some(rejection), .. } = event
             {
                 self.gossip_handler.reject(rejection.peer, topic, rejection.slot);
@@ -889,14 +934,10 @@ impl Tile<SilverSpine> for Controller {
             }
             self.sync_engine.on_peer_event(event, self.peer_manager.our_fork_digest());
 
-            if let PeerEvent::SendGossip { topic, domain, msg_hash, protobuf, .. } = &mut event {
-                // Both immediate fanout and IWANT now carry the cache owner's stamp.
-                let Some(frame) =
-                    self.gossip_handler.mcache_insert(*msg_hash, *topic, *domain, *protobuf)
-                else {
-                    return;
-                };
-                *protobuf = frame;
+            if let PeerEvent::SendGossip { topic, domain, msg_hash, protobuf, .. } = event &&
+                !self.gossip_handler.mcache_insert(msg_hash, topic, domain, protobuf.ticket)
+            {
+                return;
             }
 
             if let Some(exchange) = &mut self.partial_exchange {
@@ -1043,6 +1084,7 @@ impl Tile<SilverSpine> for Controller {
         if self.last_tick.elapsed() > Duration::from_millis(700) {
             self.last_tick = now;
             self.redial_due = true;
+            self.report_relay_pools();
             self.peer_manager.tick(now, self.gossip_handler.processed_through());
 
             if self.auto_ping && self.last_ping.elapsed() > Duration::from_secs(17) {
@@ -1088,7 +1130,7 @@ impl Tile<SilverSpine> for Controller {
                 &self.peer_manager,
                 &mut self.gossip_handler.tx.writer,
                 now,
-                &mut |writer, send| enqueue_send(writer, &adapter.producers, send),
+                &mut |send| adapter.producers.produce_with_ingestion(send, IngestionTime::now()),
                 &mut |need| adapter.producers.produce_with_ingestion(need, IngestionTime::now()),
             ) {
                 adapter.mark_work();
@@ -1097,9 +1139,8 @@ impl Tile<SilverSpine> for Controller {
                 self.peer_manager.on_broken_partial_offer(peer);
             }
         }
-        // Every actual recipient has a recorded position. Zero-recipient
-        // controls can close now even if unrelated RPCs are still queued.
-        self.gossip_handler.tx.writer.finish_pass(0);
+        let queue_end = adapter.producers.p2p_send.queue.count();
+        self.gossip_handler.tx.writer.finish_pass(queue_end);
         if self.gossip_handler.tx.writer.next_seq() != gossip_seq {
             adapter.mark_work();
         }
@@ -1134,26 +1175,9 @@ fn advance_partial_exchange(
         peers,
         writer,
         now,
-        &mut |writer, send| enqueue_send(writer, producers, send),
+        &mut |send| producers.produce_with_ingestion(send, IngestionTime::now()),
         &mut |need| producers.produce_with_ingestion(need, IngestionTime::now()),
     );
-}
-
-// Same timestamp and wake-up as produce_with_ingestion, retaining the
-// returned position. The MPMC producer count also includes unrelated RPCs
-// and in-progress writes, so it cannot identify this frame's last use.
-fn enqueue_send(writer: &mut GossipWriter, producers: &SilverSpineProducers, send: P2pSend) {
-    let ticket = match send {
-        P2pSend::Gossip(message) => Some(message.frame.ticket),
-        P2pSend::SegmentedGossip { frame, .. } => frame.ticket(),
-        _ => None,
-    };
-    let timestamp = producers.timestamp().with_ingestion_t(IngestionTime::now());
-    let message = InternalMessage::new(timestamp, send);
-    let position = producers.p2p_send.produce_without_first(&message);
-    if let Some(ticket) = ticket {
-        writer.record_send(ticket, position + 1);
-    }
 }
 
 fn handle_peer_control(
@@ -1163,13 +1187,10 @@ fn handle_peer_control(
     producers: &mut SilverSpineProducers,
 ) {
     if let Some(gossip) = tx.encode_peer_control(pc) {
-        enqueue_send(&mut tx.writer, producers, P2pSend::Gossip(gossip));
+        producers.produce_with_ingestion(P2pSend::Gossip(gossip), IngestionTime::now());
     }
 
     match pc {
-        PeerControl::P2pSend(send @ (P2pSend::Gossip(_) | P2pSend::SegmentedGossip { .. })) => {
-            enqueue_send(&mut tx.writer, producers, send);
-        }
         PeerControl::P2pSend(send) => {
             producers.p2p_send.produce(&send.into());
         }

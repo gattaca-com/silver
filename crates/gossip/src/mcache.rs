@@ -178,7 +178,7 @@ mod tests {
     const TEST_DOMAIN: GossipDomain = GossipDomain::new([0; 4], ForkName::Fulu);
 
     fn publication(writer: &mut GossipWriter) -> Retained {
-        let frame = writer.stage_inbound(128, u64::MAX, |out| out.fill(42)).unwrap();
+        let frame = writer.stage_inbound(128, |out| out.fill(42)).unwrap();
         writer.approve(frame.ticket).unwrap()
     }
 
@@ -212,9 +212,9 @@ mod tests {
         writer.reclaim();
         assert!(network.claim(last.ticket).is_none());
         assert_eq!(&held[..], &[42; 128]);
-        assert!(writer.stage_inbound(1024, 0, |_| {}).is_err());
+        assert!(writer.stage_inbound(1024, |_| {}).is_err());
         drop(held);
-        writer.stage_inbound(1024, 0, |_| {}).unwrap();
+        writer.stage_inbound(1024, |_| {}).unwrap();
     }
 
     fn force_rotate(mcache: &mut MessageCache) {

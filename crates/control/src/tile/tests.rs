@@ -5,8 +5,8 @@ use silver_common::{
     BeaconApiResponse, BroadcastValidation, ColumnOrigin, ForkName, GossipBlock, GossipKind,
     GossipMsgOut, GossipTraffic, GossipTrafficBytes, HeadChange, IpBytes, Keypair,
     LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, P2pStreamId, PayloadResolution, PeerConnectionId,
-    PeerId, RpcOffence, RpcSeverity, SlashingKind, SszCache, StreamProtocol, TCache, TCacheId,
-    TCacheProducer, TCacheRead, TCacheTable, TProducer, TReadMode, routes,
+    PeerId, RelayFrame, RelayPin, RpcOffence, RpcSeverity, SlashingKind, SszCache, StreamProtocol,
+    TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer, TReadMode, routes,
     ssz_view::{
         PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_SLASHING_SIZE, SIGNED_PROPOSER_PREFERENCES_SIZE,
     },
@@ -201,10 +201,10 @@ impl GossipPublications {
         });
     }
 
-    fn stage_relay(&mut self, bytes: &[u8]) -> silver_common::RelayFrame {
+    fn stage_relay(&mut self, bytes: &[u8]) -> RelayFrame {
         self.controller
             .gossip_writer_mut()
-            .stage_inbound(bytes.len(), u64::MAX, |out| out.copy_from_slice(bytes))
+            .stage_inbound(bytes.len(), |out| out.copy_from_slice(bytes))
             .unwrap()
     }
 
@@ -218,6 +218,11 @@ impl GossipPublications {
         });
         self.complete_sends();
         frames
+    }
+
+    fn finish_pass(&mut self) {
+        let queue_end = self.adapter.producers.p2p_send.queue.count();
+        self.controller.gossip_writer_mut().finish_pass(queue_end);
     }
 
     // Call only after our single-threaded fixture has drained the entire send
@@ -693,7 +698,7 @@ fn relay_requests_preserve_routing_and_iwant_service() {
         let mut capture = GossipPublications::new(topic);
         let ssz = write_bytes(&mut capture.rpc, b"decompressed object");
         let frame = capture.stage_relay(bytes);
-        let validator = silver_common::RelayPin::acquire(frame, &capture.observer.producers);
+        let validator = RelayPin::acquire(frame, &capture.observer.producers);
         let approved = validator.forward().unwrap();
         capture.observer.produce(PeerEvent::SendGossip {
             originator_stream_id: P2pStreamId::new(PEER_1, 0, StreamProtocol::GossipSub, true),

@@ -95,7 +95,7 @@ impl AcquiredCacheFrame {
     }
 
     fn offset(segment: &CacheFrameSegment, read: &AcquiredRead) -> usize {
-        if segment.kind != 3 {
+        if segment.kind != 2 {
             return segment.offset;
         }
         let reference =

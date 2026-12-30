@@ -183,10 +183,7 @@ where
     // rather than retrying the copy.
     let mcache_read = match out.tx.stage_relay(snappy_data, topic_string) {
         Ok(read) => Some(read),
-        Err(Error::BufferTooSmall) => {
-            silver_log::error!(?stream_id, ?topic, "gossip relay cache full; not relaying");
-            None
-        }
+        Err(Error::BufferTooSmall) => None,
         Err(e) => {
             publish.abort(reservation);
             silver_log::error!(?e, "failed to write incoming gossip protobuf");
@@ -296,6 +293,7 @@ pub(crate) fn protobuf_frame<'a>(
 
         Tag::new(4, WireType::LengthDelimited).encode(&mut cursor); // Message.topic
         encode_string(topic, &mut cursor);
+        debug_assert!(cursor.is_empty(), "frame shorter than its reservation");
     }))
 }
 
@@ -613,7 +611,7 @@ mod tests {
         const CAPACITY: usize = 1 << 16;
         let mut relay = GossipWriter::new(CAPACITY);
         if inbound_full {
-            relay.stage_inbound(CAPACITY, u64::MAX, |_| {}).unwrap();
+            relay.stage_inbound(CAPACITY, |_| {}).unwrap();
         }
         if controls_full {
             relay.write_with(CAPACITY / 8, |_| {}).unwrap();

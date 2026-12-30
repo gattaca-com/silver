@@ -1,14 +1,18 @@
 mod synth_block;
 
-use std::{io, path::Path};
+use std::{io, path::Path, time::Instant};
 
+use bytes::Bytes;
 use flux::communication::cleanup_shmem;
 pub use synth_block::{SynthBid, SynthBlock};
 use tempfile::TempDir;
 
 /// Raw wiring for fixtures that model missing consumers or custom topologies.
 pub use crate::spine::tcache::reader::TCacheReader as TestReader;
-use crate::{ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS, ssz_view::EXECUTION_PAYLOAD_FIXED_GLOAS};
+use crate::{
+    CacheFrameError, CacheFrameRef, CacheFrameWriter, RelayTicket,
+    ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS, ssz_view::EXECUTION_PAYLOAD_FIXED_GLOAS,
+};
 
 pub fn empty_signed_envelope(slot: u64, block_root: [u8; 32]) -> Vec<u8> {
     let mut signed = vec![0; 100 + 80 + EXECUTION_PAYLOAD_FIXED_GLOAS];
@@ -24,6 +28,33 @@ pub fn empty_signed_envelope(slot: u64, block_root: [u8; 32]) -> Vec<u8> {
     payload[532..540].copy_from_slice(&slot.to_le_bytes());
     signed.extend_from_slice(&EMPTY_EXECUTION_REQUESTS);
     signed
+}
+
+/// Keeps every descriptor, in place of the relay pool that depends on this
+/// crate.
+#[derive(Default)]
+pub struct TestDescriptors(Vec<Bytes>);
+
+impl TestDescriptors {
+    pub fn claim(&self, ticket: RelayTicket) -> Option<Bytes> {
+        self.0.get(ticket.index).cloned()
+    }
+}
+
+impl CacheFrameWriter for TestDescriptors {
+    fn write_descriptor(
+        &mut self,
+        expires: Instant,
+        len: usize,
+        encode: impl FnOnce(&mut [u8]) -> Result<(), CacheFrameError>,
+    ) -> Result<CacheFrameRef, CacheFrameError> {
+        let mut descriptor = vec![0; len];
+        encode(&mut descriptor)?;
+        let index = self.0.len();
+        self.0.push(Bytes::from_owner(descriptor));
+        let ticket = RelayTicket { instance: 0, serial: index as u64, index };
+        Ok(CacheFrameRef::new(ticket.into(), expires))
+    }
 }
 
 /// Removing a Flux link file alone leaves its POSIX shared-memory object

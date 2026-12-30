@@ -58,8 +58,9 @@ pub struct SilverSpine {
     pub gossip_payload_votes: SpineQueue<GossipPayloadVote>,
     #[queue(size(4096))]
     pub gossip_sync_messages: SpineQueue<GossipSyncMessage>,
-    /// Terminal validator skips. Loss is bounded by the pending relay deadline.
-    #[queue(size(2usize.pow(15)))]
+    /// Terminal validator skips. One slot change can return every parked
+    /// aggregate. Loss is bounded by the pending relay deadline.
+    #[queue(size(2usize.pow(16)))]
     pub relay_rejected: SpineQueue<RelayRejected>,
     /// P2p send messages.
     #[queue(size(2usize.pow(19)))]

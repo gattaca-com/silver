@@ -58,6 +58,23 @@ When investigating a head divergence, check the per-slot `delta` for both
 `BlockVotesReclaimed` and `BlockVotesDroppedAtCapacity`. The same insertion
 can evict older votes and still lose the incoming votes.
 
+### Outgoing gossip pools
+
+These `control` counters describe the inbound, local and control
+[relay pools](relay-pool/relay-pool.v2.md). Control updates them every 700 ms.
+
+| Counter | Meaning |
+| --- | --- |
+| `Relay{Inbound,Local,Control}Used` | Gauge of the payload bytes charged. Each frame rounds up to 128 bytes. |
+| `Relay{Inbound,Local,Control}Outstanding` | Gauge of the frames charged. |
+| `Relay{Inbound,Local,Control}LargestFree` | Gauge of the largest free range in bytes. |
+| `RelayRefusedDescriptors` | A frame found no free descriptor. |
+| `RelayRefusedBytes` | A frame exceeded the free bytes. |
+| `RelayRefusedFragmentation` | Enough bytes were free, but no single range fitted. |
+
+A refused inbound frame is still validated, but it is not relayed. A local
+frame that fits in the inbound pool is not refused.
+
 ## Finding the data
 
 `silver_telemetry` reads its ClickHouse address from the node config it gets

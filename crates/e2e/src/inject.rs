@@ -50,7 +50,7 @@ pub fn build_local_frame(
     len: usize,
     encode: impl FnOnce(&mut [u8]),
 ) -> Result<RelayFrame, InjectError> {
-    let frame = writer.stage_local(len, u64::MAX, encode).map_err(InjectError::Refused)?;
+    let frame = writer.stage_local(len, encode).map_err(InjectError::Refused)?;
     let owner = writer.approve(frame.ticket).expect("new local publication");
     writer.retire(owner);
     Ok(frame)

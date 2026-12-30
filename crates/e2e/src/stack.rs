@@ -292,7 +292,7 @@ impl PublisherStack {
         let writer = self.controller.gossip_writer_mut();
         writer.reclaim();
         let (len, encode) = publish_payload(wire_topic, snappy_data);
-        let frame = writer.stage_local(len, u64::MAX, encode).map_err(InjectError::Refused)?;
+        let frame = writer.stage_local(len, encode).map_err(InjectError::Refused)?;
         let owner = writer.approve(frame.ticket).expect("fresh local frame");
         let traffic = GossipTraffic::of(topic);
         if let Some((_, _, old)) = self.last_publish.replace((frame, traffic, owner)) {
@@ -410,8 +410,8 @@ impl PublisherStack {
             InboundLimits::default(),
             TolerantCubicConfig::default(),
             BacklogMarks::default(),
-        )
-        .with_relay_pool(writer.deliveries());
+            writer.deliveries(),
+        );
         let mut spine = SilverSpine::new_with_base_dir(base_dir, Some(path_suffix));
         let mut network = NetworkTile::new(disc_addr, discovery, addr, p2p, context, &spine)
             .map_err(std::io::Error::other)?;
@@ -561,8 +561,8 @@ impl EchoStack {
             InboundLimits::default(),
             TolerantCubicConfig::default(),
             BacklogMarks::default(),
-        )
-        .with_relay_pool(writer.deliveries());
+            writer.deliveries(),
+        );
         let mut spine = SilverSpine::new_with_base_dir(base_dir, Some(path_suffix));
         let mut network = NetworkTile::new(disc_addr, discovery, addr, p2p, context, &spine)
             .map_err(std::io::Error::other)?;
@@ -639,6 +639,7 @@ impl EchoStack {
 #[cfg(test)]
 mod tests {
     use silver_common::test_util::ShmemDir;
+    use silver_relay_pool::PENDING_TIMEOUT;
 
     use super::*;
 
@@ -655,7 +656,7 @@ mod tests {
                 .echo
                 .controller
                 .gossip_writer_mut()
-                .stage_inbound(TCACHE_SIZE / 4, u64::MAX, |_| {})
+                .stage_inbound(TCACHE_SIZE / 4, |_| {})
                 .unwrap()
         });
         harness.publish_synthetic(GossipTopic::BeaconBlock, &[1; 512]).unwrap();
@@ -671,7 +672,14 @@ mod tests {
         assert_eq!(harness.echo.stats.relay_misses, 1);
         assert_eq!(harness.echo.stats.gossip_decompressed_bytes, 1024);
         harness.spin_once();
-        assert_eq!(harness.echo.controller.gossip_writer_mut().expire_pending(u64::MAX), 0);
+        assert_eq!(
+            harness
+                .echo
+                .controller
+                .gossip_writer_mut()
+                .expire_pending(Instant::now() + PENDING_TIMEOUT),
+            0
+        );
     }
 
     #[test]

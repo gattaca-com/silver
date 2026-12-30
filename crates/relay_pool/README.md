@@ -14,7 +14,7 @@ handoff between Control, validators and Network.
 ## Live storage budgets
 
 `GossipWriter` owns three independent arenas. The configuration setting
-`gossip_pool_size` defaults to 128 MiB and accepts the old
+`gossip_pool_budget_size` defaults to 128 MiB and accepts the old
 `outgoing_gossip_tcache_size` key as an alias. Set only one of the two.
 Total payload capacity is twice that value, or 256 MiB by default.
 This uses 128 MiB more payload capacity than the original outgoing ring.
@@ -43,15 +43,13 @@ storage and lifetimes.
 1. Control owns a `RelayPool`. Use `write_with` for a synchronous encoder, or
    `reserve` and `commit` when a write must outlive the call. Dropping an unfinished
    writer cancels it. The pool cannot revoke a writer that still has mutable access.
-2. Send a non-owning `Ticket` to validation. Arm a deadline if a verdict can be lost.
+2. Send a non-owning `Ticket` to validation. Track its age if a verdict can be lost.
    Control calls `reject` or retains the result of `approve` in the message cache.
    Only the first terminal verdict has an effect.
-3. Network uses `Deliveries::claim_owner` for an individual send. For a single
-   fanout decision, `claim_fanout` checks the ticket once and yields one owner per
-   peer. Wrap each in its own delivery lease. Drop the iterator on cancellation.
-   A later IWANT or independently queued send needs a new lookup.
-4. Dropping `Retained` stops new claims. A previously admitted fanout or send
-   can outlive the cache. The final owner returns the storage to Control.
+3. Network uses `Deliveries::claim_owner` for each send, including a later IWANT
+   reply. Wrap each claim in its own delivery lease.
+4. Dropping `Retained` stops new claims. A previously admitted send can outlive
+   the cache. The final owner returns the storage to Control.
    Drive `expire_pending` and `reclaim` on idle ticks too.
 
 ## Control and Network
@@ -61,16 +59,16 @@ It confers no ownership. The deciding validator returns the ticket on
 `PeerEvent::SendGossip` or sends `RelayRejected` when its guard drops. An
 observer of a shared SSZ read has no verdict to return. Control expires pending
 allocations on the first sweep after 60 seconds, including lost callbacks.
+A parked message keeps its guard, so its eviction also returns the ticket.
 Approval after expiry skips forwarding. Inbound SSZ validation can still
 proceed when there was no room to stage the compressed frame.
 
-For every `p2p_send` enqueue, Control records the returned position plus one
-using `GossipWriter::record_send`. The same frame can serve a fanout and later
-IWANT replies. On cache replacement or rotation, Control calls `retire`.
-Transient frames enter this state at publication. After the last enqueue in
-a pass, `finish_pass(0)` closes retired frames with no recipients or whose
-last use Network already processed. The remaining owners wait in order of
-their last queue use, independent of cache eviction order.
+The same frame can serve a fanout and later IWANT replies. On cache
+replacement or rotation, Control calls `retire`. Transient frames enter this
+state at publication. After the last enqueue in a pass, Control calls
+`finish_pass` with the end of `p2p_send`. A frame retired in that pass closes
+to new claims once Network reaches this end. It can wait for unrelated sends
+of the same pass.
 
 There is one Network consumer. It claims each peer's frame or declines the
 send before publishing `complete_through` once per pass. A confirmed overrun
@@ -95,10 +93,16 @@ metadata, timers, allocator overhead and peer leases. The arena tracks up to eig
 inline and switches to ordered indexes when more holes appear. The slot table
 is preallocated. Approval opens a slot with one owner. A claim increments the
 count before it checks the ticket identity, which prevents reuse during the check.
-Once the last queued use has passed, dropping the cache owner closes the
-slot to new claims. Only the last drop can return it. The handoff table and
-retirement heap are sized at construction. A fragmented arena can allocate
+Dropping the cache owner closes the slot to new claims. Only the last drop
+can return it. The retirement queue is sized at construction. A fragmented arena can allocate
 index nodes once it exceeds eight free ranges.
+
+## Metrics
+
+Control exports three gauges per pool: charged bytes, charged descriptors and
+the largest free range. It also counts refused frames by the budget that ran
+out. It logs an error when refusals start, not one per frame. See
+[Telemetry counters](../../docs/telemetry-counters.md).
 
 ## Checks
 
