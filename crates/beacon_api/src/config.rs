@@ -720,8 +720,8 @@ mod tests {
         for pair in forks.windows(2) {
             assert_eq!(pair[1]["previous_version"], pair[0]["current_version"]);
         }
-        assert_eq!(forks.last().unwrap()["current_version"], "0x06000000", "fulu is last");
-        assert_eq!(forks.last().unwrap()["epoch"], "411392");
+        assert_eq!(forks.last().unwrap()["current_version"], "0x07000000", "gloas is last");
+        assert_eq!(forks.last().unwrap()["epoch"], "505600");
     }
 
     /// Unscheduled forks are omitted: Nimbus polls this list every epoch and
