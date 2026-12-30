@@ -383,7 +383,7 @@ fn arm_tile_state(
     let mut owner = BeaconStateOwner::new(bs);
     owner.publish_state_id(anchor);
 
-    tile.state = owner;
+    tile.state = StateStore::new(owner);
     tile.shuffling_cache = ShufflingCache::with_capacity(seeds.len());
     tile.last_applied = anchor;
     tile.sync_target = SyncUpdate::Following;
@@ -492,10 +492,10 @@ fn keyed_tile_at(start_slot: Slot) -> BeaconStateTile {
 fn state_advance_on_an_epoch_s_last_slot_precomputes_the_boundary() {
     let mut tile = keyed_tile_at(31);
     tile.on_state_advance(31);
-    assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 0);
+    assert_eq!(tile.state.precomputed_epoch_count(), 0);
 
     let mut transition_pieces = 0;
-    while tile.precomputed_epochs.state_ids_mut().count() == 0 {
+    while tile.state.precomputed_epoch_count() == 0 {
         assert!(tile.boundary_precompute_step(), "epoch 1 start state not warmed");
         transition_pieces += 1;
     }
@@ -542,11 +542,11 @@ fn last_block_of_an_epoch_leaves_the_boundary_to_the_state_advance_tick() {
 
         tile.precompute_for_next_block();
         tile.run_boundary_precompute();
-        assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), precomputed, "{into_slot_ms}");
+        assert_eq!(tile.state.precomputed_epoch_count(), precomputed, "{into_slot_ms}");
 
         tile.on_state_advance(31);
         tile.run_boundary_precompute();
-        assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 1);
+        assert_eq!(tile.state.precomputed_epoch_count(), 1);
     }
 }
 
@@ -642,7 +642,7 @@ fn state_advance_within_an_epoch_precomputes_nothing() {
     let mut tile = keyed_tile_at(10);
     tile.on_state_advance(10);
     tile.run_boundary_precompute();
-    assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 0);
+    assert_eq!(tile.state.precomputed_epoch_count(), 0);
 }
 
 #[test]
@@ -662,13 +662,8 @@ fn precomputed_epoch_survives_finalization() {
 fn one_shot_epoch_2_root() -> B256 {
     let mut tile = make_tile();
     seed_tile(&mut tile, 4, 63);
-    let start = BeaconStateTile::process_slots_advance(
-        &mut tile.state,
-        &tile.spec,
-        &mut tile.stf_scratch,
-        tile.last_applied,
-        64,
-    );
+    let start =
+        tile.state.process_slots_advance(&tile.spec, &mut tile.stf_scratch, tile.last_applied, 64);
     ssz_hash::hash_tree_root_state(&tile.state.read_view(start))
 }
 
@@ -686,10 +681,10 @@ fn piecewise_epoch_transition_matches_one_shot() {
     let mut pieces = 0;
     while tile.epoch_start_piece(2) {
         pieces += 1;
-        assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 0, "cached mid-transition");
+        assert_eq!(tile.state.precomputed_epoch_count(), 0, "cached mid-transition");
     }
     assert!(pieces >= 3, "{pieces} pieces");
-    assert!(tile.epoch_transition_job.is_none());
+    assert!(!tile.state.is_mid_transition());
 
     let start = tile.epoch_start_state(tile.last_applied, 64);
     assert_eq!(tile.slot_state_at(start).slot, 64);
@@ -704,13 +699,7 @@ fn piecewise_epoch_transition_survives_other_forks_between_pieces() {
     let mut tile = following_tile_at_slot_63();
 
     while tile.epoch_start_piece(2) {
-        BeaconStateTile::process_slots_advance(
-            &mut tile.state,
-            &tile.spec,
-            &mut tile.stf_scratch,
-            tile.last_applied,
-            130,
-        );
+        tile.state.process_slots_advance(&tile.spec, &mut tile.stf_scratch, tile.last_applied, 130);
     }
 
     let start = tile.epoch_start_state(tile.last_applied, 64);
@@ -726,7 +715,7 @@ fn epoch_start_state_finishes_a_transition_under_way() {
 
     let start = tile.epoch_start_state(tile.last_applied, 64);
 
-    assert!(tile.epoch_transition_job.is_none());
+    assert!(!tile.state.is_mid_transition());
     assert!(!tile.epoch_start_piece(2));
     let root = ssz_hash::hash_tree_root_state(&tile.state.read_view(start));
     assert_eq!(root, one_shot_epoch_2_root());
@@ -738,7 +727,7 @@ fn syncing_transitions_in_one_step() {
     tile.sync_target = SyncUpdate::SyncingHead { head_slot: 400, head_root: [9; 32] };
 
     assert!(!tile.epoch_start_piece(2));
-    assert_eq!(tile.precomputed_epochs.state_ids_mut().count(), 1);
+    assert_eq!(tile.state.precomputed_epoch_count(), 1);
 }
 
 #[test]
@@ -754,7 +743,7 @@ fn epoch_transition_under_way_survives_finalization() {
 
     forks.tile.maybe_finalize();
 
-    assert!(forks.tile.epoch_transition_job.is_some());
+    assert!(forks.tile.state.is_mid_transition());
     while forks.tile.epoch_start_piece(1) {}
     let start = forks.tile.epoch_start_state(forks.tile.last_applied, SLOTS_PER_EPOCH);
     let root = ssz_hash::hash_tree_root_state(&forks.tile.state.read_view(start));
@@ -771,7 +760,7 @@ fn finalization_drops_a_transition_off_a_pruned_block() {
 
     forks.tile.maybe_finalize();
 
-    assert!(forks.tile.epoch_transition_job.is_none());
+    assert!(!forks.tile.state.is_mid_transition());
 }
 
 /// A multi-epoch advance in one fork matches stepping one epoch at a time.
