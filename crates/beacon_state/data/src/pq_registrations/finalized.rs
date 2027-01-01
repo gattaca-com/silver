@@ -5,14 +5,11 @@ use rustc_hash::FxHashMap;
 use super::record::{PqRegistration, XmssPubkey};
 use crate::{DecomposeError, types::B256};
 
-/// The finalized registration list, kept as slots. The live slots are always
-/// the first `live`, in SSZ list order, so a slot index is a list position.
-/// The slots past them hold stale registrations, overwritten by the next
-/// registrations, so slots only grow to the list's peak length.
+/// The finalized registration list, in SSZ list order. A registration is never
+/// removed, so its slot is its list position for good.
 pub(crate) struct Registry<R: PqRegistration> {
     slots: Vec<R>,
     leaves: Vec<B256>,
-    live: usize,
     slot_of_key: FxHashMap<R::Key, u32>,
     slot_of_xmss_pubkey: FxHashMap<XmssPubkey, u32>,
 }
@@ -22,7 +19,6 @@ impl<R: PqRegistration> Default for Registry<R> {
         Self {
             slots: Vec::new(),
             leaves: Vec::new(),
-            live: 0,
             slot_of_key: FxHashMap::default(),
             slot_of_xmss_pubkey: FxHashMap::default(),
         }
@@ -35,14 +31,12 @@ impl<R: PqRegistration> Registry<R> {
         for registration in R::read_list(bytes)? {
             registry.push(registration);
         }
-        registry.live = registry.slots.len();
-        registry.index_from(0);
         Ok(registry)
     }
 
     /// How many registrations the list holds, and their size.
     pub(crate) fn records(&self) -> (usize, usize) {
-        (self.live, R::SSZ_SIZE)
+        (self.slots.len(), R::SSZ_SIZE)
     }
 
     pub(crate) fn write_ssz<W: Write>(
@@ -51,19 +45,12 @@ impl<R: PqRegistration> Registry<R> {
         end: usize,
         w: &mut W,
     ) -> io::Result<()> {
-        // A finalize since `records` may have left fewer.
-        let [start, end] = [start, end].map(|slot| slot.min(self.live));
         self.slots[start..end].iter().try_for_each(|registration| registration.write_ssz(w))
     }
 
     #[inline]
     pub(super) fn slot_count(&self) -> usize {
         self.slots.len()
-    }
-
-    #[inline]
-    pub(super) fn live(&self) -> usize {
-        self.live
     }
 
     #[inline]
@@ -87,45 +74,38 @@ impl<R: PqRegistration> Registry<R> {
     }
 
     fn push(&mut self, registration: R) {
+        let slot = self.slots.len() as u32;
         self.slots.push(registration);
         self.leaves.push(registration.leaf());
+        self.slot_of_key.insert(registration.key(), slot);
+        self.index_xmss_pubkey(slot, &registration);
     }
 
-    /// Indexes only live values: an edit past `live` holds a stale one.
-    pub(super) fn promote(&mut self, appended: &[R], edits: &[(u32, R)], live: usize) {
+    pub(super) fn promote(&mut self, appended: &[R], edits: &[(u32, R)]) {
         for &registration in appended {
             self.push(registration);
         }
         for &(slot, registration) in edits {
-            let old = self.slots[slot as usize];
-            if self.slot_of_key.get(&old.key()) == Some(&slot) {
-                self.slot_of_key.remove(&old.key());
-            }
-            if self.slot_of_xmss_pubkey.get(old.xmss_pubkey()) == Some(&slot) {
-                self.slot_of_xmss_pubkey.remove(old.xmss_pubkey());
-            }
-            self.slots[slot as usize] = registration;
-            self.leaves[slot as usize] = registration.leaf();
-        }
-
-        let old_live = self.live;
-        self.live = live;
-        let kept_live = old_live.min(live) as u32;
-        for &(slot, registration) in edits.iter().take_while(|(slot, _)| *slot < kept_live) {
-            self.index(slot, &registration);
-        }
-        self.index_from(old_live);
-    }
-
-    fn index_from(&mut self, from: usize) {
-        for slot in from..self.live {
-            let registration = self.slots[slot];
-            self.index(slot as u32, &registration);
+            self.overwrite(slot, registration);
         }
     }
 
-    fn index(&mut self, slot: u32, registration: &R) {
-        self.slot_of_key.insert(registration.key(), slot);
-        self.slot_of_xmss_pubkey.insert(*registration.xmss_pubkey(), slot);
+    /// A public key may have moved to another slot already, whose entry stays.
+    fn overwrite(&mut self, slot: u32, registration: R) {
+        let old = std::mem::replace(&mut self.slots[slot as usize], registration);
+        debug_assert!(old.key() == registration.key());
+        self.leaves[slot as usize] = registration.leaf();
+        if let Some(pubkey) = old.xmss_pubkey() &&
+            self.slot_of_xmss_pubkey.get(pubkey) == Some(&slot)
+        {
+            self.slot_of_xmss_pubkey.remove(pubkey);
+        }
+        self.index_xmss_pubkey(slot, &registration);
+    }
+
+    fn index_xmss_pubkey(&mut self, slot: u32, registration: &R) {
+        if let Some(pubkey) = registration.xmss_pubkey() {
+            self.slot_of_xmss_pubkey.insert(*pubkey, slot);
+        }
     }
 }
