@@ -26,7 +26,7 @@ fn parse_meta(dir: &Path) -> (u64, usize) {
 
 /// `transition` vectors: a `pre` state of the previous fork, a run of blocks
 /// that crosses `fork_epoch` (the live `process_slots` upgrade fires), and a
-/// `post` of `fork`.
+/// `post` of `fork`. Without a `post`, one of the blocks is invalid.
 fn transition_fork(pre_fork: &str, fork: &str, schedule: impl Fn(&mut SpecConfig, u64)) {
     let base = preset_tests_dir().join(fork).join("transition/core");
     let cases = iter_test_cases(&base);
@@ -39,9 +39,7 @@ fn transition_fork(pre_fork: &str, fork: &str, schedule: impl Fn(&mut SpecConfig
     let mut fail = 0;
     for (name, dir) in &cases {
         let post_path = dir.join("post.ssz_snappy");
-        if !post_path.exists() {
-            continue;
-        }
+        let valid = post_path.exists();
         let (fork_epoch, blocks_count) = parse_meta(dir);
         let mut cfg = SpecConfig::reference();
         schedule(&mut cfg, fork_epoch);
@@ -56,8 +54,13 @@ fn transition_fork(pre_fork: &str, fork: &str, schedule: impl Fn(&mut SpecConfig
                 break;
             }
         }
-        if rejected {
+        if rejected == valid {
+            eprintln!("{name}: rejected={rejected}, want valid={valid}");
             fail += 1;
+            continue;
+        }
+        if !valid {
+            pass += 1;
             continue;
         }
 
@@ -72,10 +75,7 @@ fn transition_fork(pre_fork: &str, fork: &str, schedule: impl Fn(&mut SpecConfig
             }
         }
     }
-    eprintln!(
-        "{fork}_transition: {pass} passed, {fail} failed, {} skipped",
-        cases.len() - pass - fail
-    );
+    eprintln!("{fork}_transition: {pass} passed, {fail} failed");
     assert_eq!(fail, 0, "{fork}_transition: {fail} test(s) failed");
 }
 

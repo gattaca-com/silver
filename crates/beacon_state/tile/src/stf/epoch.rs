@@ -615,7 +615,6 @@ pub fn process_pending_deposits(
     let available =
         dep_balance_to_consume + get_deposit_churn_limit(cfg, &view.slot, current_epoch);
     let finalized_slot = epoch.state_mut().finalized_checkpoint.epoch * SLOTS_PER_EPOCH;
-    let heze = epoch.reader().since_heze(view.imm);
 
     postponed.clear();
     let mut processed_amount: u64 = 0;
@@ -639,7 +638,7 @@ pub fn process_pending_deposits(
             vi.is_some_and(|v| view.validators.withdrawable_epoch(v as usize) < next_epoch);
 
         if is_withdrawn {
-            apply_pending_deposit(view, &deposit, heze);
+            apply_pending_deposit(cfg, view, &deposit);
         } else if is_exited {
             postponed.push(deposit);
         } else {
@@ -648,7 +647,7 @@ pub fn process_pending_deposits(
                 break;
             }
             processed_amount += deposit.amount;
-            apply_pending_deposit(view, &deposit, heze);
+            apply_pending_deposit(cfg, view, &deposit);
         }
         next_deposit_index += 1;
     }
@@ -661,13 +660,19 @@ pub fn process_pending_deposits(
 }
 
 #[timed]
-fn apply_pending_deposit(view: &mut StateWriterView, deposit: &common::PendingDeposit, heze: bool) {
+fn apply_pending_deposit(
+    cfg: &SpecConfig,
+    view: &mut StateWriterView,
+    deposit: &common::PendingDeposit,
+) {
     if let Some(v) = view.validators.find_by_pubkey(&deposit.pubkey) {
         let balance = view.balances.get(v as usize);
         view.balances.set(v, balance.saturating_add(deposit.amount));
         return;
     }
-    if heze && deposit.withdrawal_credentials.has_bls_credential() {
+    if cfg.fork_at_slot(deposit.slot).since_heze() &&
+        deposit.withdrawal_credentials.has_bls_credential()
+    {
         return;
     }
     if !is_valid_deposit_signature(
@@ -1181,25 +1186,35 @@ mod tests {
         PendingDeposit { pubkey, withdrawal_credentials, amount, signature, slot: 0 }
     }
 
+    const HEZE_EPOCH: u64 = 8;
+
     fn fresh_heze(current_epoch: u64) -> EpochStateFinalized {
         let mut state = *fresh(current_epoch).state();
         state.fork.current_version = HEZE_FORK_VERSION;
         EpochStateFinalized::from_state(state)
     }
 
-    #[test]
-    fn heze_drops_a_new_bls_validator_without_refund() {
+    fn heze_validators_from_bls_deposit(deposit_slot: u64) -> usize {
+        let cfg = SpecConfig { heze_fork_epoch: HEZE_EPOCH, ..SpecConfig::mainnet() };
         let mut st = TestState::new(fresh_heze(10), &[]);
         let sid = st.state_id;
         let (mut view, epoch, _) = st.view();
-        view.pending.deposits.push(signed_deposit(Withdrawals::ZERO));
+        let deposit = PendingDeposit { slot: deposit_slot, ..signed_deposit(Withdrawals::ZERO) };
+        view.pending.deposits.push(deposit);
 
         at_boundary(&mut view, epoch, sid.epoch_idx, |v, e| {
-            process_pending_deposits(&SpecConfig::mainnet(), v, e, &mut Vec::new());
+            process_pending_deposits(&cfg, v, e, &mut Vec::new());
         });
 
-        assert_eq!(view.validators.count(), 0);
         assert_eq!(view.pending.deposits.reader().len(), 0);
+        view.validators.count()
+    }
+
+    #[test]
+    fn heze_drops_a_new_bls_validator_deposited_since_the_fork() {
+        let fork_slot = HEZE_EPOCH * SLOTS_PER_EPOCH;
+        assert_eq!(heze_validators_from_bls_deposit(fork_slot), 0);
+        assert_eq!(heze_validators_from_bls_deposit(fork_slot - 1), 1);
     }
 
     #[test]

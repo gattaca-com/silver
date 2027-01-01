@@ -831,11 +831,12 @@ impl DataColumnsTile {
             ColumnDisposition::Batched => {
                 let queued = self.kzg_batch.pending.last().expect("batched sidecar is pending");
                 let (block_root, column_index) = (queued.block_root, queued.column_index);
+                let relay_eligible = queued.context_eligible;
                 self.flush_kzg_batch(producers);
-                if self.tracker.holds(&block_root, column_index) {
-                    EfVerdict::Valid
-                } else {
-                    EfVerdict::Reject
+                match self.tracker.holds(&block_root, column_index) {
+                    true if relay_eligible => EfVerdict::Valid,
+                    true => EfVerdict::Ignore,
+                    false => EfVerdict::Reject,
                 }
             }
         }

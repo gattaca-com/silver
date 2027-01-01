@@ -1420,51 +1420,9 @@ impl BeaconStateTile {
         true
     }
 
-    pub fn ef_set_finalized_checkpoint(&mut self, cp: Checkpoint) {
-        self.fork_choice.lift_finalized(cp);
-        self.recompute_head(|_| {});
-    }
-
-    /// Overwrites `block_root`'s post-state `finalized_checkpoint` in a new
-    /// epoch entry; siblings sharing the old entry keep theirs.
-    pub fn ef_set_state_finalized_checkpoint(&mut self, block_root: &B256, cp: Checkpoint) {
-        let old = self.ef_state_of(block_root);
-        let epoch_idx = {
-            let mut g = self.state.write();
-            let mut w = g.epoch.roll_inheriting(old.epoch_idx);
-            w.state_mut().finalized_checkpoint = cp;
-            w.commit()
-        };
-        self.ef_replace_state(block_root, StateId { epoch_idx: Some(epoch_idx), ..old });
-    }
-
-    /// Overwrites `block_root`'s post-state committed bid `gas_limit` in a
-    /// child fork.
-    pub fn ef_set_state_bid_gas_limit(&mut self, block_root: &B256, gas_limit: u64) {
-        let mut fork = self.state.apply_block_view(self.ef_state_of(block_root));
-        fork.view.slot.state_mut().latest_execution_payload_bid.gas_limit = gas_limit;
-        let new = fork.commit();
-        self.ef_replace_state(block_root, new);
-    }
-
     pub fn ef_set_block_timely(&mut self, block_root: &B256, timely: bool) {
         let idx = self.fork_choice.find_node_idx(block_root).expect("block in fork choice");
         self.fork_choice.nodes[idx].timely = timely;
-    }
-
-    fn ef_state_of(&self, block_root: &B256) -> StateId {
-        let idx = self.fork_choice.find_node_idx(block_root).expect("block in fork choice");
-        self.fork_choice.node(idx).state_id
-    }
-
-    fn ef_replace_state(&mut self, block_root: &B256, new: StateId) {
-        let idx = self.fork_choice.find_node_idx(block_root).expect("block in fork choice");
-        let state_id = &mut self.fork_choice.nodes[idx].state_id;
-        let old = *state_id;
-        *state_id = new;
-        if self.last_applied == old {
-            self.last_applied = new;
-        }
     }
 
     /// The `beacon_block` gossip verdict: precheck plus proposer signature,
