@@ -706,7 +706,7 @@ impl SpecConfig {
                 BlobParameters { epoch: 52480, max_blobs_per_block: 15 },
                 BlobParameters { epoch: 54016, max_blobs_per_block: 21 },
             ],
-            gas_limit_schedule: Vec::new(),
+            gas_limit_schedule: vec![ScheduledGasLimit { epoch: 143616, gas_limit: 200_000_000 }],
             max_blobs_per_block_electra: 9,
             blob_sidecar_subnet_count: 6,
             blob_sidecar_subnet_count_electra: 9,
@@ -781,7 +781,7 @@ impl SpecConfig {
                 BlobParameters { epoch: 274176, max_blobs_per_block: 15 },
                 BlobParameters { epoch: 275712, max_blobs_per_block: 21 },
             ],
-            gas_limit_schedule: Vec::new(),
+            gas_limit_schedule: vec![ScheduledGasLimit { epoch: 353024, gas_limit: 200_000_000 }],
             max_blobs_per_block_electra: 9,
             blob_sidecar_subnet_count: 6,
             blob_sidecar_subnet_count_electra: 9,
@@ -846,12 +846,12 @@ impl SpecConfig {
             fulu_fork_version: default_fork_version::<0x06000000>(),
             fulu_fork_epoch: 411392,
             gloas_fork_version: default_fork_version::<0x07000000>(),
-            gloas_fork_epoch: unscheduled(),
+            gloas_fork_epoch: 505600,
             heze_fork_version: default_fork_version::<0x08000000>(),
             heze_fork_epoch: unscheduled(),
             attester_slashings_disabled_epoch: 501_248,
             blob_schedule: default_blob_schedule(),
-            gas_limit_schedule: Vec::new(),
+            gas_limit_schedule: vec![ScheduledGasLimit { epoch: 505600, gas_limit: 200_000_000 }],
             max_blobs_per_block_electra: 9,
             blob_sidecar_subnet_count: 6,
             blob_sidecar_subnet_count_electra: 9,
@@ -927,6 +927,7 @@ impl SpecConfig {
             heze_fork_epoch: unscheduled(),
             attester_slashings_disabled_epoch: unscheduled(),
             blob_schedule: Vec::new(),
+            gas_limit_schedule: Vec::new(),
             deposit_chain_id: 5,
             deposit_network_id: 5,
             deposit_contract_address: [
@@ -964,13 +965,16 @@ mod tests {
     /// `ethereum/consensus-specs` `configs/mainnet.yaml` (fork versions and
     /// epochs, `BLOB_SCHEDULE`, `DEPOSIT_CHAIN_ID` / `DEPOSIT_NETWORK_ID` /
     /// `DEPOSIT_CONTRACT_ADDRESS`), so a config file naming only its
-    /// network's diffs still describes mainnet everywhere else. EIP-8560 is
-    /// the exception: a network that sets no epoch never activates it.
+    /// network's diffs still describes mainnet everywhere else. Gloas, its
+    /// gas limit schedule and EIP-8560 are the exceptions: a network that sets
+    /// no epoch never activates them.
     #[test]
     fn toml_defaults_are_mainnet() {
         let spec: SpecConfig = toml::from_str("").unwrap();
         assert_eq!(spec, SpecConfig {
+            gloas_fork_epoch: u64::MAX,
             attester_slashings_disabled_epoch: u64::MAX,
+            gas_limit_schedule: Vec::new(),
             ..SpecConfig::mainnet()
         });
 
@@ -1096,6 +1100,20 @@ mod tests {
     }
 
     #[test]
+    fn public_networks_schedule_the_gas_limit_from_gloas() {
+        for (spec, gloas_fork_epoch) in [
+            (SpecConfig::hoodi(), 143616),
+            (SpecConfig::sepolia(), 353024),
+            (SpecConfig::mainnet(), 505600),
+        ] {
+            let network = spec.network_name();
+            assert_eq!(spec.gloas_fork_epoch, gloas_fork_epoch, "{network}");
+            assert_eq!(spec.scheduled_gas_limit(gloas_fork_epoch - 1), None, "{network}");
+            assert_eq!(spec.scheduled_gas_limit(gloas_fork_epoch), Some(200_000_000), "{network}");
+        }
+    }
+
+    #[test]
     fn fork_at_switches_on_each_activation_epoch() {
         let spec = SpecConfig::mainnet();
         assert_eq!(spec.fork_at(0), ForkName::Phase0);
@@ -1107,13 +1125,14 @@ mod tests {
             (spec.deneb_fork_epoch, ForkName::Capella, ForkName::Deneb),
             (spec.electra_fork_epoch, ForkName::Deneb, ForkName::Electra),
             (spec.fulu_fork_epoch, ForkName::Electra, ForkName::Fulu),
+            (spec.gloas_fork_epoch, ForkName::Fulu, ForkName::Gloas),
         ] {
             assert_eq!(spec.fork_at(epoch - 1), before, "epoch {epoch} - 1");
             assert_eq!(spec.fork_at(epoch), after, "epoch {epoch}");
             assert_eq!(spec.fork_at(epoch + 1), after, "epoch {epoch} + 1");
         }
 
-        assert_eq!(spec.fork_at(u64::MAX - 1), ForkName::Fulu, "Gloas is unscheduled on mainnet");
+        assert_eq!(spec.fork_at(u64::MAX - 1), ForkName::Gloas, "Heze is unscheduled on mainnet");
     }
 
     #[test]
@@ -1142,7 +1161,9 @@ mod tests {
             (spec.electra_fork_epoch - 1, spec.deneb_fork_version),
             (spec.electra_fork_epoch, spec.electra_fork_version),
             (spec.fulu_fork_epoch, spec.fulu_fork_version),
-            (u64::MAX - 1, spec.fulu_fork_version),
+            (spec.gloas_fork_epoch - 1, spec.fulu_fork_version),
+            (spec.gloas_fork_epoch, spec.gloas_fork_version),
+            (u64::MAX - 1, spec.gloas_fork_version),
         ] {
             assert_eq!(spec.fork_version_at(epoch), version, "epoch {epoch}");
         }
@@ -1189,7 +1210,7 @@ mod tests {
             spec.deneb_fork_epoch,
             spec.electra_fork_epoch,
             spec.fulu_fork_epoch,
-            u64::MAX,
+            spec.gloas_fork_epoch,
             u64::MAX,
         ]);
         assert!(ForkName::ALL.is_sorted(), "ALL is in activation order");
@@ -1210,7 +1231,7 @@ mod tests {
         assert!(mainnet.fulu_fork_epoch < bpo1);
         assert_eq!(mainnet.next_fork(mainnet.fulu_fork_epoch), (mainnet.fulu_fork_version, bpo1));
         assert_eq!(mainnet.next_fork(bpo1), (mainnet.fulu_fork_version, bpo2));
-        assert_eq!(mainnet.next_fork(bpo2), (mainnet.fulu_fork_version, u64::MAX));
+        assert_eq!(mainnet.next_fork(bpo2), (mainnet.gloas_fork_version, 505600));
 
         let gloas_after_bpo = SpecConfig { gloas_fork_epoch: bpo2 + 10, ..SpecConfig::mainnet() };
         assert_eq!(gloas_after_bpo.next_fork(bpo1), (gloas_after_bpo.fulu_fork_version, bpo2));
