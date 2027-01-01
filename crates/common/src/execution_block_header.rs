@@ -8,7 +8,8 @@ use crate::{
     rlp::{HEADER_ROOM, RlpList},
     ssz_hash_gloas::{ExecutionRequestsView, MAX_REQUEST_LISTS},
     ssz_view::{
-        EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadView, WITHDRAWAL_SIZE, WithdrawalView,
+        EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
+        SignedExecutionPayloadEnvelopeView, WITHDRAWAL_SIZE, WithdrawalView,
     },
 };
 
@@ -21,6 +22,25 @@ const EMPTY_OMMERS_HASH: B256 = [
 const HEADER_LIST: usize = HEADER_ROOM + 259 + 22 * 33;
 /// Three `uint64`s and an address.
 const WITHDRAWAL_LIST: usize = HEADER_ROOM + 3 * 9 + 21;
+
+/// Spec #5770: the payload's block hash, recomputed from its body. A builder
+/// cannot sign several bodies under one hash.
+pub fn envelope_block_hash(signed: &[u8]) -> Option<B256> {
+    let envelope = SignedExecutionPayloadEnvelopeView::message(signed);
+    let header = ExecutionBlockHeader::gloas(
+        ExecutionPayloadEnvelopeView::payload(envelope),
+        ExecutionPayloadEnvelopeView::parent_beacon_block_root(envelope),
+        ExecutionPayloadEnvelopeView::execution_requests(envelope),
+    )?;
+    Some(header.hash())
+}
+
+pub fn envelope_block_hash_matches(signed: &[u8]) -> bool {
+    let envelope = SignedExecutionPayloadEnvelopeView::message(signed);
+    let payload = ExecutionPayloadEnvelopeView::payload(envelope);
+    envelope_block_hash(signed)
+        .is_some_and(|hash| hash == *ExecutionPayloadView::block_hash(payload))
+}
 
 /// The execution block header a payload describes, for computing the block
 /// hash without the execution client.

@@ -13,9 +13,9 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, EngineNewPayloadEnvelopeReq,
-    EngineNewPayloadResp, EngineReq, ExecutionBlockHeader, GossipTopic, LOCAL_GOSSIP_STREAM_ID,
-    LocalGossipFailure, MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus,
-    PeerConnectionId, PeerEvent, Pending, SyncNeed, TCacheRead, compute_subnet_for_attestation,
+    EngineNewPayloadResp, EngineReq, GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure,
+    MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus, PeerConnectionId, PeerEvent,
+    Pending, SyncNeed, TCacheRead, compute_subnet_for_attestation, envelope_block_hash_matches,
     hex32,
     metrics::timed,
     routes::{BeaconState, BlockPin, ControlGossip, EnvelopePin, PayloadCaches, PersistCaches},
@@ -2931,17 +2931,4 @@ fn new_payload_envelope_req(
         hash_count,
         versioned_hashes,
     })
-}
-
-/// Spec #5770: the payload's block hash, recomputed from its body. A builder
-/// cannot sign several bodies under one hash.
-pub(super) fn envelope_block_hash_matches(signed: &[u8]) -> bool {
-    let envelope = SignedPayload::message(signed);
-    let payload = Envelope::payload(envelope);
-    ExecutionBlockHeader::gloas(
-        payload,
-        Envelope::parent_beacon_block_root(envelope),
-        Envelope::execution_requests(envelope),
-    )
-    .is_some_and(|header| header.hash() == *ExecutionPayloadView::block_hash(payload))
 }

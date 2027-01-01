@@ -17,6 +17,8 @@ use silver_beacon_state_data::{
     bls::{self, CheckedSignature, Signature, SignatureChecker},
     hash_tree_root_block_header,
 };
+#[cfg(feature = "ef_tests")]
+use silver_common::envelope_block_hash_matches;
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
     DataColumnsEvent, DataKind, EngineResp, GossipKind, GossipTopic, HeadChange, HeadRoots,
@@ -1516,7 +1518,7 @@ impl BeaconStateTile {
                 if self.fork_choice.is_payload_verified(&block_root) {
                     return Feedback::AlreadySeen;
                 }
-                if !gossip::envelope_block_hash_matches(ssz) {
+                if !envelope_block_hash_matches(ssz) {
                     return Feedback::reject("envelope block hash");
                 }
                 self.mark_envelope_verified(block_root, ssz);

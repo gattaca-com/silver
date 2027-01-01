@@ -105,9 +105,10 @@ pub(in crate::store) mod fixtures {
 
     use silver_beacon_state_data::{SLOTS_PER_EPOCH, SpecConfig};
     use silver_common::{
-        TCache, TCacheProducer, TRead, body_root, column_util,
+        TCache, TCacheProducer, TRead, body_root, column_util, envelope_block_hash,
         merkle::B256,
         ssz_hash::kzg_commitments_inclusion_proof,
+        ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS,
         ssz_view::{EXECUTION_PAYLOAD_FIXED_GLOAS, NUMBER_OF_COLUMNS},
         test_util::{SynthBid, SynthBlock},
     };
@@ -128,7 +129,7 @@ pub(in crate::store) mod fixtures {
         SynthBlock::fulu(slot, &[]).parent_root(parent_root).into_bytes()
     }
 
-    fn gloas_bid(commitments: &[u8]) -> SynthBid {
+    pub(in crate::store) fn gloas_bid(commitments: &[u8]) -> SynthBid {
         SynthBid::new(commitments)
             .block_hash(BID_BLOCK_HASH)
             .prev_randao(BID_PREV_RANDAO)
@@ -212,27 +213,31 @@ pub(in crate::store) mod fixtures {
         }
     }
 
-    /// `SignedExecutionPayloadEnvelope`: fixed 100B prefix, then the envelope,
-    /// payload offset at [0..4), builder_index at [8..16), beacon_block_root at
-    /// [16..48). The payload itself carries prev_randao/gas_limit/block_hash.
-    pub(in crate::store) fn envelope_bytes(
-        block_root: B256,
-        builder_index: u64,
-        block_hash: B256,
-    ) -> Vec<u8> {
-        const ENVELOPE_FIXED: usize = 80;
+    /// The signed envelope's 100B prefix, then the envelope's fixed part.
+    pub(in crate::store) const ENVELOPE_PAYLOAD_AT: usize = 100 + ENVELOPE_FIXED;
+    const ENVELOPE_FIXED: usize = 80;
 
+    /// `SignedExecutionPayloadEnvelope` of an empty payload: payload offset at
+    /// [0..4), requests offset at [4..8), builder_index at [8..16),
+    /// beacon_block_root at [16..48).
+    fn envelope_bytes(block_root: B256, slot: u64, block_hash: B256) -> Vec<u8> {
         let mut payload = vec![0u8; EXECUTION_PAYLOAD_FIXED_GLOAS];
         payload[372..404].copy_from_slice(&BID_PREV_RANDAO);
         payload[412..420].copy_from_slice(&BID_GAS_LIMIT.to_le_bytes());
         payload[472..504].copy_from_slice(&block_hash);
+        for offset_at in [436, 504, 508, 528] {
+            payload[offset_at..offset_at + 4]
+                .copy_from_slice(&(EXECUTION_PAYLOAD_FIXED_GLOAS as u32).to_le_bytes());
+        }
+        payload[532..540].copy_from_slice(&slot.to_le_bytes());
 
         let mut envelope = vec![0u8; ENVELOPE_FIXED];
         envelope[0..4].copy_from_slice(&(ENVELOPE_FIXED as u32).to_le_bytes());
         envelope[4..8].copy_from_slice(&((ENVELOPE_FIXED + payload.len()) as u32).to_le_bytes());
-        envelope[8..16].copy_from_slice(&builder_index.to_le_bytes());
+        envelope[8..16].copy_from_slice(&BID_BUILDER_INDEX.to_le_bytes());
         envelope[16..48].copy_from_slice(&block_root);
         envelope.extend_from_slice(&payload);
+        envelope.extend_from_slice(&EMPTY_EXECUTION_REQUESTS);
 
         let mut signed = vec![0u8; 100];
         signed[0..4].copy_from_slice(&100u32.to_le_bytes());
@@ -241,7 +246,14 @@ pub(in crate::store) mod fixtures {
     }
 
     pub(in crate::store) fn envelope_for(block_root: B256) -> Vec<u8> {
-        envelope_bytes(block_root, BID_BUILDER_INDEX, BID_BLOCK_HASH)
+        envelope_bytes(block_root, 0, BID_BLOCK_HASH)
+    }
+
+    /// An envelope whose block hash covers its payload, and that hash.
+    pub(in crate::store) fn hashed_envelope(block_root: B256, slot: u64) -> (Vec<u8>, B256) {
+        let unhashed = envelope_bytes(block_root, slot, [0; 32]);
+        let block_hash = envelope_block_hash(&unhashed).unwrap();
+        (envelope_bytes(block_root, slot, block_hash), block_hash)
     }
 
     /// Producer + reader pair turning bytes into acquired `TRead`s. Declared
