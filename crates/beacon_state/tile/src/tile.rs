@@ -9,7 +9,6 @@ use flux::{
     spine::{FluxSpine, SpineAdapter, SpineProducers},
     tile::Tile,
 };
-use flux_profiler::timed;
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BeaconStateOwner, BeaconStateReader, Checkpoint, CheckpointState,
@@ -41,7 +40,7 @@ use crate::{
         block_production::{BlockProduction, Proposal},
         bls_change_pool::BlsChangePool,
         envelope_arrivals::EnvelopeArrivals,
-        epoch_boundary_precompute::{EpochBoundaryPrecompute, EpochTransitionJob},
+        epoch_boundary_precompute::EpochBoundaryPrecompute,
         exit_pool::ExitPool,
         fork_data_roots::ForkDataRoots,
         gossip::BatchedVote,
@@ -51,12 +50,12 @@ use crate::{
         pending_aggregates::PendingAggregates,
         pending_blocks::{PendingBlocks, StagedVerdict},
         pending_envelopes::{BLOCK_WAIT_SLOTS, PendingEnvelopes},
-        precomputed_epochs::PrecomputedEpochs,
         proposer_preparations::ProposerPreparations,
         seen_aggregates::SeenAggregates,
         seen_proposer_preferences::SeenProposerPreferences,
         seen_validators::{SeenIndices, SeenValidators},
         shuffling_cache::ShufflingCache,
+        state_store::StateStore,
         sync_contribution_pool::SyncContributionPool,
     },
     weak_subjectivity::{weak_subjectivity_period_fulu, weak_subjectivity_period_gloas},
@@ -91,6 +90,7 @@ mod seen_proposer_preferences;
 mod seen_validators;
 mod shuffling_cache;
 mod slashing_detection;
+mod state_store;
 mod sync_contribution_pool;
 mod validator_custody;
 
@@ -267,16 +267,12 @@ pub struct BeaconStateTile {
     bls_change_pool: BlsChangePool,
     fork_data_roots: ForkDataRoots,
 
-    /// Canonical in-process state: finalized base + per-fork per-tier rings.
-    /// Other tiles read via `state.reader()` (raw-ptr + seqlock).
-    state: BeaconStateOwner,
+    state: StateStore,
 
     /// Index bundle of the canonical head's post-state.
     last_applied: StateId,
 
-    precomputed_epochs: PrecomputedEpochs,
     boundary_precompute: EpochBoundaryPrecompute,
-    epoch_transition_job: Option<EpochTransitionJob>,
     justified_balances_pending: bool,
 
     bootstrap_root: B256,
@@ -377,7 +373,7 @@ impl BeaconStateTile {
             sync_target: SyncUpdate::default(),
             ticker,
             spec,
-            state: owner,
+            state: StateStore::new(owner),
             fork_choice: ForkChoice::default(),
             shuffling_cache: ShufflingCache::with_capacity(val_cap),
             events_producer,
@@ -412,9 +408,7 @@ impl BeaconStateTile {
             attestation_root_memo: AttestationRootMemo::default(),
             fork_data_roots: ForkDataRoots::default(),
             last_applied: anchor,
-            precomputed_epochs: PrecomputedEpochs::default(),
             boundary_precompute: EpochBoundaryPrecompute::Idle,
-            epoch_transition_job: None,
             justified_balances_pending: false,
             bootstrap_root: [0; 32],
             last_seen_head_root: [0u8; 32],
@@ -479,11 +473,8 @@ impl BeaconStateTile {
         self.fork_choice.find_head()
     }
 
-    /// Effective `SlotState` for a state bundle, resolved through its
-    /// slot-group view (the slot tier lives in `slot_states`, keyed by
-    /// `slot_idx`).
     fn slot_state_at(&self, state_id: StateId) -> &SlotState {
-        self.state.state().slot_states.view(state_id.slot_idx).state()
+        self.state.slot_state_at(state_id)
     }
 
     pub fn head_state_slot(&self) -> Slot {
@@ -890,50 +881,11 @@ impl BeaconStateTile {
     }
 
     fn state_at(&mut self, from: StateId, slot: Slot) -> StateId {
-        let from = self.epoch_start_state(from, slot);
-        if self.slot_state_at(from).slot == slot {
-            return from;
-        }
-        Self::process_slots_advance(&mut self.state, &self.spec, &mut self.stf_scratch, from, slot)
+        self.state.state_at(&self.spec, &mut self.stf_scratch, from, slot)
     }
 
-    /// `from` advanced to the first slot of `slot`'s epoch when `slot` is in a
-    /// later one, else `from`.
-    #[timed]
     fn epoch_start_state(&mut self, from: StateId, slot: Slot) -> StateId {
-        let epoch = slot / SLOTS_PER_EPOCH;
-        let from_state = self.slot_state_at(from);
-        if epoch <= from_state.slot / SLOTS_PER_EPOCH {
-            return from;
-        }
-        let root = from_state.latest_block_root;
-        if let Some(start) = self.precomputed_epochs.find(root, epoch) {
-            return start;
-        }
-
-        let (state, spec, scratch) = (&mut self.state, &self.spec, &mut self.stf_scratch);
-        let start = match self.epoch_transition_job.take_if(|job| job.is_for(root, epoch)) {
-            Some(job) => job.finish(state, spec, scratch),
-            None => {
-                Self::process_slots_advance(state, spec, scratch, from, epoch * SLOTS_PER_EPOCH)
-            }
-        };
-        self.precomputed_epochs.insert(root, epoch, start);
-        start
-    }
-
-    /// Always a child fork: `process_epoch` shifts `proposer_lookahead` in the
-    /// shared epoch entry, and sibling blocks still build on `from`.
-    fn process_slots_advance(
-        state: &mut BeaconStateOwner,
-        spec: &SpecConfig,
-        scratch: &mut stf::StfScratch,
-        from: StateId,
-        to: Slot,
-    ) -> StateId {
-        let mut fork = state.apply_block_view(from);
-        stf::process_slots(spec, &mut fork, to, scratch);
-        fork.commit()
+        self.state.epoch_start_state(&self.spec, &mut self.stf_scratch, from, slot)
     }
 
     /// 3/4 into `slot`. Covers a boundary the block path did not reach

@@ -1,9 +1,7 @@
-use std::iter;
-
 use flux_profiler::timed;
 use silver_beacon_state_data::{SLOTS_PER_EPOCH, StateId};
 
-use super::{BeaconStateTile, epoch_boundary_precompute::EpochTransitionJob};
+use super::BeaconStateTile;
 
 impl BeaconStateTile {
     /// Promote the fork-choice-finalized node's `StateId` tiers into the
@@ -44,8 +42,9 @@ impl BeaconStateTile {
         let finalized_slot = fork_choice.finalized_checkpoint().epoch * SLOTS_PER_EPOCH;
         self.pending_blocks
             .drop_outdated(finalized_slot, |parent| fork_choice.find_node_idx(parent).is_some());
-        self.precomputed_epochs.drop_outdated(fork_choice);
-        self.epoch_transition_job.take_if(|job| job.is_outdated(fork_choice));
+        self.state.drop_outdated(fork_choice.finalized_checkpoint().epoch, |root| {
+            fork_choice.find_node_idx(root).is_some()
+        });
         self.block_production.drop_outdated(|parent| fork_choice.find_node_idx(parent).is_some());
         self.payload_execution_requests
             .drop_outdated(|root| fork_choice.find_node_idx(root).is_some());
@@ -53,26 +52,17 @@ impl BeaconStateTile {
             .drop_checked_unless(|root| fork_choice.find_node_idx(root).is_some());
         self.el_rejected_envelopes.retain(|_, root| fork_choice.find_node_idx(root).is_some());
 
-        {
-            // The head's rebased bundle must publish in the same seqlock
-            // window as the tier rewrites.
-            let mut guard = self.state.write();
-
-            // `on_slot_start` may have rolled the head past the last node, and
-            // staged blocks hold committed ids of their own: neither is a
-            // fork-choice node, both go stale without a re-base.
-            guard.finalize(
-                winner,
-                self.fork_choice
-                    .live_state_ids_mut()
-                    .chain(iter::once(&mut self.last_applied))
-                    .chain(self.precomputed_epochs.state_ids_mut())
-                    .chain(self.epoch_transition_job.as_mut().map(EpochTransitionJob::state_id_mut))
-                    .chain(self.pending_blocks.state_ids_mut())
-                    .chain(self.block_production.state_ids_mut()),
-            );
-            guard.set_state_id(self.last_applied);
-        }
+        // `on_slot_start` may have rolled the head past the last node, and
+        // staged blocks hold committed ids of their own: neither is a
+        // fork-choice node, both go stale without a re-base.
+        self.state.finalize(
+            winner,
+            &mut self.last_applied,
+            self.fork_choice
+                .live_state_ids_mut()
+                .chain(self.pending_blocks.state_ids_mut())
+                .chain(self.block_production.state_ids_mut()),
+        );
 
         let fin_slot = self.fork_choice.finalized_checkpoint().epoch * SLOTS_PER_EPOCH;
         self.clear_finalized_held(fin_slot);

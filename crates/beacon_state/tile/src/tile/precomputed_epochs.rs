@@ -1,7 +1,5 @@
 use silver_beacon_state_data::{B256, Epoch, StateId};
 
-use crate::fork_choice::ForkChoice;
-
 // Steady state holds the head's next epoch plus reorg/precompute transients.
 const MAX_PRECOMPUTED_EPOCHS: usize = 8;
 
@@ -42,12 +40,9 @@ impl PrecomputedEpochs {
 
     /// Entries off pruned blocks, or at or before the finalized epoch, can no
     /// longer be asked for.
-    pub(super) fn drop_outdated(&mut self, fork_choice: &ForkChoice) {
-        let finalized_epoch = fork_choice.finalized_checkpoint().epoch;
+    pub(super) fn drop_outdated(&mut self, finalized_epoch: Epoch, known: impl Fn(&B256) -> bool) {
         for slot in &mut self.0 {
-            slot.take_if(|e| {
-                e.epoch <= finalized_epoch || fork_choice.find_node_idx(&e.root).is_none()
-            });
+            slot.take_if(|e| e.epoch <= finalized_epoch || !known(&e.root));
         }
     }
 
