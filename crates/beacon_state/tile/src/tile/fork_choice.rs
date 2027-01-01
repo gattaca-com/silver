@@ -362,7 +362,11 @@ impl BeaconStateTile {
     }
 
     pub(super) fn commit_ptc(&mut self, p: &PreparedPtc, signature: &CheckedSignature) {
-        self.fork_choice.record_ptc_votes(&p.block_root, &p.ptc_positions, p.present, p.da);
+        // Gossip's clock disparity also admits the slot that just ended. Its
+        // votes came too late to count towards the head.
+        if p.slot >= self.ticker.current_slot() {
+            self.fork_choice.record_ptc_votes(&p.block_root, &p.ptc_positions, p.present, p.da);
+        }
         self.seen_ptc.mark(p.slot, p.validator as usize);
         self.payload_attestation_pool.insert(
             &p.block_root,

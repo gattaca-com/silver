@@ -1382,18 +1382,11 @@ impl BeaconStateTile {
         }
     }
 
-    pub fn ef_apply_payload_attestation(&mut self, ssz: &[u8]) -> bool {
-        match self.prepare_ptc(ssz) {
-            Ok(p) => {
-                let Some(signature) = CheckedSignature::parse(&p.signature) else {
-                    return false;
-                };
-                self.commit_ptc(&p, &signature);
-                self.recompute_head(|_| {});
-                true
-            }
-            Err(_) => false,
-        }
+    /// Spec `on_payload_attestation_message`. Fork choice has no first-seen
+    /// rule, so a validator's later message replaces its vote.
+    pub fn ef_apply_payload_attestation(&mut self, ssz: &[u8]) {
+        self.seen_ptc = SeenValidators::new(0);
+        self.ef_gossip_payload_attestation(ssz);
     }
 
     /// The production verdict path minus the staged-block and envelope

@@ -98,7 +98,9 @@ fn run_case(name: &str, dir: &Path) {
                 "{name} step {si}: execution_payload {e} accepted={accepted}, want valid={valid}"
             );
         } else if let Some(p) = m.get("payload_attestation_message").and_then(Value::as_str) {
-            // [Gloas] record a PTC timeliness/DA vote.
+            // [Gloas] record a PTC timeliness/DA vote. Gossip relays some votes
+            // that the store leaves out, and the store silently skips some that
+            // gossip rejects, so the checks that follow decide.
             tile.ef_apply_payload_attestation(&case_file(dir, p));
         } else if let Some(checks) = m.get("checks").and_then(Value::as_mapping) {
             run_checks(name, si, &tile, checks);
@@ -231,6 +233,11 @@ fn gloas_fork_choice_on_execution_payload_envelope() {
 }
 
 #[test]
+fn gloas_fork_choice_on_payload_attestation_message() {
+    run_handler("gloas", "on_payload_attestation_message");
+}
+
+#[test]
 fn gloas_fork_choice_should_apply_proposer_boost() {
     run_should_apply_proposer_boost("gloas");
 }
@@ -273,6 +280,11 @@ fn heze_fork_choice_payload_data_availability() {
 #[test]
 fn heze_fork_choice_payload_timeliness() {
     run_handler("heze", "payload_timeliness");
+}
+
+#[test]
+fn heze_fork_choice_on_payload_attestation_message() {
+    run_handler("heze", "on_payload_attestation_message");
 }
 
 #[test]
