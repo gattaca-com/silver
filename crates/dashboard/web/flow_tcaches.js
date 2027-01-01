@@ -26,7 +26,6 @@ const TCACHES = [
   ['network_processing', NET],
   ['cluster_inbound', NET],
   ['control_processing', CTL],
-  ['control_gossip', CTL],
   ['control_rpc', CTL],
   ['cluster_outbound', CTL],
   ['control_slot', CTL],
@@ -63,8 +62,6 @@ const FORWARDS = [
   ['control_processing', BS, 'bs_control_processing', [DC, STO, AB]],
   ['control_processing', DC, 'dc_control_processing', [STO, AB]],
   ['control_slot', DC, 'dc_control_slot', [STO, AB]],
-  ['control_gossip', CTL, 'gossip_mcache', [NET]],
-  ['control_gossip', DC, 'dc_control_gossip', [NET, CTL]],
 ];
 
 function consumerTile(name) {

@@ -31,14 +31,9 @@ use flux::{tile::Tile, timing::Nanos};
 use rand::{Rng, RngCore};
 #[cfg(feature = "alloc-profile")]
 use silver_common::metrics::CountingAllocator;
-use silver_common::{
-    GossipMsgOut, GossipTopic, GossipTraffic, P2pSend, PeerConnectionId, PeerEvent, PeerId,
-    test_util::ShmemDir,
-};
+use silver_common::{GossipTopic, PeerConnectionId, PeerEvent, PeerId, test_util::ShmemDir};
 use silver_e2e::{
-    LhGossipClient, PublisherStack, Stats,
-    inject::{build_publish_frame, snappy_compress},
-    keypair_from_seed,
+    LhGossipClient, PublisherStack, Stats, inject::snappy_compress, keypair_from_seed,
 };
 use tracing_subscriber::filter::LevelFilter;
 
@@ -104,28 +99,21 @@ fn main() {
     let start = Instant::now();
     let mut sent_new = 0u64;
     let mut sent_dup = 0u64;
-    let mut last_msg: Option<GossipMsgOut> = None;
     let mut rng = rand::thread_rng();
     let mut payload = vec![0u8; args.payload_size];
     let wire_topic = TOPIC.to_wire(FORK_DIGEST_HEX);
 
     while sent_new + sent_dup < total_msgs {
         let is_dup = args.dup_pct > 0 && rng.gen_range(0..100) < args.dup_pct as u32;
-        let msg = if is_dup && last_msg.is_some() {
+        if is_dup && publisher.republish_last(handle) {
             sent_dup += 1;
-            last_msg.expect("just checked")
         } else {
             rng.fill_bytes(&mut payload);
             payload[..8].copy_from_slice(&Nanos::now().0.to_le_bytes());
             let snappy = snappy_compress(&payload);
-            let tcache = build_publish_frame(&mut publisher.mcache_producer, &wire_topic, &snappy)
-                .expect("publish frame");
-            let msg = GossipMsgOut { peer_id: handle, tcache, traffic: GossipTraffic::of(TOPIC) };
-            last_msg = Some(msg);
+            publisher.publish(handle, TOPIC, &wire_topic, &snappy).expect("publish frame");
             sent_new += 1;
-            msg
-        };
-        publisher.injector_adapter.produce(P2pSend::Gossip(msg));
+        }
 
         let next = start + tick_interval * (sent_new + sent_dup) as u32;
         while Instant::now() < next {

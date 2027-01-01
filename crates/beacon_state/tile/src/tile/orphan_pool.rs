@@ -148,12 +148,11 @@ impl BeaconStateTile {
         producers: &mut Producers,
     ) {
         let pre_verified = matches!(blocker, BlockBlocker::ParentPayloadVerified(_));
-        let meta = match child {
-            Unblocked::Ready(Pending { read, meta }) => {
-                let replayed = match meta.arrival {
-                    BlockArrival::Gossip(g) => {
-                        let relay = self.retry_relay(&g);
-                        self.handle_pinned_gossip(read, g, relay.as_ref(), pre_verified, producers)
+        let (root, slot) = match child {
+            Unblocked::Ready(Pending { read, meta: BlockMeta { root, slot, arrival, .. } }) => {
+                let replayed = match arrival {
+                    BlockArrival::Gossip(gossip) => {
+                        self.handle_pinned_gossip(read, gossip, pre_verified, producers)
                     }
                     BlockArrival::Rpc(stream_id) => {
                         self.handle_rpc_block(stream_id, read, pre_verified, producers)
@@ -162,16 +161,16 @@ impl BeaconStateTile {
                 if replayed {
                     return;
                 }
-                meta
+                (root, slot)
             }
-            Unblocked::Lost(meta) => meta,
+            Unblocked::Lost(meta) => (meta.root, meta.slot),
         };
         silver_log::warn!(
-            block = hex32(&meta.root),
-            slot = meta.slot,
+            block = hex32(&root),
+            slot,
             "parked block lapped in the tcache before its dependency arrived; re-requesting"
         );
-        producers.produce(SyncNeed::missing_block(meta.root, meta.slot));
+        producers.produce(SyncNeed::missing_block(root, slot));
     }
 
     pub(super) fn park_block(
@@ -288,12 +287,14 @@ impl BeaconStateTile {
             Feedback::AlreadySeen |
             Feedback::TooOld |
             Feedback::Future => {}
-            _ => self.park_block(
-                feedback,
-                Pending { read: acquired.clone(), meta: BlockArrival::Rpc(sender) },
-                data,
-                producers,
-            ),
+            _ => {
+                self.park_block(
+                    feedback,
+                    Pending { read: acquired.clone(), meta: BlockArrival::Rpc(sender) },
+                    data,
+                    producers,
+                );
+            }
         }
         true
     }

@@ -3,12 +3,12 @@ use std::collections::hash_map::Entry;
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, BeaconBlockHeader, Slot, StateId};
 use silver_common::{
-    BlockSource, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, P2pStreamId, PayloadValidationStatus,
-    Pending, Released, Waiting, hex32, routes::BlockPin,
+    BlockSource, LOCAL_GOSSIP_STREAM_ID, P2pStreamId, PayloadValidationStatus, Pending, Released,
+    Waiting, hex32, routes::BlockPin,
 };
 use silver_config::PendingBounds;
 
-use super::block::StagedBlock;
+use super::{block::StagedBlock, gossip::ParkedGossip};
 use crate::error::RejectReason;
 
 const MAX_ORPHANS_PER_PARENT: usize = 4;
@@ -71,14 +71,16 @@ impl BlockMeta {
 }
 
 pub(super) enum BlockArrival {
-    Gossip(NewGossipMsg),
+    Gossip(ParkedGossip),
     Rpc(P2pStreamId),
 }
 
 impl BlockArrival {
     pub(super) fn source(&self) -> BlockSource {
         match self {
-            Self::Gossip(m) if m.stream_id == LOCAL_GOSSIP_STREAM_ID => BlockSource::LocalGossip,
+            Self::Gossip(g) if g.message.stream_id == LOCAL_GOSSIP_STREAM_ID => {
+                BlockSource::LocalGossip
+            }
             Self::Gossip(_) => BlockSource::Gossip,
             Self::Rpc(_) => BlockSource::Rpc,
         }

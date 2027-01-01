@@ -18,6 +18,7 @@ silver_gossip.workspace = true
 silver_log.workspace = true
 silver_network.workspace = true
 silver_peer.workspace = true
+silver_relay_pool.workspace = true
 silver_preset.workspace = true
 silver_storage.workspace = true
 silver_httpcore.workspace = true

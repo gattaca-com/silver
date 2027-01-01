@@ -1,12 +1,13 @@
-use std::{io::Write, ops::Range, time::Instant};
+use std::{ops::Range, time::Instant};
 
+use bytes::Bytes;
 use flux::type_hash_derive::TypeHash;
 
 use super::{
-    AcquiredRange, AcquiredRead, Producer, SubReservationRef, TCacheId, TCacheProducer, TCacheRead,
-    TCacheReader, routes::Network, typed::Reader,
+    AcquiredRange, AcquiredRead, SubReservationRef, TCacheId, TCacheRead, TCacheReader,
+    routes::Network, typed::Reader,
 };
-use crate::MAX_GOSSIP_FRAME_SIZE;
+use crate::{MAX_GOSSIP_FRAME_SIZE, Nanos, RelayFrame, RelayTicket};
 
 mod acquired;
 pub use acquired::{AcquiredCacheFrame, AcquiredCacheSegment};
@@ -32,11 +33,6 @@ pub enum CacheSegment {
         offset: usize,
         length: usize,
     },
-    Gossip {
-        read: TCacheRead,
-        offset: usize,
-        length: usize,
-    },
     DataColumns {
         read: TCacheRead,
         offset: usize,
@@ -51,20 +47,35 @@ pub enum CacheSegment {
     },
 }
 
+/// Encodes a complete, immutable segment table. Failed encodes must cancel the
+/// reservation.
+pub trait CacheFrameWriter {
+    fn write_descriptor(
+        &mut self,
+        expires: Instant,
+        len: usize,
+        encode: impl FnOnce(&mut [u8]) -> Result<(), CacheFrameError>,
+    ) -> Result<CacheFrameRef, CacheFrameError>;
+}
+
 // Only the builder constructs this handle. Encoded source identities originate
 // from typed cache descriptors, never from network input.
 // Pointer identities and trusted layout metadata make this an in-process
 // format.
 #[derive(Clone, Copy, Debug, TypeHash)]
 pub struct CacheFrameRef {
-    descriptor: TCacheRead,
+    frame: RelayFrame,
     #[type_hash(literal = "Instant")]
     expires: Instant,
 }
 
 impl CacheFrameRef {
+    pub fn new(frame: RelayFrame, expires: Instant) -> Self {
+        Self { frame, expires }
+    }
+
     pub fn write(
-        producer: &mut Producer,
+        producer: &mut impl CacheFrameWriter,
         expires: Instant,
         framing: &[u8],
         segments: impl ExactSizeIterator<Item = CacheSegment>,
@@ -75,89 +86,76 @@ impl CacheFrameRef {
         }
         let framing_start = HEADER_BYTES + count * SEGMENT_BYTES;
         let descriptor_len = framing_start + framing.len();
-        let cache = producer.cache_ref();
-        let mut reservation =
-            producer.reserve(descriptor_len, false).ok_or(CacheFrameError::CacheFull)?;
-        let buffer = reservation.buffer().map_err(|_| CacheFrameError::Stale)?;
-        buffer[..8].copy_from_slice(&MAGIC);
-        buffer[8..12].copy_from_slice(&(count as u32).to_le_bytes());
-        buffer[framing_start..].copy_from_slice(framing);
-        let mut total = 0usize;
-        let mut written = 0;
-        for (index, segment) in segments.enumerate() {
-            if index >= count {
+        producer.write_descriptor(expires, descriptor_len, |buffer| {
+            buffer[..8].copy_from_slice(&MAGIC);
+            buffer[8..12].copy_from_slice(&(count as u32).to_le_bytes());
+            buffer[framing_start..].copy_from_slice(framing);
+            let mut total = 0usize;
+            let mut written = 0;
+            for (index, segment) in segments.enumerate() {
+                if index >= count {
+                    return Err(CacheFrameError::InvalidDescriptor);
+                }
+                let (kind, read, metadata, offset, length) = match segment {
+                    CacheSegment::Framing { offset, length } => {
+                        if offset.checked_add(length).is_none_or(|end| end > framing.len()) {
+                            return Err(CacheFrameError::InvalidDescriptor);
+                        }
+                        (0u64, None, 0, offset, length)
+                    }
+                    CacheSegment::DataColumns { read, offset, length } => {
+                        (1, Some(read), 0, offset, length)
+                    }
+                    CacheSegment::Shared { reservation, part, second, offset, length } => {
+                        if part >= 128 {
+                            return Err(CacheFrameError::InvalidDescriptor);
+                        }
+                        let metadata = ((reservation.header_bytes as u64) << 32) |
+                            ((part as u64) << 1) |
+                            u64::from(second);
+                        (2, Some(reservation.read()), metadata, offset, length)
+                    }
+                };
+                if length == 0 || offset > u32::MAX as usize || length > u32::MAX as usize {
+                    return Err(CacheFrameError::InvalidDescriptor);
+                }
+                total = total.checked_add(length).ok_or(CacheFrameError::TooLarge)?;
+                if total > MAX_GOSSIP_FRAME_SIZE {
+                    return Err(CacheFrameError::TooLarge);
+                }
+                let start = HEADER_BYTES + index * SEGMENT_BYTES;
+                let entry = &mut buffer[start..start + SEGMENT_BYTES];
+                entry[..8].copy_from_slice(&kind.to_le_bytes());
+                entry[8..16].copy_from_slice(&read.map_or(0, |r| r.id as u64).to_le_bytes());
+                entry[16..24].copy_from_slice(&read.map_or(0, |r| r.seq).to_le_bytes());
+                entry[24..32].copy_from_slice(&metadata.to_le_bytes());
+                entry[32..36].copy_from_slice(&(offset as u32).to_le_bytes());
+                entry[36..40].copy_from_slice(&(length as u32).to_le_bytes());
+                written += 1;
+            }
+            if written != count {
                 return Err(CacheFrameError::InvalidDescriptor);
             }
-            let (kind, read, metadata, offset, length) = match segment {
-                CacheSegment::Framing { offset, length } => {
-                    if offset.checked_add(length).is_none_or(|end| end > framing.len()) {
-                        return Err(CacheFrameError::InvalidDescriptor);
-                    }
-                    (0u64, None, 0, offset, length)
-                }
-                CacheSegment::Gossip { read, offset, length } => {
-                    if read.id != cache.id() {
-                        return Err(CacheFrameError::InvalidDescriptor);
-                    }
-                    (1, Some(read), 0, offset, length)
-                }
-                CacheSegment::DataColumns { read, offset, length } => {
-                    (2, Some(read), 0, offset, length)
-                }
-                CacheSegment::Shared { reservation, part, second, offset, length } => {
-                    if part >= 128 {
-                        return Err(CacheFrameError::InvalidDescriptor);
-                    }
-                    let metadata = ((reservation.header_bytes as u64) << 32) |
-                        ((part as u64) << 1) |
-                        u64::from(second);
-                    (3, Some(reservation.read()), metadata, offset, length)
-                }
-            };
-            if length == 0 || offset > u32::MAX as usize || length > u32::MAX as usize {
-                return Err(CacheFrameError::InvalidDescriptor);
-            }
-            total = total.checked_add(length).ok_or(CacheFrameError::TooLarge)?;
-            if total > MAX_GOSSIP_FRAME_SIZE {
-                return Err(CacheFrameError::TooLarge);
-            }
-            let start = HEADER_BYTES + index * SEGMENT_BYTES;
-            let entry = &mut buffer[start..start + SEGMENT_BYTES];
-            entry[..8].copy_from_slice(&kind.to_le_bytes());
-            entry[8..16].copy_from_slice(&read.map_or(0, |r| r.id as u64).to_le_bytes());
-            entry[16..24].copy_from_slice(&read.map_or(0, |r| r.seq).to_le_bytes());
-            entry[24..32].copy_from_slice(&metadata.to_le_bytes());
-            entry[32..36].copy_from_slice(&(offset as u32).to_le_bytes());
-            entry[36..40].copy_from_slice(&(length as u32).to_le_bytes());
-            written += 1;
-        }
-        if written != count {
-            return Err(CacheFrameError::InvalidDescriptor);
-        }
-        buffer[12..16].copy_from_slice(&(total as u32).to_le_bytes());
-        reservation.flush().map_err(|_| CacheFrameError::Stale)?;
-        Ok(Self { descriptor: reservation.read(), expires })
+            buffer[12..16].copy_from_slice(&(total as u32).to_le_bytes());
+            Ok(())
+        })
     }
 
-    pub fn read(self) -> TCacheRead {
-        self.descriptor
+    pub fn seq(self) -> u64 {
+        self.frame.seq()
     }
 
+    /// Claim and validate the entire descriptor before interpreting any source
+    /// references.
     pub fn acquire(
         self,
-        reader: &mut Reader<Network>,
         now: Instant,
+        claim: impl FnOnce(RelayTicket) -> Option<Bytes>,
     ) -> Result<CacheFrameView, CacheFrameError> {
         if now >= self.expires {
             return Err(CacheFrameError::Expired);
         }
-        let consumer = reader
-            .inner
-            .get(self.descriptor.id)
-            .filter(|consumer| consumer.is_strict())
-            .ok_or(CacheFrameError::InvalidDescriptor)?;
-        let read = consumer.acquire_strict(self.descriptor).ok_or(CacheFrameError::Stale)?;
-        let buffer = read.buffer().map_err(|_| CacheFrameError::Stale)?.0;
+        let buffer = claim(self.frame.ticket).ok_or(CacheFrameError::Stale)?;
         if buffer.len() < HEADER_BYTES || buffer[..8] != MAGIC {
             return Err(CacheFrameError::InvalidDescriptor);
         }
@@ -170,19 +168,19 @@ impl CacheFrameRef {
         if framing_start > buffer.len() || wire_len == 0 || wire_len > MAX_GOSSIP_FRAME_SIZE {
             return Err(CacheFrameError::InvalidDescriptor);
         }
-        let descriptor_len = buffer.len();
         let view = CacheFrameView {
-            read,
-            expires: self.expires,
+            descriptor: buffer,
+            reference: self,
+            acquired: Nanos::now(),
             count,
             wire_len,
             framing_start,
-            descriptor_len,
         };
         let mut total = 0usize;
         for segment in view.segments() {
             if segment.length == 0 ||
-                segment.kind > 3 ||
+                segment.kind > 2 ||
+                (segment.kind != 0 && segment.cache != TCacheId::ControlSlot as u64) ||
                 (segment.kind == 0 &&
                     segment
                         .offset
@@ -202,17 +200,17 @@ impl CacheFrameRef {
 
 #[derive(Debug)]
 pub struct CacheFrameView {
-    read: AcquiredRead,
-    expires: Instant,
+    descriptor: Bytes,
+    reference: CacheFrameRef,
+    acquired: Nanos,
     count: usize,
     wire_len: usize,
     framing_start: usize,
-    descriptor_len: usize,
 }
 
 impl CacheFrameView {
     pub fn reference(&self) -> CacheFrameRef {
-        CacheFrameRef { descriptor: self.read.read, expires: self.expires }
+        self.reference
     }
 
     pub fn wire_len(&self) -> usize {
@@ -224,11 +222,12 @@ impl CacheFrameView {
     }
 
     pub fn descriptor_len(&self) -> usize {
-        self.descriptor_len
+        self.descriptor.len()
     }
 
-    pub fn descriptor_range(&self) -> AcquiredRange {
-        self.read.with_range(0, self.descriptor_len()).expect("acquired descriptor")
+    /// Shares the claim on the descriptor's own storage.
+    pub fn descriptor(&self) -> Bytes {
+        self.descriptor.clone()
     }
 
     pub fn acquire_segments(self, reader: &mut Reader<Network>) -> Option<AcquiredCacheFrame> {
@@ -236,7 +235,7 @@ impl CacheFrameView {
     }
 
     pub fn segments(&self) -> impl ExactSizeIterator<Item = CacheFrameSegment> + '_ {
-        self.read.buffer().expect("acquired descriptor").0[HEADER_BYTES..self.framing_start]
+        self.descriptor[HEADER_BYTES..self.framing_start]
             .chunks_exact(SEGMENT_BYTES)
             .map(|entry| CacheFrameSegment::decode(entry, self.framing_start))
     }
@@ -244,8 +243,10 @@ impl CacheFrameView {
     fn segment(&self, index: usize) -> CacheFrameSegment {
         assert!(index < self.count);
         let start = HEADER_BYTES + index * SEGMENT_BYTES;
-        let buffer = self.read.buffer().expect("acquired descriptor").0;
-        CacheFrameSegment::decode(&buffer[start..start + SEGMENT_BYTES], self.framing_start)
+        CacheFrameSegment::decode(
+            &self.descriptor[start..start + SEGMENT_BYTES],
+            self.framing_start,
+        )
     }
 }
 
@@ -283,12 +284,12 @@ impl CacheFrameSegment {
     }
 
     fn acquire_range(&self, reader: &mut TCacheReader) -> Option<AcquiredRange> {
-        if !matches!(self.kind, 1..=3) || !self.seq.is_multiple_of(super::ALIGN as u64) {
+        if !matches!(self.kind, 1..=2) || !self.seq.is_multiple_of(super::ALIGN as u64) {
             return None;
         }
         let consumer = reader.get(TCacheId::from_index(self.cache)?).filter(|c| c.is_strict())?;
         let read = consumer.descriptor(self.seq);
-        if self.kind == 3 {
+        if self.kind == 2 {
             let reference =
                 SubReservationRef { read, header_bytes: (self.metadata >> 32) as usize };
             let acquired = reference.acquire_strict(reader).ok()?;

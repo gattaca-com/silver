@@ -61,8 +61,9 @@ impl HeaderTracker {
         }
     }
 
-    pub fn retry_peer(&mut self, peer: PeerConnectionId) {
-        self.entries.retain(|key, state| key.peer != peer || matches!(state, HeaderState::Known));
+    pub fn retry_matching(&mut self, affected: impl Fn(PeerConnectionId) -> bool) {
+        self.entries
+            .retain(|key, state| !affected(key.peer) || matches!(state, HeaderState::Known));
     }
 
     pub fn remove_peer(&mut self, peer: PeerConnectionId) {

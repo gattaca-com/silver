@@ -13,10 +13,10 @@ use silver_chain_spec::SpecConfig;
 use silver_common::{
     BeaconApiRequest, BeaconStateEvent, BroadcastValidation, ClusterAdminRequest, ClusterIn,
     DataColumnsEvent, Error, GossipDomain, GossipMsgIn, GossipTopic, IngestionTime,
-    LocalGossipFailure, P2pSend, PeerControl, PeerEvent, PeerStats, RpcInbound, RpcOutbound,
-    RpcRequest, RpcRequestOutbound, SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers,
-    SlotSubnets, SyncAncestor, SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheRead,
-    TCacheTable, TILE_IDLE_WAIT, TProducer,
+    LocalGossipFailure, P2pSend, PeerControl, PeerEvent, PeerStats, RelayRejected, RpcInbound,
+    RpcOutbound, RpcRequest, RpcRequestOutbound, SLOTS_PER_EPOCH, SilverSpine,
+    SilverSpineProducers, SlotSubnets, SyncAncestor, SyncNeed, SyncUpdate, TCacheError,
+    TCacheProducer, TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
     cell_store::{CellStoreConfig, CellStoreEvent, PartialColumnsMode, StoreError},
     routes,
     ssz_view::{
@@ -30,6 +30,7 @@ use silver_common::{
 };
 use silver_gossip::{GossipHandler, GossipHandlerEvent, GossipTx, SpinEvent};
 use silver_peer::{PeerManager, SweepOutput};
+use silver_relay_pool::{GossipWriter, Refusals};
 
 use self::{
     gossip_schedule::GossipSchedule,
@@ -38,6 +39,7 @@ use self::{
     subnet_duties::{SubnetDuties, Subnets},
 };
 use crate::{
+    ControlCounters,
     cell_ingress::{CellIngress, handle_data_column_event},
     cluster::{ClusterError, SlashingProtectionConfig},
     partial_exchange::PartialExchange,
@@ -67,6 +69,8 @@ pub struct Controller {
     /// Originated messages waiting out a transient injection failure.
     originated: Vec<(GossipTopic, TCacheRead)>,
     last_tick: Instant,
+    /// The last tick saw a relay pool refuse a frame.
+    relay_refusing: bool,
     /// Set by a tick, so the redial runs on the next loop instead of beside
     /// the tick's sweep, and sees the deficits and evictions it leaves.
     redial_due: bool,
@@ -103,6 +107,12 @@ pub struct Controller {
 }
 
 impl Controller {
+    /// Borrow the same outbound storage used by this controller and its Network
+    /// tile.
+    pub fn gossip_writer_mut(&mut self) -> &mut GossipWriter {
+        &mut self.gossip_handler.tx.writer
+    }
+
     /// Build a Controller. `status` and `metadata` start empty — callers
     /// update them via `set_status` / `set_metadata` once chain state is
     /// available.
@@ -132,6 +142,7 @@ impl Controller {
             local_gossip: LocalGossipHandler::default(),
             originated: Vec::new(),
             last_tick: now,
+            relay_refusing: false,
             redial_due: false,
             last_ping: now,
             last_status: now,
@@ -435,6 +446,47 @@ impl Controller {
         self.gossip_schedule = Some(schedule);
     }
 
+    fn report_relay_pools(&mut self) {
+        let writer = &mut self.gossip_handler.tx.writer;
+        let [inbound, local, controls] = writer.pools();
+        for (pool, used, outstanding, largest_free) in [
+            (
+                inbound,
+                ControlCounters::RelayInboundUsed,
+                ControlCounters::RelayInboundOutstanding,
+                ControlCounters::RelayInboundLargestFree,
+            ),
+            (
+                local,
+                ControlCounters::RelayLocalUsed,
+                ControlCounters::RelayLocalOutstanding,
+                ControlCounters::RelayLocalLargestFree,
+            ),
+            (
+                controls,
+                ControlCounters::RelayControlUsed,
+                ControlCounters::RelayControlOutstanding,
+                ControlCounters::RelayControlLargestFree,
+            ),
+        ] {
+            used.set(pool.used() as u64);
+            outstanding.set(pool.outstanding() as u64);
+            largest_free.set(pool.largest_free() as u64);
+        }
+
+        let refusals = writer.take_refusals();
+        let refusing = refusals != Refusals::default();
+        if refusing {
+            ControlCounters::RelayRefusedDescriptors.add(refusals.descriptors);
+            ControlCounters::RelayRefusedBytes.add(refusals.bytes);
+            ControlCounters::RelayRefusedFragmentation.add(refusals.fragmentation);
+            if !self.relay_refusing {
+                silver_log::error!(?refusals, "gossip relay pool full; not relaying");
+            }
+        }
+        self.relay_refusing = refusing;
+    }
+
     fn refresh_announced_subscriptions(&mut self) {
         let generation = self.peer_manager.subscriptions_generation();
         if self.announced_subscriptions == Some(generation) {
@@ -458,7 +510,7 @@ impl Controller {
                         let iwant = tx.encode_iwant(peer, ids)?;
                         producers
                             .produce_with_ingestion(P2pSend::Gossip(iwant), IngestionTime::now());
-                        Some(iwant.tcache.seq())
+                        Some(iwant.frame.seq())
                     });
                 }
                 SpinEvent::Partial(_) |
@@ -675,6 +727,7 @@ impl Tile<SilverSpine> for Controller {
     fn on_attach(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         adapter.subscribe_broadcast::<BeaconStateEvent>();
         adapter.subscribe_broadcast::<GossipMsgIn>();
+        adapter.subscribe_broadcast::<RelayRejected>();
         adapter.subscribe_broadcast::<PeerEvent>();
         if self.cell_ingress.is_some() {
             adapter.subscribe_broadcast::<CellStoreEvent>();
@@ -698,6 +751,13 @@ impl Tile<SilverSpine> for Controller {
         }
 
         let now = Instant::now();
+        if self.gossip_handler.tx.writer.take_gap() {
+            // An IWANT write confirmation can still be queued, and a send can
+            // survive the lap. Unconfirmed requests expire without penalty.
+            if let Some(exchange) = &mut self.partial_exchange {
+                exchange.retry_unconfirmed(now);
+            }
+        }
         self.advance_gossip_domains(now, &mut adapter.producers);
         // A first-pass connection can request the full frame before the sweep.
         self.refresh_announced_subscriptions();
@@ -860,7 +920,7 @@ impl Tile<SilverSpine> for Controller {
             );
         });
 
-        adapter.consume(|mut event: PeerEvent, producers| {
+        adapter.consume(|event: PeerEvent, producers| {
             if let PeerEvent::P2pGossipInvalidMsg { topic, rejection: Some(rejection), .. } = event
             {
                 self.gossip_handler.reject(rejection.peer, topic, rejection.slot);
@@ -874,14 +934,10 @@ impl Tile<SilverSpine> for Controller {
             }
             self.sync_engine.on_peer_event(event, self.peer_manager.our_fork_digest());
 
-            if let PeerEvent::SendGossip { topic, domain, msg_hash, protobuf, .. } = &mut event {
-                // Both immediate fanout and IWANT now carry the cache owner's stamp.
-                let Some(frame) =
-                    self.gossip_handler.mcache_insert(*msg_hash, *topic, *domain, *protobuf)
-                else {
-                    return;
-                };
-                *protobuf = frame;
+            if let PeerEvent::SendGossip { topic, domain, msg_hash, protobuf, .. } = event &&
+                !self.gossip_handler.mcache_insert(msg_hash, topic, domain, protobuf.ticket)
+            {
+                return;
             }
 
             if let Some(exchange) = &mut self.partial_exchange {
@@ -1028,6 +1084,7 @@ impl Tile<SilverSpine> for Controller {
         if self.last_tick.elapsed() > Duration::from_millis(700) {
             self.last_tick = now;
             self.redial_due = true;
+            self.report_relay_pools();
             self.peer_manager.tick(now, self.gossip_handler.processed_through());
 
             if self.auto_ping && self.last_ping.elapsed() > Duration::from_secs(17) {
@@ -1082,6 +1139,8 @@ impl Tile<SilverSpine> for Controller {
                 self.peer_manager.on_broken_partial_offer(peer);
             }
         }
+        let queue_end = adapter.producers.p2p_send.queue.count();
+        self.gossip_handler.tx.writer.finish_pass(queue_end);
         if self.gossip_handler.tx.writer.next_seq() != gossip_seq {
             adapter.mark_work();
         }
@@ -1107,7 +1166,7 @@ fn advance_partial_exchange(
     exchange: &mut PartialExchange,
     ingress: &CellIngress,
     peers: &PeerManager,
-    writer: &mut TProducer,
+    writer: &mut GossipWriter,
     now: Instant,
     producers: &SilverSpineProducers,
 ) {

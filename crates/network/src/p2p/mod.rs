@@ -28,6 +28,7 @@ use silver_common::{
     P2pConnectionStats, P2pSend, P2pStreamId, PeerConnectionId, PeerId, ProtoIdentify,
     ProtoIdentifyView, RpcOutbound, RpcRequestOutbound, StreamProtocol, TCacheRead, routes, typed,
 };
+use silver_relay_pool::GossipDeliveries;
 
 use crate::{
     NetworkCounters, RemotePeer,
@@ -160,6 +161,7 @@ pub struct P2p {
     /// The ingress eviction the peers were told of, for one pass.
     announced_eviction: Option<u64>,
     peer_pass: PeerPass,
+    relays: GossipDeliveries,
 }
 
 /// A peer's due state changes only through a mutation of it or its wake
@@ -196,6 +198,7 @@ fn peer_by_connection_mut(
 }
 
 impl P2p {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         keypair: Keypair,
         endpoint: Endpoint,
@@ -204,6 +207,7 @@ impl P2p {
         inbound_limits: InboundLimits,
         congestion: TolerantCubicConfig,
         backlog_marks: BacklogMarks,
+        relays: GossipDeliveries,
     ) -> Self {
         assert!(inbound_limits.gossip_bytes_per_second > 0, "gossip byte rate must be positive");
         assert!(inbound_limits.streams_per_second > 0, "inbound stream rate must be positive");
@@ -227,6 +231,7 @@ impl P2p {
             congestion,
             backlog_marks,
             announced_eviction: None,
+            relays,
             peer_pass: PeerPass { touched: true, dirty: false, next_wake: None },
         }
     }
@@ -579,26 +584,22 @@ impl P2p {
         did_work
     }
 
-    pub fn enqueue_gossip(
-        &mut self,
-        msg: GossipMsgOut,
-        context: &mut Context,
-        now: Instant,
-    ) -> SendResult {
+    pub(crate) fn gossip_deliveries(&self) -> &GossipDeliveries {
+        &self.relays
+    }
+
+    /// Claim once for this peer after checking its connection generation.
+    pub fn enqueue_gossip(&mut self, msg: GossipMsgOut, now: Instant) -> SendResult {
         self.peer_pass.touched = true;
         let Some(peer) = peer_by_connection_mut(&mut self.peers, msg.peer_id) else {
             return SendResult::UnknownPeer;
         };
-        let result = match context
-            .reader
-            .acquire_strict_in::<routes::ControlGossip>(msg.into())
-            .map(typed::Pin::into_inner)
-        {
-            Some(acquired) => {
-                peer.send_gossip(acquired, msg.traffic, &mut self.rpc_codec_pool, now)
-            }
-            None => SendResult::Dropped(None),
+        let Some(claim) = self.relays.claim_owner(msg.frame.ticket) else {
+            NetworkCounters::GossipMsgSkipped.inc();
+            return SendResult::Dropped(Some(P2pSend::Gossip(msg)));
         };
+        let result =
+            peer.send_gossip(claim, msg.frame.seq(), msg.traffic, &mut self.rpc_codec_pool, now);
         result.map_dropped(|dropped| {
             dropped.map_or(P2pSend::Gossip(msg), |old| old.into_message(msg.peer_id))
         })
@@ -617,6 +618,7 @@ impl P2p {
         let result = match peer_by_connection_mut(&mut self.peers, peer_id) {
             Some(peer) => peer.send_segmented_gossip(
                 frame,
+                &self.relays,
                 traffic,
                 partial_cells,
                 context,
@@ -775,6 +777,8 @@ mod tests {
 
     use bytes::BytesMut;
     use quinn_proto::{ClientConfig, Connection, EndpointConfig};
+    use silver_common::MIN_GOSSIP_POOL_SIZE;
+    use silver_relay_pool::GossipWriter;
 
     use super::{admission::HANDSHAKES_BEFORE_RETRY, *};
 
@@ -809,6 +813,7 @@ mod tests {
                     InboundLimits::default(),
                     congestion,
                     BacklogMarks::default(),
+                    GossipWriter::new(MIN_GOSSIP_POOL_SIZE).deliveries(),
                 ),
                 server_socket: UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap(),
                 client_endpoint: Endpoint::new(

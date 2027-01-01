@@ -5,7 +5,7 @@ use std::{
 };
 
 use silver_common::{
-    CacheFrameError, CacheFrameRef, CacheSegment, ForkName, TProducer,
+    CacheFrameError, CacheFrameRef, CacheSegment, ForkName,
     cell_store::{CellSource, ColumnAvailability},
     ssz_view::{
         BYTES_PER_CELL, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF,
@@ -15,6 +15,7 @@ use silver_common::{
     },
 };
 use silver_gossip::{ColumnGroupKey, PartialFrame, PartsMetadata};
+use silver_relay_pool::GossipWriter;
 
 pub(super) struct PartialResponse {
     pub group: ColumnGroupKey,
@@ -28,7 +29,7 @@ pub(super) struct PartialResponse {
 impl PartialResponse {
     pub fn write(
         &self,
-        producer: &mut TProducer,
+        producer: &mut GossipWriter,
         expires: Instant,
         max_bytes: usize,
     ) -> Result<Option<(CacheFrameRef, usize)>, CacheFrameError> {

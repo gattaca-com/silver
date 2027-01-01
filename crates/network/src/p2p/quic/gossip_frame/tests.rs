@@ -6,13 +6,19 @@ use std::{
 };
 
 use silver_common::{
-    CacheFrameRef, CacheSegment, GossipTopic, GossipTraffic, GossipTrafficBytes, P2pStreamId,
-    StreamProtocol, SubLayout, SubReservationRef, TCache, TCacheId, TCacheProducer, TCacheTable,
-    TProducer, test_util::follow_producer_floor, typed,
+    CacheFrameError, CacheFrameRef, CacheSegment, GossipTopic, GossipTraffic, GossipTrafficBytes,
+    P2pStreamId, StreamProtocol, SubLayout, SubReservationRef, TCache, TCacheId, TCacheProducer,
+    TCacheTable, TProducer,
+    test_util::{TestDescriptors, follow_producer_floor},
+    typed,
 };
+use silver_relay_pool::GossipWriter;
 
 use super::*;
-use crate::p2p::streams::gossip_out::{GossipWriteState, tests::MockIo};
+use crate::p2p::streams::gossip_out::{
+    GossipWriteState,
+    tests::{MockIo, claim},
+};
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
@@ -45,7 +51,7 @@ struct Harness {
     context: Box<Context>,
     limits: Box<SegmentedGossipLimits>,
     wheel: Box<OutboundLeaseWheel>,
-    gossip: TProducer,
+    descriptors: TestDescriptors,
     columns: TProducer,
     now: Instant,
     next_peer: usize,
@@ -57,7 +63,6 @@ impl Harness {
         // zero-allocation baselines below measure only the frame path.
         NetworkCounters::CacheSegmentedAdmitted.inc();
         GossipTrafficBytes::Sent.add(GossipTraffic::CONTROL, 0);
-        let gossip = TCache::producer(TCacheId::ControlGossip, 1 << 18);
         let columns = TCache::producer(TCacheId::ControlSlot, 1 << 18);
         let rpc_out = TCache::producer(TCacheId::StorageDelivery, 1 << 16);
         let control_rpc = TCache::producer(TCacheId::ControlRpc, 1 << 16);
@@ -73,7 +78,7 @@ impl Harness {
             evict_ingress: None,
             partial_columns: true,
             reader: typed::Reader::new(TCacheTable::from_iter(
-                [&gossip, &columns, &rpc_out, &control_rpc, &cluster].map(|p| p.cache_ref()),
+                [&columns, &rpc_out, &control_rpc, &cluster].map(|p| p.cache_ref()),
             )),
         });
         context.open_tcaches().unwrap();
@@ -81,7 +86,7 @@ impl Harness {
             context,
             limits: Box::new(SegmentedGossipLimits::new(2)),
             wheel: Box::new(OutboundLeaseWheel::new(now)),
-            gossip,
+            descriptors: TestDescriptors::default(),
             columns,
             now,
             next_peer: 0,
@@ -111,7 +116,7 @@ impl Harness {
             pending.acquire(&mut validator).unwrap().accept().unwrap();
         }
         let frame = CacheFrameRef::write(
-            &mut self.gossip,
+            &mut self.descriptors,
             self.now + Duration::from_secs(1),
             b"\x4chead",
             [
@@ -137,6 +142,10 @@ impl Harness {
         (frame, reference)
     }
 
+    fn view(&self, frame: CacheFrameRef) -> Option<CacheFrameView> {
+        frame.acquire(self.now, |ticket| self.descriptors.claim(ticket)).ok()
+    }
+
     /// Each frame goes to a distinct peer, so only the global limits apply.
     fn acquire(&mut self, frame: CacheFrameRef) -> Option<SegmentedFrame> {
         self.next_peer += 1;
@@ -144,7 +153,7 @@ impl Harness {
     }
 
     fn acquire_for(&mut self, frame: CacheFrameRef, peer: usize) -> Option<SegmentedFrame> {
-        let view = frame.acquire(&mut self.context.reader, self.now).ok()?;
+        let view = self.view(frame)?;
         self.limits.acquire(
             view,
             &mut self.context,
@@ -306,7 +315,7 @@ fn fanout_has_independent_delivery_leases() {
     let (reference, _) = h.assembly(true);
     let wheel = Box::new(OutboundLeaseWheel::new(h.now));
     let mut first = h.acquire(reference).unwrap().into_writer();
-    let view = reference.acquire(&mut h.context.reader, h.now).unwrap();
+    let view = h.view(reference).unwrap();
     let mut second = h
         .limits
         .acquire(view, &mut h.context, &wheel, PeerConnectionId::new(usize::MAX, u32::MAX), h.now)
@@ -331,7 +340,7 @@ fn fanout_has_independent_delivery_leases() {
 fn byte_and_owner_limits_remain_charged_until_ack() {
     let mut h = Harness::new();
     let (reference, _) = h.assembly(true);
-    let view = reference.acquire(&mut h.context.reader, h.now).unwrap();
+    let view = h.view(reference).unwrap();
     h.limits.max_bytes = view.descriptor_len() + view.wire_len();
     h.limits.max_owners = view.segment_count() + 1;
     drop(view);
@@ -351,14 +360,14 @@ fn byte_and_owner_limits_remain_charged_until_ack() {
 #[test]
 fn adjacent_ranges_share_one_owner_without_gathering() {
     let mut h = Harness::new();
-    let mut reservation = h.gossip.reserve(64, true).unwrap();
+    let mut reservation = h.columns.reserve(64, true).unwrap();
     reservation.write_all(&[0xab; 64]).unwrap();
     let read = reservation.read();
     let reference = CacheFrameRef::write(
-        &mut h.gossip,
+        &mut h.descriptors,
         h.now + Duration::from_secs(1),
         b"",
-        [CacheSegment::Gossip { read, offset: 2, length: 4 }, CacheSegment::Gossip {
+        [CacheSegment::DataColumns { read, offset: 2, length: 4 }, CacheSegment::DataColumns {
             read,
             offset: 6,
             length: 8,
@@ -383,7 +392,7 @@ fn adjacent_ranges_share_one_owner_without_gathering() {
 fn framing_fragments_share_one_lazy_owner_until_the_last_ack() {
     let mut h = Harness::new();
     let reference = CacheFrameRef::write(
-        &mut h.gossip,
+        &mut h.descriptors,
         h.now + Duration::from_secs(1),
         b"abcdef",
         [
@@ -413,6 +422,53 @@ fn framing_fragments_share_one_lazy_owner_until_the_last_ack() {
     drop(second);
     assert_eq!(h.wheel.active_count(), 1);
     drop(third);
+    assert_eq!(h.limits.owners.get(), 0);
+    assert_eq!(h.limits.retained_bytes.get(), 0);
+    assert_eq!(h.wheel.active_count(), 0);
+}
+
+#[test]
+fn pooled_framing_keeps_one_delivery_owner_across_reordered_slices() {
+    let mut h = Harness::new();
+    let mut pool = GossipWriter::new(1 << 20);
+    let deliveries = pool.deliveries();
+    let reference = CacheFrameRef::write(
+        &mut pool,
+        h.now + Duration::from_secs(1),
+        b"abcdef",
+        [CacheSegment::Framing { offset: 4, length: 2 }, CacheSegment::Framing {
+            offset: 0,
+            length: 2,
+        }]
+        .into_iter(),
+    )
+    .unwrap();
+    let view = reference.acquire(h.now, |ticket| deliveries.claim(ticket)).unwrap();
+    let descriptor_len = view.descriptor_len();
+    let mut writer = h
+        .limits
+        .acquire(view, &mut h.context, &h.wheel, PeerConnectionId::new(1, 0), h.now)
+        .unwrap()
+        .into_writer();
+
+    pool.finish_pass(0);
+    assert!(matches!(
+        reference.acquire(h.now, |ticket| deliveries.claim(ticket)),
+        Err(CacheFrameError::Stale)
+    ));
+    let first = writer.take_chunk();
+    let last = writer.take_chunk();
+    assert!(writer.chunk().is_none());
+    drop(writer);
+    assert_eq!(first.as_ref(), b"ef");
+    assert_eq!(last.as_ref(), b"ab");
+    assert_eq!(first.as_ptr(), last.as_ptr().wrapping_add(4));
+    drop(first);
+    assert_eq!(h.limits.frames.get(), 0);
+    assert_eq!(h.limits.owners.get(), 1);
+    assert_eq!(h.limits.retained_bytes.get(), descriptor_len);
+    assert_eq!(h.wheel.active_count(), 1);
+    drop(last);
     assert_eq!(h.limits.owners.get(), 0);
     assert_eq!(h.limits.retained_bytes.get(), 0);
     assert_eq!(h.wheel.active_count(), 0);
@@ -450,7 +506,7 @@ fn partial_length_prefix_and_mixed_frames_preserve_boundaries() {
     let mut body = [0xab; 302];
     body[..2].copy_from_slice(&[0xac, 0x02]);
     let reference = CacheFrameRef::write(
-        &mut h.gossip,
+        &mut h.descriptors,
         h.now + Duration::from_secs(1),
         &body,
         [CacheSegment::Framing { offset: 0, length: 302 }].into_iter(),
@@ -462,11 +518,11 @@ fn partial_length_prefix_and_mixed_frames_preserve_boundaries() {
         GossipWriteState::Idle.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     assert_eq!(io.written, [0xac]);
     assert!(matches!(state, GossipWriteState::WritingSegments(..)));
-    let mut write = h.gossip.reserve(4, true).unwrap();
-    write.write_all(b"\x03end").unwrap();
-    let read = h.context.reader.dynamic().acquire_strict(write.read()).unwrap();
-    io.pending =
-        Some(OutboundGossip::Contiguous(h.wheel.leased(read, h.now), GossipTraffic::CONTROL));
+    io.pending = Some(OutboundGossip::Contiguous(
+        h.wheel.leased(claim(b"\x03end"), h.now),
+        0,
+        GossipTraffic::CONTROL,
+    ));
     io.budget = 0;
     state = state.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
     assert_eq!(io.written, [0xac]);
@@ -486,13 +542,13 @@ fn partial_length_prefix_and_mixed_frames_preserve_boundaries() {
 /// Partial writes count as they land, the length prefix included.
 #[test]
 fn written_bytes_count_toward_the_frame_traffic() {
-    let mut h = Harness::new();
+    let h = Harness::new();
     let traffic = GossipTraffic::of(GossipTopic::DataColumnSidecar(77));
     let before = GossipTrafficBytes::Sent.get(traffic);
-    let mut reservation = h.gossip.reserve(302, true).unwrap();
-    reservation.write_all(&[0xab; 302]).unwrap();
-    let read = h.context.reader.dynamic().acquire_strict(reservation.read()).unwrap();
-    let mut io = MockIo::new(OutboundGossip::Contiguous(h.wheel.leased(read, h.now), traffic), 7);
+    let mut io = MockIo::new(
+        OutboundGossip::Contiguous(h.wheel.leased(claim(&[0xab; 302]), h.now), 0, traffic),
+        7,
+    );
     let mut state = GossipWriteState::Idle;
     for _ in 0..100 {
         state = state.spin(&mut io, &stream(), &mut |_| unreachable!()).unwrap();
@@ -506,12 +562,13 @@ fn written_bytes_count_toward_the_frame_traffic() {
 
 #[test]
 fn contiguous_baseline_uses_one_owner_per_write_attempt() {
-    let mut h = Harness::new();
-    let mut reservation = h.gossip.reserve(64, true).unwrap();
-    reservation.write_all(&[0xab; 64]).unwrap();
-    let read = h.context.reader.dynamic().acquire_strict(reservation.read()).unwrap();
+    let h = Harness::new();
     let mut io = MockIo::new(
-        OutboundGossip::Contiguous(h.wheel.leased(read, h.now), GossipTraffic::CONTROL),
+        OutboundGossip::Contiguous(
+            h.wheel.leased(claim(&[0xab; 64]), h.now),
+            0,
+            GossipTraffic::CONTROL,
+        ),
         7,
     );
     let before = ALLOCATIONS.with(Cell::get);

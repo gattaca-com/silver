@@ -28,6 +28,7 @@ members = [
   "crates/peer",
   "crates/preset",
   "crates/proto_gen",
+  "crates/relay_pool",
   "crates/ssz",
   "crates/slashing",
   "crates/stages",
@@ -108,6 +109,7 @@ silver_observe_wire = { path = "crates/observe_wire" }
 silver_pbs = { path = "crates/pbs" }
 silver_peer = {path = "crates/peer" }
 silver_preset = { path = "crates/preset" }
+silver_relay_pool = { path = "crates/relay_pool" }
 silver_storage = { path = "crates/storage" }
 silver_engine_api = { path = "crates/engine_api" }
 flux = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}

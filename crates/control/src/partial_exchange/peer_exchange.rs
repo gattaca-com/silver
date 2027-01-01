@@ -56,6 +56,10 @@ impl PeerExchange {
         true
     }
 
+    pub fn has_sends(&self) -> bool {
+        self.sent.is_some()
+    }
+
     pub fn reset_sends(&mut self) {
         self.sent = None;
     }

@@ -22,5 +22,17 @@ silver_common::declare_counters! {
         PartialCellsRequestedOutbound,
         PartialRequestsTimedOut,
         PartialFullFallbacks,
+        RelayInboundUsed: gauge,
+        RelayInboundOutstanding: gauge,
+        RelayInboundLargestFree: gauge,
+        RelayLocalUsed: gauge,
+        RelayLocalOutstanding: gauge,
+        RelayLocalLargestFree: gauge,
+        RelayControlUsed: gauge,
+        RelayControlOutstanding: gauge,
+        RelayControlLargestFree: gauge,
+        RelayRefusedDescriptors,
+        RelayRefusedBytes,
+        RelayRefusedFragmentation,
     }
 }

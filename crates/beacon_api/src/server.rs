@@ -1742,8 +1742,8 @@ mod tests {
         BlockLookup, BlockSource, ColumnOrigin, EngineNewPayloadResp, ForkName, GossipDomain,
         HeadRoots, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MessageId, Nanos, P2pStreamId,
         PayloadFrame, PayloadResolution, PeerConnectionId, ProduceBlockFailure, ProducedBlock,
-        ServedBlock, SszCache, StreamProtocol, TCache, TCacheId, TCacheProducer, TProducer,
-        TReadMode, TileId,
+        RelayTicket, ServedBlock, SszCache, StreamProtocol, TCache, TCacheId, TCacheProducer,
+        TProducer, TReadMode, TileId,
         block_body::{BeaconBlockBodyFulu, EMPTY_SYNC_AGGREGATE},
         body_root,
         ssz_view::{
@@ -2887,7 +2887,7 @@ mod tests {
             ssz_cache: SszCache::Gossip,
             msg_hash: MessageId { id: [0; 20] },
             recv_ts: Nanos::now(),
-            protobuf: ssz,
+            protobuf: RelayTicket { instance: 0, index: 0, serial: 0 }.into(),
             ssz,
         }
     }

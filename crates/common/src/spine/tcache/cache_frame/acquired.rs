@@ -82,7 +82,7 @@ impl AcquiredCacheFrame {
         let read = AcquiredRead {
             consumer: consumer.as_ptr(),
             read: unsafe { consumer.as_ref() }.descriptor(segment.seq),
-            acquired: self.view.read.acquired,
+            acquired: self.view.acquired,
         };
         self.next += 1;
         read
@@ -95,7 +95,7 @@ impl AcquiredCacheFrame {
     }
 
     fn offset(segment: &CacheFrameSegment, read: &AcquiredRead) -> usize {
-        if segment.kind != 3 {
+        if segment.kind != 2 {
             return segment.offset;
         }
         let reference =

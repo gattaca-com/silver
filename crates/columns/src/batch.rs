@@ -1,13 +1,11 @@
 use silver_common::{
-    GossipDomain, IngestionTime, P2pStreamId, PeerEvent, SubValidation,
+    GossipDomain, IngestionTime, P2pStreamId, PeerEvent, RelayPin, SubValidation,
     cell_store::CellValidationRequest,
     column_util::KzgBatchEntry,
-    routes,
     ssz_view::{
         BYTES_PER_KZG_COMMITMENT, DataColumnSidecarFuluView, DataColumnSidecarGloasView,
         NUMBER_OF_COLUMNS,
     },
-    typed,
 };
 
 use crate::{
@@ -33,11 +31,6 @@ impl PendingCellKzg {
 
 pub(crate) type PreparedCells = [Option<PendingCellKzg>; 128];
 
-/// The gossip frame a sidecar arrived in, pinned until KZG passes so the mesh
-/// receives that exact frame, on the fork domain it came from, and never an
-/// unverified one.
-pub(crate) type GossipSidecarFrame = typed::Pin<routes::ControlGossip, routes::Columns>;
-
 /// A sidecar that passed every per-sidecar check and awaits the end-of-pass
 /// KZG batch. Holds its `TRead` so the buffer stays acquired until flush.
 pub(crate) struct PendingKzg {
@@ -51,7 +44,9 @@ pub(crate) struct PendingKzg {
     pub slot: u64,
     pub is_gloas: bool,
     pub gossip: Option<crate::validate::GossipSource>,
-    pub frame: Option<GossipSidecarFrame>,
+    /// Forward the original ticket only after KZG passes. Dropping it
+    /// without forwarding rejects the pending relay.
+    pub frame: Option<RelayPin>,
 }
 
 impl From<&PendingKzg> for PeerEvent {

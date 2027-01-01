@@ -5,7 +5,7 @@ use silver_chain_spec::SpecConfig;
 use silver_columns::cell_store::CellStore;
 use silver_common::{
     CacheFrameRef, GossipDomain, GossipTraffic, Keypair, P2pStreamId, PeerConnectionId, PeerId,
-    StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheTable, TReadMode,
+    StreamProtocol, TCache, TCacheId, TCacheProducer, TReadMode,
     cell_store::{AssemblyRequest, CommitmentContext, ContextData},
     column_util::{columns_of, data_column_sidecar_prefix_fulu},
     routes::{Cells, Network},
@@ -20,6 +20,7 @@ use silver_common::{
     typed::Reader,
 };
 use silver_peer::SyncingConfig;
+use silver_relay_pool::GossipWriter;
 
 use super::*;
 
@@ -46,7 +47,7 @@ struct Rig {
     network: Box<Reader<Network>>,
     store: CellStore,
     ingress: CellIngress,
-    output: TProducer,
+    output: GossipWriter,
     rpc_completion: silver_common::ValidatedColumn,
     exchange: PartialExchange,
     peers: PeerManager,
@@ -77,14 +78,11 @@ impl Rig {
         let columns = Box::new(
             silver_common::test_util::reader(producer.cache_ref(), "", TReadMode::Strict).unwrap(),
         );
-        let output = TCache::producer(TCacheId::ControlGossip, 1 << 20);
-        // The network side: retained on cells, strict on outgoing gossip.
-        let mut network = Box::new(Reader::<Network>::new(TCacheTable::from_iter([
-            producer.cache_ref(),
-            output.cache_ref(),
-        ])));
-        network.dynamic().open(TCacheId::ControlSlot, "", TReadMode::Strict).unwrap();
-        network.dynamic().open(TCacheId::ControlGossip, "", TReadMode::Strict).unwrap();
+        let output = GossipWriter::new(1 << 20);
+        // Descriptors live in the pool. Referenced cells still need strict pins.
+        let network = Box::new(
+            silver_common::test_util::reader(producer.cache_ref(), "", TReadMode::Strict).unwrap(),
+        );
         let exchange = PartialExchange::new(&config, custody, 0, now, PartialColumnsMode::SendOnly);
         let mut ingress = CellIngress::new(config.clone(), custody, producer, 0, now).unwrap();
         let mut store = CellStore::new(config.clone(), custody, 0, now).unwrap();
@@ -268,13 +266,18 @@ impl Rig {
         frames
     }
 
+    fn view(&mut self, frame: CacheFrameRef) -> silver_common::CacheFrameView {
+        let deliveries = self.output.deliveries();
+        frame.acquire(self.now, |ticket| deliveries.claim(ticket)).unwrap()
+    }
+
     fn wire(&mut self, frame: CacheFrameRef) -> Vec<u8> {
-        let view = frame.acquire(&mut self.network, self.now).unwrap();
-        let descriptor = view.descriptor_range();
+        let view = self.view(frame);
+        let descriptor = view.descriptor();
         let mut wire = Vec::new();
         for segment in view.segments() {
             if let Some(range) = segment.framing_range() {
-                wire.extend_from_slice(&descriptor.as_ref()[range]);
+                wire.extend_from_slice(&descriptor[range]);
             } else {
                 let range = segment.acquire(&mut self.network).unwrap();
                 wire.extend_from_slice(range.as_ref());
@@ -728,9 +731,9 @@ fn heartbeat_byte_quota_checks_the_entire_frame_before_writing() {
         rig.publish(0);
         rig.request(PEER_1, 0, 1);
         let frame = rig.spin()[0].1;
-        let wire_len = frame.acquire(&mut rig.network, rig.now).unwrap().wire_len();
+        let wire_len = rig.view(frame).wire_len();
         let budget = rig.exchange.peer_exchanges.get_mut(&PEER_1).unwrap();
-        budget.record(frame.read().seq(), budget.remaining_bytes() - wire_len + 1);
+        budget.record(frame.seq(), budget.remaining_bytes() - wire_len + 1);
         rig.request(PEER_1, 0, 2);
         let seq = rig.output.next_seq();
         assert!(rig.spin().is_empty());
@@ -741,7 +744,7 @@ fn heartbeat_byte_quota_checks_the_entire_frame_before_writing() {
         rig.now += HEARTBEAT;
         let frames = rig.spin();
         assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].1.acquire(&mut rig.network, rig.now).unwrap().wire_len(), wire_len);
+        assert_eq!(rig.view(frames[0].1).wire_len(), wire_len);
     }
 }
 
@@ -753,7 +756,7 @@ fn subscription_changes_and_slot_expiry_cannot_reset_the_heartbeat_budget() {
     rig.request(PEER_1, 0, 1);
     let frame = rig.spin()[0].1;
     let budget = rig.exchange.peer_exchanges.get_mut(&PEER_1).unwrap();
-    budget.record(frame.read().seq(), budget.remaining_bytes());
+    budget.record(frame.seq(), budget.remaining_bytes());
     for event in [
         PeerEvent::P2pGossipTopicUnsubscribe {
             p2p_peer: PEER_1,
@@ -847,4 +850,26 @@ fn unsubscribe_removes_only_the_columns_a_peer_holds() {
     assert!(rig.exchange.exchanges.is_empty());
     assert_eq!(rig.exchange.peer_exchanges[&PEER_1].per_column[0], 0);
     assert_eq!(rig.exchange.untrusted, 0);
+}
+
+#[test]
+fn queue_lap_retries_unconfirmed_batches_once_and_ignores_old_drop_events() {
+    let mut rig = Rig::new(ForkName::Gloas);
+    rig.connect(PEER_1, true, false);
+    rig.connect(PEER_2, true, false);
+    rig.publish(0);
+    rig.request(PEER_1, 0, 1);
+    rig.request(PEER_2, 0, 2);
+    let first = rig.spin();
+    assert_eq!(first.len(), 2);
+    rig.exchange.retry_unconfirmed(rig.now);
+    rig.exchange.retry_unconfirmed(rig.now);
+    assert!(rig.spin().is_empty());
+    rig.now += RETRY;
+    assert_eq!(rig.spin().len(), 2);
+    for (peer, frame) in first {
+        rig.dropped(peer, frame);
+    }
+    rig.now += RETRY;
+    assert!(rig.spin().is_empty());
 }

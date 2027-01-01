@@ -6,7 +6,7 @@ use buffa::{
     types::{encode_bytes, encode_string, string_encoded_len},
 };
 use silver_common::{
-    CacheFrameError, CacheFrameRef, CacheSegment, TProducer,
+    CacheFrameError, CacheFrameRef, CacheFrameWriter, CacheSegment,
     ssz_view::{
         BYTES_PER_CELL, BYTES_PER_KZG_PROOF,
         partial_column::{PartialSidecarPlan, parts_metadata_len, write_parts_metadata},
@@ -84,7 +84,7 @@ impl PartialFrame<'_> {
     /// row order; counts and lengths must match the plan.
     pub fn write(
         &self,
-        producer: &mut TProducer,
+        producer: &mut impl CacheFrameWriter,
         cells: impl ExactSizeIterator<Item = CacheSegment> + Clone,
         proofs: impl ExactSizeIterator<Item = CacheSegment> + Clone,
         expires: Instant,
@@ -198,7 +198,6 @@ impl<I: Iterator> ExactSizeIterator for WithLen<I> {}
 fn segment_len(segment: CacheSegment) -> usize {
     match segment {
         CacheSegment::Framing { length, .. } |
-        CacheSegment::Gossip { length, .. } |
         CacheSegment::DataColumns { length, .. } |
         CacheSegment::Shared { length, .. } => length,
     }
@@ -327,6 +326,7 @@ mod tests {
                 write_parts_metadata,
             },
         },
+        test_util::TestDescriptors,
         typed::Reader,
     };
 
@@ -353,13 +353,18 @@ mod tests {
         out
     }
 
-    fn reassemble(frame: CacheFrameRef, consumer: &mut Reader<Network>, now: Instant) -> Vec<u8> {
-        let view = frame.acquire(consumer, now).unwrap();
-        let descriptor = view.descriptor_range();
+    fn reassemble(
+        frame: CacheFrameRef,
+        descriptors: &TestDescriptors,
+        consumer: &mut Reader<Network>,
+        now: Instant,
+    ) -> Vec<u8> {
+        let view = frame.acquire(now, |ticket| descriptors.claim(ticket)).unwrap();
+        let descriptor = view.descriptor();
         let mut wire = Vec::new();
         for segment in view.segments() {
             if let Some(range) = segment.framing_range() {
-                wire.extend_from_slice(&descriptor.as_ref()[range]);
+                wire.extend_from_slice(&descriptor[range]);
             } else {
                 wire.extend_from_slice(segment.acquire(consumer).unwrap().as_ref());
             }
@@ -392,20 +397,20 @@ mod tests {
         reservation.increment_offset(len);
 
         let cells = (0..k)
-            .map(|i| CacheSegment::Gossip {
+            .map(|i| CacheSegment::DataColumns {
                 read,
                 offset: i * BYTES_PER_CELL,
                 length: BYTES_PER_CELL,
             })
             .collect();
         let proofs = (0..k)
-            .map(|i| CacheSegment::Gossip {
+            .map(|i| CacheSegment::DataColumns {
                 read,
                 offset: k * BYTES_PER_CELL + i * BYTES_PER_KZG_PROOF,
                 length: BYTES_PER_KZG_PROOF,
             })
             .collect();
-        let header = (header_bytes > 0).then_some(CacheSegment::Gossip {
+        let header = (header_bytes > 0).then_some(CacheSegment::DataColumns {
             read,
             offset: len - header_bytes,
             length: header_bytes,
@@ -427,7 +432,8 @@ mod tests {
 
     #[test]
     fn fulu_frame_matches_buffa_reference_encoding() {
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 18);
+        let mut producer = TCache::producer(TCacheId::ControlSlot, 1 << 18);
+        let mut descriptors = TestDescriptors::default();
         let mut consumer = silver_common::test_util::reader::<Network>(
             producer.cache_ref(),
             "",
@@ -449,7 +455,7 @@ mod tests {
         };
         let frame = partial
             .write(
-                &mut producer,
+                &mut descriptors,
                 cells.iter().copied(),
                 proofs.iter().copied(),
                 now + Duration::from_secs(1),
@@ -462,7 +468,7 @@ mod tests {
             reference_rpc(&group, reference_ssz(&plan, &source, header_bytes), Some(metadata));
 
         assert_eq!(partial.wire_len(), reference.len());
-        assert_eq!(reassemble(frame, &mut consumer, now), reference);
+        assert_eq!(reassemble(frame, &descriptors, &mut consumer, now), reference);
     }
 
     #[test]
@@ -486,7 +492,8 @@ mod tests {
                         .map(|index| u8::from_str_radix(&line[index..index + 2], 16).unwrap())
                 })
                 .collect();
-            let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 18);
+            let mut producer = TCache::producer(TCacheId::ControlSlot, 1 << 18);
+            let mut descriptors = TestDescriptors::default();
             let mut consumer = silver_common::test_util::reader::<Network>(
                 producer.cache_ref(),
                 "",
@@ -502,17 +509,17 @@ mod tests {
             let plan =
                 PartialSidecarPlan::new(PartialLayout::Fulu { header_bytes }, rows, 9).unwrap();
             let proof_start = plan.prefix_len() + plan.cell_count() * BYTES_PER_CELL;
-            let cells = (0..plan.cell_count()).map(|index| CacheSegment::Gossip {
+            let cells = (0..plan.cell_count()).map(|index| CacheSegment::DataColumns {
                 read,
                 offset: plan.prefix_len() + index * BYTES_PER_CELL,
                 length: BYTES_PER_CELL,
             });
-            let proofs = (0..plan.cell_count()).map(|index| CacheSegment::Gossip {
+            let proofs = (0..plan.cell_count()).map(|index| CacheSegment::DataColumns {
                 read,
                 offset: proof_start + index * BYTES_PER_KZG_PROOF,
                 length: BYTES_PER_KZG_PROOF,
             });
-            let header = (header_bytes > 0).then_some(CacheSegment::Gossip {
+            let header = (header_bytes > 0).then_some(CacheSegment::DataColumns {
                 read,
                 offset: reference.len() - header_bytes,
                 length: header_bytes,
@@ -526,9 +533,10 @@ mod tests {
                 header,
                 metadata: Some(PartsMetadata { available: 0x109, requests: 0xf6, n_rows: 9 }),
             };
-            let frame =
-                partial.write(&mut producer, cells, proofs, now + Duration::from_secs(1)).unwrap();
-            let wire = reassemble(frame, &mut consumer, now);
+            let frame = partial
+                .write(&mut descriptors, cells, proofs, now + Duration::from_secs(1))
+                .unwrap();
+            let wire = reassemble(frame, &descriptors, &mut consumer, now);
             assert_eq!(partial.wire_len(), wire.len());
             let metadata = vec![8, 0, 0, 0, 10, 0, 0, 0, 9, 3, 0xf6, 2];
             assert_eq!(wire, reference_rpc(&group, reference, Some(metadata)));
@@ -537,7 +545,8 @@ mod tests {
 
     #[test]
     fn gloas_frame_matches_buffa_reference_encoding() {
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 18);
+        let mut producer = TCache::producer(TCacheId::ControlSlot, 1 << 18);
+        let mut descriptors = TestDescriptors::default();
         let mut consumer = silver_common::test_util::reader::<Network>(
             producer.cache_ref(),
             "",
@@ -559,7 +568,7 @@ mod tests {
         };
         let frame = partial
             .write(
-                &mut producer,
+                &mut descriptors,
                 cells.iter().copied(),
                 proofs.iter().copied(),
                 now + Duration::from_secs(1),
@@ -568,12 +577,13 @@ mod tests {
 
         let reference = reference_rpc(&group, reference_ssz(&plan, &source, 0), None);
         assert_eq!(partial.wire_len(), reference.len());
-        assert_eq!(reassemble(frame, &mut consumer, now), reference);
+        assert_eq!(reassemble(frame, &descriptors, &mut consumer, now), reference);
     }
 
     #[test]
     fn frame_rejects_count_and_header_mismatches() {
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 18);
+        let mut producer = TCache::producer(TCacheId::ControlSlot, 1 << 18);
+        let mut descriptors = TestDescriptors::default();
         let now = Instant::now();
         let (cells, proofs, _, _) = source_record(&mut producer, 2, 0);
 
@@ -588,7 +598,7 @@ mod tests {
             metadata: None,
         }
         .write(
-            &mut producer,
+            &mut descriptors,
             cells.iter().copied(),
             proofs.iter().copied().take(1),
             now + Duration::from_secs(1),
@@ -609,7 +619,7 @@ mod tests {
             metadata: None,
         }
         .write(
-            &mut producer,
+            &mut descriptors,
             cells.iter().copied(),
             proofs.iter().copied(),
             now + Duration::from_secs(1),
@@ -624,7 +634,7 @@ mod tests {
             metadata: Some(PartsMetadata { available: 0, requests: 0b1, n_rows: 3 }),
         }
         .write(
-            &mut producer,
+            &mut descriptors,
             cells.iter().copied(),
             proofs.iter().copied(),
             now + Duration::from_secs(1),
@@ -634,7 +644,8 @@ mod tests {
 
     #[test]
     fn metadata_only_frame_matches_buffa_reference_encoding() {
-        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
+        let mut descriptors = TestDescriptors::default();
+        let producer = TCache::producer(TCacheId::ControlSlot, 1 << 16);
         let mut consumer = silver_common::test_util::reader::<Network>(
             producer.cache_ref(),
             "",
@@ -651,7 +662,12 @@ mod tests {
             header: None,
             metadata: Some(PartsMetadata { available: 0b11, requests: 0b100, n_rows: 4 }),
         }
-        .write(&mut producer, std::iter::empty(), std::iter::empty(), now + Duration::from_secs(1))
+        .write(
+            &mut descriptors,
+            std::iter::empty(),
+            std::iter::empty(),
+            now + Duration::from_secs(1),
+        )
         .unwrap();
 
         let mut metadata = vec![0u8; parts_metadata_len(4)];
@@ -670,7 +686,7 @@ mod tests {
         let mut reference = Vec::with_capacity(super::varint_len(rpc.len() as u64) + rpc.len());
         super::encode_varint(rpc.len() as u64, &mut reference);
         reference.extend_from_slice(&rpc);
-        assert_eq!(reassemble(frame, &mut consumer, now), reference);
+        assert_eq!(reassemble(frame, &descriptors, &mut consumer, now), reference);
 
         // Neither payload nor metadata: nothing to send.
         let empty = PartialFrame {
@@ -681,7 +697,7 @@ mod tests {
             metadata: None,
         }
         .write(
-            &mut producer,
+            &mut descriptors,
             std::iter::empty(),
             std::iter::empty(),
             now + Duration::from_secs(1),

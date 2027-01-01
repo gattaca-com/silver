@@ -21,9 +21,9 @@ use silver_common::{
     ClientVersion, ColumnOrigin, DataColumnsEvent, ELSyncStatus, EngineFcuReq, EngineGetPayloadReq,
     EnginePreparePayloadReq, EngineReq, EngineResp, Enr, ForkName, GossipTopic, HeadChange,
     HeadRoots, Identify, IpBytes, Keypair, MessageId, P2pStreamId, PayloadResolution,
-    PayloadValidationStatus, PeerConnectionId, PeerEvent, ServedBlock, SilverSpine, StreamProtocol,
-    SyncUpdate, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer,
-    block_root_fulu,
+    PayloadValidationStatus, PeerConnectionId, PeerEvent, RelayTicket, ServedBlock, SilverSpine,
+    StreamProtocol, SyncUpdate, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable,
+    TProducer, block_root_fulu,
     column_util::block_root_from_sidecar,
     routes,
     ssz_view::{
@@ -316,7 +316,7 @@ fn send_gossip(topic: GossipTopic, byte: u8, ssz: TCacheRead) -> PeerEvent {
         msg_hash: MessageId { id: [byte; 20] },
         recv_ts: Nanos::now(),
         // The boundary does not read protobuf, so no encoded payload is needed.
-        protobuf: ssz,
+        protobuf: RelayTicket { instance: 0, index: 0, serial: 0 }.into(),
         ssz,
     }
 }

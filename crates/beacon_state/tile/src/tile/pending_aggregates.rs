@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 
 use silver_beacon_state_data::{B256, Slot};
-use silver_common::{NewGossipMsg, PeerConnectionId, ssz_view::MAX_COMMITTEES_PER_SLOT};
+use silver_common::{PeerConnectionId, ssz_view::MAX_COMMITTEES_PER_SLOT};
+
+use super::gossip::ParkedGossip;
 
 pub(super) const MAX_BLOCKS: usize = 16;
 /// Room for twice the target number of aggregators voting for the same block.
@@ -20,18 +22,18 @@ struct PendingBlock {
     /// preserve their original order within each eviction priority.
     order: u64,
     reports: Reports,
-    // Unverified gossip must never pin either cache while we await a block.
-    messages: VecDeque<NewGossipMsg>,
+    // Unverified gossip must never pin the SSZ cache while we await a block.
+    messages: VecDeque<ParkedGossip>,
 }
 
 impl PendingBlock {
-    fn push(&mut self, message: NewGossipMsg) -> bool {
+    fn push(&mut self, gossip: ParkedGossip) -> bool {
+        let peer = gossip.message.stream_id.peer();
         if self.messages.len() == MAX_PER_BLOCK {
             self.messages.pop_front();
         }
-        self.messages.push_back(message);
+        self.messages.push_back(gossip);
 
-        let peer = message.stream_id.peer();
         match self.reports {
             Reports::One(first) if first != peer => {
                 self.reports = Reports::Two([first, peer]);
@@ -61,9 +63,9 @@ impl PendingAggregates {
     }
 
     /// True once, on the third distinct P2P sender for this resident root.
-    pub(super) fn insert(&mut self, root: B256, slot: Slot, message: NewGossipMsg) -> bool {
+    pub(super) fn insert(&mut self, root: B256, slot: Slot, gossip: ParkedGossip) -> bool {
         if let Some(block) = self.blocks.iter_mut().flatten().find(|block| block.root == root) {
-            return block.push(message);
+            return block.push(gossip);
         }
 
         // None sorts first, then the oldest uncorroborated root, then the
@@ -73,21 +75,22 @@ impl PendingAggregates {
             .iter_mut()
             .min_by_key(|entry| entry.as_ref().map(PendingBlock::eviction_key))
             .unwrap();
+        let reports = Reports::One(gossip.message.stream_id.peer());
         let mut messages = entry.take().map(|block| block.messages).unwrap_or_default();
         messages.clear();
-        messages.push_back(message);
+        messages.push_back(gossip);
         *entry = Some(PendingBlock {
             root,
             first_seen: slot,
             order: self.next_order,
-            reports: Reports::One(message.stream_id.peer()),
+            reports,
             messages,
         });
         self.next_order += 1;
         false
     }
 
-    pub(super) fn take(&mut self, root: &B256) -> Option<VecDeque<NewGossipMsg>> {
+    pub(super) fn take(&mut self, root: &B256) -> Option<VecDeque<ParkedGossip>> {
         self.blocks
             .iter_mut()
             .find_map(|entry| entry.take_if(|block| block.root == *root))
