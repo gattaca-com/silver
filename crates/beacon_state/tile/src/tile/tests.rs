@@ -4274,10 +4274,10 @@ fn import_test_block(
     });
 }
 
-/// The head's committees cannot vouch for a branch that left the head before
-/// the shuffling's decision slot.
+/// The side branch left the head before the shuffling's decision slot, so only
+/// its own state can give its committees, and that state is two epochs back.
 #[test]
-fn attestations_from_another_decision_branch_are_ignored() {
+fn votes_needing_several_epoch_transitions_are_ignored() {
     const HEAD: B256 = [0xCC; 32];
     const SIDE: B256 = [0xBB; 32];
     let epoch = 2;

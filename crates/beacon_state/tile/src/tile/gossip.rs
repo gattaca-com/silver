@@ -13,9 +13,9 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, EngineNewPayloadEnvelopeReq,
-    EngineNewPayloadResp, EngineReq, ExecutionBlockHeader, GossipTopic, LOCAL_GOSSIP_STREAM_ID,
-    LocalGossipFailure, MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus,
-    PeerConnectionId, PeerEvent, Pending, SyncNeed, TCacheRead, compute_subnet_for_attestation,
+    EngineNewPayloadResp, EngineReq, GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure,
+    MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus, PeerConnectionId, PeerEvent,
+    Pending, SyncNeed, TCacheRead, compute_subnet_for_attestation, envelope_block_hash_matches,
     hex32,
     metrics::timed,
     routes::{BeaconState, BlockPin, ControlGossip, EnvelopePin, PayloadCaches, PersistCaches},
@@ -240,8 +240,8 @@ impl AttestedBlock {
         matches!(self, Self::Ready { .. } | Self::NewerThanVote)
     }
 
-    /// A failed committee check. Committees come from the head's shuffling,
-    /// which an unknown block may not share.
+    /// A failed committee check. An unknown block is checked against the head's
+    /// committees, which it may not share.
     fn committee_reject(self, reason: &'static str) -> Feedback {
         match self {
             Self::Unknown => Feedback::Ignore,
@@ -250,6 +250,12 @@ impl AttestedBlock {
             }
         }
     }
+}
+
+struct VoteCommittees {
+    state_id: StateId,
+    shuffling_id: ShufflingId,
+    attested: AttestedBlock,
 }
 
 #[derive(Clone, Copy)]
@@ -349,16 +355,10 @@ impl BeaconStateTile {
             return Err(Feedback::reject("attestation data index"));
         }
 
-        let canon_id = self.epoch_start_state(self.canonical_state_id(), att_slot);
-        let att_epoch = att_slot / SLOTS_PER_EPOCH;
-        // Validate committee membership against the canonical head.
-        let view = self.state.read_view(canon_id);
-        let Some(request) = ShufflingRequest::new(&view, att_epoch) else {
-            return Err(Feedback::Ignore);
-        };
-        let shuffling_id = request.id();
-        let attested = self.check_attested_block(SingleAttestationView::data(buf), shuffling_id)?;
-        let shuffling = self.shuffling_cache.get(request);
+        let VoteCommittees { state_id, shuffling_id, attested } =
+            self.vote_committees(SingleAttestationView::data(buf))?;
+        let view = self.state.read_view(state_id);
+        let shuffling = self.shuffling_cache.get(ShufflingRequest::with_id(&view, shuffling_id));
         if committee_index >= shuffling.committees_per_slot {
             return Err(attested.committee_reject("attestation committee index out of range"));
         }
@@ -534,7 +534,9 @@ impl BeaconStateTile {
         let shuffling_id = self.unknown_root_votes.shuffling(id);
         let att_slot = data.slot();
         let block_root = *data.beacon_block_root();
-        let payload_present = match self.check_attested_block(data, shuffling_id) {
+        let vote = data.into();
+        let status = self.fork_choice.check_vote(&vote, shuffling_id, VoteSource::Gossip);
+        let payload_present = match self.attested_block(&vote, status) {
             Ok(AttestedBlock::Ready { payload_present }) => Some(payload_present),
             Ok(AttestedBlock::NewerThanVote) => None,
             Ok(attested) => {
@@ -1598,18 +1600,14 @@ impl BeaconStateTile {
             return Err(Feedback::AlreadySeen);
         }
 
-        let state_id = self.epoch_start_state(self.canonical_state_id(), parsed.agg_slot);
+        let VoteCommittees { state_id, shuffling_id, attested } =
+            self.vote_committees(parsed.agg_data)?;
         let view = self.state.read_view(state_id);
         let validator_count = view.validators.count();
         if parsed.aggregator_index >= validator_count {
             return Err(Feedback::reject("aggregator index out of range"));
         }
 
-        let Some(request) = ShufflingRequest::new(&view, parsed.att_epoch) else {
-            return Err(Feedback::Ignore);
-        };
-        let shuffling_id = request.id();
-        let attested = self.check_attested_block(parsed.agg_data, shuffling_id)?;
         if attested == AttestedBlock::Unknown {
             let root = *parsed.agg_data.beacon_block_root();
             if let Some(message) = incoming &&
@@ -1621,7 +1619,7 @@ impl BeaconStateTile {
             }
             return Err(Feedback::Ignore);
         }
-        let shuffling = self.shuffling_cache.get(request);
+        let shuffling = self.shuffling_cache.get(ShufflingRequest::with_id(&view, shuffling_id));
         if committee_index >= shuffling.committees_per_slot {
             return Err(attested.committee_reject("aggregate committee index out of range"));
         }
@@ -2210,22 +2208,55 @@ impl BeaconStateTile {
         }
     }
 
-    /// The vote's checks that need its block, its committees read from
-    /// `shuffling`.
-    fn check_attested_block(
-        &self,
+    /// Finds the vote's committees and runs the checks that need its block. The
+    /// head's state serves every block that shares its shuffling, and an
+    /// unknown one.
+    fn vote_committees(
+        &mut self,
         data: AttestationDataView<'_>,
-        shuffling: ShufflingId,
-    ) -> Result<AttestedBlock, Feedback> {
+    ) -> Result<VoteCommittees, Feedback> {
         let vote = stf::BlockVote::from(data);
-        match self.fork_choice.check_vote(&vote, shuffling, VoteSource::Gossip) {
+        let epoch = data.slot() / SLOTS_PER_EPOCH;
+        let mut state_id = self.epoch_start_state(self.canonical_state_id(), data.slot());
+        let mut shuffling_id = self.shuffling_id(state_id, epoch)?;
+        let mut status = self.fork_choice.check_vote(&vote, shuffling_id, VoteSource::Gossip);
+
+        if status == VoteStatus::Unverifiable {
+            let Some(idx) = self.fork_choice.find_node_idx(data.beacon_block_root()) else {
+                return Err(Feedback::Ignore);
+            };
+            let attested = self.fork_choice.node(idx).state_id;
+            // The signature is still unchecked, so it must not buy more than one
+            // epoch transition.
+            if self.slot_state_at(attested).slot / SLOTS_PER_EPOCH + 1 < epoch {
+                return Err(Feedback::Ignore);
+            }
+            state_id = self.epoch_start_state(attested, data.slot());
+            shuffling_id = self.shuffling_id(state_id, epoch)?;
+            status = self.fork_choice.check_vote(&vote, shuffling_id, VoteSource::Gossip);
+        }
+
+        let attested = self.attested_block(&vote, status)?;
+        Ok(VoteCommittees { state_id, shuffling_id, attested })
+    }
+
+    fn shuffling_id(&self, state_id: StateId, epoch: Epoch) -> Result<ShufflingId, Feedback> {
+        ShufflingId::from_state(&self.state.read_view(state_id), epoch).ok_or(Feedback::Ignore)
+    }
+
+    fn attested_block(
+        &self,
+        vote: &stf::BlockVote,
+        status: VoteStatus,
+    ) -> Result<AttestedBlock, Feedback> {
+        match status {
             VoteStatus::Eligible => {
                 Ok(AttestedBlock::Ready { payload_present: vote.target.payload_present })
             }
             VoteStatus::NewerThanVote => Ok(AttestedBlock::NewerThanVote),
             VoteStatus::AwaitingPayload => Ok(AttestedBlock::AwaitingPayload),
             VoteStatus::UnknownBlock => {
-                match self.pending_blocks.rejected_reason(data.beacon_block_root()) {
+                match self.pending_blocks.rejected_reason(&vote.target.block_root) {
                     Some(RejectReason::FailedTransition) => {
                         return Err(Feedback::reject("attested block failed validation"));
                     }
@@ -2931,17 +2962,4 @@ fn new_payload_envelope_req(
         hash_count,
         versioned_hashes,
     })
-}
-
-/// Spec #5770: the payload's block hash, recomputed from its body. A builder
-/// cannot sign several bodies under one hash.
-pub(super) fn envelope_block_hash_matches(signed: &[u8]) -> bool {
-    let envelope = SignedPayload::message(signed);
-    let payload = Envelope::payload(envelope);
-    ExecutionBlockHeader::gloas(
-        payload,
-        Envelope::parent_beacon_block_root(envelope),
-        Envelope::execution_requests(envelope),
-    )
-    .is_some_and(|header| header.hash() == *ExecutionPayloadView::block_hash(payload))
 }

@@ -8,11 +8,13 @@ use silver_beacon_state_data::{BodyFork, SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
     MAX_BLOBS_PER_BLOCK, PREFILL_SLOTS, PeerConnectionId, TRead,
     column_util::{self, KzgBatchEntry, KzgScratch},
+    envelope_block_hash_matches,
     merkle::B256,
+    ssz_hash_gloas::ExecutionRequestsView,
     ssz_view::{
         BYTES_PER_KZG_COMMITMENT, DataColumnSidecarFuluView, DataColumnSidecarGloasView,
-        EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadBidView, ExecutionPayloadEnvelopeView,
-        ExecutionPayloadView, NUMBER_OF_COLUMNS, SidecarLayout, SignedBeaconBlockView,
+        ExecutionPayloadBidView, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
+        NUMBER_OF_COLUMNS, SidecarLayout, SignedBeaconBlockView,
         SignedExecutionPayloadEnvelopeView,
     },
 };
@@ -99,6 +101,10 @@ struct Bid {
     prev_randao: B256,
     gas_limit: u64,
     block_hash: B256,
+    parent_block_hash: B256,
+    execution_requests_root: B256,
+    /// Of the beacon block carrying the bid.
+    parent_root: B256,
     commitments: Commitments,
 }
 
@@ -110,20 +116,32 @@ impl Bid {
             prev_randao: *ExecutionPayloadBidView::prev_randao(bid),
             gas_limit: ExecutionPayloadBidView::gas_limit(bid),
             block_hash: *ExecutionPayloadBidView::block_hash(bid),
+            parent_block_hash: *ExecutionPayloadBidView::parent_block_hash(bid),
+            execution_requests_root: *ExecutionPayloadBidView::execution_requests_root(bid),
+            parent_root: *SignedBeaconBlockView::parent_root(block),
             commitments: Commitments::new(ExecutionPayloadBidView::blob_kzg_commitments(bid))?,
         })
     }
 
-    fn matches_envelope(&self, signed: &[u8]) -> bool {
-        let envelope = SignedExecutionPayloadEnvelopeView::message(signed);
-        let payload = ExecutionPayloadEnvelopeView::payload(envelope);
-        if payload.len() < EXECUTION_PAYLOAD_FIXED_GLOAS {
+    /// Spec `verify_backfilled_execution_payload_envelope`, for an envelope
+    /// that names the block at `slot`. The walk only wants payloads the next
+    /// bid builds on.
+    fn matches_envelope(&self, signed: &[u8], slot: u64) -> bool {
+        if !SignedExecutionPayloadEnvelopeView::check_canonical(signed) {
             return false;
         }
+        let envelope = SignedExecutionPayloadEnvelopeView::message(signed);
+        let payload = ExecutionPayloadEnvelopeView::payload(envelope);
+        let requests = ExecutionPayloadEnvelopeView::execution_requests(envelope);
         ExecutionPayloadEnvelopeView::builder_index(envelope) == self.builder_index &&
+            *ExecutionPayloadEnvelopeView::parent_beacon_block_root(envelope) == self.parent_root &&
+            ExecutionPayloadView::slot_number(payload) == slot &&
             *ExecutionPayloadView::prev_randao(payload) == self.prev_randao &&
             ExecutionPayloadView::gas_limit(payload) == self.gas_limit &&
-            *ExecutionPayloadView::block_hash(payload) == self.block_hash
+            *ExecutionPayloadView::parent_hash(payload) == self.parent_block_hash &&
+            *ExecutionPayloadView::block_hash(payload) == self.block_hash &&
+            ExecutionRequestsView::hash_tree_root(requests) == self.execution_requests_root &&
+            envelope_block_hash_matches(signed)
     }
 }
 
@@ -346,8 +364,8 @@ impl Pending {
     pub(in crate::store) fn add_envelope(&mut self, signed: &[u8], slot: u64) -> bool {
         let Some(block) = self.blocks.get_mut(&slot) else { return false };
         let Some(bid) = block.bid.as_ref().filter(|_| block.envelope) else { return false };
-        if !bid.matches_envelope(signed) {
-            silver_log::warn!(slot, "backfill envelope does not match its block's bid");
+        if !bid.matches_envelope(signed, slot) {
+            silver_log::warn!(slot, "backfill envelope does not match its block");
             return false;
         }
         block.envelope = false;
@@ -382,10 +400,12 @@ impl Pending {
 
 #[cfg(test)]
 mod tests {
+    use silver_common::{ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS_ROOT, test_util::SynthBlock};
+
     use super::{
         super::fixtures::{
-            BID_BLOCK_HASH, BID_BUILDER_INDEX, GLOAS_FORK_SLOT, KZG, Tc, block_bytes,
-            envelope_bytes, fulu_blob_block, gloas_block_bytes, spec,
+            ENVELOPE_PAYLOAD_AT, GLOAS_FORK_SLOT, KZG, Tc, block_bytes, envelope_for,
+            fulu_blob_block, gloas_bid, gloas_block_bytes, hashed_envelope, spec,
         },
         *,
     };
@@ -540,30 +560,49 @@ mod tests {
         assert!(pending.blocks.contains_key(&72), "inside it");
     }
 
-    /// The envelope carries no header, so its only tie to the block is the bid
-    /// the block committed to. Reproducing it is what makes the payload ours.
+    /// The envelope carries no header, so its only tie to the block is what the
+    /// block committed to. Reproducing it is what makes the payload ours.
     #[test]
-    fn envelope_binds_to_its_blocks_bid() {
-        const ROOT: B256 = [0x5A; 32];
-        let block = gloas_block_bytes(GLOAS_FORK_SLOT, &[]);
-        let mut pending = Pending::new();
-        pending.seed_block(GLOAS_FORK_SLOT, &block, BodyFork::Gloas, 0, true);
-        assert!(pending.blocks.contains_key(&GLOAS_FORK_SLOT), "a gloas block carries a bid");
+    fn envelope_binds_to_its_block() {
+        const SLOT: u64 = GLOAS_FORK_SLOT;
+        let accepts = |block: SynthBlock, envelope: &[u8], slot| {
+            let mut pending = Pending::new();
+            pending.seed_block(slot, block.bytes(), BodyFork::Gloas, 0, true);
+            assert!(pending.blocks.contains_key(&slot), "a gloas block carries a bid");
+            assert!(!pending.add_envelope(envelope, slot + 1), "we hold no such block");
+            let accepted = pending.add_envelope(envelope, slot);
+            assert_eq!(accepted, !pending.blocks.contains_key(&slot), "only acceptance retires it");
+            accepted
+        };
 
-        let good = envelope_bytes(ROOT, BID_BUILDER_INDEX, BID_BLOCK_HASH);
-        let wrong_hash = envelope_bytes(ROOT, BID_BUILDER_INDEX, [0xFF; 32]);
-        let wrong_builder = envelope_bytes(ROOT, 0, BID_BLOCK_HASH);
-        for (envelope, slot, why) in [
-            (&wrong_hash, GLOAS_FORK_SLOT, "payload block_hash the bid did not commit to"),
-            (&wrong_builder, GLOAS_FORK_SLOT, "another builder's payload"),
-            (&good, GLOAS_FORK_SLOT + 1, "an envelope for a block we were not asked about"),
+        let (envelope, block_hash) = hashed_envelope([0x5A; 32], SLOT);
+        let bid = || {
+            gloas_bid(&[])
+                .block_hash(block_hash)
+                .execution_requests_root(*EMPTY_EXECUTION_REQUESTS_ROOT)
+        };
+        assert!(accepts(SynthBlock::gloas(SLOT, bid()), &envelope, SLOT));
+
+        let other = [0xFF; 32];
+        for (field, bid) in [
+            ("builder_index", bid().builder_index(1)),
+            ("prev_randao", bid().prev_randao(other)),
+            ("gas_limit", bid().gas_limit(1)),
+            ("parent_block_hash", bid().parent_block_hash(other)),
+            ("block_hash", bid().block_hash(other)),
+            ("execution_requests_root", bid().execution_requests_root(other)),
         ] {
-            assert!(!pending.add_envelope(envelope, slot), "refuses {why}");
+            assert!(!accepts(SynthBlock::gloas(SLOT, bid), &envelope, SLOT), "{field}");
         }
-        assert!(pending.blocks.contains_key(&GLOAS_FORK_SLOT), "a refusal leaves the block held");
+        let reparented = SynthBlock::gloas(SLOT, bid()).parent_root(other);
+        assert!(!accepts(reparented, &envelope, SLOT), "parent_beacon_block_root");
+        assert!(!accepts(SynthBlock::gloas(SLOT + 1, bid()), &envelope, SLOT + 1), "slot_number");
 
-        assert!(pending.add_envelope(&good, GLOAS_FORK_SLOT), "accepted");
-        assert!(!pending.blocks.contains_key(&GLOAS_FORK_SLOT), "acceptance retires the block");
+        let mut tampered = envelope.clone();
+        tampered[ENVELOPE_PAYLOAD_AT + 52] ^= 1;
+        assert!(!accepts(SynthBlock::gloas(SLOT, bid()), &tampered, SLOT), "state_root");
+        let truncated = &envelope[..envelope.len() - 1];
+        assert!(!accepts(SynthBlock::gloas(SLOT, bid()), truncated, SLOT), "malformed");
     }
 
     #[test]
@@ -574,10 +613,7 @@ mod tests {
             pending.blocks.contains_key(&1),
             "held, since the caller said an envelope is missing"
         );
-        assert!(
-            !pending.add_envelope(&envelope_bytes([0; 32], 0, [0; 32]), 1),
-            "but no bid can match"
-        );
+        assert!(!pending.add_envelope(&envelope_for([0; 32]), 1), "but no bid can match");
 
         pending.seed_block(
             GLOAS_FORK_SLOT,

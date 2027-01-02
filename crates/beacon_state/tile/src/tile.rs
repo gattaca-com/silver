@@ -17,6 +17,8 @@ use silver_beacon_state_data::{
     bls::{self, CheckedSignature, Signature, SignatureChecker},
     hash_tree_root_block_header,
 };
+#[cfg(feature = "ef_tests")]
+use silver_common::envelope_block_hash_matches;
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
     DataColumnsEvent, DataKind, EngineResp, GossipKind, GossipTopic, HeadChange, HeadRoots,
@@ -1380,18 +1382,11 @@ impl BeaconStateTile {
         }
     }
 
-    pub fn ef_apply_payload_attestation(&mut self, ssz: &[u8]) -> bool {
-        match self.prepare_ptc(ssz) {
-            Ok(p) => {
-                let Some(signature) = CheckedSignature::parse(&p.signature) else {
-                    return false;
-                };
-                self.commit_ptc(&p, &signature);
-                self.recompute_head(|_| {});
-                true
-            }
-            Err(_) => false,
-        }
+    /// Spec `on_payload_attestation_message`. Fork choice has no first-seen
+    /// rule, so a validator's later message replaces its vote.
+    pub fn ef_apply_payload_attestation(&mut self, ssz: &[u8]) {
+        self.seen_ptc = SeenValidators::new(0);
+        self.ef_gossip_payload_attestation(ssz);
     }
 
     /// The production verdict path minus the staged-block and envelope
@@ -1425,51 +1420,9 @@ impl BeaconStateTile {
         true
     }
 
-    pub fn ef_set_finalized_checkpoint(&mut self, cp: Checkpoint) {
-        self.fork_choice.lift_finalized(cp);
-        self.recompute_head(|_| {});
-    }
-
-    /// Overwrites `block_root`'s post-state `finalized_checkpoint` in a new
-    /// epoch entry; siblings sharing the old entry keep theirs.
-    pub fn ef_set_state_finalized_checkpoint(&mut self, block_root: &B256, cp: Checkpoint) {
-        let old = self.ef_state_of(block_root);
-        let epoch_idx = {
-            let mut g = self.state.write();
-            let mut w = g.epoch.roll_inheriting(old.epoch_idx);
-            w.state_mut().finalized_checkpoint = cp;
-            w.commit()
-        };
-        self.ef_replace_state(block_root, StateId { epoch_idx: Some(epoch_idx), ..old });
-    }
-
-    /// Overwrites `block_root`'s post-state committed bid `gas_limit` in a
-    /// child fork.
-    pub fn ef_set_state_bid_gas_limit(&mut self, block_root: &B256, gas_limit: u64) {
-        let mut fork = self.state.apply_block_view(self.ef_state_of(block_root));
-        fork.view.slot.state_mut().latest_execution_payload_bid.gas_limit = gas_limit;
-        let new = fork.commit();
-        self.ef_replace_state(block_root, new);
-    }
-
     pub fn ef_set_block_timely(&mut self, block_root: &B256, timely: bool) {
         let idx = self.fork_choice.find_node_idx(block_root).expect("block in fork choice");
         self.fork_choice.nodes[idx].timely = timely;
-    }
-
-    fn ef_state_of(&self, block_root: &B256) -> StateId {
-        let idx = self.fork_choice.find_node_idx(block_root).expect("block in fork choice");
-        self.fork_choice.node(idx).state_id
-    }
-
-    fn ef_replace_state(&mut self, block_root: &B256, new: StateId) {
-        let idx = self.fork_choice.find_node_idx(block_root).expect("block in fork choice");
-        let state_id = &mut self.fork_choice.nodes[idx].state_id;
-        let old = *state_id;
-        *state_id = new;
-        if self.last_applied == old {
-            self.last_applied = new;
-        }
     }
 
     /// The `beacon_block` gossip verdict: precheck plus proposer signature,
@@ -1516,7 +1469,7 @@ impl BeaconStateTile {
                 if self.fork_choice.is_payload_verified(&block_root) {
                     return Feedback::AlreadySeen;
                 }
-                if !gossip::envelope_block_hash_matches(ssz) {
+                if !envelope_block_hash_matches(ssz) {
                     return Feedback::reject("envelope block hash");
                 }
                 self.mark_envelope_verified(block_root, ssz);

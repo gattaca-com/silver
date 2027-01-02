@@ -52,6 +52,11 @@ impl SynthBid {
         self
     }
 
+    pub fn execution_requests_root(mut self, root: B256) -> Self {
+        self.0[192..224].copy_from_slice(&root);
+        self
+    }
+
     fn signed(self) -> Vec<u8> {
         let mut signed = vec![0u8; SIGNED_BID_PREFIX];
         write_offset(&mut signed, 0, SIGNED_BID_PREFIX);

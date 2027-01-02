@@ -55,7 +55,9 @@ pub use block_root::{block_root, block_root_fulu, body_root};
 pub use builder_bid::{BuilderBid, BuilderTerms};
 pub use client_version::ClientVersion;
 pub use custody::{Custody, CustodyChange};
-pub use execution_block_header::ExecutionBlockHeader;
+pub use execution_block_header::{
+    ExecutionBlockHeader, envelope_block_hash, envelope_block_hash_matches,
+};
 pub use node_chain::NodeChain;
 pub use payload_frame::PayloadFrame;
 pub use persisted_custody::{PersistedCustody, RaisedCustody};

@@ -2,7 +2,11 @@
 
 mod ef_common;
 
-use ef_common::{LoadedState, compare_states, iter_test_cases, loader_for, preset_tests_dir};
+use std::path::Path;
+
+use ef_common::{
+    LoadedState, compare_states, config_u64, iter_test_cases, loader_for, preset_tests_dir,
+};
 use silver_beacon_state::stf::{self, HISTORICAL_SUMMARY_PERIOD};
 use silver_beacon_state_data::EPOCHS_PER_SYNC_COMMITTEE_PERIOD;
 /// Gloas EF config: mainnet preset with Gloas active from genesis, so the
@@ -34,6 +38,10 @@ fn epoch_handler(handler_name: &str, run: impl Fn(&mut LoadedState)) {
 }
 
 fn epoch_handler_fork(fork: &str, handler_name: &str, run: impl Fn(&mut LoadedState)) {
+    epoch_handler_with_case(fork, handler_name, |_, s| run(s));
+}
+
+fn epoch_handler_with_case(fork: &str, handler_name: &str, run: impl Fn(&Path, &mut LoadedState)) {
     let base = preset_tests_dir().join(fork).join("epoch_processing").join(handler_name);
     let cases = iter_test_cases(&base);
     if cases.is_empty() {
@@ -53,7 +61,7 @@ fn epoch_handler_fork(fork: &str, handler_name: &str, run: impl Fn(&mut LoadedSt
         }
 
         let mut pre = loader(&pre_path);
-        run(&mut pre);
+        run(dir, &mut pre);
         let mut post = loader(&post_path);
 
         let diffs = compare_states(name, &mut pre, &mut post);
@@ -374,11 +382,15 @@ fn gloas_pending_deposits_churn() {
     epoch_handler_fork("gloas", "pending_deposits_churn", move |s| run_pending_deposits(&cfg, s));
 }
 
-/// EIP-8365 runs here: new `0x00` validators are dropped.
+/// EIP-8365 runs here: new `0x00` validators deposited since the fork are
+/// dropped, so a case can move the fork epoch.
 #[test]
 fn heze_pending_deposits() {
-    let cfg = heze_cfg();
-    epoch_handler_fork("heze", "pending_deposits", move |s| run_pending_deposits(&cfg, s));
+    epoch_handler_with_case("heze", "pending_deposits", |dir, s| {
+        let mut cfg = heze_cfg();
+        cfg.heze_fork_epoch = config_u64(dir, "HEZE_FORK_EPOCH").unwrap_or(0);
+        run_pending_deposits(&cfg, s);
+    });
 }
 
 #[test]

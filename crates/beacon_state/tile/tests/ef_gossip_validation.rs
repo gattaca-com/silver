@@ -17,23 +17,22 @@ use std::{
 };
 
 use ef_common::{
-    case_file, case_reference_spec, ef_tile_with_spec, init_tracing, iter_test_cases, parse_root,
+    case_file, case_reference_spec, ef_tile_with_spec, init_tracing, iter_test_cases,
     preset_tests_dir, snappy_decode,
 };
 use flux::spine::SpineAdapter;
 use serde::Deserialize;
 use silver_beacon_state::{BeaconStateTile, Feedback, SlotTicker, ssz_hash};
 use silver_beacon_state_data::{
-    BeaconBlockHeader, BeaconState, BlobParameters, BodyFork, Checkpoint, SLOTS_PER_EPOCH,
-    SpecConfig, hash_tree_root_block_header,
+    BeaconBlockHeader, BeaconState, BlobParameters, BodyFork, SLOTS_PER_EPOCH, SpecConfig,
+    hash_tree_root_block_header,
 };
 use silver_columns::tile::{DataColumnsTile, EfVerdict};
 use silver_common::{
     PayloadValidationStatus, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheRead,
     TCacheTable, TProducer,
     ssz_view::{
-        ExecutionPayloadEnvelopeView, ExecutionPayloadView, SignedBeaconBlockView,
-        SignedExecutionPayloadEnvelopeView,
+        ExecutionPayloadEnvelopeView, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView,
     },
     test_util::ShmemDir,
 };
@@ -60,8 +59,6 @@ struct Meta {
     topic: String,
     #[serde(default)]
     blocks: Vec<SetupBlock>,
-    #[serde(default)]
-    finalized_checkpoint: Option<FinalizedCheckpoint>,
     /// Absent means the start of the state's slot.
     #[serde(default)]
     current_time_ms: Option<u64>,
@@ -85,15 +82,6 @@ struct SetupBlock {
     /// Received after its slot's attestation deadline; timely otherwise.
     #[serde(default)]
     late: bool,
-}
-
-#[derive(Deserialize)]
-struct FinalizedCheckpoint {
-    epoch: u64,
-    #[serde(default)]
-    root: Option<String>,
-    #[serde(default)]
-    block: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -251,8 +239,7 @@ fn payload_status(s: &str) -> Option<PayloadValidationStatus> {
 /// `blocks[0]` is the anchor whose post-state is `state.ssz_snappy`; the rest
 /// go through the real import path so the store carries their status. Setup
 /// is store history, not gossip: the clock advances to each block's slot so
-/// the future-slot gate never applies to it. `Err` names a precondition the
-/// tile cannot be put into.
+/// the future-slot gate never applies to it.
 fn import_setup(
     tile: &mut BeaconStateTile,
     dir: &Path,
@@ -260,9 +247,8 @@ fn import_setup(
     body_fork: BodyFork,
     base_time_ms: u64,
     slot_ms: u64,
-) -> Result<(), &'static str> {
+) {
     let anchor_root = tile.ef_fork_choice().find_head();
-    let mut imported = Vec::new();
     for (i, setup) in meta.blocks.iter().enumerate() {
         let ssz = case_file(dir, &setup.block);
         let root = if i == 0 {
@@ -280,58 +266,19 @@ fn import_setup(
             tile.ef_set_block_timely(&root, !setup.late);
             root
         };
-        imported.push(root);
-        // Bid cases leave the head's setup envelope unreceived.
         if let Some(payload) = &setup.payload {
-            let unseen_head = meta.topic == "execution_payload_bid" && i + 1 == meta.blocks.len();
-            if !unseen_head {
-                let received = tile.ef_receive_execution_payload(&case_file(dir, payload));
-                assert!(received, "setup payload {payload} not accepted for {}", setup.block);
-            } else if case_path(dir, payload).exists() {
-                // `_run_bid_gas_limit_scenario` rewrites the head post-state's
-                // bid `gas_limit` after building the block and records it only
-                // in the envelope. Mirror it so the envelope matches its state.
-                let envelope = case_file(dir, payload);
-                let message = SignedExecutionPayloadEnvelopeView::message(&envelope);
-                let payload = ExecutionPayloadEnvelopeView::payload(message);
-                tile.ef_set_state_bid_gas_limit(&root, ExecutionPayloadView::gas_limit(payload));
-            }
+            let received = tile.ef_receive_execution_payload(&case_file(dir, payload));
+            assert!(received, "setup payload {payload} not accepted for {}", setup.block);
         }
         if let Some(status) = setup.payload_status.as_deref().and_then(payload_status) {
             tile.ef_payload_verdict(root, status, None);
         }
     }
-    if let Some(cp) = &meta.finalized_checkpoint {
-        let root = match (&cp.root, &cp.block) {
-            (Some(root), _) => parse_root(root),
-            (None, Some(block)) => block_root(&case_file(dir, block), body_fork),
-            (None, None) => panic!("finalized_checkpoint without root or block"),
-        };
-        let cp = Checkpoint { epoch: cp.epoch, root };
-        tile.ef_set_finalized_checkpoint(cp);
-        if tile.ef_fork_choice().finalized_checkpoint().root != root {
-            return Err("fork choice is rooted at the finalized block, never an unknown root");
-        }
-        // `activate_builders` also finalizes the post-states builder
-        // activation reads, the head's parent's included.
-        if meta.topic == "execution_payload_bid" {
-            for root in &imported {
-                tile.ef_set_state_finalized_checkpoint(root, cp);
-            }
-        }
-    }
     tile.ef_tick(base_time_ms);
-    Ok(())
 }
 
 fn received_in_setup(meta: &Meta, message: &str) -> bool {
-    let unseen_head = meta.topic == "execution_payload_bid";
-    let setup = &meta.blocks[..meta.blocks.len().saturating_sub(usize::from(unseen_head))];
-    setup.iter().any(|b| b.payload.as_deref().is_some_and(|p| p.trim() == message.trim()))
-}
-
-fn case_path(dir: &Path, stem: &str) -> PathBuf {
-    dir.join(format!("{}.ssz_snappy", stem.trim()))
+    meta.blocks.iter().any(|b| b.payload.as_deref().is_some_and(|p| p.trim() == message.trim()))
 }
 
 /// Bid cases interleave the preferences and envelopes a bid depends on; the
@@ -384,6 +331,18 @@ fn accepts_finalized_payload(tile: &BeaconStateTile, msg: &Message, ssz: &[u8], 
         ) == tile.ef_fork_choice().finalized_checkpoint().root
 }
 
+/// Silver prunes every branch that conflicts with finality, so it no longer
+/// knows the parent the spec rejects. Upstream's
+/// `setup_store_with_finalized_fork` names ignoring as the expected outcome for
+/// such a client.
+fn ignores_pruned_branch(msg: &Message, got: &str) -> bool {
+    let conflicts_with_finality = msg
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with("finalized checkpoint is not an ancestor of"));
+    conflicts_with_finality && (msg.expected.as_str(), got) == ("reject", "ignore")
+}
+
 /// Every mismatching message of one case, as `message: got, want (reason)`;
 /// `Err` names a precondition the tile cannot be put into.
 fn run_case(dir: &Path, body_fork: BodyFork) -> Result<Vec<String>, &'static str> {
@@ -394,6 +353,11 @@ fn run_case(dir: &Path, body_fork: BodyFork) -> Result<Vec<String>, &'static str
     if meta.topic == "data_column_sidecar" && meta.blocks.iter().any(|b| b.failed) {
         return Err("columns tile treats a failed block as unseen");
     }
+    // These set only `fork.current_version` back. Silver reads the state's
+    // layout from it, and Fulu alone shares its layout with the fork before.
+    if body_fork.since_gloas() && dir.to_string_lossy().ends_with("__valid_pre_fork_head_state") {
+        return Err("the state's layout is not its fork version's");
+    }
     let spec = case_spec(dir, body_fork);
     let state = snappy_decode(&dir.join("state.ssz_snappy"));
     let state = BeaconState::decompose(&state, &spec, None)
@@ -403,7 +367,7 @@ fn run_case(dir: &Path, body_fork: BodyFork) -> Result<Vec<String>, &'static str
     let mut tile = ef_tile_with_spec(state, spec);
 
     let base_time_ms = meta.current_time_ms.unwrap_or(tile.head_state_slot() * slot_ms);
-    import_setup(&mut tile, dir, &meta, body_fork, base_time_ms, slot_ms)?;
+    import_setup(&mut tile, dir, &meta, body_fork, base_time_ms, slot_ms);
 
     // Reads the columns tile hands out point back at its consumers, so it is
     // fed only once it sits where it will stay.
@@ -436,7 +400,10 @@ fn run_case(dir: &Path, body_fork: BodyFork) -> Result<Vec<String>, &'static str
                 }
             }
         };
-        if got != msg.expected && !accepts_finalized_payload(&tile, msg, &bytes, got) {
+        if got != msg.expected &&
+            !accepts_finalized_payload(&tile, msg, &bytes, got) &&
+            !ignores_pruned_branch(msg, got)
+        {
             let reason = msg.reason.as_deref().unwrap_or("");
             mismatches
                 .push(format!("{}: got {got}, want {} ({reason})", msg.message, msg.expected));
