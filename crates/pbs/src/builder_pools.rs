@@ -6,8 +6,12 @@ use silver_httpcore::{
 };
 
 /// `MAX_BUILDER_ENTRIES`: entries sharing a URL take a connection each. It
-/// bounds the requests in flight across every builder, not per builder.
+/// bounds the bids and preferences in flight across every builder, not per
+/// builder.
 pub(crate) const MAX_REQUESTS: usize = 64;
+/// Open at once across every builder. The one past `MAX_REQUESTS` is for a
+/// slot's signed block, which bids and preferences never keep waiting.
+pub(crate) const MAX_CONNECTIONS: usize = MAX_REQUESTS + 1;
 /// Half the requests in flight, so bid requests always have the rest.
 pub(crate) const PREFERENCE_CONNECTIONS: usize = MAX_REQUESTS / 2;
 /// A JSON bid listing every commitment its SSZ bound allows is about 400 KiB.
@@ -52,8 +56,8 @@ impl BuilderCall {
 }
 
 /// A pool per builder URL, each outliving its requests so the next one reuses
-/// the connection. Once `MAX_REQUESTS` URLs hold one, an idle pool is handed
-/// to the next new URL.
+/// the connection. Once `MAX_CONNECTIONS` URLs hold one, the pool idle longest
+/// is handed to the next new URL.
 pub(crate) struct BuilderPools {
     pools: Vec<BuilderPool>,
     tokens: TokenRange,
@@ -104,8 +108,9 @@ impl BuilderPools {
             return Err(PoolUnavailable::Busy);
         }
         let at = self.position(url)?;
+        self.make_room(at, registry);
         let pool = &mut self.pools[at].pool;
-        debug_assert!(pool.has_capacity(), "a pool's connections cap at MAX_REQUESTS");
+        debug_assert!(pool.has_capacity(), "a pool's connections cap at MAX_CONNECTIONS");
         self.in_flight += 1;
         let timeout = match call {
             BuilderCall::Bid | BuilderCall::Block => self.bid_timeout,
@@ -119,9 +124,32 @@ impl BuilderPools {
     }
 
     fn has_capacity(&self, call: BuilderCall) -> bool {
-        let within_share =
-            !call.is_preferences() || self.preferences_in_flight < PREFERENCE_CONNECTIONS;
-        within_share && self.in_flight < MAX_REQUESTS
+        match call {
+            BuilderCall::Block => self.in_flight < MAX_CONNECTIONS,
+            BuilderCall::Bid => self.in_flight < MAX_REQUESTS,
+            BuilderCall::Preferences | BuilderCall::PreferencesJson => {
+                self.in_flight < MAX_REQUESTS && self.preferences_in_flight < PREFERENCE_CONNECTIONS
+            }
+        }
+    }
+
+    /// Keeps the connection pool `at` is about to open within
+    /// `MAX_CONNECTIONS`.
+    fn make_room(&mut self, at: usize, registry: &Registry) {
+        if self.pools[at].pool.idle_until().is_some() {
+            return;
+        }
+        let open: usize = self.pools.iter().map(|builder| builder.pool.open_connections()).sum();
+        if open < MAX_CONNECTIONS {
+            return;
+        }
+        let (_, idle_longest) = self
+            .pools
+            .iter_mut()
+            .filter_map(|builder| Some((builder.pool.idle_until()?, &mut builder.pool)))
+            .min_by_key(|(idle_until, _)| *idle_until)
+            .expect("fewer requests are in flight than connections are open");
+        idle_longest.close_idle_longest(registry);
     }
 
     fn position(&mut self, url: &str) -> Result<usize, PoolUnavailable> {
@@ -131,17 +159,19 @@ impl BuilderPools {
         if let Some(at) = self.pools.iter().position(|pool| *pool.url == *url) {
             return Ok(at);
         }
-        let at = if self.pools.len() < MAX_REQUESTS {
+        let at = if self.pools.len() < MAX_CONNECTIONS {
             self.pools.len()
         } else {
-            let idle = self.pools.iter().position(|pool| pool.pool.is_idle());
-            idle.ok_or(PoolUnavailable::TooManyUrls)?
+            let idle = self.pools.iter().enumerate().filter(|(_, builder)| builder.pool.is_idle());
+            // A pool with nothing open has no deadline, which orders first.
+            let idle_longest = idle.min_by_key(|(_, builder)| builder.pool.idle_until());
+            idle_longest.ok_or(PoolUnavailable::TooManyUrls)?.0
         };
         let pool = HttpPool::new(
             Endpoint::Http(url.to_owned()),
-            self.tokens.share_of(at, MAX_REQUESTS),
+            self.tokens.share_of(at, MAX_CONNECTIONS),
             BufferCapacity { read: 16 << 10, write: 8 << 10, max_response: MAX_BUILDER_RESPONSE },
-            MAX_REQUESTS,
+            MAX_CONNECTIONS,
             BUILDER_IDLE_TIMEOUT,
         )
         .map_err(|_| PoolUnavailable::ServerName)?;

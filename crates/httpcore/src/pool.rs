@@ -95,6 +95,16 @@ impl PooledConnection {
         self.in_flight.is_none() && self.pending_id.is_none()
     }
 
+    /// A connection still resolving its host opens a socket later.
+    fn is_open(&self) -> bool {
+        !matches!(self.conn, Conn::Disconnected)
+    }
+
+    /// `None` unless it is open and free: `disconnect` clears the deadline.
+    fn idle_until(&self) -> Option<Instant> {
+        self.idle_deadline.filter(|_| self.is_free())
+    }
+
     /// The deadline runs from enqueue rather than from the write hitting the
     /// wire, so a connect that never completes expires on the same deadline.
     /// `now` is read only for a connection with a deadline, and once per sweep.
@@ -104,9 +114,7 @@ impl PooledConnection {
     }
 
     fn idled_out(&self, now: &mut Option<Instant>) -> bool {
-        self.is_free() &&
-            self.idle_deadline
-                .is_some_and(|deadline| *now.get_or_insert_with(Instant::now) > deadline)
+        self.idle_until().is_some_and(|deadline| *now.get_or_insert_with(Instant::now) > deadline)
     }
 
     fn enqueue(
@@ -370,6 +378,32 @@ impl HttpPool {
         self.connections.iter().all(PooledConnection::is_free)
     }
 
+    pub fn open_connections(&self) -> usize {
+        self.connections.iter().filter(|conn| conn.is_open()).count()
+    }
+
+    /// When the connection idle longest closes; `None` with none open and free.
+    pub fn idle_until(&self) -> Option<Instant> {
+        self.connections.iter().filter_map(PooledConnection::idle_until).min()
+    }
+
+    pub fn close_idle_longest(&mut self, registry: &Registry) {
+        let idle = self.connections.iter_mut().filter(|conn| conn.idle_until().is_some());
+        if let Some(conn) = idle.min_by_key(|conn| conn.idle_until()) {
+            conn.disconnect(registry);
+        }
+        self.trim_closed();
+    }
+
+    /// Only from the tail: a connection's index is its token.
+    fn trim_closed(&mut self) {
+        while self.connections.len() > 1 &&
+            self.connections.last().is_some_and(|conn| conn.is_free() && !conn.is_open())
+        {
+            self.connections.pop();
+        }
+    }
+
     /// The request fails once `timeout` has passed since this call, or at
     /// the next dispatch when its head would carry a CR or LF.
     pub fn enqueue(
@@ -379,7 +413,9 @@ impl HttpPool {
         timeout: Duration,
         registry: &Registry,
     ) {
-        let conn = match self.connections.iter().position(PooledConnection::is_free) {
+        let idle = self.connections.iter().position(|conn| conn.idle_until().is_some());
+        let free = idle.or_else(|| self.connections.iter().position(PooledConnection::is_free));
+        let conn = match free {
             Some(at) => &mut self.connections[at],
             None => {
                 let token = self.tokens.at(self.connections.len());
@@ -449,6 +485,7 @@ impl HttpPool {
                 conn.disconnect(registry);
             }
         }
+        self.trim_closed();
     }
 }
 
@@ -520,8 +557,7 @@ mod tests {
         }
 
         fn answer_ok(&mut self) {
-            let stream = self.stream.as_mut().unwrap();
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+            answer_ok(self.stream.as_mut().unwrap());
         }
     }
 
@@ -544,6 +580,82 @@ mod tests {
             }
             server();
         }
+    }
+
+    /// A pool with a connection to each of `servers`, all answered.
+    fn answered_connections<const N: usize>(
+        listener: &UnixListener,
+        socket: &Path,
+        readiness: &mut Readiness,
+    ) -> (HttpPool, [UnixStream; N]) {
+        let endpoint = Endpoint::Uds(socket.to_owned());
+        let mut pool =
+            HttpPool::new(endpoint, TokenRange::whole(), CAPACITY, N, LONG_TIMEOUT).unwrap();
+        let mut servers = std::array::from_fn(|id| {
+            pool.enqueue(id as u64, &post(b"{}"), LONG_TIMEOUT, readiness.registry());
+            listener.accept().unwrap().0
+        });
+        for (id, server) in servers.iter_mut().enumerate() {
+            answer_ok(server);
+            assert_eq!(complete(&mut pool, readiness, || {}), (id as u64, Some(200)));
+        }
+        (pool, servers)
+    }
+
+    fn answer_ok(server: &mut UnixStream) {
+        server.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+    }
+
+    fn dispatch_until(
+        pool: &mut HttpPool,
+        readiness: &mut Readiness,
+        done: impl Fn(&HttpPool) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !done(pool) {
+            assert!(Instant::now() < deadline, "the pool never got there");
+            readiness.wait(Duration::from_millis(1));
+            pool.dispatch_events(readiness.events(), readiness.registry(), &mut |_, _| {});
+        }
+    }
+
+    #[test]
+    fn a_request_takes_an_open_connection_before_a_closed_one() {
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("server.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut readiness = Readiness::new(2);
+        let (mut pool, [first, mut second]) =
+            answered_connections(&listener, &socket, &mut readiness);
+        drop(first);
+        dispatch_until(&mut pool, &mut readiness, |pool| !pool.connections[0].is_open());
+
+        pool.enqueue(9, &post(b"{}"), LONG_TIMEOUT, readiness.registry());
+        assert!(!pool.connections[0].is_open());
+        answer_ok(&mut second);
+        assert_eq!(complete(&mut pool, &mut readiness, || {}), (9, Some(200)));
+    }
+
+    #[test]
+    fn closed_connections_go_once_no_open_one_is_behind_them() {
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("server.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut readiness = Readiness::new(3);
+        let (mut pool, [first, second, mut third]) =
+            answered_connections(&listener, &socket, &mut readiness);
+        for id in 10..13 {
+            pool.enqueue(id, &post(b"{}"), LONG_TIMEOUT, readiness.registry());
+        }
+        drop((first, second));
+        dispatch_until(&mut pool, &mut readiness, |pool| {
+            pool.connections[..2].iter().all(|conn| !conn.is_open())
+        });
+        answer_ok(&mut third);
+        assert_eq!(complete(&mut pool, &mut readiness, || {}), (12, Some(200)));
+
+        drop(third);
+        dispatch_until(&mut pool, &mut readiness, |pool| pool.connections.len() == 1);
     }
 
     /// With a cap of one, the pool has capacity again only if the failed
