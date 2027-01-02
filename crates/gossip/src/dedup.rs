@@ -10,11 +10,14 @@ use silver_common::{MessageId, MessageIdHashState};
 const ROTATION_INTERVAL: Duration = Duration::from_secs(48);
 const FAST_ROTATION_INTERVAL: Duration = Duration::from_secs(12);
 const BUCKETS: usize = 16;
-/// Four times the estimated honest peak of a node on every attestation
+/// Over three times the estimated honest peak of a node on every attestation
 /// subnet: 2M ids per 768s window, 125k per bucket. The estimate is not
 /// measured. A full bucket rotates early, so a flood shortens the window
 /// instead of growing memory.
-const MAX_BUCKET_IDS: usize = 500_000;
+///
+/// The hash tables double past 458,752 ids, and 114,688 in the fast map. The
+/// slack is for removed ids, whose table entries are not always reusable.
+const MAX_BUCKET_IDS: usize = 450_000;
 const MAX_FAST_BUCKET_IDS: usize =
     MAX_BUCKET_IDS / (ROTATION_INTERVAL.as_secs() / FAST_ROTATION_INTERVAL.as_secs()) as usize;
 
@@ -143,6 +146,27 @@ mod tests {
 
         cache.remove(inserted - 1, &id(inserted - 1));
         assert!(!cache.has(&id(inserted - 1)), "a remove finds the bucket its insert used");
+    }
+
+    #[test]
+    fn refilling_a_full_bucket_after_removes_does_not_grow_it() {
+        const TABLE_CAPACITY: usize = (1 << 19) / 8 * 7;
+        const FAST_TABLE_CAPACITY: usize = (1 << 17) / 8 * 7;
+
+        let mut cache = DedupCache::default();
+        let last = MAX_BUCKET_IDS as u64 - 1;
+        for n in 0..=last {
+            cache.insert(n, id(n));
+        }
+        for n in last..last + 100 {
+            cache.remove(n, &id(n));
+            cache.insert(n + 1, id(n + 1));
+        }
+
+        assert_eq!(cache.dedup_sets[0].len(), MAX_BUCKET_IDS);
+        assert_eq!(cache.fast_sets[cache.current_fast_bucket].len(), MAX_FAST_BUCKET_IDS);
+        assert!(cache.dedup_sets[0].capacity() <= TABLE_CAPACITY);
+        assert!(cache.fast_sets.iter().all(|set| set.capacity() <= FAST_TABLE_CAPACITY));
     }
 
     #[test]
