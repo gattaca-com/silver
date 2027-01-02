@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use silver_common::{
-    ForkName, GossipTopic,
+    ForkName, GossipTopic, SLOTS_PER_EPOCH,
     json_fields::{bytes, uint64},
     ssz_view::SIGNED_PROPOSER_PREFERENCES_SIZE,
 };
@@ -12,9 +12,11 @@ use crate::{
 };
 
 pub(crate) fn post_proposer_preferences(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
-    let active = ForkName::Gloas..=ctx.wall_fork().max(ForkName::Gloas);
-    if req.eth_consensus_version.is_none_or(|fork| !active.contains(&fork)) {
-        resp.error(400, "Eth-Consensus-Version must name an active fork from gloas on");
+    // Preferences cover the next epoch's proposals, which may be past a fork.
+    let latest = ctx.spec.fork_at_slot(ctx.node_status.wall_slot + SLOTS_PER_EPOCH);
+    let accepted = ForkName::Gloas..=latest.max(ForkName::Gloas);
+    if req.eth_consensus_version.is_none_or(|fork| !accepted.contains(&fork)) {
+        resp.error(400, "Eth-Consensus-Version must name this or next epoch's fork, from gloas on");
         return;
     }
     post_submission::<SubmittedProposerPreferences>(req, ctx, resp);
@@ -130,6 +132,25 @@ mod tests {
         for body in ["", "[]", "{}", &preferences(40)] {
             let response = dispatch(&ctx, &versioned(body, Some("gloas"))).1;
             assert_eq!(status_code(&response), "400", "{body:?}");
+        }
+    }
+
+    #[test]
+    fn preferences_may_name_the_next_epochs_fork() {
+        let mut ctx = ctx();
+        (ctx.spec.gloas_fork_epoch, ctx.spec.heze_fork_epoch) = (1, 3);
+        let body = format!("[{}]", preferences(3 * SLOTS_PER_EPOCH));
+        let mut submissions = submissions();
+        for (wall_slot, accepted) in [(2 * SLOTS_PER_EPOCH - 1, false), (2 * SLOTS_PER_EPOCH, true)]
+        {
+            ctx.node_status.wall_slot = wall_slot;
+            let posted = versioned(&body, Some("heze"));
+            let (outcome, _) = dispatch_into(&ctx, &posted, &mut submissions);
+            assert_eq!(
+                matches!(outcome, Outcome::AwaitingVerdicts(_)),
+                accepted,
+                "wall slot {wall_slot}"
+            );
         }
     }
 }
