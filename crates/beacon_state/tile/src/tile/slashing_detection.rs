@@ -16,14 +16,14 @@ impl BeaconStateTile {
     /// Closed gossip keys cannot add evidence, so they skip hashing and BLS.
     /// They still decode the body, as the spec rejects malformed payloads at
     /// any key. Pulled blocks still run the full validation path, as sync
-    /// may need either block.
+    /// may need either block. A block from our own disk has no source.
     pub(super) fn admit_block(
         &mut self,
         data: &[u8],
-        source: BlockSource,
+        source: Option<BlockSource>,
         pre_verified: bool,
     ) -> Result<ParsedBlock, PrecheckError> {
-        if source == BlockSource::Gossip && SignedBeaconBlockView::check_size(data) {
+        if source == Some(BlockSource::Gossip) && SignedBeaconBlockView::check_size(data) {
             let slot = SignedBeaconBlockView::slot(data);
             let proposer_index = SignedBeaconBlockView::proposer_index(data);
             if self.detection.proposals.is_closed(slot, proposer_index, |index| {
@@ -37,21 +37,21 @@ impl BeaconStateTile {
         let parsed = self.parse_and_verify_block(data, pre_verified)?;
         let (slot, proposer_index) = (parsed.header.slot, parsed.header.proposer_index);
         let header = SignedHeader::of_block(data, &parsed.header.body_root);
-        if self.detection.proposals.observe(header, source == BlockSource::LocalGossip) {
+        if self.detection.proposals.observe(header, source == Some(BlockSource::LocalGossip)) {
             match source {
-                BlockSource::Rpc => {}
-                BlockSource::LocalGossip => {
+                None | Some(BlockSource::Rpc) => {}
+                Some(BlockSource::LocalGossip) => {
                     refuse_local(Offence::DoubleProposal, proposer_index, slot);
                     return Err(PrecheckError::SlashableProposal { slot, proposer_index });
                 }
-                BlockSource::Gossip => {
+                Some(BlockSource::Gossip) => {
                     return Err(PrecheckError::SecondProposal { slot, proposer_index });
                 }
             }
         }
         // After `observe`, so a refused block still closes its slot to the
         // proposer's next block.
-        if let Err(err) = self.check_distant_proposer(&parsed) {
+        if let Err(err) = self.check_distant_proposer(&parsed, source) {
             silver_log::warn!(head_slot = self.head_state_slot(), "{err}");
             return Err(err);
         }

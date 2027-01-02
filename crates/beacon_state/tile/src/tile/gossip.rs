@@ -2528,7 +2528,7 @@ impl BeaconStateTile {
         };
         let feedback = match m.topic {
             GossipTopic::BeaconBlock if self.sync_target.is_syncing() => {
-                match self.admit_block(data, source, pre_verified) {
+                match self.admit_block(data, Some(source), pre_verified) {
                     Ok(parsed) => Self::relay_gossip(&m, relay, Some(parsed.block_root), producers),
                     Err(err) => match self.block_gossip_verdict(&m, err.feedback()) {
                         Feedback::Reject { reason, .. } => {

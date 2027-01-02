@@ -7310,6 +7310,8 @@ fn slash_head(tile: &mut BeaconStateTile, validator: u32) {
 
 #[cfg(feature = "ef_tests")]
 mod block_relay;
+mod distant_proposer;
+mod orphan_eligibility;
 mod slashable_votes;
 
 fn non_block_relays(adapter: &mut SpineAdapter<SilverSpine>) -> Vec<GossipTopic> {

@@ -38,6 +38,7 @@ use crate::{
         attestation_pool::{AttestationPool, UnknownRootVotes},
         attestation_root_memo::AttestationRootMemo,
         bid_pool::BidPool,
+        block::DistantPace,
         block_production::{BlockProduction, Proposal},
         bls_change_pool::BlsChangePool,
         envelope_arrivals::EnvelopeArrivals,
@@ -275,6 +276,7 @@ pub struct BeaconStateTile {
     last_applied: StateId,
 
     precomputed_epochs: PrecomputedEpochs,
+    distant_pace: DistantPace,
     boundary_precompute: EpochBoundaryPrecompute,
     epoch_transition_job: Option<EpochTransitionJob>,
     justified_balances_pending: bool,
@@ -413,6 +415,7 @@ impl BeaconStateTile {
             fork_data_roots: ForkDataRoots::default(),
             last_applied: anchor,
             precomputed_epochs: PrecomputedEpochs::default(),
+            distant_pace: DistantPace::default(),
             boundary_precompute: EpochBoundaryPrecompute::Idle,
             epoch_transition_job: None,
             justified_balances_pending: false,
@@ -1475,7 +1478,7 @@ impl BeaconStateTile {
     /// The `beacon_block` gossip verdict: precheck plus proposer signature,
     /// which is what production relays on.
     pub fn ef_gossip_block(&mut self, ssz: &[u8]) -> Feedback {
-        match self.admit_block(ssz, BlockSource::Gossip, false) {
+        match self.admit_block(ssz, Some(BlockSource::Gossip), false) {
             Ok(_) => Feedback::Accept,
             Err(err) => err.feedback(),
         }

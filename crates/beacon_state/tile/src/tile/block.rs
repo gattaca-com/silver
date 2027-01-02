@@ -1,8 +1,9 @@
 use flux::spine::SpineProducers;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, BeaconBlockHeader, BodyFork, BodyOffsets, Checkpoint, Epoch, ForkWriter, SLOTS_PER_EPOCH,
-    ShufflingId, Slot, StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
+    B256, BeaconBlockHeader, BodyFork, BodyOffsets, Checkpoint, Epoch, FAR_FUTURE_EPOCH,
+    ForkWriter, SLOTS_PER_EPOCH, ShufflingId, Slot, StateId, StateReadView, StateView, bls,
+    hash_tree_root_block_header,
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
@@ -30,6 +31,24 @@ pub(super) fn lookahead_proposer(rv: &StateView<'_>, block_slot: Slot) -> Option
     let state_epoch = rv.slot.slot_number() / SLOTS_PER_EPOCH;
     let lookahead_idx = block_slot.checked_sub(state_epoch * SLOTS_PER_EPOCH)?;
     rv.epoch.proposer_at(lookahead_idx as usize)
+}
+
+/// Whether some descendant of `base` lets validator `index` propose at `epoch`.
+/// An activation `base` has not assigned yet waits out `max_seed_lookahead`.
+fn can_propose_at(base: &StateView<'_>, max_seed_lookahead: u64, index: u64, epoch: Epoch) -> bool {
+    let index = index as usize;
+    let validators = &base.validators;
+    let mut activation_epoch = FAR_FUTURE_EPOCH;
+    if index < validators.count() {
+        if validators.is_slashed(index) || validators.exit_epoch(index) <= epoch {
+            return false;
+        }
+        activation_epoch = validators.activation_epoch(index);
+    }
+    if activation_epoch == FAR_FUTURE_EPOCH {
+        activation_epoch = base.slot.current_epoch() + 1 + max_seed_lookahead;
+    }
+    activation_epoch <= epoch
 }
 
 pub(super) struct ParsedBlock {
@@ -126,9 +145,34 @@ impl StagedBlock {
     }
 }
 
+/// The first wall slot at which a remote source may have another distant
+/// proposer computed, whatever its keys and peers.
+#[derive(Default)]
+pub(super) struct DistantPace {
+    gossip: Slot,
+    rpc: Slot,
+}
+
+impl DistantPace {
+    /// Charges `source` for crossing `epochs` boundaries, if it may.
+    fn admit(&mut self, source: BlockSource, wall_slot: Slot, epochs: u64) -> bool {
+        const EPOCHS_PER_EXTRA_SLOT: u64 = 8;
+        let next_slot = match source {
+            BlockSource::Gossip => &mut self.gossip,
+            BlockSource::Rpc => &mut self.rpc,
+            BlockSource::LocalGossip => return true,
+        };
+        if wall_slot < *next_slot {
+            return false;
+        }
+        *next_slot = wall_slot + 1 + epochs / EPOCHS_PER_EXTRA_SLOT;
+        true
+    }
+}
+
 impl BeaconStateTile {
     pub fn try_apply_block(&mut self, data: &[u8], emit: impl FnMut(BeaconStateEvent)) -> Feedback {
-        match self.admit_block(data, BlockSource::Rpc, false) {
+        match self.admit_block(data, None, false) {
             Ok(parsed) => {
                 let feedback = self.apply_and_import(parsed, data, None, emit);
                 self.maybe_finalize();
@@ -156,7 +200,7 @@ impl BeaconStateTile {
         }
 
         let slot = SignedBeaconBlockView::slot(data);
-        let parsed = match self.admit_block(data, source, pre_verified) {
+        let parsed = match self.admit_block(data, Some(source), pre_verified) {
             Ok(parsed) => {
                 send_gossip(parsed.block_root, producers);
                 parsed
@@ -461,20 +505,37 @@ impl BeaconStateTile {
         Ok(parsed)
     }
 
-    /// The parent's lookahead ends with the epoch after it, so a block further
-    /// out has its proposer read from its own epoch-start state.
+    /// The parent's lookahead ends with the epoch after it. Further out the
+    /// proposer takes a state advanced from the parent, which costs one epoch
+    /// transition or more, so remote sources are paced.
     pub(super) fn check_distant_proposer(
         &mut self,
         parsed: &ParsedBlock,
+        source: Option<BlockSource>,
     ) -> Result<(), PrecheckError> {
-        let slot = parsed.header.slot;
-        if lookahead_proposer(&self.state.read_view(parsed.parent_state_id), slot).is_some() {
+        let BeaconBlockHeader { slot, parent_root, proposer_index: got, .. } = parsed.header;
+        let parent = self.state.read_view(parsed.parent_state_id);
+        if lookahead_proposer(&parent, slot).is_some() {
             return Ok(());
         }
-        let epoch_start = self.epoch_start_state(parsed.parent_state_id, slot);
-        let expected = lookahead_proposer(&self.state.read_view(epoch_start), slot)
-            .expect("an epoch-start state's lookahead covers its own epoch");
-        let got = parsed.header.proposer_index;
+        let epoch = slot / SLOTS_PER_EPOCH;
+        let epochs = epoch - parent.slot.current_epoch();
+
+        let expected = if let Some(known) = self.advanced_proposer(parent_root, slot) {
+            known
+        } else {
+            let wall_slot = self.ticker.current_slot();
+            let range_sync = source == Some(BlockSource::Rpc) && self.sync_target.is_syncing();
+            if !range_sync && source.is_some_and(|s| !self.distant_pace.admit(s, wall_slot, epochs))
+            {
+                return Err(PrecheckError::UnconfirmedProposer {
+                    proposer_index: got,
+                    block_root: parsed.block_root,
+                });
+            }
+            self.advance_to_distant_proposer(parsed)
+        };
+
         if got != expected {
             return Err(PrecheckError::ProposerLookaheadMismatch {
                 expected,
@@ -483,6 +544,39 @@ impl BeaconStateTile {
             });
         }
         Ok(())
+    }
+
+    /// The proposer at `slot` on `parent_root`, if a state already advanced
+    /// from that block covers it.
+    fn advanced_proposer(&self, parent_root: B256, slot: Slot) -> Option<u64> {
+        let head = Some(self.last_applied)
+            .filter(|&head| self.slot_state_at(head).latest_block_root == parent_root);
+        let epoch_start = self.precomputed_epochs.find(parent_root, slot / SLOTS_PER_EPOCH);
+        [head, epoch_start]
+            .into_iter()
+            .flatten()
+            .find_map(|id| lookahead_proposer(&self.state.read_view(id), slot))
+    }
+
+    /// The proposer at the block's slot, read one epoch early: the lookahead is
+    /// final by then. Only the right proposer's block pays for the last
+    /// boundary and keeps its epoch start state.
+    fn advance_to_distant_proposer(&mut self, parsed: &ParsedBlock) -> u64 {
+        let BeaconBlockHeader { slot, parent_root, proposer_index, .. } = parsed.header;
+        let epoch = slot / SLOTS_PER_EPOCH;
+        let (spec, scratch) = (&self.spec, &mut self.stf_scratch);
+        let mut fork = self.state.apply_block_view(parsed.parent_state_id);
+        stf::process_slots(spec, &mut fork, (epoch - 1) * SLOTS_PER_EPOCH, scratch);
+        let expected = lookahead_proposer(&fork.read(), slot)
+            .expect("a state's lookahead covers its next epoch");
+        if proposer_index != expected {
+            fork.discard(parsed.parent_state_id);
+            return expected;
+        }
+        stf::process_slots(spec, &mut fork, epoch * SLOTS_PER_EPOCH, scratch);
+        let epoch_start = fork.commit();
+        self.precomputed_epochs.insert(parent_root, epoch, epoch_start);
+        expected
     }
 
     /// The STF, then the fork-choice import, unless the block still waits for
@@ -994,6 +1088,8 @@ impl BeaconStateTile {
     /// the registry, which is the same up to recent deposits. Its lookahead is
     /// not: a block on another branch has the seed of that branch, so a
     /// mismatch there would drop the very block that leads to the other head.
+    /// Nor are its exits, slashings and newest keys, so without the parent
+    /// only the finalized state tells who can propose.
     fn check_parking_proposer(&self, data: &[u8], mut err: PrecheckError) -> PrecheckError {
         let (PrecheckError::ParentMissing { block_root, ref mut scheduled, .. } |
         PrecheckError::UnverifiedParentPayload { block_root, ref mut scheduled, .. }) = err
@@ -1020,8 +1116,18 @@ impl BeaconStateTile {
             return unconfirmed;
         }
 
+        let finalized_state_id = self.fork_choice.node(0).state_id;
+        let base = self.state.read_view(parent_state_id.unwrap_or(finalized_state_id));
         if !self.verify_block_signature(data, state_id, &block_root) {
+            // On the block's branch the index may hold another key.
+            if proposer_index as usize >= base.validators.count() {
+                return unconfirmed;
+            }
             return PrecheckError::InvalidSignature { block_root };
+        }
+        let block_epoch = block_slot / SLOTS_PER_EPOCH;
+        if !can_propose_at(&base, self.spec.max_seed_lookahead, proposer_index, block_epoch) {
+            return unconfirmed;
         }
         *scheduled = expected == Some(proposer_index);
         err
