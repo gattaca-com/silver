@@ -23,6 +23,7 @@ pub(super) struct Syncing {
     pub(super) ranges: Ranges,
     stall: Stall,
     target_seen: bool,
+    arrivals_stale: bool,
 }
 
 impl Syncing {
@@ -33,6 +34,7 @@ impl Syncing {
             ranges: Ranges::new(Origin::Live, BATCH, custody_columns, SETTLE_TIMEOUT),
             stall: Stall::default(),
             target_seen: false,
+            arrivals_stale: false,
         }
     }
 
@@ -55,11 +57,24 @@ impl Syncing {
     pub(super) fn on_block_rejected(&mut self) {
         self.ranges.reset();
         // A parked target may have been dropped along with a rejected parent.
+        // Its arrival can still be queued on `sync_needs`, read after this.
         self.target_seen = false;
+        self.arrivals_stale = true;
     }
 
-    pub(super) fn note_block(&mut self, root: [u8; 32]) {
-        self.target_seen |= root == self.chain_root();
+    pub(super) fn note_arrival(&mut self, root: [u8; 32]) {
+        if !self.arrivals_stale {
+            self.note_block(root);
+        }
+    }
+
+    /// True on the first receipt of this target.
+    pub(super) fn note_block(&mut self, root: [u8; 32]) -> bool {
+        if self.target_seen || root != self.chain_root() {
+            return false;
+        }
+        self.target_seen = true;
+        true
     }
 
     pub(super) fn retry_requests(
@@ -69,6 +84,7 @@ impl Syncing {
         now: Instant,
         emit: &mut impl FnMut(SyncAction) -> bool,
     ) {
+        self.arrivals_stale = false;
         // A selected link and the last RPC terminator can arrive together.
         // Settle the gap before spending the next peer's quota on a retry.
         self.advance_tail(ctx, window, now);
@@ -80,7 +96,7 @@ impl Syncing {
         // the next child. Beacon State still bounds any missing-parent chase.
         let slot = self.target.target_slot().expect("syncing has a target");
         if !self.target_seen &&
-            slot > ctx.local.finalized_slot() &&
+            ctx.admits_live_slot(slot) &&
             (ctx.local.head_slot >= slot ||
                 window.tail() >= slot ||
                 window.seen_blocks(slot).count > 0 ||

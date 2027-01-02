@@ -5,7 +5,7 @@ use std::{
 
 use fxhash::{FxHashMap, FxHashSet};
 use silver_common::{
-    DataColumnsEvent, GossipDomain, GossipTopic, PeerConnectionId, SyncNeed,
+    DataColumnsEvent, DataKind, GossipDomain, GossipTopic, PeerConnectionId, SyncNeed,
     cell_store::{AssemblyRequest, CellStoreConfig, ColumnGroupKey},
     column_util::columns_of,
 };
@@ -161,7 +161,14 @@ impl BlockAcquisition {
         }
         self.recovering = true;
         ControlCounters::PartialFullFallbacks.inc();
-        Some(SyncNeed::missing_columns(root, self.slot, self.columns))
+        // A queued completion may already have overtaken this mask.
+        // Only Data Columns can confirm a durable custody gap.
+        Some(SyncNeed::Lookup {
+            root,
+            slot: self.slot,
+            kind: DataKind::Columns,
+            columns: self.columns,
+        })
     }
 }
 

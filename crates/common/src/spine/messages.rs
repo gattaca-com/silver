@@ -12,7 +12,7 @@ use silver_beacon_state_data::{
 
 use crate::{
     CacheFrameRef, DataKind, Enr, ForkName, GossipDomain, GossipTopic, GossipTraffic, Identify,
-    LOCAL_GOSSIP_STREAM_ID, MessageId, Origin, P2pStreamId, PayloadFrame, PeerConnectionId, PeerId,
+    LOCAL_GOSSIP_STREAM_ID, MessageId, P2pStreamId, PayloadFrame, PeerConnectionId, PeerId,
     StreamProtocol, TCacheProducer, TCacheRead, TProducer,
     block_contents::BLOCK_CONTENTS_FIXED,
     column_util::columns_of,
@@ -1031,12 +1031,20 @@ pub enum SyncNeed {
     },
     /// The range backfill is working on.
     BackfillPrefill(Prefill),
+    /// Lost bytes or outstanding custody for a verified block. `columns` is
+    /// the whole gap, so it replaces the mask reported before it.
     Missing {
         root: [u8; 32],
         slot: u64,
         kind: DataKind,
         columns: u128,
-        origin: Origin,
+    },
+    /// Storage lost the bytes of a column Data Columns holds, so no `Missing`
+    /// includes it.
+    LostColumn {
+        root: [u8; 32],
+        slot: u64,
+        column: u64,
     },
     Arrived {
         root: [u8; 32],
@@ -1052,15 +1060,38 @@ pub enum SyncNeed {
         kind: DataKind,
         columns: u128,
     },
+    /// Unconfirmed demand. The referring slot may be later than the block.
+    Lookup {
+        root: [u8; 32],
+        slot: u64,
+        kind: DataKind,
+        columns: u128,
+    },
+    /// A parked child needs its parent or the parent's envelope.
+    /// `None` releases the last wait on this queue, in order with the request.
+    Dependency {
+        root: [u8; 32],
+        slot: Option<u64>,
+        kind: DataKind,
+    },
 }
 
 impl SyncNeed {
+    pub fn lookup_block(root: [u8; 32], slot: u64) -> Self {
+        Self::Lookup { root, slot, kind: DataKind::Block, columns: 0 }
+    }
+
+    /// Ordered with subsequent losses and requests for the next parent.
+    pub fn block_arrived(root: [u8; 32], slot: u64) -> Self {
+        Self::Arrived { root, slot, kind: DataKind::Block }
+    }
+
     pub fn missing_block(root: [u8; 32], slot: u64) -> Self {
-        Self::live_missing(DataKind::Block, root, slot, 0)
+        Self::Missing { root, slot, kind: DataKind::Block, columns: 0 }
     }
 
     pub fn missing_envelope(root: [u8; 32], slot: u64) -> Self {
-        Self::live_missing(DataKind::Envelope, root, slot, 0)
+        Self::Missing { root, slot, kind: DataKind::Envelope, columns: 0 }
     }
 
     pub fn envelope_arrived(root: [u8; 32], slot: u64) -> Self {
@@ -1076,15 +1107,7 @@ impl SyncNeed {
     }
 
     pub fn missing_columns(root: [u8; 32], slot: u64, columns: u128) -> Self {
-        Self::live_missing(DataKind::Columns, root, slot, columns)
-    }
-
-    pub fn missing_column(root: [u8; 32], slot: u64, column: u64) -> Self {
-        Self::missing_columns(root, slot, 1u128 << column)
-    }
-
-    fn live_missing(kind: DataKind, root: [u8; 32], slot: u64, columns: u128) -> Self {
-        Self::Missing { root, slot, kind, columns, origin: Origin::Live }
+        Self::Missing { root, slot, kind: DataKind::Columns, columns }
     }
 }
 

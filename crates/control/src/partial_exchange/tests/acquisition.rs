@@ -215,9 +215,12 @@ fn sparse_columns_include_the_highest_bit_and_cancel_all_requests_on_fallback() 
         assert!(requests.contains(&(PEER_1, 0, 0, 15)));
         assert!(requests.contains(&(PEER_1, 127, 0, 15)));
         rig.now += Duration::from_millis(750);
-        assert!(
-            matches!(rig.acquire().as_slice(), [SyncNeed::Missing { columns: missing, .. }] if *missing == columns)
-        );
+        assert_eq!(rig.acquire(), [SyncNeed::Lookup {
+            root: ROOT,
+            slot: 0,
+            kind: DataKind::Columns,
+            columns
+        }]);
         let requests = rig.requests();
         assert!(requests.contains(&(PEER_1, 0, 0, 0)));
         assert!(requests.contains(&(PEER_1, 127, 0, 0)));
@@ -249,7 +252,7 @@ fn timeout_changes_peer_then_hands_remaining_columns_to_full_recovery_once() {
     rig.now += Duration::from_millis(250);
     let recovery = rig.acquire();
     assert_eq!(recovery.len(), 1);
-    assert!(matches!(recovery[0], SyncNeed::Missing {
+    assert!(matches!(recovery[0], SyncNeed::Lookup {
         root: ROOT,
         kind: DataKind::Columns,
         columns: 2,
@@ -305,7 +308,7 @@ fn no_peers_or_no_installed_assembly_recovers_and_rejected_context_does_not() {
         }
         assert!(rig.acquire().is_empty());
         rig.now += Duration::from_millis(750);
-        assert!(matches!(rig.acquire().as_slice(), [SyncNeed::Missing {
+        assert!(matches!(rig.acquire().as_slice(), [SyncNeed::Lookup {
             root: ROOT,
             columns: 3,
             ..
@@ -336,7 +339,7 @@ fn full_layout_requests_and_recovers_only_the_custody_columns() {
     assert!(requested.contains(&0) && requested.contains(&127));
     rig.now += Duration::from_millis(750);
     assert!(
-        matches!(rig.acquire().as_slice(), [SyncNeed::Missing { columns, .. }] if *columns == custody)
+        matches!(rig.acquire().as_slice(), [SyncNeed::Lookup { columns, .. }] if *columns == custody)
     );
 
     let mut rig = Rig::with_layout(ForkName::Fulu, u128::MAX, custody);
@@ -344,7 +347,7 @@ fn full_layout_requests_and_recovers_only_the_custody_columns() {
     rig.demand(u128::MAX);
     rig.now += Duration::from_millis(750);
     assert!(
-        matches!(rig.acquire().as_slice(), [SyncNeed::Missing { columns, .. }] if *columns == custody)
+        matches!(rig.acquire().as_slice(), [SyncNeed::Lookup { columns, .. }] if *columns == custody)
     );
 }
 

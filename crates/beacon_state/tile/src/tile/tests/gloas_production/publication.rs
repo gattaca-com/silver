@@ -683,6 +683,7 @@ const BUILDER_INDEX: std::ops::Range<usize> = 108..116;
 const BLOCK_ROOT: std::ops::Range<usize> = 116..148;
 const PARENT_ROOT: std::ops::Range<usize> = 148..180;
 const PAYLOAD_BLOCK_HASH: usize = 180 + 472;
+const PAYLOAD_SLOT_NUMBER: usize = 180 + 532;
 
 struct UnseenBlockRig {
     rig: ProductionRig,
@@ -881,6 +882,26 @@ fn synced_forgery_is_refetched_at_import() {
     u.import_block();
     assert!(!u.holds(&root));
     assert!(u.rig.sync_needs().contains(&SyncNeed::missing_envelope(root, slot)));
+}
+
+#[test]
+fn refetch_after_a_forged_slot_names_the_blocks_slot() {
+    let mut u = UnseenBlockRig::new();
+    let (root, slot) = (u.root, u.rig.proposal.slot);
+    let forged = u.resigned(|envelope| envelope[PAYLOAD_SLOT_NUMBER] ^= 1);
+
+    assert_eq!(u.rig.rpc_envelope(&forged), Feedback::Ignore, "checked at import");
+    assert!(u.holds(&root));
+    u.rig.sync_needs();
+
+    u.import_block();
+    assert!(!u.holds(&root));
+    let refetches = u
+        .rig
+        .sync_needs()
+        .into_iter()
+        .filter(|need| matches!(need, SyncNeed::Missing { kind: DataKind::Envelope, .. }));
+    assert_eq!(refetches.collect::<Vec<_>>(), [SyncNeed::missing_envelope(root, slot)]);
 }
 
 #[test]

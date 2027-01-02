@@ -1,7 +1,7 @@
 use std::mem;
 
 use flux::spine::SpineProducers;
-use silver_beacon_state_data::{B256, Slot};
+use silver_beacon_state_data::{B256, SLOTS_PER_EPOCH, Slot};
 use silver_common::{
     BlockSource, EngineNewPayloadEnvelopeReq, EngineReq, Pending, SyncNeed, Unblocked, Waiting,
     hex32,
@@ -12,7 +12,7 @@ use silver_common::{
     },
 };
 
-use super::Producers;
+use super::{BeaconStateTile, Producers, pending_blocks::BlockBlocker};
 
 /// Slots a signed envelope waits for its block, its own included. A block
 /// later than that has its envelope fetched by root, like any other.
@@ -141,31 +141,6 @@ impl PendingEnvelopes {
         parked
     }
 
-    /// A lapped envelope is fetched again.
-    pub(super) fn unblock(
-        &mut self,
-        blocker: EnvelopeBlocker,
-        producers: &mut Producers,
-    ) -> Option<Pending<EnvelopeMeta, EnvelopePin>> {
-        let root = blocker.root();
-        let waiting = self.waiting_mut(blocker);
-        let mut released = waiting.unblock(&root);
-        let unblocked = released.next();
-        waiting.recycle(released);
-        match unblocked? {
-            Unblocked::Ready(pending) => Some(pending),
-            Unblocked::Lost(meta) => {
-                silver_log::warn!(
-                    block = hex32(&root),
-                    slot = meta.slot,
-                    "parked envelope lapped; refetching"
-                );
-                self.request(root, meta.slot, producers);
-                None
-            }
-        }
-    }
-
     /// The EL has the envelope, so its verdict is pending even when the ring
     /// lapped the copy held here.
     pub(super) fn awaits_verdict(&self, block_root: &B256) -> bool {
@@ -250,17 +225,14 @@ impl PendingEnvelopes {
         &mut self,
         block_root: B256,
         mut envelope: Pending<EnvelopeMeta, EnvelopePin>,
-        producers: &mut Producers,
-    ) {
+    ) -> bool {
         envelope.meta.unanswered = true;
-        let slot = envelope.meta.slot;
-        if !self.park(EnvelopeBlocker::Verdict(block_root), envelope) {
-            self.request(block_root, slot, producers);
-        }
+        self.park(EnvelopeBlocker::Verdict(block_root), envelope)
     }
 
     /// Runs once per `wall_slot`. `request` builds the EL request; an envelope
-    /// it has none for waits on. A lapped copy is fetched again.
+    /// it has none for waits on. Returns the roots of lapped copies, in the
+    /// buffer to hand back with `recycle_roots`.
     pub(super) fn resend_unanswered(
         &mut self,
         wall_slot: Slot,
@@ -269,9 +241,10 @@ impl PendingEnvelopes {
             B256,
             &Pending<EnvelopeMeta, EnvelopePin>,
         ) -> Option<EngineNewPayloadEnvelopeReq>,
-    ) {
+    ) -> Vec<B256> {
+        let mut lapped = mem::take(&mut self.spare_roots);
         if wall_slot <= self.resent_slot {
-            return;
+            return lapped;
         }
         self.resent_slot = wall_slot;
         self.awaiting_verdict.trim(|root, waiting| {
@@ -285,7 +258,7 @@ impl PendingEnvelopes {
                         slot = envelope.meta.slot,
                         "unanswered envelope lapped; refetching"
                     );
-                    producers.produce(SyncNeed::missing_envelope(*root, envelope.meta.slot));
+                    lapped.push(*root);
                     return false;
                 }
                 if let Some(req) = request(*root, envelope) {
@@ -295,11 +268,48 @@ impl PendingEnvelopes {
                 true
             })
         });
+        lapped
+    }
+}
+
+impl BeaconStateTile {
+    /// A lapped envelope is fetched again.
+    pub(super) fn unblock_envelope(
+        &mut self,
+        blocker: EnvelopeBlocker,
+        producers: &mut Producers,
+    ) -> Option<Pending<EnvelopeMeta, EnvelopePin>> {
+        let root = blocker.root();
+        let waiting = self.pending_envelopes.waiting_mut(blocker);
+        let mut released = waiting.unblock(&root);
+        let unblocked = released.next();
+        waiting.recycle(released);
+        match unblocked? {
+            Unblocked::Ready(pending) => Some(pending),
+            Unblocked::Lost(meta) => {
+                silver_log::warn!(
+                    block = hex32(&root),
+                    slot = meta.slot,
+                    "parked envelope lapped; refetching"
+                );
+                self.request_envelope(root, producers);
+                None
+            }
+        }
     }
 
-    /// A held envelope needs no second copy.
-    pub(super) fn request(&self, block_root: B256, slot: Slot, producers: &mut Producers) {
-        if !self.holds(&block_root) {
+    /// The block names the slot, as nothing checked an envelope that parked
+    /// ahead of it.
+    pub(super) fn request_envelope(&self, block_root: B256, producers: &mut Producers) {
+        if self.pending_envelopes.holds(&block_root) {
+            return;
+        }
+        let Some(idx) = self.fork_choice.find_node_idx(&block_root) else { return };
+        let slot = self.fork_choice.node(idx).slot;
+        if slot <= self.fork_choice.finalized_checkpoint().epoch * SLOTS_PER_EPOCH {
+            // A live child can still need the bootstrap anchor's envelope.
+            self.request_dependency(BlockBlocker::ParentPayloadVerified(block_root), producers);
+        } else {
             producers.produce(SyncNeed::missing_envelope(block_root, slot));
         }
     }

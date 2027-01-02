@@ -401,7 +401,7 @@ impl CellHandler {
                     !self.pending.has_root(&root);
                 if self.pending.admit(request, now) {
                     if first_for_root {
-                        producers.produce(SyncNeed::missing_block(root, request.slot));
+                        producers.produce(SyncNeed::lookup_block(root, request.slot));
                     }
                 } else {
                     let _ = request.pending.data.cancel(&mut self.reader);
@@ -483,7 +483,7 @@ impl CellHandler {
                     Self::verdict(request.origin, request.block_root, false, producers);
                 }
                 HeaderOutcome::AwaitParent { root, slot } => {
-                    producers.produce(SyncNeed::missing_block(root, slot))
+                    producers.produce(SyncNeed::lookup_block(root, slot))
                 }
                 HeaderOutcome::Ignore => {}
             }
