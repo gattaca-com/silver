@@ -525,6 +525,7 @@ pub fn ef_tile_with_spec(
         CheckpointState::Trusted(state),
         None,
         EngineConfig::default().get_payload_timeout(),
+        None,
         ValidatorCustody::new(NodeId::new(&[0; 32]), 8),
         0,
     );

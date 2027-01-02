@@ -173,6 +173,7 @@ fn finalized_state_loads() {
         checkpoint,
         None,
         silver_config::EngineConfig::default().get_payload_timeout(),
+        None,
         ValidatorCustody::new(NodeId::new(&[0; 32]), 8),
         0,
     );
@@ -328,6 +329,7 @@ fn tile_apply_block_ef_fixture() {
         CheckpointState::trusted(&pre_ssz, &spec, &[]),
         None,
         silver_config::EngineConfig::default().get_payload_timeout(),
+        None,
         ValidatorCustody::new(NodeId::new(&[0; 32]), 8),
         0,
     );

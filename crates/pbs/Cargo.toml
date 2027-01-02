@@ -19,5 +19,8 @@ silver_httpcore.workspace = true
 silver_log.workspace = true
 silver_ssz.workspace = true
 
+[dev-dependencies]
+silver_common = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

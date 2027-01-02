@@ -9,18 +9,18 @@ use silver_httpcore::{
 /// bounds the requests in flight across every builder, not per builder.
 pub(crate) const MAX_REQUESTS: usize = 64;
 /// Half the requests in flight, so bid requests always have the rest.
-pub(crate) const PREFERENCE_CONNECTIONS: usize = MAX_REQUESTS / 2;
+pub(crate) const ADVANCE_CONNECTIONS: usize = MAX_REQUESTS / 2;
 /// A JSON bid listing every commitment its SSZ bound allows is about 400 KiB.
-/// Preference and block answers are a status and an error message.
+/// The other calls' answers are at most a status and an error message.
 const MAX_BUILDER_RESPONSE: usize = 1 << 20;
 /// About a slot: a bid and its block submission share a connection, and
 /// connections a caller made the node open are given back soon after.
 const BUILDER_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
-/// Nothing waits on preferences but the VC, and a timed-out entry makes it
+/// No proposal waits on these calls. A timed-out preferences entry makes the VC
 /// send its whole request again.
-const PREFERENCES_TIMEOUT: Duration = Duration::from_secs(1);
-/// A request id's top two bits name its call.
-const CALL_SHIFT: u32 = 62;
+const ADVANCE_TIMEOUT: Duration = Duration::from_secs(1);
+/// A request id's top three bits name its call.
+const CALL_SHIFT: u32 = 61;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BuilderCall {
@@ -28,6 +28,7 @@ pub(crate) enum BuilderCall {
     Block,
     Preferences,
     PreferencesJson,
+    Status,
 }
 
 impl BuilderCall {
@@ -41,13 +42,15 @@ impl BuilderCall {
             0 => Self::Bid,
             1 => Self::Block,
             2 => Self::Preferences,
-            _ => Self::PreferencesJson,
+            3 => Self::PreferencesJson,
+            _ => Self::Status,
         };
         (call, tagged & ((1 << CALL_SHIFT) - 1))
     }
 
-    fn is_preferences(self) -> bool {
-        matches!(self, Self::Preferences | Self::PreferencesJson)
+    /// Sent ahead of a proposal rather than during one.
+    fn is_advance(self) -> bool {
+        matches!(self, Self::Preferences | Self::PreferencesJson | Self::Status)
     }
 }
 
@@ -59,7 +62,7 @@ pub(crate) struct BuilderPools {
     tokens: TokenRange,
     bid_timeout: Duration,
     in_flight: usize,
-    preferences_in_flight: usize,
+    advance_in_flight: usize,
 }
 
 /// One builder's connections, shared by every call to it.
@@ -88,7 +91,7 @@ impl PoolUnavailable {
 
 impl BuilderPools {
     pub(crate) fn new(tokens: TokenRange, bid_timeout: Duration) -> Self {
-        Self { pools: Vec::new(), tokens, bid_timeout, in_flight: 0, preferences_in_flight: 0 }
+        Self { pools: Vec::new(), tokens, bid_timeout, in_flight: 0, advance_in_flight: 0 }
     }
 
     /// `dispatch_events` answers under `call` and `id`.
@@ -107,20 +110,18 @@ impl BuilderPools {
         let pool = &mut self.pools[at].pool;
         debug_assert!(pool.has_capacity(), "a pool's connections cap at MAX_REQUESTS");
         self.in_flight += 1;
-        let timeout = match call {
-            BuilderCall::Bid | BuilderCall::Block => self.bid_timeout,
-            BuilderCall::Preferences | BuilderCall::PreferencesJson => {
-                self.preferences_in_flight += 1;
-                PREFERENCES_TIMEOUT
-            }
+        let timeout = if call.is_advance() {
+            self.advance_in_flight += 1;
+            ADVANCE_TIMEOUT
+        } else {
+            self.bid_timeout
         };
         pool.enqueue(call.tagged(id), request, timeout, registry);
         Ok(())
     }
 
     fn has_capacity(&self, call: BuilderCall) -> bool {
-        let within_share =
-            !call.is_preferences() || self.preferences_in_flight < PREFERENCE_CONNECTIONS;
+        let within_share = !call.is_advance() || self.advance_in_flight < ADVANCE_CONNECTIONS;
         within_share && self.in_flight < MAX_REQUESTS
     }
 
@@ -162,17 +163,22 @@ impl BuilderPools {
         registry: &Registry,
         on_answered: &mut impl FnMut(&str, BuilderCall, u64, Result<ClientResponse<'_>, &str>),
     ) {
-        let Self { pools, in_flight, preferences_in_flight, .. } = self;
+        let Self { pools, in_flight, advance_in_flight, .. } = self;
         for BuilderPool { url, pool } in pools {
             pool.dispatch_events(events, registry, &mut |tagged, response| {
                 let (call, id) = BuilderCall::untagged(tagged);
                 *in_flight -= 1;
-                if call.is_preferences() {
-                    *preferences_in_flight -= 1;
+                if call.is_advance() {
+                    *advance_in_flight -= 1;
                 }
                 on_answered(url, call, id, response);
             });
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.in_flight == 0
     }
 
     #[cfg(test)]

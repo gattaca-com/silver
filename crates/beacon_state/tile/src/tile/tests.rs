@@ -162,6 +162,7 @@ fn make_tile_at_wall_slot_ws(wall_slot: u64, verify_weak_subjectivity: bool) -> 
         CheckpointState::Trusted(BeaconState::empty_test(0)),
         None,
         EngineConfig::default().get_payload_timeout(),
+        None,
         ValidatorCustody::new(NodeId::new(&[0; 32]), 8),
         0,
     );
@@ -253,6 +254,7 @@ fn make_tile_and_caches(
         CheckpointState::Trusted(state),
         None,
         EngineConfig::default().get_payload_timeout(),
+        None,
         ValidatorCustody::new(NodeId::new(&[0; 32]), 8),
         0,
     );
@@ -8831,6 +8833,36 @@ fn late_el_payload_leaves_the_bid_at_the_payload_deadline() {
     });
     let [Ok(block)] = produced[..] else { panic!("expected one produced block: {produced:?}") };
     assert!(block.payload.is_none(), "built on the bid");
+}
+
+#[cfg(feature = "ef_tests")]
+#[test]
+fn the_sidecar_is_asked_at_the_configured_time_into_the_slot() {
+    let (pre_ssz, block_ssz, _) = sanity_fixture("one_blob");
+    let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
+    let slot = SignedBeaconBlockView::slot(&block_ssz);
+    let (mut tile, mut boundary, _gossip, mut spine, mut adapter) =
+        tile_for_production(slot, state, SpecConfig::mainnet());
+    tile.block_production = BlockProduction::new(Duration::ZERO);
+    let delay = Duration::from_secs(60);
+    tile.builder_bid_delay = Some(delay);
+    tile.ticker.set_since_genesis_ms(slot * 12_000);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    produced_blocks(&mut sink);
+    sidecar_bid_requests(&mut sink);
+    register_proposer(&mut tile, SignedBeaconBlockView::proposer_index(&block_ssz), [7; 20]);
+
+    tile.produce_block(5, fixture_proposal(&tile, &block_ssz), &mut adapter.producers);
+    tile.expire_payload_waits(&mut adapter.producers);
+    assert!(sidecar_bid_requests(&mut sink).is_empty());
+    assert!(produced_blocks(&mut sink).is_empty(), "waits for the held request");
+
+    tile.ticker.set_since_genesis_ms(slot * 12_000 + delay.as_millis() as u64);
+    tile.ask_due_bids(&mut adapter.producers);
+    let [request] = sidecar_bid_requests(&mut sink)[..] else { panic!("one bid request") };
+    assert!(produced_blocks(&mut sink).is_empty(), "waits for the sidecar");
+    answer_bid(&mut tile, &mut boundary, &mut adapter, Some(request), None);
+    assert_eq!(produced_blocks(&mut sink), [(5, Some(ProduceBlockFailure::PayloadUnavailable))]);
 }
 
 #[cfg(feature = "ef_tests")]

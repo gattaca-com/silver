@@ -326,6 +326,43 @@ fn timed_out_local_preference_falls_back_to_a_bid_and_ignores_late_replies() {
     assert!(rig.answers().is_empty());
 }
 
+/// The parent's payload is verified while the request is held, and the wait
+/// for builders starts once they are asked.
+#[test]
+fn builders_are_asked_at_the_configured_time_into_the_slot() {
+    let mut rig = ProductionRig::new("empty_block_transition");
+    rig.separate_parent_payloads();
+    rig.proposal.builder_config_hash = Some([1; 32]);
+    rig.tile.block_production = BlockProduction::new(Duration::ZERO);
+    let delay = Duration::from_secs(60);
+    let slot_start_ms = rig.proposal.slot * 12_000;
+    rig.tile.builder_bid_delay = Some(delay);
+    rig.tile.ticker.set_since_genesis_ms(slot_start_ms);
+    let requests = |rig: &mut ProductionRig| {
+        let mut requests = Vec::new();
+        rig.sink.consume(|request: BuilderBidsRequest, _| requests.push(request.parent_hash));
+        requests
+    };
+
+    assert_eq!(rig.start(1).head_block_hash, [0x11; 32]);
+    rig.use_full_parent();
+    rig.tile.ask_due_bids(&mut rig.adapter.producers);
+    rig.tile.expire_payload_waits(&mut rig.adapter.producers);
+    assert!(rig.tile.next_bid_ask().unwrap() > Instant::now());
+    assert!(requests(&mut rig).is_empty());
+    assert!(rig.answers().is_empty(), "waits for the held request");
+
+    rig.tile.ticker.set_since_genesis_ms(slot_start_ms + delay.as_millis() as u64);
+    rig.tile.ask_due_bids(&mut rig.adapter.producers);
+    assert_eq!(requests(&mut rig), [[0x22; 32]]);
+    assert!(rig.tile.next_bid_ask().is_none());
+    assert!(rig.answers().is_empty(), "waits for the builders");
+
+    let reply = BuilderBidsResponse { request_id: 1, bids: None };
+    rig.tile.on_builder_bids(reply, &mut rig.adapter.producers);
+    rig.one_block(1);
+}
+
 #[test]
 fn malformed_local_payload_falls_back_to_the_pool() {
     let mut rig = ProductionRig::new("builder_payment_after_missed_epochs");

@@ -250,6 +250,15 @@ pub struct Config {
     /// The `X-Timeout-Ms` a proposal gives each builder it asks for a bid.
     #[serde(default = "default_u64::<600>")]
     builder_bid_timeout_ms: u64,
+    /// How long into the slot a proposal asks builders, or the sidecar, for
+    /// bids. The produced block waits for them. Unset asks as soon as the
+    /// block is requested, as does a request that comes later than this.
+    #[serde(default)]
+    builder_bid_delay_ms: Option<u64>,
+    /// Calls each builder's status endpoint shortly before a proposal its
+    /// preferences were for, so the bid request finds a connection open.
+    #[serde(default = "default_bool::<true>")]
+    prewarm_builder_connections: bool,
     #[serde(default)]
     disable_weak_subjectivity_check: bool,
     /// Surround detection requires ~ 0.5GB of memory per epoch for 2.3M
@@ -391,6 +400,12 @@ impl Config {
                 "{} schedules {max_blobs} blobs per block; silver holds at most \
                  {MAX_BLOBS_PER_BLOCK} (raise MAX_BLOBS_PER_BLOCK)",
                 spec.network_name()
+            )));
+        }
+        let slot_ms = spec.slot_duration_ms();
+        if self.builder_bid_delay_ms.is_some_and(|delay_ms| delay_ms >= slot_ms) {
+            return Err(Error::ConfigError(format!(
+                "builder_bid_delay_ms must be shorter than the {slot_ms} ms slot"
             )));
         }
 
@@ -581,6 +596,14 @@ impl Config {
         Duration::from_millis(self.builder_bid_timeout_ms)
     }
 
+    pub fn builder_bid_delay(&self) -> Option<Duration> {
+        self.builder_bid_delay_ms.map(Duration::from_millis)
+    }
+
+    pub fn prewarm_builder_connections(&self) -> bool {
+        self.prewarm_builder_connections
+    }
+
     pub fn disable_weak_subjectivity_check(&self) -> bool {
         self.disable_weak_subjectivity_check
     }
@@ -671,6 +694,8 @@ mod tests {
         assert!(cfg.beacon_api_allowed_hosts().is_empty());
         assert_eq!(cfg.beacon_api_max_connections(), 1024);
         assert_eq!(cfg.beacon_api_idle_timeout(), Duration::from_secs(75));
+        assert!(cfg.prewarm_builder_connections());
+        assert_eq!(cfg.builder_bid_delay(), None);
         assert_eq!(cfg.partial_columns(), PartialColumnsMode::Off);
         assert_eq!(cfg.gossip_max_bytes_per_second(), 50_000_000);
         assert_eq!(cfg.max_inbound_streams_per_second(), 50);
@@ -794,6 +819,18 @@ mod tests {
         assert!(
             Config::from_toml("max_inbound_streams_per_second = 0", Overrides::default()).is_err()
         );
+    }
+
+    #[test]
+    fn builder_bid_delay_is_within_the_slot() {
+        let chain = |delay_ms: u64| {
+            let toml = format!("builder_bid_delay_ms = {delay_ms}");
+            let cfg = Config::from_toml(&toml, Overrides::default()).unwrap();
+            assert_eq!(cfg.builder_bid_delay(), Some(Duration::from_millis(delay_ms)));
+            cfg.chain()
+        };
+        assert!(chain(500).is_ok());
+        assert!(chain(12_000).is_err());
     }
 
     #[test]

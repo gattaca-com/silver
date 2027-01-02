@@ -264,7 +264,16 @@ impl SlotTicker {
             },
             None => self.millis_since_genesis(),
         };
-        let after_anchor = (next_ms as i64).saturating_sub(self.anchor_genesis_ms);
+        self.instant_at(next_ms)
+    }
+
+    /// `into_slot` after `slot` starts, or some past instant once that is over.
+    pub fn slot_instant(&self, slot: Slot, into_slot: Duration) -> Instant {
+        self.instant_at(slot * self.slot_ms + into_slot.as_millis() as u64)
+    }
+
+    fn instant_at(&self, since_genesis_ms: u64) -> Instant {
+        let after_anchor = (since_genesis_ms as i64).saturating_sub(self.anchor_genesis_ms);
         self.anchor + Duration::from_millis(after_anchor.max(0) as u64)
     }
 

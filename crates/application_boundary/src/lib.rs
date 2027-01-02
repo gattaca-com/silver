@@ -18,7 +18,7 @@ use silver_common::{
     BeaconApiResponse, BeaconStateEvent, BuilderBidsRequest, BuilderBidsResponse, ClientVersion,
     DataColumnsEvent, EngineReq, EngineResp, Enr, Identify, Keypair, PeerEvent, SidecarBidRequest,
     SidecarBidResponse, SilverSpine, SyncUpdate, TCacheError, TCacheProducer, TCacheTable,
-    TILE_IDLE_WAIT, TProducer,
+    TILE_IDLE_WAIT, TProducer, ticker::SlotTicker,
 };
 use silver_config::{EngineConfig, PbsConfig};
 use silver_engine_api::EngineApi;
@@ -148,6 +148,7 @@ impl ApplicationBoundaryTile {
         local_enr: Enr,
         identify: &Identify,
         spec: &SpecConfig,
+        prewarm_ticker: Option<SlotTicker>,
         state: BeaconStateReader,
         engine_config: EngineConfig,
         pbs: Option<&PbsConfig>,
@@ -210,8 +211,13 @@ impl ApplicationBoundaryTile {
             custody_columns,
             version,
         );
-        let builder_bids =
-            BuilderBids::new(readiness.registry(), BUILDER_TOKENS, builder_bid_timeout, spec);
+        let builder_bids = BuilderBids::new(
+            readiness.registry(),
+            BUILDER_TOKENS,
+            builder_bid_timeout,
+            spec,
+            prewarm_ticker,
+        );
         Self {
             #[cfg(feature = "metrics")]
             metrics: None,

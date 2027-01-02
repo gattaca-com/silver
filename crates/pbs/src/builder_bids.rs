@@ -9,7 +9,7 @@ use std::{
 use mio::{Events, Registry};
 use serde::Deserialize;
 use silver_beacon_state_data::SpecConfig;
-use silver_common::{BuilderBid, BuilderBidsRequest, BuilderTerms};
+use silver_common::{BuilderBid, BuilderBidsRequest, BuilderTerms, ticker::SlotTicker};
 use silver_httpcore::{ClientRequest, ClientResponse, Method, TokenRange};
 use silver_ssz::ssz_view::{SignedBeaconBlockView, SignedExecutionPayloadBidView};
 
@@ -22,6 +22,7 @@ use crate::{
     },
     header_fetch::write_hex,
     json_payload_bid::JsonPayloadBid,
+    warmups::Warmups,
 };
 
 const SSZ: &str = "application/octet-stream";
@@ -39,12 +40,15 @@ pub enum BuilderEvent<'a> {
 
 /// Rounds of requests to the builders a VC names, one per entry, all in
 /// flight together: bids for a proposal, and preferences ahead of one. Plus
-/// the signed block to the bid's winner.
+/// the signed block to the bid's winner, and a status call that opens each
+/// builder's connection before the proposal its preferences were for.
 pub struct BuilderBids {
     registry: Registry,
     pools: BuilderPools,
     bid_rounds: Rounds<BidEntries>,
     preference_rounds: Rounds<PreferenceEntries>,
+    /// `None` when connections are not opened ahead.
+    warmups: Option<Warmups>,
     next_submission: u64,
     /// The bid requests' `X-Timeout-Ms`.
     timeout_ms: String,
@@ -115,12 +119,14 @@ impl BuilderBids {
         tokens: TokenRange,
         bid_timeout: Duration,
         spec: &SpecConfig,
+        prewarm_ticker: Option<SlotTicker>,
     ) -> Self {
         Self {
             registry: registry.try_clone().expect("mio Registry::try_clone failed"),
             pools: BuilderPools::new(tokens, bid_timeout),
             bid_rounds: Rounds::default(),
             preference_rounds: Rounds::default(),
+            warmups: prewarm_ticker.map(Warmups::new),
             next_submission: 0,
             timeout_ms: bid_timeout.as_millis().to_string(),
             buffers: RequestBuffers::default(),
@@ -205,9 +211,14 @@ impl BuilderBids {
     /// fails, for the VC to send again.
     pub fn submit_preferences(&mut self, request_id: u64, body: PreferencesBody<'_>) {
         let mut round = self.preference_rounds.start(request_id);
-        let Self { registry, pools, buffers, json_entry, spec, .. } = self;
+        let Self { registry, pools, warmups, buffers, json_entry, spec, .. } = self;
         body.for_each_entry(json_entry, |index, entry| {
             round.entries.push(entry);
+            if let Some(warmups) = warmups &&
+                let Some(url) = plain_http_url(entry.url())
+            {
+                warmups.schedule(entry.slot(), url);
+            }
             let id = round.entry_id(index);
             let call = BuilderCall::Preferences;
             match buffers.send_preferences(pools, registry, spec, call, id, entry) {
@@ -245,12 +256,38 @@ impl BuilderBids {
         self.next_submission += 1;
     }
 
+    /// The status call spares the bid request the DNS lookup and the TCP and
+    /// TLS handshakes.
+    fn open_due_connections(&mut self) {
+        let Self { registry, pools, warmups, buffers: RequestBuffers { path, .. }, .. } = self;
+        let Some(warmups) = warmups else { return };
+        while let Some(url) = warmups.pop_due() {
+            write_base_path(path, &url);
+            path.push_str("/eth/v1/builder/status");
+            let get = ClientRequest {
+                method: Method::Get,
+                path,
+                body: &[],
+                authorization: None,
+                accept: None,
+                content_type: None,
+                headers: &[],
+            };
+            if let Err(unavailable) = pools.enqueue(&url, BuilderCall::Status, 0, &get, registry) {
+                let reason = unavailable.reason();
+                silver_log::warn!(url, reason, "builder connection not opened ahead");
+            }
+        }
+    }
+
     pub fn spin(&mut self, events: &Events, on_event: &mut impl FnMut(BuilderEvent<'_>)) {
+        self.open_due_connections();
         let Self {
             registry, pools, bid_rounds, preference_rounds, buffers, json_bid, spec, ..
         } = self;
         pools.dispatch_events(events, registry, &mut |url, call, id, response| match call {
             BuilderCall::Block => log_submission(url, response),
+            BuilderCall::Status => log_status(url, response),
             BuilderCall::Bid => {
                 if let Some((round, entry)) = bid_rounds.answered(id) {
                     round.record_bid(url, entry as u32, response, json_bid);
@@ -496,6 +533,16 @@ fn log_submission(url: &str, response: Result<ClientResponse<'_>, &str>) {
     }
 }
 
+/// Any answer leaves the connection open for the bid request.
+fn log_status(url: &str, response: Result<ClientResponse<'_>, &str>) {
+    match response {
+        Ok(response) => {
+            silver_log::info!(url, status = response.status, "builder connected ahead of proposal")
+        }
+        Err(error) => silver_log::warn!(url, error, "status request did not reach builder"),
+    }
+}
+
 /// The bid of a 200 as SSZ; a 204 or a refusal is no bid.
 fn accepted_bid<'a>(
     url: &str,
@@ -543,7 +590,7 @@ mod tests {
     use super::*;
     use crate::{
         builder_config::tests::{Entry, auth_ssz, config},
-        builder_pools::PREFERENCE_CONNECTIONS,
+        builder_pools::ADVANCE_CONNECTIONS,
         builder_preferences::tests::{entry as preferences_entry, list},
         json_payload_bid::tests::{bid_json, hex_of},
     };
@@ -562,7 +609,16 @@ mod tests {
 
     fn builder_bids(readiness: &Readiness, bid_timeout: Duration) -> BuilderBids {
         let spec = SpecConfig { gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
-        BuilderBids::new(readiness.registry(), TokenRange::whole(), bid_timeout, &spec)
+        BuilderBids::new(readiness.registry(), TokenRange::whole(), bid_timeout, &spec, None)
+    }
+
+    /// [`SLOT`] is the next slot, and its connections are due.
+    fn builder_bids_before_slot(readiness: &Readiness) -> BuilderBids {
+        let spec = SpecConfig { gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
+        let mut ticker = SlotTicker::new(0, &spec, Duration::from_secs(4));
+        ticker.set_since_genesis_ms(SLOT * spec.slot_duration_ms() - 1);
+        let timeout = Duration::from_secs(2);
+        BuilderBids::new(readiness.registry(), TokenRange::whole(), timeout, &spec, Some(ticker))
     }
 
     fn signed_bid() -> Vec<u8> {
@@ -905,12 +961,12 @@ mod tests {
         assert_eq!(received.try_iter().count(), 1);
     }
 
-    /// Preferences take `PREFERENCE_CONNECTIONS` connections at once, whichever
+    /// Preferences take `ADVANCE_CONNECTIONS` connections at once, whichever
     /// builders they name; the rest fail, for the VC to send again.
     #[test]
     fn preferences_past_their_share_fail() {
         let (url, received) = builder(false);
-        let entries: Vec<_> = (0..PREFERENCE_CONNECTIONS + 2)
+        let entries: Vec<_> = (0..ADVANCE_CONNECTIONS + 2)
             .map(|index| preferences_entry(1, &format!("{url}/prefs/{}", index % 2), 0))
             .collect();
         let body = list(&entries);
@@ -919,10 +975,9 @@ mod tests {
 
         bids.submit_preferences(8, PreferencesBody::parse(&body, false).unwrap());
         let busy = "builder connections all busy".to_owned();
-        let expected =
-            vec![(PREFERENCE_CONNECTIONS, busy.clone()), (PREFERENCE_CONNECTIONS + 1, busy)];
+        let expected = vec![(ADVANCE_CONNECTIONS, busy.clone()), (ADVANCE_CONNECTIONS + 1, busy)];
         assert_eq!(preference_failures(&mut bids, &mut readiness), (8, expected));
-        assert_eq!(received.try_iter().count(), PREFERENCE_CONNECTIONS);
+        assert_eq!(received.try_iter().count(), ADVANCE_CONNECTIONS);
     }
 
     #[test]
@@ -953,7 +1008,7 @@ mod tests {
         let mut bids = builder_bids(&readiness, Duration::from_secs(2));
 
         bids.submit_preferences(8, PreferencesBody::parse(&body, false).unwrap());
-        let bid_entries = MAX_REQUESTS - PREFERENCE_CONNECTIONS;
+        let bid_entries = MAX_REQUESTS - ADVANCE_CONNECTIONS;
         let config =
             config(0, 100, &vec![entry(&format!("{url}/relay"), [0, 0, 100]); bid_entries]);
         bids.request(&request(), BuilderConfig::parse(&config).unwrap());
@@ -1006,6 +1061,54 @@ mod tests {
         bids.submit_preferences(2, PreferencesBody::parse(&body, false).unwrap());
         assert!(bids.preference_rounds.spare.is_empty());
         assert_eq!(bids.preference_rounds.live[0].out.as_ptr(), out);
+    }
+
+    /// Spins until every request, a due status call's included, is answered.
+    fn spin_until_idle(bids: &mut BuilderBids, readiness: &mut Readiness) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        bids.spin(readiness.events(), &mut |_| {});
+        while !bids.pools.is_idle() {
+            assert!(Instant::now() < deadline, "a request is unanswered");
+            readiness.wait(Duration::from_millis(5));
+            bids.spin(readiness.events(), &mut |_| {});
+        }
+    }
+
+    #[test]
+    fn preferences_schedule_a_status_call_under_the_url_s_path() {
+        let (url, received) = builder(false);
+        let body = list(&[preferences_entry(1, &format!("{url}/prefs"), 0)]);
+        let mut readiness = Readiness::new(64);
+        let mut bids = builder_bids_before_slot(&readiness);
+
+        bids.submit_preferences(1, PreferencesBody::parse(&body, false).unwrap());
+        spin_until_idle(&mut bids, &mut readiness);
+        let mut requests: Vec<_> = received.try_iter().collect();
+        requests.sort();
+        assert_eq!(requests.len(), 2);
+        let text = String::from_utf8_lossy(&requests[0]);
+        assert!(text.starts_with("GET /prefs/eth/v1/builder/status HTTP/1.1\r\n"), "{text}");
+        assert!(requests[1].starts_with(b"POST /prefs/eth/v1/builder/builder_preferences/"));
+    }
+
+    /// The builder accepts one connection, so an answered bid came over it.
+    #[test]
+    fn a_bid_takes_the_connection_opened_ahead() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/relay", listener.local_addr().unwrap());
+        let (sent, received) = mpsc::channel();
+        thread::spawn(move || serve(listener.accept().unwrap().0, false, &sent));
+        let mut readiness = Readiness::new(64);
+        let mut bids = builder_bids_before_slot(&readiness);
+
+        bids.warmups.as_mut().unwrap().schedule(SLOT, &url);
+        spin_until_idle(&mut bids, &mut readiness);
+        assert!(received.recv().unwrap().starts_with(b"GET "));
+
+        let body = config(0, 100, &[entry(&url, [0, 0, 100])]);
+        bids.request(&request(), BuilderConfig::parse(&body).unwrap());
+        let (_, frame) = answered(&mut bids, &mut readiness);
+        assert_eq!(BuilderBid::iter(&frame).count(), 1);
     }
 
     #[test]

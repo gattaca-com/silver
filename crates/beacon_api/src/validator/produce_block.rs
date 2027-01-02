@@ -36,6 +36,8 @@ pub(crate) fn produce_block_v3(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Respo
             None => return resp.error(400, "builder_boost_factor is a uint64 query parameter"),
         },
     };
+    // Without a sidecar the block must not wait for a bid.
+    let builder_boost_factor = if ctx.has_sidecar { builder_boost_factor } else { 0 };
     let bid_policy = BidPolicy { builder_boost_factor, ..BidPolicy::default() };
     resp.defer(Outcome::AwaitingProducedBlock(ProduceBlockRequest {
         slot,
@@ -327,8 +329,18 @@ mod tests {
     };
 
     fn get(query: &str, accept: Option<&str>) -> (Outcome, Vec<u8>) {
+        get_with_sidecar(true, query, accept)
+    }
+
+    fn get_with_sidecar(
+        has_sidecar: bool,
+        query: &str,
+        accept: Option<&str>,
+    ) -> (Outcome, Vec<u8>) {
         let path = format!("/eth/v3/validator/blocks/{}", SLOT + 1);
-        dispatch(&ctx(), &ParsedRequest { query, accept, ..request("GET", &path) })
+        let mut ctx = ctx();
+        ctx.has_sidecar = has_sidecar;
+        dispatch(&ctx, &ParsedRequest { query, accept, ..request("GET", &path) })
     }
 
     fn randao() -> String {
@@ -364,6 +376,16 @@ mod tests {
             get(&format!("{}&builder_boost_factor=-1", randao()), Some(SSZ_MEDIA_TYPE));
         assert_eq!(outcome, Outcome::Response(None));
         assert_eq!(status_code(&out), "400");
+    }
+
+    #[test]
+    fn no_bid_is_asked_without_a_sidecar() {
+        let query = format!("{}&builder_boost_factor=150", randao());
+        for (has_sidecar, expected) in [(true, 150), (false, 0)] {
+            let (outcome, _) = get_with_sidecar(has_sidecar, &query, Some(SSZ_MEDIA_TYPE));
+            let Outcome::AwaitingProducedBlock(request) = outcome else { panic!("{outcome:?}") };
+            assert_eq!(request.bid_policy.builder_boost_factor, expected);
+        }
     }
 
     fn zero_padded(text: &[u8]) -> [u8; 32] {
