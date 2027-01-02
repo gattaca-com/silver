@@ -288,13 +288,11 @@ impl GossipHandler {
         validation: BroadcastValidation,
         recv_ts: Nanos,
     ) -> Result<Option<NewGossipMsg>, Error> {
-        let Some(state) = &self.domains.routable[0] else {
+        if self.domains.current_domain().is_none() {
             return Ok(None);
-        };
-        let domain = state.domain;
-        if !topic.supports_format(domain.format()) {
-            return Err(Error::TopicNotInFork);
         }
+        let state = self.domains.local_publish_state(topic).ok_or(Error::TopicNotInFork)?;
+        let domain = state.domain;
         let wire = topic.to_wire(&state.hex);
         if ssz.len() > topic.max_uncompressed_size() {
             return Err(Error::GossipPayloadTooLarge);
@@ -714,6 +712,12 @@ impl ActiveDomains {
         self.routable[0].as_ref().map(|s| s.domain)
     }
 
+    /// Proposer preferences go out the epoch before Gloas, on a topic only the
+    /// upcoming domain has.
+    fn local_publish_state(&self, topic: GossipTopic) -> Option<&DomainState> {
+        self.routable.iter().flatten().find(|s| topic.supports_format(s.domain.format()))
+    }
+
     fn index_hex(&self, domain: GossipDomain) -> Option<(usize, &str)> {
         self.routable.iter().flatten().enumerate().find_map(|(index, state)| {
             (state.domain == domain).then_some((index, state.hex.as_str()))
@@ -881,6 +885,26 @@ mod tests {
         domains.set(scheduled, None);
         domains.set(GossipDomain::new([3; 4], ForkName::Gloas), None);
         assert!(domains.parse_subscription(&wire).is_err());
+    }
+
+    #[test]
+    fn local_messages_use_the_first_routable_domain_with_their_topic() {
+        let fulu = GossipDomain::new([1; 4], ForkName::Fulu);
+        let gloas = GossipDomain::new([2; 4], ForkName::Gloas);
+        let preferences = GossipTopic::ProposerPreferences;
+        let mut domains = ActiveDomains::new(Some(fulu));
+        let domain = |domains: &ActiveDomains, topic| {
+            domains.local_publish_state(topic).map(|state| state.domain)
+        };
+        assert_eq!(domain(&domains, preferences), None);
+
+        domains.set(fulu, Some(gloas));
+        assert_eq!(domain(&domains, preferences), Some(gloas));
+        assert_eq!(domain(&domains, GossipTopic::BeaconBlock), Some(fulu));
+
+        domains.set(gloas, Some(fulu));
+        assert_eq!(domain(&domains, preferences), Some(gloas));
+        assert_eq!(domain(&domains, GossipTopic::BeaconBlock), Some(gloas));
     }
 
     #[test]
